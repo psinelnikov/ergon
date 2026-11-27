@@ -6628,6 +6628,7 @@ class TestBreakdown(DispatchProject):
             "the crux's `{}:` line has no text": None,
             "the {} option has {} with no text": None,
             "the {} option's `Combines with:`": None,
+            "the {} option's `Precedent:`": None,  # T-320: a Precedent's path:line that isn't in the checkout
         }
 
         def lead(node):
@@ -6650,7 +6651,8 @@ class TestBreakdown(DispatchProject):
             return [x for e in t.elts for x in names(e)] if isinstance(t, ast.Tuple) else [getattr(t, "id", "")]
 
         reasons = set()
-        for fn in (D.parse_blocks, D.parse_block, D.check_block, D.file_blocks, T.lens_problems):
+        for fn in (D.parse_blocks, D.parse_block, D.check_block, D.file_blocks, T.lens_problems,
+                   T.precedent_problems):
             tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
             for node in ast.walk(tree):
                 val = None
@@ -6685,6 +6687,23 @@ class TestBreakdown(DispatchProject):
         self.assertNotIn("## Options", self.task_file("T-002").read_text())
         self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 2)
         self.ergon("check")
+
+    def test_breakdown_refuses_a_block_whose_precedent_isnt_there(self):
+        """T-320: a Precedent's path:line is checked when the block is filed; the other blocks file as usual."""
+        self.new_epic()
+        approve_epic(self)
+        blk = "TASK: %s\ntier: haiku\ntier_why: w\ncategory: feature\ntouches:\ndepends:\n## What\nx\n## Done when\n- y\n%sEND TASK\n"
+        cite = lambda where: LENS_OPTIONS.replace("  Regret if: a second caller shows up\n",
+                                                  f"  Regret if: a second caller shows up\n  Precedent: {where}\n")
+        self.env["FAKE_BREAKDOWN"] = (blk % ("Made up", cite("ergon/approve.py:88")) + blk % ("Too far", cite("README.md:9"))
+                                      + blk % ("Real", cite("README.md:1, as the readme greets")) + "RESULT: done\n")
+        out = self.ergon("breakdown", "E-001").stdout
+        self.assertIn("block 1 refused (Made up): `## Options`: the minimal option's `Precedent:` names "
+                      "ergon/approve.py:88, and there is no such file", out)
+        self.assertIn("block 2 refused (Too far): `## Options`: the minimal option's `Precedent:` names "
+                      "README.md:9, which is past the file's end (it has 1 lines)", out)
+        self.assertIn("Precedent: README.md:1, as the readme greets", self.task_file("T-001").read_text())
+        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 1)
 
     def new_epic_dir(self):
         return next((self.root / "tasks" / "epics").glob("E-001-*")).name
@@ -10549,6 +10568,11 @@ class TestLensOptions(Project):
           Regret if: the load never grows and redis sits there idle
         """)
 
+    def setUp(self):
+        super().setUp()
+        (self.root / "ergon").mkdir()  # FACTS' `Precedent: ergon/tasks.py:412` names a real line (T-320)
+        (self.root / "ergon" / "tasks.py").write_text("x = 1\n" * 420)
+
     def task(self, section, tid="T-001"):
         if not self.task_file_exists(tid):
             self.ergon("new", "task", "Cache it", "--tier", "sonnet")
@@ -10864,6 +10888,89 @@ class TestLensOptions(Project):
         for chosen, digest in want.items():
             t = {"id": "T-042", "title": "Cache it", "tier": "sonnet", "touches": ["ergon/tasks.py"], "_body": body % chosen}
             self.assertEqual(ergon.tasks.brief_digest(t), digest, chosen)
+
+
+class TestPrecedentCheck(Project):
+    """T-320: an option's `Precedent:` names a file:line a human can open. A filing refuses one that
+    isn't in the checkout it is filed from; `ergon check` only warns on an open task's (code moves)."""
+    SECTION = textwrap.dedent("""\
+        Crux: how much to build now
+        - minimal: do the smallest change that works
+          Optimizes for: speed of landing
+          Gives up: reuse later
+          Regret if: a second caller shows up
+          Precedent: %s
+        - durable: build a shared helper for every caller
+          Optimizes for: reuse by later work
+          Gives up: a bigger diff to review
+          Regret if: nothing else ever calls it
+        """)
+
+    def opts(self, precedent):
+        return ergon.tasks.parse_lens(self.SECTION % precedent)
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "ergon").mkdir()
+        (self.root / "ergon" / "tasks.py").write_text("".join(f"x{i} = {i}\n" for i in range(40)))
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "code", cwd=self.root)
+
+    def test_a_missing_file_or_line_is_named_a_real_one_and_prose_are_not(self):
+        P = ergon.tasks.precedent_problems
+        root = self.root
+        self.assertEqual(P(self.opts("ergon/nope.py:3")[1], root), [
+            f"the minimal option's `Precedent:` names ergon/nope.py:3, and there is no such file in {root}"])
+        self.assertEqual(P(self.opts("ergon/tasks.py:99999")[1], root), [
+            "the minimal option's `Precedent:` names ergon/tasks.py:99999, which is past the file's end (it has 40 lines)"])
+        self.assertEqual(P(self.opts("ergon/tasks.py:38-41, the same loop")[1], root), [
+            "the minimal option's `Precedent:` names ergon/tasks.py:38-41, which is past the file's end (it has 40 lines)"])
+        for fine in ("ergon/tasks.py:40", "ergon/tasks.py:3, where the loop starts", "README.md:1",
+                     "the retry loop in the old dispatcher, which callers copied",  # prose: not checked
+                     "ergon/nope.py with no line", "https://example.com/ergon/nope.py:3",
+                     "nope.md:4",  # a bare name not at the root may live anywhere
+                     "../outside/x.py:1"):
+            with self.subTest(fine):
+                self.assertEqual(P(self.opts(fine)[1], root), [])
+        self.assertEqual(P(self.opts("ergon/nope.py:3")[1], None), [])
+        crux, entries = self.opts("ergon/nope.py:3")
+        self.assertEqual(ergon.tasks.lens_problems(crux, entries, root=root)[-1:], P(entries, root))
+        self.assertEqual(ergon.tasks.lens_problems(crux, entries, root=None), [])
+
+    def file_task(self, precedent, tid):
+        self.ergon("new", "task", "Cache it", "--tier", "sonnet")
+        f = self.task_file(tid)
+        f.write_text(f.read_text().replace("\n## Notes", "\n## Options\n" + self.SECTION % precedent + "\n## Notes"))
+        return f
+
+    def test_check_warns_on_an_open_task_and_never_on_a_done_or_dropped_one(self):
+        for tid, status in (("T-001", "proposed"), ("T-002", "done"), ("T-003", "dropped")):
+            f = self.file_task("ergon/nope.py:3" if tid != "T-001" else "ergon/tasks.py:99999", tid)
+            text = f.read_text().replace("status: proposed", f"status: {status}")
+            if status == "done":
+                text = re.sub(r"^approved:.*$", "approved: Tester 2026-01-01", text, flags=re.M).replace(
+                    "## Options\n", "## Options\nChosen: minimal by Tester 2026-01-01\n")
+            f.write_text(text)
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 0, r.stdout)  # a warning: code moving on after filing fails nothing
+        self.assertIn("warning: T-001", r.stdout)
+        self.assertIn("the minimal option's `Precedent:` names ergon/tasks.py:99999, which is past the file's end",
+                      r.stdout)
+        self.assertNotIn("T-002", r.stdout)
+        self.assertNotIn("T-003", r.stdout)
+        self.assertNotIn("nope.py", r.stdout)
+
+    def test_a_filing_from_a_task_worktree_resolves_against_that_worktree(self):
+        wt = self.root / ".claude" / "worktrees" / "T-009"
+        sh("git", "worktree", "add", "-q", "-b", "task/T-009", str(wt), cwd=self.root)
+        (wt / "ergon" / "fresh.py").write_text("a = 1\nb = 2\n")  # only on the worktree's branch
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from ergon import config, tasks; config.configure(); "
+                "crux, e = tasks.parse_lens(sys.stdin.read()); print(tasks.lens_problems(crux, e))")
+        run = lambda cwd, where: sh(sys.executable, "-c", code, str(ERGON.parent), cwd=cwd, env=self.env,
+                                    inp=self.SECTION % where).stdout.strip()
+        self.assertEqual(run(wt, "ergon/fresh.py:2"), "[]")
+        self.assertIn("names ergon/fresh.py:2, and there is no such file in", run(self.root, "ergon/fresh.py:2"))
+        self.assertIn("names ergon/fresh.py:3, which is past the file's end (it has 2 lines)", run(wt, "ergon/fresh.py:3"))
 
 
 class TestLensChoose(Project):

@@ -502,7 +502,51 @@ def _median(xs):
     return xs[mid] if len(xs) % 2 else (xs[mid - 1] + xs[mid]) / 2
 
 
-def lens_problems(crux, entries, require_defer=False):
+_FILING_TREE = object()  # lens_problems' default root: the checkout ergon runs in (config.REPO)
+
+
+def precedent_problems(entries, root):
+    """Each option's `Precedent:` that names a `path:line` a human can't open in the checkout at
+    root, one line each, or []: a file that isn't there, or one shorter than the line (the end of a
+    `path:lo-hi` range). Paths are read as /review's missing-citation findings read them (CITE): a
+    Precedent with no `path:line` (prose only, or a path with no line) isn't checked, nor a URL, nor a
+    bare file name that isn't at the root (it may live anywhere), nor a path that is absolute or
+    leaves root. root None checks nothing."""
+    if root is None:
+        return []
+    base = Path(root).resolve()
+    out = []
+    for e in (_lens_option(x) for x in entries):
+        text, seen = e.precedent, set()
+        for m in CITE.finditer(text):
+            path, lo, hi = m[1], m[2], m[3]
+            if not lo or "://" in text[max(0, m.start() - 8):m.end()] or (path, lo, hi) in seen:
+                continue
+            seen.add((path, lo, hi))
+            if path.startswith(("/", "~")) or "\\" in path:
+                continue
+            p = (base / path).resolve()
+            if p == base or base not in p.parents:
+                continue
+            if "/" not in path and not p.exists():
+                continue
+            cite = f"{path}:{lo}{'-' + hi if hi else ''}"
+            if not p.is_file():
+                out.append(f"the {e.lens} option's `Precedent:` names {cite}, and there is no such file in {base}")
+                continue
+            try:
+                with open(p, "rb") as f:
+                    data = f.read()
+            except OSError:
+                continue
+            n = data.count(b"\n") + (0 if data.endswith(b"\n") or not data else 1)
+            if int(hi or lo) > n:
+                out.append(f"the {e.lens} option's `Precedent:` names {cite}, which is past the file's end "
+                           f"(it has {n} lines)")
+    return out
+
+
+def lens_problems(crux, entries, require_defer=False, root=_FILING_TREE):
     """Everything wrong with a lens-format set of options, one line each, or []. crux is a Crux or
     plain text; entries are LensOptions or mappings of their fields(). Checked: recommendation
     wording (recommend, recommended, preferred, best, as whole words in any case) in the crux, its
@@ -510,7 +554,11 @@ def lens_problems(crux, entries, require_defer=False):
     approach or required field; an optional field or `Settled by:` written with no text; a
     `Combines with:` naming a lens the section has no option for (or none); an option under half the
     median option's length, counting only the COUNTED_KEYS; a missing or empty crux; fewer than 2
-    or more than 4 options; and, with require_defer, no `defer` option."""
+    or more than 4 options; with require_defer, no `defer` option; and (T-320) a `Precedent:` whose
+    `path:line` isn't in the checkout at root (precedent_problems). Every filing (new, FOUND,
+    breakdown, learn) calls this, so by default root is the checkout ergon runs in, config.REPO: a
+    task worktree when filed from one, so a file its branch added counts. root None skips that
+    check (`ergon check` only warns on it, against the main checkout: code moves after filing)."""
     entries = [_lens_option(e) for e in entries]
     settled = getattr(crux, "settled_by", None)
     out = []
@@ -556,6 +604,9 @@ def lens_problems(crux, entries, require_defer=False):
         if words:
             out.append(f"{where} uses recommendation wording ({', '.join(words)}): the options are peers, "
                        f"none recommended")
+    if root is _FILING_TREE:
+        root = getattr(_config, "REPO", None)
+    out += precedent_problems(entries, root)
     return out
 
 
@@ -655,7 +706,7 @@ def options_problems(t):
     out = []
     if opts.crux is not None:
         text = sections(t.get("_body") or "", "options").split("\n")
-        out += [f"## Options: {why}" for why in lens_problems(opts.crux, opts)]
+        out += [f"## Options: {why}" for why in lens_problems(opts.crux, opts, root=None)]
         if sum(bool(CRUX.match(l)) for l in text) > 1:
             out.append("## Options has more than one `Crux:` line")
         if any(OPTION_ITEM.match(l) and not l[:1].isspace() for l in text):
@@ -2157,6 +2208,9 @@ def lint(warns=None):
                 errs.append(f"{where}: suppress_ok: {x!r} is a glob; it names files one by one (a glob exempts nothing)")
         if t.get("status") != "dropped":  # E-006: the options and the human's choice among them
             errs += [f"{where}: {why}" for why in options_problems(t)]
+            if warns is not None and t.get("status") != "done" and has_options(t) and options(t)[0].crux is not None:
+                # T-320: refused at filing; afterwards code moves on, so a stale one only warns
+                warns += [f"{where}: ## Options: {why}" for why in precedent_problems(options(t)[0], _config.HOME)]
             if t.get("status") in NEEDS_APPROVAL and has_options(t) and options(t)[1] is None:
                 errs.append(f"{where}: {t['status']}, but its ## Options has no `Chosen:` line: a human chooses "
                             f"(`{choose_hint(t)}`) before a task is approved, so edit it back to proposed "
