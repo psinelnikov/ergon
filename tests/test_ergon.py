@@ -6595,6 +6595,10 @@ class TestBreakdown(DispatchProject):
             "no `defer` option": None,
             "the {} option is under half": "under half the median option's length",
             "{} uses recommendation wording": "no wording that marks one as the pick",
+            # the optional fact fields (T-319): a breakdown is asked for them by T-321, not yet
+            "the crux's `{}:` line has no text": None,
+            "the {} option has {} with no text": None,
+            "the {} option's `Combines with:`": None,
         }
 
         def lead(node):
@@ -10622,6 +10626,180 @@ class TestLensOptions(Project):
         self.assertEqual(ergon.tasks.options_problems(t), [])
         self.assertEqual(ergon.tasks.lens_problems(opts.crux, opts, require_defer=True), [])
         self.assertEqual([o.fields() for o in opts], [e.fields() for e in sorted(entries, key=ergon.tasks._lens_rank)])
+
+    # T-319 (E-014): the optional fact fields under an option, and `Settled by:` under the crux.
+    FACTS = textwrap.dedent("""\
+        Crux: whether lookups must be fast now or can wait
+          Settled by: how many workers run in a year,
+            from the capacity plan
+        - minimal: an in-memory LRU inside each worker process, sized by config
+          Combines with: defer — an LRU now, and a look again at a million rows
+          Optimizes for: the least code and no new service to operate
+          Gives up: one cache shared across all of the workers
+          Regret if: we scale out to many workers and the hit rate collapses
+          Touches: ergon/cache.py, config.toml
+          You’ll notice: the second page load is instant
+          Tier fit: sonnet
+          Leaves behind: a `cache_size` config key
+          Undo cost: delete one module
+          Upgrade path: swap the LRU for redis behind the same call
+          Assumes: one worker per host
+          Checked: `grep -c worker deploy.toml` shows 1
+          Precedent: ergon/tasks.py:412
+          - Done when changes: adds a hit-rate line
+            to the stats
+        - durable: a redis cache that every worker shares, with a TTL per key
+          Optimizes for: one warm cache that survives restarts and deploys
+          Gives up: simplicity, since redis is one more service to run
+          Regret if: the load never grows and redis sits there idle
+        - defer: build nothing now and look again when the table passes a million rows
+          Optimizes for: no work today and nothing new to run
+          Gives up: faster lookups for the people using it now
+          Regret if: the slow page drives users away before we look again
+        """)
+    FACT_ORDER = ["Optimizes for", "Gives up", "Regret if", "Touches", "Tier fit", "Leaves behind", "Undo cost",
+                  "Upgrade path", "Assumes", "Checked", "Precedent", "You'll notice", "Done when changes",
+                  "Combines with"]
+
+    def test_fact_fields_parse_and_print_in_one_order_the_three_first(self):
+        f = self.task(self.FACTS)
+        opts, _ = ergon.tasks.options(ergon.tasks.parse(f))
+        self.assertEqual(opts.crux, "whether lookups must be fast now or can wait")
+        self.assertEqual(opts.crux.settled_by, "how many workers run in a year, from the capacity plan")
+        m = opts[0]
+        self.assertEqual((m.touches, m.tier_fit, m.notice, m.precedent), (
+            "ergon/cache.py, config.toml", "sonnet", "the second page load is instant", "ergon/tasks.py:412"))
+        self.assertEqual(m.done_when_changes, "adds a hit-rate line to the stats")  # a bullet, and its continuation
+        self.assertEqual(m.combines_with, "defer — an LRU now, and a look again at a million rows")
+        self.assertEqual(m.regret, "we scale out to many workers and the hit rate collapses")
+        self.assertEqual(opts[1].touches, "")
+        self.assertEqual(opts[1].fields(), {  # an option without facts has the fields it always had
+            "lens": "durable", "approach": "a redis cache that every worker shares, with a TTL per key",
+            "optimizes": "one warm cache that survives restarts and deploys",
+            "gives_up": "simplicity, since redis is one more service to run",
+            "regret": "the load never grows and redis sits there idle"})
+        self.assertEqual([label for label, _ in m.field_lines()], self.FACT_ORDER)
+        self.assertEqual([f.label for f in ergon.tasks.OPTION_FIELDS], self.FACT_ORDER)
+        self.assertNotIn("T-001", self.check())
+        review = self.ergon("review").stdout
+        self.assertIn("AWAITING A CHOICE", review)
+        for out in (self.ergon("show", "T-001").stdout, review):
+            with self.subTest(out=out[:40]):
+                self.assertRegex(out, r"Crux: whether lookups.*\n\s+Settled by: how many workers run in a year, "
+                                      r"from the capacity plan\n")
+                block = out.split("minimal: an in-memory")[1].split("durable: a redis")[0]
+                labels = [l.strip().split(":")[0] for l in block.splitlines()[1:] if ":" in l]
+                self.assertEqual(labels, self.FACT_ORDER)
+                self.assertIn("Done when changes: adds a hit-rate line to the stats", block)
+                durable = out.split("durable: a redis")[1].split("defer: build")[0]
+                self.assertNotIn("Touches", durable)  # a fact an option lacks isn't printed
+        # the section written back reads the same
+        section = ergon.tasks.lens_section(opts.crux, opts)
+        self.assertIn("Crux: whether lookups must be fast now or can wait\n  Settled by: how many workers", section)
+        crux, again = ergon.tasks.parse_lens(section)
+        self.assertEqual(crux.settled_by, opts.crux.settled_by)
+        self.assertEqual([o.fields() for o in again], [o.fields() for o in opts])
+
+    def test_an_old_section_reads_checks_renders_and_digests_as_before(self):
+        # pinned from before the fact fields existed: a signed approval of such a task still verifies
+        lens = textwrap.dedent("""\
+            Chosen: minimal + durable by Pavel 2026-11-22
+            Crux: whether lookups must be fast now or can wait
+            - defer: build nothing now and look again when the table passes a million rows
+              Optimizes for: no work today and nothing new to run
+              Gives up: faster lookups for the people using it now
+              Regret if: the slow page drives users away before we look
+                again, maybe next year
+            - minimal: an in-memory LRU inside each worker process, sized by config
+              Optimizes for: the least code and no new service to operate
+              Gives up: one cache shared across all of the workers
+              Regret if: we scale out to many workers and the hit rate collapses
+            - durable: a redis cache that every worker shares, with a TTL per key
+              - Optimizes for: one warm cache that survives restarts and deploys
+              Gives up: simplicity, since redis is one more service to run
+              Regret if: the load never grows and redis sits there idle
+            """)
+        t = {"id": "T-009", "title": "Cache it", "tier": "sonnet", "touches": ["a.py"],
+             "_body": "## What\nx\n\n## Done when\n- y\n\n## Options\n" + lens + "\n## Notes\n"}
+        self.assertEqual(ergon.tasks.brief_digest(t), "1b80065ffec8ea02901d904a18d23c79600dbf89ae4160c12e11ff9ad684729a")
+        self.assertEqual(ergon.tasks.option_lines(t, ""), [
+            "Crux: whether lookups must be fast now or can wait",
+            "1. minimal: an in-memory LRU inside each worker process, sized by config  (chosen)",
+            "   Optimizes for: the least code and no new service to operate",
+            "   Gives up: one cache shared across all of the workers",
+            "   Regret if: we scale out to many workers and the hit rate collapses",
+            "2. durable: a redis cache that every worker shares, with a TTL per key  (chosen)",
+            "   Optimizes for: one warm cache that survives restarts and deploys",
+            "   Gives up: simplicity, since redis is one more service to run",
+            "   Regret if: the load never grows and redis sits there idle",
+            "3. defer: build nothing now and look again when the table passes a million rows",
+            "   Optimizes for: no work today and nothing new to run",
+            "   Gives up: faster lookups for the people using it now",
+            "   Regret if: the slow page drives users away before we look again, maybe next year"])
+        crux, entries = ergon.tasks.parse_lens(lens)
+        self.assertIsNone(crux.settled_by)
+        self.assertEqual(ergon.tasks.lens_section(crux, entries), (
+            "\n## Options\nCrux: whether lookups must be fast now or can wait\n"
+            "- minimal: an in-memory LRU inside each worker process, sized by config\n"
+            "  Optimizes for: the least code and no new service to operate\n"
+            "  Gives up: one cache shared across all of the workers\n"
+            "  Regret if: we scale out to many workers and the hit rate collapses\n"
+            "- durable: a redis cache that every worker shares, with a TTL per key\n"
+            "  Optimizes for: one warm cache that survives restarts and deploys\n"
+            "  Gives up: simplicity, since redis is one more service to run\n"
+            "  Regret if: the load never grows and redis sits there idle\n"
+            "- defer: build nothing now and look again when the table passes a million rows\n"
+            "  Optimizes for: no work today and nothing new to run\n"
+            "  Gives up: faster lookups for the people using it now\n"
+            "  Regret if: the slow page drives users away before we look again, maybe next year\n"))
+        self.assertEqual(ergon.tasks.lens_problems(crux, entries), [])
+        self.assertEqual(ergon.tasks.options_problems(t), [])
+        short = [entries[0], dict(entries[1].fields(), approach="x", optimizes="best", gives_up="")]
+        self.assertEqual(ergon.tasks.lens_problems(crux, short), [
+            "the minimal option has no Gives up",
+            "the minimal option is under half the median option's length: give it the same care as the rest",
+            "the minimal option uses recommendation wording (best): the options are peers, none recommended"])
+
+    def test_fact_fields_dont_count_toward_the_length_rule(self):
+        crux, entries = ergon.tasks.parse_lens(self.FACTS)
+        minimal = entries[0]  # every fact filled in
+        durable = ergon.tasks.LensOption("durable", "a redis cache shared by the workers", "one warm cache",
+                                         "one more service to run", "the load never grows")  # none
+        size = lambda e: len(" ".join(e.fields().values()))
+        self.assertGreater(size(minimal), 3 * size(durable))  # counting the facts would flag durable as short
+        minimal = ergon.tasks.LensOption(**dict(minimal.fields(), combines_with="durable — both"))
+        self.assertEqual(ergon.tasks.lens_problems(crux, [minimal, durable]), [])
+        self.assertEqual(ergon.tasks.lens_problems(crux, [durable, minimal]), [])
+
+    def test_fact_field_problems(self):
+        facts = self.FACTS
+        cases = {
+            "the minimal option uses recommendation wording (best)":
+                facts.replace("Undo cost: delete one module", "Undo cost: delete one module, the best undo"),
+            "the minimal option has `Assumes:` with no text: fill it in or leave it out":
+                facts.replace("Assumes: one worker per host", "Assumes:"),
+            "the minimal option's `Combines with:` names 'operator', which the section has no option for "
+            "(its lenses: minimal, durable, defer)":
+                facts.replace("Combines with: defer —", "Combines with: defer, operator —"),
+            "the minimal option's `Combines with:` names no lens":
+                facts.replace("Combines with: defer —", "Combines with: —"),
+            "the crux's `Settled by:` line has no text":
+                facts.replace("  Settled by: how many workers run in a year,\n    from the capacity plan\n",
+                              "  Settled by:\n"),
+            "the crux's `Settled by:` uses recommendation wording (preferred)":
+                facts.replace("from the capacity plan", "from the preferred capacity plan"),
+        }
+        for want, section in cases.items():
+            with self.subTest(want):
+                self.task(section)
+                out = self.check()
+                self.assertIn("T-001: ## Options: " + want, out)
+                self.assertEqual(out.count("T-001: ## Options"), 1, out)
+        for ok in ("defer", "durable and defer — both", "Defer + durable: both", "durable/defer"):
+            with self.subTest(ok):
+                section = facts.replace("Combines with: defer — an LRU now, and a look again at a million rows",
+                                        f"Combines with: {ok}")
+                self.assertEqual(ergon.tasks.lens_problems(*ergon.tasks.parse_lens(section)), [])
 
     def test_chosen_counts_in_lens_order(self):
         f = self.task("Chosen: 3 by Tester 2026-11-22\n" + self.LENS)
