@@ -364,7 +364,21 @@ class Project(unittest.TestCase):
         return hits[0]
 
     def status(self, tid):
-        return re.search(r"^status: (\w+)", self.task_file(tid).read_text(), re.M).group(1)
+        # T-347: ergon rewrites a task file in place (truncate, then write), and a dispatch running beside
+        # the test (--watch) can be partway through that, or through moving the file, when this reads it:
+        # an empty or half-written file has no status line yet, so read again for a moment before failing
+        deadline = time.time() + 5
+        while True:
+            hits = list((self.root / "tasks").rglob(f"{tid}-*.md"))
+            try:
+                m = re.search(r"^status: (\w+)", hits[0].read_text(), re.M) if len(hits) == 1 else None
+            except FileNotFoundError:
+                m = None
+            if m or time.time() > deadline:
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(m, f"{tid}: no single task file with a status line: {hits}")
+        return m.group(1)
 
     def guard(self, tool, tool_input, *extra, env=None, cwd=None):
         event = json.dumps({"tool_name": tool, "tool_input": tool_input, "cwd": str(cwd or self.root)})
