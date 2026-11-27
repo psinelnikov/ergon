@@ -135,7 +135,15 @@ def render(meta, keys):
 
 
 def dump(meta, keys):
-    meta["_path"].write_text(render(meta, keys))
+    """Write a task file atomically: a temp file beside it, then os.replace, so a parallel reader
+    (dispatch --jobs N) sees the old file or the new one, never a half-written one."""
+    path = meta["_path"]
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(render(meta, keys))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def files(kind):
