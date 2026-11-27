@@ -7762,9 +7762,10 @@ class TestSignedLocal(DispatchProject):
     # ---- accept, reject, close, answer and pin are signed too (T-229) ----
 
     def decisions(self):
-        """The decision messages in <state>/approvals/, oldest first."""
-        return [p.read_text() for p in sorted((self.root / "tasks" / "approvals").glob("*.txt"))
-                if not re.match(r"[TE]-\d+ sha256:", p.read_text())]
+        """The decision messages in <state>/approvals/, oldest first: by their `at` line, since the
+        file names only have the second and the pid, so two in one second sort by pid (T-344)."""
+        texts = [p.read_text() for p in (self.root / "tasks" / "approvals").glob("*.txt")]
+        return sorted((t for t in texts if not re.match(r"[TE]-\d+ sha256:", t)), key=lambda t: t.splitlines()[0])
 
     def undecided(self, tid, why, what="ready"):
         """next leaves tid out, check reports `why`, dispatch skips it: a decision on it is unsigned."""
