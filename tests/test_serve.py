@@ -478,12 +478,12 @@ class TestServe(ServeFixture):
         for path in ("/review", "/t/T-004"):
             _, _, page = self.req("GET", path)
             self.assertIn("<p class=crux>Crux: whether the page stays one &lt;ol&gt;</p>", page)
-            sec = page.split('<ol class=options>')[1].split("</ol>")[0]
+            sec = page.split('<ol class="options lensgrid">')[1].split("</ol>")[0]
             self.assertLess(sec.index("minimal: fields inside each &lt;li&gt;"),
                             sec.index("risk: a second list for fields"))  # LENSES order, not written order
-            self.assertIn("Optimizes for: one list, few rules", sec)
-            self.assertIn("Gives up: a deeper &lt;li&gt;", sec)
-            self.assertIn("Regret if: an option field hides", sec)
+            self.assertIn("<span class=fl>Optimizes for:</span> one list, few rules", sec)
+            self.assertIn("<span class=fl>Gives up:</span> a deeper &lt;li&gt;", sec)
+            self.assertIn("<span class=fl>Regret if:</span> an option field hides", sec)
             self.assertNotIn("recommended", sec)
             self.assertIn("ergon choose T-004 minimal</code>", page)
             self.assertIn("ergon choose T-004 risk</code>", page)
@@ -493,15 +493,81 @@ class TestServe(ServeFixture):
         f = self.task_file("T-004")
         f.write_text(f.read_text().replace("\n## Options\n", "\n## Options\nChosen: minimal + risk by Tester 2026-11-22\n"))
         _, _, page = self.req("GET", "/t/T-004")
-        self.assertEqual(page.count('<li class="option chosen">'), 2)
+        self.assertEqual(page.count('<li class="option lensopt chosen">'), 2)
         self.assertNotIn("ergon choose T-004", page)
         # an old `Chosen: 1` line (T-253's `ergon choose` takes lens names on a lens section; T-254 marks those)
         f = self.task_file("T-004")
         f.write_text(f.read_text().replace("\n## Options\n", "\n## Options\nChosen: 1 by Tester 2026-11-22\n"))
         _, _, page = self.req("GET", "/t/T-004")
-        li = page.split('<li class="option chosen">')[1].split("</li>")[0]
+        li = page.split('<li class="option lensopt chosen">')[1].split("</li>")[0]
         self.assertIn("minimal: fields inside each &lt;li&gt;", li)  # 1 counts in lens order
         self.assertIn("chosen by", li)
+
+    def test_lens_options_side_by_side(self):
+        """T-323: lens options sit side by side in lens order, a cell per field any option has,
+        lined up across them (empty where one lacks it), the crux and its Settled by above; a
+        chosen lens is marked with who and when, and every text is escaped."""
+        f = self.task_file("T-004")
+        f.write_text(f.read_text().rstrip("\n") + "\n\n## Options\nCrux: how wide <script>x</script>\n"
+                     "Settled by: a look at <b>the phone</b>\n"
+                     "- operator: a short table\n  Optimizes for: a glance\n  Gives up: two places\n"
+                     "  Regret if: the fact is <script>alert(1)</script>\n  Touches: ergon/serve.py\n"
+                     "- defer: nothing now\n  Optimizes for: no work\n  Gives up: the comparison\n"
+                     "  Regret if: options keep being read one at a time\n  Undo cost: none\n"
+                     "- minimal: a table\n  Optimizes for: one view\n  Gives up: a phone\n"
+                     "  Regret if: read on a phone\n  Touches: ergon/serve.py, ergon/serve.css\n")
+        for path in ("/review", "/t/T-004"):
+            _, _, page = self.req("GET", path)
+            self.assertIn("<p class=crux>Crux: how wide &lt;script&gt;x&lt;/script&gt;</p>"
+                          "<p class=settled>Settled by: a look at &lt;b&gt;the phone&lt;/b&gt;</p>", page)
+            sec = page.split('<ol class="options lensgrid">')[1].split("</ol>")[0]
+            self.assertNotIn("<script", sec)
+            self.assertNotIn("<b>", sec)
+            self.assertIn("the fact is &lt;script&gt;alert(1)&lt;/script&gt;", sec)
+            cols = re.findall(r'<li class="option lensopt">(.*?)</li>', sec)
+            self.assertEqual([re.match(r"<div class=lhead>(\w+):", c)[1] for c in cols],
+                             ["minimal", "operator", "defer"])  # LENSES order
+            # every column has the same cells in the same order: the three required fields, then
+            # each fact some option has (Touches, Undo cost), none other
+            rows = [re.findall(r'<div class="cell f-(\w+)">', c) for c in cols]
+            self.assertEqual(rows, [["optimizes", "gives_up", "regret", "touches", "undo_cost"]] * 3)
+            self.assertIn('<div class="cell f-undo_cost"></div>', cols[0])  # minimal has no Undo cost
+            self.assertIn('<div class="cell f-touches"></div>', cols[2])  # defer has no Touches
+            self.assertIn('<div class="cell f-undo_cost"><span class=fl>Undo cost:</span> none</div>', cols[2])
+            self.assertNotIn("recommended", sec)
+            self.assertNotIn("chosen", sec)
+            cmd = "ergon " + "choose T-004 "
+            self.assertIn("This page chooses nothing. From your own terminal:</p>"
+                          f"<code class=cmd>{cmd}minimal</code><code class=cmd>{cmd}operator</code>"
+                          f"<code class=cmd>{cmd}defer</code><code class=cmd>{cmd}minimal operator</code>"
+                          f"<code class=cmd>{cmd}--own &quot;&lt;your words&gt;&quot;</code>", page)
+        f.write_text(f.read_text().replace("\n## Options\n", "\n## Options\nChosen: operator by A <i>B</i> 2026-11-27\n"))
+        _, _, page = self.req("GET", "/t/T-004")
+        sec = page.split('<ol class="options lensgrid">')[1].split("</ol>")[0]
+        self.assertEqual(sec.count("chosen by"), 1)
+        li = sec.split('<li class="option lensopt chosen">')[1].split("</li>")[0]
+        self.assertIn('<div class=lhead>operator: a short table <span class="tier chosen-mark">chosen by '
+                      'A &lt;i&gt;B&lt;/i&gt; 2026-11-27</span></div>', li)
+
+    def test_lens_grid_css_spans_every_field(self):
+        """T-323: each lens column is a subgrid spanning its head and every OPTION_FIELDS row, so
+        cells line up across columns; a narrow screen stacks the columns into a list."""
+        css = (Path(S.__file__).parent / "serve.css").read_text()
+        span = int(re.search(r"\.lensgrid \.lensopt \{[^}]*grid-row: span (\d+)", css)[1])
+        self.assertEqual(span, 1 + len(S._tasks.OPTION_FIELDS))
+        self.assertIn("grid-template-rows: subgrid", css)
+        narrow = css.split("@media (max-width: 560px)")[-1]
+        self.assertIn(".lensgrid { display: flex; flex-direction: column", narrow)
+
+    def test_numbered_options_render_as_before(self):
+        """T-323: a numbered ## Options keeps its plain numbered list, byte for byte."""
+        self.add_options("T-004", "first <i>way</i>", "second way")
+        f = self.task_file("T-004")
+        f.write_text(f.read_text().replace("\n## Options\n", "\n## Options\nChosen: 2 by Tester 2026-11-22\n"))
+        _, _, page = self.req("GET", "/t/T-004")
+        self.assertIn('<h3>Options</h3><ol class=options><li class="option">first &lt;i&gt;way&lt;/i&gt;</li>'
+                      '<li class="option chosen">second way <span class="tier chosen-mark">chosen by Tester '
+                      '2026-11-22</span></li></ol>', page)
 
     def test_options_shown_with_choose_commands(self):
         """T-194: /review and /t/T-NNN list a task's options, the recommended one marked, one `ergon choose`

@@ -365,29 +365,35 @@ def counts(tasks):
 
 
 def options_html(t):
-    """A task's `## Options` as a numbered list, none recommended: every chosen option marked with
-    who and when, a lens-format section showing its crux and each option's fields in LENSES order,
-    and commands to copy (one per lens, a combination, `--own`) while nothing is chosen.
-    '' without options. Read-only: the page takes no input."""
+    """A task's `## Options`, none recommended, every chosen option marked with who and when, and
+    commands to copy (one per option or lens, a combination, `--own`) while nothing is chosen. A
+    numbered section is a numbered list. A lens-format one shows its crux and `Settled by:`, then
+    its options side by side in LENSES order (lens_grid). '' without options. Read-only: the page
+    takes no input."""
     if not _tasks.has_options(t):
         return ""
     opts, chosen = _tasks.options(t)
     tid = str(t["id"])
     o = ["<h3>Options</h3>"]
+
+    def is_chosen(n, text):
+        return bool(chosen) and bool(chosen["text"]) and (
+            text.lens in chosen["lenses"] if isinstance(text, _tasks.LensOption) else chosen["option"] == n)
+
+    def mark(n, text):
+        return (f' <span class="tier chosen-mark">chosen by {esc(chosen["by"])} {esc(chosen["date"])}</span>'
+                if is_chosen(n, text) else "")
+
     if opts.crux is not None:
         o.append(f"<p class=crux>Crux: {esc(opts.crux)}</p>")
-    o.append("<ol class=options>")
-    for n, text in enumerate(opts, 1):
-        is_chosen = bool(chosen) and bool(chosen["text"]) and (
-            text.lens in chosen["lenses"] if isinstance(text, _tasks.LensOption) else chosen["option"] == n)
-        o.append(f'<li class="option{" chosen" if is_chosen else ""}">{esc(text)}'
-                 + (f' <span class="tier chosen-mark">chosen by {esc(chosen["by"])} {esc(chosen["date"])}</span>'
-                    if is_chosen else ""))
-        if isinstance(text, _tasks.LensOption):
-            o.append("<ul class=fields>" + "".join(f"<li>{label}: {esc(getattr(text, key))}</li>"
-                                                  for key, label in _tasks.LENS_FIELDS) + "</ul>")
-        o.append("</li>")
-    o.append("</ol>")
+        if opts.crux.settled_by is not None:
+            o.append(f"<p class=settled>{_tasks.SETTLED_LABEL}: {esc(opts.crux.settled_by)}</p>")
+        o.append(lens_grid(opts, is_chosen, mark))
+    else:
+        o.append("<ol class=options>")
+        for n, text in enumerate(opts, 1):
+            o.append(f'<li class="option{" chosen" if is_chosen(n, text) else ""}">{esc(text)}{mark(n, text)}</li>')
+        o.append("</ol>")
     if chosen and chosen["option"] == "own":
         o.append(f'<p class="option chosen">own: {esc(chosen["text"])} '
                  f'<span class="tier chosen-mark">chosen by {esc(chosen["by"])} {esc(chosen["date"])}</span></p>')
@@ -401,6 +407,26 @@ def options_html(t):
             cmds = [f"ergon choose {tid} {n}" for n in range(1, len(opts) + 1)]
         cmds.append(f'ergon choose {tid} --own "<your words>"')
         o += [f"<code class=cmd>{esc(c)}</code>" for c in cmds]
+    return "".join(o)
+
+
+def lens_grid(opts, is_chosen, mark):
+    """Lens options side by side: one <li> column per option in the order given (LENSES order), its
+    `<lens>: <approach>` on top and then a cell per field that any option has, in OPTION_FIELDS
+    order, empty where this option lacks it. serve.css lines the cells up into rows across the
+    columns (a subgrid) on a wide screen and stacks the columns into a list on a narrow one."""
+    lens = [x for x in opts if isinstance(x, _tasks.LensOption)]
+    keys = [f for f in _tasks.OPTION_FIELDS if any(getattr(x, f.key) for x in lens) or f.required]
+    o = ["<ol class=\"options lensgrid\">"]
+    for n, text in enumerate(opts, 1):
+        o.append(f'<li class="option lensopt{" chosen" if is_chosen(n, text) else ""}">'
+                 f'<div class=lhead>{esc(text)}{mark(n, text)}</div>')
+        for f in keys:
+            v = getattr(text, f.key, "")
+            o.append(f'<div class="cell f-{f.key}"><span class=fl>{esc(f.label)}:</span> {esc(v)}</div>'
+                     if v else f'<div class="cell f-{f.key}"></div>')
+        o.append("</li>")
+    o.append("</ol>")
     return "".join(o)
 
 
