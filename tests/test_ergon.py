@@ -52,12 +52,24 @@ when asked again for its evidence. $FAKE_WRITES = "<path>|<line>;..." has its fi
 file as that one line (a line of "-" deletes the file), and $FAKE_PROVE_FIX, in the same form, has a
 fix round the red-on-base proof asked for write those files, commit them and end RESULT: done.
 A $FAKE_STOPS kind `limit`, or a $FAKE_REVIEWS verdict `LIMIT`, ends the call the way the plan's
-usage limit does (is_error, a 429, the message $FAKE_LIMIT_TEXT) without committing anything."""
+usage limit does (is_error, a 429, the message $FAKE_LIMIT_TEXT) without committing anything. With
+$FAKE_LIMIT_IN = <secs> the message's reset is that long after the first worker's stop, kept in
+$FAKE_LIMIT_AT, so a slow start can't put it in the past; before that stop the probe isn't limited.
+A probe stops reporting the limit once the reset its message names has passed, as a real login does."""
 import json, os, re, subprocess, sys, time
+def limit_text(stop=False):
+    if os.environ.get("FAKE_LIMIT_IN"):
+        at_file = os.environ["FAKE_LIMIT_AT"]
+        if not os.path.exists(at_file):
+            if not stop:
+                return None
+            open(at_file, "w").write(str(int(time.time() + float(os.environ["FAKE_LIMIT_IN"]))))
+        return f"Claude AI usage limit reached|{open(at_file).read().strip()}"
+    return os.environ.get("FAKE_LIMIT_TEXT", "You've hit your 5-hour limit \u00b7 resets 10pm")
 def limit_stop():
     print(json.dumps({"type": "result", "subtype": "success", "is_error": True, "terminal_reason": "api_error",
                       "api_error_status": 429, "session_id": "s-1", "total_cost_usd": 0.01,
-                      "result": os.environ.get("FAKE_LIMIT_TEXT", "You've hit your 5-hour limit \u00b7 resets 10pm")}))
+                      "result": limit_text(stop=True)}))
     sys.exit()
 if "--agent" not in sys.argv:
     n = 0
@@ -65,7 +77,10 @@ if "--agent" not in sys.argv:
         n = len(open(os.environ["FAKE_PROBES"]).read()) if os.path.exists(os.environ["FAKE_PROBES"]) else 0
         open(os.environ["FAKE_PROBES"], "a").write("p")
     if os.environ.get("FAKE_PROBE_LIMIT"):
-        limit_stop()
+        text = limit_text()
+        reset = re.search(r"\|(\d+)$", text or "")
+        if text and not (reset and int(reset[1]) <= time.time()):
+            limit_stop()
     seq = [x for x in os.environ.get("FAKE_FIVE_HOUR", "").split("|") if x]
     if seq:
         u, resets = float(seq[min(n, len(seq) - 1)]), int(os.environ.get("FAKE_RESETS_" + str(n), "1794935400"))
@@ -8797,7 +8812,10 @@ class TestUsageLimit(DispatchProject):
         self.ergon("new", "task", "Other", "--tier", "sonnet", "--touches", "b.py")
         stamp(self.task_file("T-002"))
         self.env["FAKE_STOPS"] = "limit|ok"
-        at = self.limit_at(4)
+        # T-341: the reset is 4s after the hit itself, not after the test's start, so a slow start under
+        # the parallel runner can't put it in the past (which made dispatch wait RETRY_MINUTES instead)
+        at_file = Path(self.tmp.name) / "limit_at"
+        self.env.update(FAKE_LIMIT_IN="4", FAKE_LIMIT_AT=str(at_file))
         p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2", "--jobs", "1",
                               "--budget-total", "5"], cwd=self.root, env=self.env, text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -8808,6 +8826,7 @@ class TestUsageLimit(DispatchProject):
             p.send_signal(signal.SIGINT)
         out = p.communicate(timeout=30)[0]
         self.assertIn("--watch waits for it", out)
+        at = int(at_file.read_text())
         import datetime
         launches = [datetime.datetime.fromisoformat(r["at"]).timestamp()
                     for r in history(self.root) if r["event"] == "dispatched"]
