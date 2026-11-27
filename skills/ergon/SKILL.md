@@ -206,6 +206,7 @@ Crux: whether lookups must be fast now or can wait
 
 An option may also carry optional fact fields, each an indented `<Label>: <text>` line under it, so the options answer the same questions and read side by side. Leave out any that don't apply; none counts toward the half-the-median length rule, so don't pad:
 
+- `Example strength:` a concrete situation where its strength pays off; `Example weakness:` one where its weakness bites (e.g. "on a phone over the tailnet, the four-column table scrolls sideways").
 - `Touches:` the files or subsystems it changes; `Tier fit:` whether it fits the task's tier or needs another; `Leaves behind:` the config, commands, state, migrations or dependencies it adds.
 - `Undo cost:` how hard it is to back out; `Upgrade path:` what moving to another lens later costs.
 - `Assumes:` what it rests on; `Checked:` how that was checked and what it showed; `Precedent:` a `file:line` already doing the same.
@@ -222,6 +223,8 @@ Crux: whether lookups must be fast now or can wait
   Optimizes for: the least code and no new service
   Gives up: one cache shared across workers
   Regret if: we scale out and the hit rate collapses
+  Example strength: one worker serves the page in 20 ms
+  Example weakness: with 4 workers, each misses the same key
   Touches: app/cache.py, config.toml
   Undo cost: delete one module
   Combines with: defer — an LRU now, a look again at a million rows

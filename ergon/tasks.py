@@ -301,7 +301,8 @@ def brief_digest(t):
 #     …
 #
 # Under an option it may also carry optional fact fields (E-014), so options read side by side:
-# `Touches:`, `Tier fit:`, `Leaves behind:`, `Undo cost:`, `Upgrade path:`, `Assumes:`, `Checked:`,
+# `Example strength:` and `Example weakness:` (a concrete situation where its strength pays off, and
+# one where its weakness bites), `Touches:`, `Tier fit:`, `Leaves behind:`, `Undo cost:`, `Upgrade path:`, `Assumes:`, `Checked:`,
 # `Precedent:`, `You'll notice:`, `Done when changes:` and `Combines with:` (`<lens>[, <lens>] — <what
 # the pair gives>`), and the `Crux:` line an indented `Settled by:` line under it (the fact whose
 # answer picks the option). OPTION_FIELDS is the one table every reader, check and printer takes
@@ -336,6 +337,8 @@ OPTION_FIELDS = (
     _field("optimizes", "Optimizes for", True, True),
     _field("gives_up", "Gives up", True, True),
     _field("regret", "Regret if", True, True),
+    _field("example_strength", "Example strength"),
+    _field("example_weakness", "Example weakness"),
     _field("touches", "Touches"),
     _field("tier_fit", "Tier fit"),
     _field("leaves_behind", "Leaves behind"),

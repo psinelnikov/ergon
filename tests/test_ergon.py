@@ -10658,6 +10658,9 @@ class TestLensOptions(Project):
           Gives up: one cache shared across all of the workers
           Regret if: we scale out to many workers and the hit rate collapses
           Touches: ergon/cache.py, config.toml
+          Example weakness: with 4 workers each one misses the same key,
+            so a hot page is fetched four times
+          Example strength: one worker serves the dashboard and its page loads in 20 ms
           You’ll notice: the second page load is instant
           Tier fit: sonnet
           Leaves behind: a `cache_size` config key
@@ -10677,7 +10680,7 @@ class TestLensOptions(Project):
           Gives up: faster lookups for the people using it now
           Regret if: the slow page drives users away before we look again
         """)
-    FACT_ORDER = ["Optimizes for", "Gives up", "Regret if", "Touches", "Tier fit", "Leaves behind", "Undo cost",
+    FACT_ORDER = ["Optimizes for", "Gives up", "Regret if", "Example strength", "Example weakness", "Touches", "Tier fit", "Leaves behind", "Undo cost",
                   "Upgrade path", "Assumes", "Checked", "Precedent", "You'll notice", "Done when changes",
                   "Combines with"]
 
@@ -10692,7 +10695,10 @@ class TestLensOptions(Project):
         self.assertEqual(m.done_when_changes, "adds a hit-rate line to the stats")  # a bullet, and its continuation
         self.assertEqual(m.combines_with, "defer — an LRU now, and a look again at a million rows")
         self.assertEqual(m.regret, "we scale out to many workers and the hit rate collapses")
+        self.assertEqual(m.example_strength, "one worker serves the dashboard and its page loads in 20 ms")
+        self.assertEqual(m.example_weakness, "with 4 workers each one misses the same key, so a hot page is fetched four times")
         self.assertEqual(opts[1].touches, "")
+        self.assertEqual(opts[1].example_strength, "")
         self.assertEqual(opts[1].fields(), {  # an option without facts has the fields it always had
             "lens": "durable", "approach": "a redis cache that every worker shares, with a TTL per key",
             "optimizes": "one warm cache that survives restarts and deploys",
@@ -10798,6 +10804,12 @@ class TestLensOptions(Project):
                 facts.replace("Undo cost: delete one module", "Undo cost: delete one module, the best undo"),
             "the minimal option has `Assumes:` with no text: fill it in or leave it out":
                 facts.replace("Assumes: one worker per host", "Assumes:"),
+            "the minimal option has `Example strength:` with no text: fill it in or leave it out":
+                facts.replace("Example strength: one worker serves the dashboard and its page loads in 20 ms",
+                              "Example strength:"),
+            "the minimal option uses recommendation wording (preferred)":
+                facts.replace("so a hot page is fetched four times", "so a hot page is fetched four times, "
+                                                                     "the preferred trade"),
             "the minimal option's `Combines with:` names 'operator', which the section has no option for "
             "(its lenses: minimal, durable, defer)":
                 facts.replace("Combines with: defer —", "Combines with: defer, operator —"),
