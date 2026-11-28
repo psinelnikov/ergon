@@ -10939,8 +10939,8 @@ class TestLensOptions(Project):
         size = lambda e: len(" ".join(e.fields().values()))
         self.assertGreater(size(minimal), 3 * size(durable))  # counting the facts would flag durable as short
         minimal = ergon.tasks.LensOption(**dict(minimal.fields(), combines_with="durable — both"))
-        self.assertEqual(ergon.tasks.lens_problems(crux, [minimal, durable]), [])
-        self.assertEqual(ergon.tasks.lens_problems(crux, [durable, minimal]), [])
+        self.assertEqual(ergon.tasks.lens_problems(crux, [minimal, durable], root=self.root), [])
+        self.assertEqual(ergon.tasks.lens_problems(crux, [durable, minimal], root=self.root), [])
 
     def test_fact_field_problems(self):
         facts = self.FACTS
@@ -10976,7 +10976,7 @@ class TestLensOptions(Project):
             with self.subTest(ok):
                 section = facts.replace("Combines with: defer — an LRU now, and a look again at a million rows",
                                         f"Combines with: {ok}")
-                self.assertEqual(ergon.tasks.lens_problems(*ergon.tasks.parse_lens(section)), [])
+                self.assertEqual(ergon.tasks.lens_problems(*ergon.tasks.parse_lens(section), root=self.root), [])
 
     def test_chosen_counts_in_lens_order(self):
         f = self.task("Chosen: 3 by Tester 2026-11-22\n" + self.LENS)
