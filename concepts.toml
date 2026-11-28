@@ -80,7 +80,7 @@ introduced_by = "T-136"
 [[component]]
 id = "dispatch.worker"
 concern = "dispatch"
-files = ["ergon/dispatch.py", "agents"]
+files = ["ergon/dispatch.py", "ergon/diagnose.py", "agents"]
 fns = ["prepare", "run_worker", "worker_prompt", "worker_rules", "worker_agents", "worker_settings"]
 terms = ["worker", "prompt"]
 # introduced_by: run_worker and the task-* agents came with the initial import 1bbbb87; T-005 only added the reviewer agent
