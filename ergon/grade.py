@@ -314,47 +314,94 @@ def write_record(out, kind="grade"):
     return path
 
 
-def grade(args):
-    if args.per < 1:
-        raise SystemExit("ergon grade: --per must be at least 1")
-    ask = candidates(_tasks.load(_config.ITEMS), args.epic)
+PER = 4  # comparisons per task: `ergon grade --per`'s default
+
+
+def money(cost):
+    """`; $1.23` for a numeric cost, '' when claude gave none: how the commands end a summary."""
+    return f"; ${float(cost):.2f}" if isinstance(cost, (int, float)) else ""
+
+
+def info_of(ran=(), raw_cost=None):
+    """The shape every prep step's run() returns: what it ran on, what it wrote, what it spent
+    (0 when claude reported nothing) and a warning (None, or why it stopped short). `raw_cost`
+    keeps claude's own figure so a command can print it as before."""
+    return {"ran": list(ran), "wrote": {}, "cost": raw_cost if isinstance(raw_cost, (int, float)) else 0,
+            "raw_cost": raw_cost, "warning": None}
+
+
+def plan(tasks, per=PER, epic=None, all_=False):
+    """What one grade run would ask: {ask: {id: task} sent to claude, scope: the ids whose grades may
+    be written, fixed: {anchor id: cod} held still, chosen: the anchors, pairs, say: lines to print
+    first, stop: the line to print instead of running, or None}. Without all_, only stale tasks are
+    in scope, set against anchors; with fewer than MIN_ANCHORS graded tasks every open one is."""
+    ask = candidates(tasks, epic)
+    out = {"ask": ask, "scope": ask, "fixed": {}, "chosen": [], "pairs": [], "say": [], "stop": None}
     if len(ask) < 2:
-        print(f"ergon grade: {len(ask)} open task(s){f' in {args.epic}' if args.epic else ''}: "
-              f"nothing to compare (proposed, ready and blocked tasks are graded)")
-        return
-    fixed, chosen, scope = {}, [], ask  # scope: the tasks whose grades may be written
-    if not args.all:
+        out["stop"] = (f"ergon grade: {len(ask)} open task(s){f' in {epic}' if epic else ''}: "
+                       f"nothing to compare (proposed, ready and blocked tasks are graded)")
+        return out
+    if not all_:
         anchors = {i: c for i, t in ask.items() if current(t) and (c := cod_of(t)) is not None}
         stale = {i: t for i, t in ask.items() if i not in anchors}
         if len(anchors) < MIN_ANCHORS:
             if anchors:
-                print(f"ergon grade: {len(anchors)} graded task(s), fewer than {MIN_ANCHORS}: grading all {len(ask)}")
+                out["say"].append(f"ergon grade: {len(anchors)} graded task(s), fewer than {MIN_ANCHORS}: "
+                                  f"grading all {len(ask)}")
         elif not stale:
-            print("ergon grade: every open task is graded and its brief unchanged; nothing to do (--all regrades)")
-            return
+            out["stop"] = "ergon grade: every open task is graded and its brief unchanged; nothing to do (--all regrades)"
+            return out
         else:
-            chosen = pick_anchors(anchors, args.per)
-            fixed = {a: anchors[a] for a in chosen}
-            scope = stale
-            ask = {i: ask[i] for i in sorted(set(stale) | set(chosen))}
-    pairs = anchor_pairs(scope, chosen) if fixed else pick_pairs(ask, args.per)
-    if args.dry_run:
-        print(f"would ask {args.model} about {len(pairs)} pair(s) among {len(ask)} task(s)"
-              + (f" ({len(scope)} to grade against anchors {' '.join(chosen)})" if fixed else "") + ":")
-        for a, b in pairs:
-            print(f"  {a} vs {b}  ({ask[a]['title']}  |  {ask[b]['title']})")
-        return
+            out["chosen"] = pick_anchors(anchors, per)
+            out["fixed"] = {a: anchors[a] for a in out["chosen"]}
+            out["scope"] = stale
+            out["ask"] = {i: ask[i] for i in sorted(set(stale) | set(out["chosen"]))}
+    out["pairs"] = (anchor_pairs(out["scope"], out["chosen"]) if out["fixed"]
+                    else pick_pairs(out["ask"], per))
+    return out
+
+
+def due(tasks=None, epic=None):
+    """The open tasks whose grade is stale (no `graded:` stamp, or one for an older brief), when
+    there are at least two open tasks to compare. A current grade is never asked about again."""
+    tasks = _tasks.load(_config.ITEMS) if tasks is None else tasks
+    ask = candidates(tasks, epic)
+    if len(ask) < 2:
+        return []
+    return [i for i, t in ask.items() if not (current(t) and cod_of(t) is not None)]
+
+
+def run(model="sonnet", budget=None, per=PER, epic=None, p=None):
+    """One grade run over what is stale (`due`), or over `p` (a plan) when given. Returns
+    {ran, wrote {id: cod}, cost, warning} and, for `ergon grade`'s summary, raw_cost, scope,
+    scores, skipped, dropped and record. A failed claude call or an unreadable reply is the
+    warning; nothing is written then."""
+    if p is None:
+        tasks = _tasks.load(_config.ITEMS)
+        if not due(tasks, epic):
+            return info_of()
+        p = plan(tasks, per, epic)
+        if p["stop"]:
+            return info_of()
+    ask, pairs, fixed, scope = p["ask"], p["pairs"], p["fixed"], p["scope"]
+    info = dict(info_of(ask), scope=list(scope), scores={}, skipped=[], dropped=0, record=None)
     digests = {i: _tasks.brief_digest(t) for i, t in ask.items()}
-    print(f"ergon grade: asking {args.model} about {len(pairs)} pair(s) among {len(ask)} task(s)", flush=True)
-    d = call(prompt(ask, pairs, secrets.token_hex(8)), args.model, args.budget)
+    print(f"ergon grade: asking {model} about {len(pairs)} pair(s) among {len(ask)} task(s)", flush=True)
+    try:
+        d = call(prompt(ask, pairs, secrets.token_hex(8)), model, budget)
+    except SystemExit as err:
+        info["warning"] = str(err)
+        return info
+    cost = d.get("total_cost_usd")
+    info.update(info_of(ask, cost), scope=list(scope))
     got = reply_object(d.get("result"))
     if got is None:
-        raise SystemExit(f"ergon grade: claude's reply wasn't a JSON object with a pairs list; nothing written:\n"
-                         f"{str(d.get('result'))[:500]}")
+        info["warning"] = (f"ergon grade: claude's reply wasn't a JSON object with a pairs list; nothing written:\n"
+                           f"{str(d.get('result'))[:500]}")
+        return info
     kept, dropped = results(got["pairs"], pairs)
     scores = fit(kept, fixed=fixed)
     whys = got.get("why") if isinstance(got.get("why"), dict) else {}
-    cost = d.get("total_cost_usd")
     graded, skipped = {}, []
     if scores:
         stamp_day = _tasks.today()
@@ -370,18 +417,41 @@ def grade(args):
                 path.write_text(set_fields(path.read_text(), {
                     "cod": scores[i], "cod_why": why, "graded": f"{stamp_day} {digests[i][:12]}"}))
                 graded[i] = scores[i]
-    record = write_record({
-        "generated": _history.now(), "model": args.model, "cost": cost, "epic": args.epic, "per": args.per, "anchors": fixed,
+    info["record"] = write_record({
+        "generated": _history.now(), "model": model, "cost": cost, "epic": epic, "per": per, "anchors": fixed,
         "pairs": [list(p) for p in pairs], "kept": [list(k) for k in kept], "dropped": dropped,
         "scores": scores, "written": graded, "skipped": skipped,
         "digests": {i: digests[i] for i in scores}, "reply": d.get("result")})
-    _history.record("graded", None, tasks=sorted(graded), model=args.model, cost=cost, dropped=dropped)
-    ungraded = [i for i in scope if i not in scores]
+    _history.record("graded", None, tasks=sorted(graded), model=model, cost=cost, dropped=dropped)
+    info.update(wrote=graded, scores=scores, skipped=skipped, dropped=dropped)
+    return info
+
+
+def grade(args):
+    if args.per < 1:
+        raise SystemExit("ergon grade: --per must be at least 1")
+    p = plan(_tasks.load(_config.ITEMS), args.per, args.epic, args.all)
+    for line in p["say"]:
+        print(line)
+    if p["stop"]:
+        print(p["stop"])
+        return
+    ask, pairs, scope, chosen = p["ask"], p["pairs"], p["scope"], p["chosen"]
+    if args.dry_run:
+        print(f"would ask {args.model} about {len(pairs)} pair(s) among {len(ask)} task(s)"
+              + (f" ({len(scope)} to grade against anchors {' '.join(chosen)})" if p["fixed"] else "") + ":")
+        for a, b in pairs:
+            print(f"  {a} vs {b}  ({ask[a]['title']}  |  {ask[b]['title']})")
+        return
+    info = run(args.model, args.budget, args.per, args.epic, p)
+    if info["warning"]:
+        raise SystemExit(info["warning"])
+    graded = info["wrote"]
+    ungraded = [i for i in info["scope"] if i not in info["scores"]]
     print(f"graded {len(graded)} task(s): " + (", ".join(f"{i} {s}" for i, s in graded.items()) or "none")
-          + f"; {dropped} reply row(s) dropped"
-          + (f"; ${float(cost):.2f}" if isinstance(cost, (int, float)) else ""))
+          + f"; {info['dropped']} reply row(s) dropped" + money(info["raw_cost"]))
     if ungraded:
         print(f"no surviving comparison, left ungraded: {' '.join(ungraded)}")
-    if skipped:
-        print(f"brief changed or file gone while grading, not written: {' '.join(skipped)}")
-    print(f"record: {record.relative_to(_config.HOME)}")
+    if info["skipped"]:
+        print(f"brief changed or file gone while grading, not written: {' '.join(info['skipped'])}")
+    print(f"record: {info['record'].relative_to(_config.HOME)}")

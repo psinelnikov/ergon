@@ -11022,5 +11022,225 @@ class TestEpicAnswersSigned(unittest.TestCase):
             self.counts(self.a, "T-002")
 
 
+PREP_MAP = """\
+[[concern]]
+id = "visibility"
+
+[[concern]]
+id = "model"
+
+[[component]]
+id = "ui.serve"
+concern = "visibility"
+files = ["ergon/serve.py"]
+terms = ["board"]
+
+[[component]]
+id = "model.tasks"
+concern = "model"
+files = ["ergon/tasks.py"]
+terms = ["task"]
+"""
+
+
+class TestPrepFunctions(Project):
+    """T-326: fill, grade, tag, quiz, mock and arch as functions: each due() lists only what is
+    stale, each run picks only that, returns {ran, wrote, cost, warning} and never raises on a
+    failed claude call."""
+    config = 'concepts = "concepts.toml"\n'
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "concepts.toml").write_text(PREP_MAP)
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "map", cwd=self.root)
+        for title, touches in (("Board column", "ergon/serve.py"), ("Task model", "ergon/tasks.py"),
+                               ("Board badge", "ergon/serve.py"), ("Parse dates", "ergon/tasks.py")):
+            self.ergon("new", "task", title, "--tier", "sonnet", "--touches", touches)
+        self.ergon("new", "epic", "Make it faster")
+        from ergon import config as _config
+        _config.configure(self.root)
+        self.calls = []
+
+    def fake(self, text, model, budget, who="grade", **kw):
+        """Stands in for grade.call: a well-formed reply for each step, naming what it was asked."""
+        ids = list(dict.fromkeys(re.findall(r"<<<brief (T-\d+) ", text) + re.findall(r"^=== (T-\d+) ===$", text, re.M)))
+        self.calls.append((who, ids))
+        if who == "grade":
+            pairs = re.findall(r"^(T-\d+) vs (T-\d+)$", text, re.M)
+            reply = {"pairs": [{"a": a, "b": b, "winner": "a"} for a, b in pairs], "why": {}}
+        elif who == "fill":
+            reply = {"tasks": {i: {"what": "It does x.", "done_when": ["y holds"], "touches": ["ergon/x.py"],
+                                   "tier": "sonnet", "tier_why": "one module", "category": "chore"} for i in ids}}
+        elif who == "tag":
+            reply = {"tasks": {i: ["model.tasks"] for i in ids}}
+        elif who == "quiz":
+            reply = [{"task": i, "question": "What changes?", "options": ["a", "b", "c"], "answer": 0,
+                      "explanation": "the brief says a"} for i in ids]
+        elif who == "mock":
+            reply = {"where": "/review", "nodes": [{"type": "text", "text": "a column"}]}
+        else:  # arch
+            reply = {"change": False}
+        return {"result": json.dumps(reply), "total_cost_usd": 0.25}
+
+    @staticmethod
+    def broken(text, model, budget, who="grade", **kw):
+        raise SystemExit(f"ergon {who}: claude failed (rate limited); nothing written")
+
+    def patched(self, fn=None):
+        from unittest import mock
+        from ergon import grade as _grade
+        return mock.patch.object(_grade, "call", fn or self.fake)
+
+    def edit(self, tid):
+        f = self.task_file(tid)
+        f.write_text(f.read_text().replace("## What\n", "## What\nOne more line of brief.\n", 1))
+
+    def quiet(self, fn, *a, **kw):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            got = fn(*a, **kw)
+        return got, out.getvalue()
+
+    def check_shape(self, info):
+        self.assertTrue({"ran", "wrote", "cost", "warning"} <= set(info), info)
+
+    def test_grade_picks_only_stale_tasks(self):
+        from ergon import grade as G
+        self.assertEqual(G.due(), ["T-001", "T-002", "T-003", "T-004"])
+        with self.patched():
+            info, _ = self.quiet(G.run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((sorted(info["wrote"]), info["cost"], info["warning"]),
+                         (["T-001", "T-002", "T-003", "T-004"], 0.25, None))
+        self.assertEqual(G.due(), [])
+        with self.patched():  # nothing stale: no call at all
+            info, _ = self.quiet(G.run)
+        self.assertEqual((info["ran"], info["wrote"], info["cost"], len(self.calls)), ([], {}, 0, 1))
+        self.edit("T-002")
+        self.assertEqual(G.due(), ["T-002"])
+        with self.patched():
+            info, _ = self.quiet(G.run)
+        self.assertEqual(list(info["wrote"]), ["T-002"])  # the anchors were asked about, not rewritten
+        self.assertIn("T-002", info["ran"])
+
+    def test_fill_picks_only_tasks_with_gaps(self):
+        from ergon import fill as F
+        self.assertEqual(sorted(F.due()), ["T-001", "T-002", "T-003", "T-004"])
+        with self.patched():
+            info, out = self.quiet(F.run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((sorted(info["ran"]), sorted(info["wrote"]), info["cost"], info["warning"]),
+                         (["T-001", "T-002", "T-003", "T-004"], ["T-001", "T-002", "T-003", "T-004"], 0.25, None))
+        self.assertEqual(F.due(), {})
+        self.ergon("new", "task", "Bare one", "--tier", "haiku")
+        self.assertEqual(list(F.due()), ["T-005"])
+        with self.patched():
+            info, _ = self.quiet(F.run)
+        self.assertEqual(self.calls[-1], ("fill", ["T-005"]))
+
+    def test_tag_picks_only_stale_tags(self):
+        from ergon import concepts as C
+        self.assertEqual(C.due(), ["T-001", "T-002", "T-003", "T-004"])
+        with self.patched():
+            info, _ = self.quiet(C.run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((sorted(info["wrote"]), info["cost"], info["warning"]),
+                         (["T-001", "T-002", "T-003", "T-004"], 0.25, None))
+        self.assertEqual(C.due(), [])
+        self.edit("T-003")
+        self.assertEqual(C.due(), ["T-003"])
+        with self.patched():
+            info, _ = self.quiet(C.run)
+        self.assertEqual((info["ran"], list(info["wrote"])), (["T-003"], ["T-003"]))
+
+    def test_quiz_picks_only_tasks_without_current_questions(self):
+        from ergon import cli
+        stamp(self.task_file("T-004"))  # not proposed: no quiz
+        self.assertEqual(cli.quiz_due(), ["T-001", "T-002", "T-003"])
+        with self.patched():
+            info, _ = self.quiet(cli.quiz_run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((info["ran"], sorted(info["wrote"]), info["cost"], info["warning"]),
+                         (["T-001", "T-002", "T-003"], ["T-001", "T-002", "T-003"], 0.25, None))
+        self.assertEqual(cli.quiz_due(), [])
+        self.edit("T-001")
+        self.assertEqual(cli.quiz_due(), ["T-001"])
+        with self.patched():
+            info, _ = self.quiet(cli.quiz_run)
+        self.assertEqual((info["ran"], list(info["wrote"]), info["kept"]), (["T-001"], ["T-001"], 2))
+
+    def test_mock_picks_only_visible_tasks_with_a_stale_mock(self):
+        from ergon import mock as M
+        self.assertEqual(M.due(), ["T-001", "T-003"])  # touch ergon/serve.py, in ui.serve
+        with self.patched():
+            info, _ = self.quiet(M.run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((info["ran"], sorted(info["wrote"]), info["cost"], info["warning"]),
+                         (["T-001", "T-003"], ["T-001", "T-003"], 0.5, None))
+        self.assertEqual(M.due(), [])
+        self.edit("T-003")
+        self.assertEqual(M.due(), ["T-003"])
+
+    def test_mock_with_no_ids_skips_a_current_mock_and_says_so(self):
+        import argparse
+        from ergon import mock as M
+        with self.patched():
+            self.quiet(M.run, todo=["T-001"])
+            args = argparse.Namespace(ids=[], model="sonnet", budget=None)
+            _, out = self.quiet(M.mock, args)
+        self.assertEqual(self.calls[-1], ("mock", ["T-003"]))
+        self.assertIn("skip T-001: mock current", out)
+        out = self.ergon("mock").stdout  # both current now: no claude is run at all
+        self.assertIn("every proposed task that touches a visible part has a current mock (T-001 T-003)", out)
+        self.assertIn("default: proposed tasks that change something visible and have no current mock",
+                      " ".join(self.ergon("mock", "-h").stdout.split()))
+
+    def test_arch_picks_only_epics_with_a_stale_plan_and_needs_a_map(self):
+        from unittest import mock
+        from ergon import concepts as C
+        from ergon import config as _config
+        self.assertEqual(C.arch_due(), ["E-001"])
+        with self.patched():
+            info, _ = self.quiet(C.arch_run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((info["ran"], list(info["wrote"]), info["cost"], info["warning"]),
+                         (["E-001"], ["E-001"], 0.25, None))
+        self.assertEqual(C.arch_due(), [])
+        f = next((self.root / "tasks" / "epics").rglob("EPIC.md"))
+        f.write_text(f.read_text() + "\nMore of the plan.\n")
+        self.assertEqual(C.arch_due(), ["E-001"])
+        with mock.patch.object(_config, "CONCEPTS", None):
+            self.assertEqual((C.arch_due(), C.due()), ([], []))
+
+    def test_a_failed_claude_call_is_a_warning_not_an_exit(self):
+        from ergon import cli
+        from ergon import concepts as C
+        from ergon import fill as F
+        from ergon import grade as G
+        from ergon import mock as M
+        for name, run in (("grade", G.run), ("fill", F.run), ("tag", C.run), ("quiz", cli.quiz_run),
+                          ("mock", M.run), ("arch", C.arch_run)):
+            with self.subTest(step=name), self.patched(self.broken):
+                info, _ = self.quiet(run, "sonnet", 1.0)
+                self.check_shape(info)
+                self.assertIn(f"ergon {name}: claude failed (rate limited); nothing written", info["warning"])
+                self.assertEqual((info["wrote"], info["cost"]), ({}, 0))
+        self.assertEqual((sorted(F.due()), G.due(), C.due(), cli.quiz_due(), M.due(), C.arch_due()),
+                         (["T-001", "T-002", "T-003", "T-004"], ["T-001", "T-002", "T-003", "T-004"],
+                          ["T-001", "T-002", "T-003", "T-004"], ["T-001", "T-002", "T-003", "T-004"],
+                          ["T-001", "T-003"], ["E-001"]))
+
+    def test_the_commands_still_exit_non_zero_on_a_failed_call(self):
+        r = self.ergon("grade", check=False, env=clean_env(PATH="/usr/bin:/bin"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("ergon grade: `claude` isn't on PATH", r.stderr)
+        r = self.ergon("tag", check=False, env=clean_env(PATH="/usr/bin:/bin"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("ergon tag: `claude` isn't on PATH", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

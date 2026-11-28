@@ -234,7 +234,8 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                it exits non-zero. Writes <state>/runs/mock/T-NNN-<time>.json with
                                the brief's hash, so an edited brief makes it stale. No IDs: every
                                proposed task touching ui.serve or ui.stats (concept map) or
-                               ergon/cli.py. Never run by serve
+                               ergon/cli.py whose mock is missing or stale (it says which it
+                               skips as current; name a task to mock it again). Never run by serve
   ergon sync [--init | --join] HUMAN ONLY, with [shared] in .ergon.toml (docs/shared-state.md):
                                commit pending state edits, fetch, merge and push the state branch.
                                --init creates it from local state (first person), --join checks
@@ -358,27 +359,50 @@ def quiz_items(text):
     return _grade.reply_json(text, lambda v: isinstance(v, list))
 
 
-def quiz(args):
-    tasks = _tasks.load(_config.ITEMS)
+QUIZ_PER = 2  # questions per task: `ergon quiz --per`'s default
+
+
+def quiz_plan(tasks, all_=False):
+    """(proposed {id: task}, kept questions, {id: task} to ask about): the questions still current
+    in the newest quiz are kept, and only proposed tasks without one are asked (all with all_)."""
     proposed = {i: t for i, t in sorted(tasks.items()) if t["status"] == "proposed"}
-    if not proposed:
-        print("nothing is proposed: no quiz to write")
-        return
-    _, old = (None, None) if args.all else _serve.latest_quiz()
+    _, old = (None, None) if all_ else _serve.latest_quiz()
     keep = _serve.current_questions(old, tasks)[0] if old else []
     have = {q["task"] for q in keep}
-    ask = {i: t for i, t in proposed.items() if i not in have}
+    return proposed, keep, {i: t for i, t in proposed.items() if i not in have}
+
+
+def quiz_due(tasks=None):
+    """The proposed tasks with no current question in the newest quiz."""
+    return list(quiz_plan(_tasks.load(_config.ITEMS) if tasks is None else tasks)[2])
+
+
+def quiz_run(model="sonnet", budget=None, per=QUIZ_PER, all_=False):
+    """One quiz run: one claude call over the proposed tasks with no current question (`quiz_due`;
+    every proposed task with all_), writing a new quiz file that keeps the current questions.
+    Returns {ran, wrote {id: [questions]}, cost, warning} and, for `ergon quiz`'s summary, raw_cost,
+    path, kept, dropped and missed. A failed call or a reply with no usable question is the
+    warning; nothing is written then."""
+    tasks = _tasks.load(_config.ITEMS)
+    _, keep, ask = quiz_plan(tasks, all_)
+    info = dict(_grade.info_of(ask), path=None, kept=len(keep), dropped=0, missed=[])
     if not ask:
-        print("every proposed task already has current questions in the newest quiz; --all to write them again")
-        return
+        return info
     hashes = {i: _serve.brief_hash(t) for i, t in ask.items()}
-    prompt = QUIZ_PROMPT.format(per=args.per, briefs="\n".join(quiz_brief(t) for t in ask.values()))
-    print(f"ergon quiz: asking {args.model} about {len(ask)} task(s): {' '.join(ask)}", flush=True)
-    d = _grade.call(prompt, args.model, args.budget, "quiz")
+    prompt = QUIZ_PROMPT.format(per=per, briefs="\n".join(quiz_brief(t) for t in ask.values()))
+    print(f"ergon quiz: asking {model} about {len(ask)} task(s): {' '.join(ask)}", flush=True)
+    try:
+        d = _grade.call(prompt, model, budget, "quiz")
+    except SystemExit as err:
+        info["warning"] = str(err)
+        return info
+    cost = d.get("total_cost_usd")
+    info.update(cost=_grade.info_of((), cost)["cost"], raw_cost=cost)
     items = quiz_items(d.get("result"))
     if items is None:
-        raise SystemExit(f"ergon quiz: claude's reply wasn't a JSON array of questions; nothing written:\n"
-                         f"{str(d.get('result'))[:500]}")
+        info["warning"] = (f"ergon quiz: claude's reply wasn't a JSON array of questions; nothing written:\n"
+                           f"{str(d.get('result'))[:500]}")
+        return info
     new, dropped = [], 0
     for q in items:
         q = _serve.valid_question(dict(q, hash="") if isinstance(q, dict) else q)
@@ -387,9 +411,10 @@ def quiz(args):
             continue
         new.append(dict(q, hash=hashes[q["task"]]))
     if not new:
-        raise SystemExit(f"ergon quiz: none of claude's {len(items)} question(s) was usable; nothing written")
-    out = {"generated": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "model": args.model,
-           "cost": d.get("total_cost_usd"), "tasks": dict({q["task"]: q["hash"] for q in keep}, **hashes),
+        info["warning"] = f"ergon quiz: none of claude's {len(items)} question(s) was usable; nothing written"
+        return info
+    out = {"generated": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "model": model,
+           "cost": cost, "tasks": dict({q["task"]: q["hash"] for q in keep}, **hashes),
            "questions": keep + new}
     folder = _serve.quiz_dir()
     folder.mkdir(parents=True, exist_ok=True)
@@ -400,14 +425,29 @@ def quiz(args):
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n")
     tmp.replace(path)
-    cost = d.get("total_cost_usd")
-    print(f"wrote {path.relative_to(_config.HOME)}: {len(new)} new question(s)"
-          + (f", {len(keep)} kept" if keep else "") + (f", {dropped} unusable dropped" if dropped else "")
-          + (f"; ${float(cost):.2f}" if isinstance(cost, (int, float)) else "")
-          + ". Open /review in `ergon serve`.")
-    missed = [i for i in ask if i not in {q["task"] for q in new}]
-    if missed:
-        print(f"no usable question on {' '.join(missed)}: run `ergon quiz` again for them")
+    for q in new:
+        info["wrote"].setdefault(q["task"], []).append(q["question"])
+    info.update(path=path, dropped=dropped, missed=[i for i in ask if i not in info["wrote"]])
+    return info
+
+
+def quiz(args):
+    proposed, _, ask = quiz_plan(_tasks.load(_config.ITEMS), args.all)
+    if not proposed:
+        print("nothing is proposed: no quiz to write")
+        return
+    if not ask:
+        print("every proposed task already has current questions in the newest quiz; --all to write them again")
+        return
+    info = quiz_run(args.model, args.budget, args.per, args.all)
+    if info["warning"]:
+        raise SystemExit(info["warning"])
+    new, keep = sum(map(len, info["wrote"].values())), info["kept"]
+    print(f"wrote {info['path'].relative_to(_config.HOME)}: {new} new question(s)"
+          + (f", {keep} kept" if keep else "") + (f", {info['dropped']} unusable dropped" if info["dropped"] else "")
+          + _grade.money(info["raw_cost"]) + ". Open /review in `ergon serve`.")
+    if info["missed"]:
+        print(f"no usable question on {' '.join(info['missed'])}: run `ergon quiz` again for them")
 
 
 def journal(args):
@@ -600,7 +640,7 @@ def main():
     ar.add_argument("--model", default="sonnet", help="default sonnet")
     ar.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
     mk = sub.add_parser("mock", help="write a script-free mock of proposed UI tasks' planned result (runs claude -p)")
-    mk.add_argument("ids", nargs="*", metavar="T-ID", help="tasks to mock (default: proposed tasks that change something visible)")
+    mk.add_argument("ids", nargs="*", metavar="T-ID", help="tasks to mock (default: proposed tasks that change something visible and have no current mock)")
     mk.add_argument("--model", default="sonnet", help="default sonnet")
     mk.add_argument("--budget", type=float, help="max USD per task (--max-budget-usd)")
     sub.add_parser("check")

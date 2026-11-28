@@ -462,12 +462,13 @@ def clean(got, cmap):
     return keep, dropped
 
 
-def run_batch(batch, cmap, args):
-    """Ask claude about one batch {id: task} and write the tags it gave. Returns the record row."""
+def run_batch(batch, cmap, model, budget=None):
+    """Ask claude about one batch {id: task} and write the tags it gave. Returns the record row.
+    SystemExit (nothing written for the batch) when the call fails or the reply isn't a tasks map."""
     digests = {i: _tasks.brief_digest(t) for i, t in batch.items()}
     text = prompt(batch, cmap, secrets.token_hex(8))
-    print(f"ergon tag: asking {args.model} about {' '.join(batch)}", flush=True)
-    d = _grade.call(text, args.model, args.budget, "tag")
+    print(f"ergon tag: asking {model} about {' '.join(batch)}", flush=True)
+    d = _grade.call(text, model, budget, "tag")
     got = reply_object(d.get("result"))
     if got is None:
         raise SystemExit(f"ergon tag: claude's reply wasn't a JSON object with a tasks map; nothing written "
@@ -496,6 +497,65 @@ def run_batch(batch, cmap, args):
             "dropped": dropped, "prompt": text, "reply": d.get("result")}
 
 
+def usable_map():
+    """The configured map when it holds and has components, else None: what tag and arch need."""
+    if not getattr(_config, "CONCEPTS", None):
+        return None
+    cmap, errs = read_map()
+    return cmap if not errs and cmap["components"] else None
+
+
+def due(tasks=None):
+    """The tasks `ergon tag` with no IDs would tag: not dropped and with stale tags. [] when no
+    concept map is configured, or it doesn't hold or has no components."""
+    cmap = usable_map()
+    if cmap is None:
+        return []
+    return pick(_tasks.load(_config.ITEMS) if tasks is None else tasks, cmap=cmap)[0]
+
+
+def run(model="sonnet", budget=None, todo=None, cmap=None):
+    """One tag run over `todo` (task IDs, default `due()`), one claude call per batch of BATCH.
+    Returns {ran, wrote {id: [component ids]}, cost, warning} and, for `ergon tag`'s summary,
+    rows and record. A failed call or an unreadable reply stops the run there with the warning;
+    the batches before it stay written and recorded."""
+    info = dict(_grade.info_of(), rows=[], record=None)
+    if cmap is None:
+        try:
+            cmap = load("ergon tag")
+        except SystemExit as err:
+            info["warning"] = str(err)
+            return info
+    tasks = _tasks.load(_config.ITEMS)
+    todo = pick(tasks, cmap=cmap)[0] if todo is None else todo
+    if not todo:
+        return info
+    calls = -(-len(todo) // BATCH)
+    size = -(-len(todo) // calls)  # even batches: 11 tasks are 6 + 5, not 10 + 1
+    rows, cost = info["rows"], 0.0
+    try:
+        for n in range(0, len(todo), size):
+            try:
+                row = run_batch({i: tasks[i] for i in todo[n:n + size]}, cmap, model, budget)
+            except SystemExit as err:
+                info["warning"] = str(err)
+                return info
+            rows.append(row)
+            cost += row["cost"] if isinstance(row["cost"], (int, float)) else 0
+            for i, ids in row["written"].items():
+                print(f"  {i}  {', '.join(ids) or '(none fits)'}")
+    finally:
+        info["ran"] = [i for r in rows for i in r["tasks"]]
+        info["cost"] = info["raw_cost"] = cost
+        if rows:
+            info["wrote"] = {i: ids for r in rows for i, ids in r["written"].items()}
+            info["record"] = _grade.write_record({"generated": _history.now(), "model": model, "cost": cost,
+                                                  "batches": rows}, "tag")
+            _history.record("tagged", None, tasks=info["wrote"], model=model, cost=cost,
+                            dropped=sum(r["dropped"] for r in rows))
+    return info
+
+
 def tag(args):
     cmap = load("ergon tag")
     if not cmap["components"]:
@@ -515,31 +575,21 @@ def tag(args):
             was = ", ".join(tags(t)) or "untagged"
             print(f"  {i}  {t.get('status', ''):<8}  {t.get('title', '')}  (now: {was})")
         return
-    calls = -(-len(todo) // BATCH)
-    size = -(-len(todo) // calls)  # even batches: 11 tasks are 6 + 5, not 10 + 1
-    rows, cost = [], 0.0
-    try:
-        for n in range(0, len(todo), size):
-            row = run_batch({i: tasks[i] for i in todo[n:n + size]}, cmap, args)
-            rows.append(row)
-            cost += row["cost"] if isinstance(row["cost"], (int, float)) else 0
-            for i, ids in row["written"].items():
-                print(f"  {i}  {', '.join(ids) or '(none fits)'}")
-    finally:
-        if rows:
-            written = {i: ids for r in rows for i, ids in r["written"].items()}
-            dropped = sum(r["dropped"] for r in rows)
-            record = _grade.write_record({"generated": _history.now(), "model": args.model, "cost": cost,
-                                          "batches": rows}, "tag")
-            _history.record("tagged", None, tasks=written, model=args.model, cost=cost, dropped=dropped)
-            left = [i for r in rows for i in r["tasks"] if i not in r["written"] and i not in r["skipped"]]
-            skip = [i for r in rows for i in r["skipped"]]
-            print(f"tagged {len(written)} task(s); {dropped} reply entr{'y' if dropped == 1 else 'ies'} dropped; ${cost:.2f}")
-            if left:
-                print(f"no usable answer, left as they were: {' '.join(left)}")
-            if skip:
-                print(f"brief changed or file gone while asking, not written: {' '.join(skip)}")
-            print(f"record: {record.relative_to(_config.HOME)}")
+    info = run(args.model, args.budget, todo, cmap)
+    rows = info["rows"]
+    if rows:
+        dropped = sum(r["dropped"] for r in rows)
+        left = [i for r in rows for i in r["tasks"] if i not in r["written"] and i not in r["skipped"]]
+        skip = [i for r in rows for i in r["skipped"]]
+        print(f"tagged {len(info['wrote'])} task(s); {dropped} reply entr{'y' if dropped == 1 else 'ies'} dropped; "
+              f"${info['cost']:.2f}")
+        if left:
+            print(f"no usable answer, left as they were: {' '.join(left)}")
+        if skip:
+            print(f"brief changed or file gone while asking, not written: {' '.join(skip)}")
+        print(f"record: {info['record'].relative_to(_config.HOME)}")
+    if info["warning"]:
+        raise SystemExit(info["warning"])
 
 
 # ---------- planned architecture (T-306) ----------
@@ -673,18 +723,27 @@ def arch_reply(text):
     return _grade.reply_json(text, lambda v: isinstance(v, dict) and isinstance(v.get("change"), bool))
 
 
-def arch(args):
-    """`ergon arch E-NNN`: write the epic's planned concept map, or exit non-zero writing nothing."""
-    cmap = load("ergon arch")
-    raw = _config.read_config(_config.CONCEPTS, _config.CONCEPTS.name)
-    epics, tasks = _tasks.load(_config.EPICS), _tasks.load(_config.ITEMS)
-    e = epics.get(args.id)
-    if not e:
-        raise SystemExit(f"no such epic: {args.id}")
+ARCH_OPEN = ("proposed", "open")  # the epics a planned map is for: not yet landed
+
+
+def arch_due(epics=None, tasks=None):
+    """The proposed or open epics whose planned map is missing or stale (arch_stale). [] when no
+    concept map is configured."""
+    if not getattr(_config, "CONCEPTS", None):
+        return []
+    epics = _tasks.load(_config.EPICS) if epics is None else epics
+    tasks = _tasks.load(_config.ITEMS) if tasks is None else tasks
+    return [i for i, e in sorted(epics.items())
+            if e.get("status") in ARCH_OPEN and arch_stale(e, tasks, latest_arch(i)[1])]
+
+
+def arch_epic(e, tasks, cmap, raw, model="sonnet", budget=None):
+    """Ask claude for epic e's planned map, check it and write it. Returns (path, diff, cost);
+    SystemExit (nothing written) when the call fails or the planned map doesn't hold."""
     digest = arch_hash(e, tasks)
     text = arch_prompt(e, tasks, cmap, raw, secrets.token_hex(8))
-    print(f"ergon arch: asking {args.model} about {e['id']}", flush=True)
-    d = _grade.call(text, args.model, args.budget, "arch")
+    print(f"ergon arch: asking {model} about {e['id']}", flush=True)
+    d = _grade.call(text, model, budget, "arch")
     got = arch_reply(d.get("result"))
     if got is None:
         raise SystemExit(f"ergon arch: claude's reply wasn't a JSON object with a change flag; nothing written:\n"
@@ -696,7 +755,7 @@ def arch(args):
     if errs:
         raise SystemExit("ergon arch: the planned map doesn't hold; nothing written:\n  " + "\n  ".join(errs))
     diff = map_diff(raw, after)
-    out = {"epic": e["id"], "hash": digest, "generated": _history.now(), "model": args.model,
+    out = {"epic": e["id"], "hash": digest, "generated": _history.now(), "model": model,
            "cost": d.get("total_cost_usd"), "changed": bool(diff), "before": raw, "after": after}
     folder = arch_dir()
     folder.mkdir(parents=True, exist_ok=True)
@@ -708,11 +767,58 @@ def arch(args):
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n")
     tmp.replace(path)
-    cost = d.get("total_cost_usd")
-    print(f"wrote {path.relative_to(_config.HOME)}: "
-          + ("; ".join(f"{kind}s " + ", ".join(f"{k} {' '.join(v)}" for k, v in ch.items() if v)
-                       for kind, ch in diff.items()) if diff else "the epic plans no architecture change")
-          + (f"; ${float(cost):.2f}" if isinstance(cost, (int, float)) else ""))
+    return path, diff, d.get("total_cost_usd")
+
+
+def arch_line(path, diff, cost):
+    return (f"wrote {path.relative_to(_config.HOME)}: "
+            + ("; ".join(f"{kind}s " + ", ".join(f"{k} {' '.join(v)}" for k, v in ch.items() if v)
+                         for kind, ch in diff.items()) if diff else "the epic plans no architecture change")
+            + _grade.money(cost))
+
+
+def arch_run(model="sonnet", budget=None, todo=None):
+    """One arch run over `todo` (epic IDs, default `arch_due()`), one claude call per epic.
+    Returns {ran, wrote {epic: path}, cost, warning}; an epic whose call fails or whose planned
+    map doesn't hold gets nothing, its message joins the warning and the others still run."""
+    info = _grade.info_of()
+    todo = arch_due() if todo is None else todo
+    if not todo:
+        return info
+    try:
+        cmap = load("ergon arch")
+        raw = _config.read_config(_config.CONCEPTS, _config.CONCEPTS.name)
+    except (SystemExit, OSError, _config.NotConfigured) as err:
+        info["warning"] = str(err)
+        return info
+    epics, tasks = _tasks.load(_config.EPICS), _tasks.load(_config.ITEMS)
+    failed, spent = [], None
+    for eid in todo:
+        e = epics.get(eid)
+        if not e:
+            failed.append(f"no such epic: {eid}")
+            continue
+        info["ran"].append(eid)
+        try:
+            path, diff, cost = arch_epic(e, tasks, cmap, raw, model, budget)
+        except SystemExit as err:
+            failed.append(str(err))
+            continue
+        info["wrote"][eid] = path
+        info.setdefault("diffs", {})[eid] = diff
+        if isinstance(cost, (int, float)):
+            spent = (spent or 0) + cost
+    info["cost"], info["raw_cost"] = spent or 0, spent
+    info["warning"] = "\n".join(failed) or None
+    return info
+
+
+def arch(args):
+    """`ergon arch E-NNN`: write the epic's planned concept map, or exit non-zero writing nothing."""
+    info = arch_run(args.model, args.budget, [args.id])
+    if info["warning"]:
+        raise SystemExit(info["warning"])
+    print(arch_line(info["wrote"][args.id], info["diffs"][args.id], info["raw_cost"]))
 
 
 # ---------- scheduling (T-144) ----------
