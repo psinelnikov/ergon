@@ -187,6 +187,100 @@ class TestMock(MockProject):
         self.assertTrue(any("nested" in e for e in M.check_body({"where": "x", "nodes": [n]})))
 
 
+LENS_OPTIONS = """
+## Options
+Crux: whether the page shows a table or a list
+- minimal: a table with one row per task
+  Optimizes for: one glance
+  Gives up: room on a phone
+  Regret if: it scrolls sideways
+- defer: nothing new, the list stays
+  Optimizes for: no work
+  Gives up: the table
+  Regret if: the list keeps confusing people
+"""
+
+OTHER = {"where": "/review", "nodes": [{"type": "list", "items": ["T-042 Show mocks", "T-043 Draw more"]}]}
+
+
+class TestOptionMocks(MockProject):
+    """T-324: a visible task with lens options gets one mock per option from one call, each stale
+    on its own option's edits."""
+
+    def setUp(self):
+        super().setUp()
+        f = self.task_file("T-001")
+        f.write_text(f.read_text() + LENS_OPTIONS)
+
+    def reply(self, **opts):
+        return json.dumps({"options": opts})
+
+    def test_one_call_writes_a_mock_per_option_each_hashed_on_its_own_option(self):
+        out = self.mock("T-001", reply=self.reply(minimal=GOOD, defer=OTHER)).stdout
+        self.assertEqual(self.asked(), ["T-001"])  # one call for the task
+        [p] = self.files()
+        self.assertIn(f"wrote tasks/runs/mock/{p.name}", out)
+        d = json.loads(p.read_text())
+        self.assertEqual(set(d), {"task", "hash", "generated", "model", "cost", "format", "options"})
+        self.assertEqual(list(d["options"]), ["minimal", "defer"])
+        t = self.task("T-001")
+        opts = {o.lens: o for o in M.lens_options(t)}
+        self.assertEqual(d["options"]["minimal"], {"hash": M.option_hash(t, opts["minimal"]), "body": GOOD})
+        self.assertEqual(d["options"]["defer"]["body"], OTHER)
+        self.assertEqual(M.latest_mock("T-001"), (p.name, d))
+        prompt = (Path(self.tmp.name) / "prompt.txt").read_text()
+        self.assertIn("one per lens: minimal, defer", prompt)
+        self.assertIn('"minimal": {"where": "...", "nodes": [...]}, "defer": {"where": "...", "nodes": [...]}', prompt)
+        self.assertIn("Do not draw the options alike", prompt)
+
+        def stale():
+            t = self.task("T-001")
+            return {o.lens: M.option_stale(t, o, d["options"].get(o.lens)) for o in M.lens_options(t)}
+
+        self.assertEqual(stale(), {"minimal": False, "defer": False})
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("## Options\n", "## Options\nChosen: defer by Pavel 2026-11-28\n"))
+        self.assertEqual(stale(), {"minimal": False, "defer": False})  # choosing redraws nothing
+        f.write_text(f.read_text().replace("one row per task", "one row per open task"))
+        self.assertEqual(stale(), {"minimal": True, "defer": False})  # only the edited option
+        f.write_text(f.read_text().replace("## What\n", "## What\nmore detail\n", 1))
+        self.assertEqual(stale(), {"minimal": True, "defer": True})  # the brief around them
+
+    def test_a_reply_without_exactly_the_lenses_or_with_a_bad_body_writes_nothing(self):
+        bad = [
+            json.dumps(GOOD),  # one mock, not one per option
+            self.reply(minimal=GOOD),
+            self.reply(minimal=GOOD, defer=OTHER, operator=GOOD),
+            self.reply(minimal=GOOD, defer={"where": "x", "nodes": [{"type": "text", "text": "<script>x"}]}),
+            json.dumps({"options": {"minimal": GOOD, "defer": OTHER}, "where": "x"}),
+        ]
+        for reply in bad:
+            with self.subTest(reply=reply[:60]):
+                r = self.mock("T-001", reply=reply, check=False)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("nothing written", r.stderr)
+                self.assertEqual(self.files(), [])
+
+    def test_numbered_options_are_mocked_as_before(self):
+        f = self.task_file("T-002")
+        f.write_text(f.read_text() + "\n## Options\n1. a table\n2. a list\n")
+        self.mock("T-002")
+        [p] = self.files()
+        self.assertEqual(json.loads(p.read_text())["body"], GOOD)
+
+    def test_a_stored_options_file_must_hold(self):
+        good = {"task": "T-001", "hash": "h", "generated": "g", "model": "sonnet", "cost": None,
+                "format": M.FORMAT, "options": {"minimal": {"hash": "a", "body": GOOD}}}
+        self.assertTrue(M.mock_valid(good, "T-001"))
+        for bad in (dict(good, body=GOOD), dict(good, options={}),
+                    dict(good, options={"minimal": {"hash": "a", "body": {"where": "x", "nodes": []}}}),
+                    dict(good, options={"minimal": {"hash": 1, "body": GOOD}}),
+                    dict(good, options={"minimal": {"hash": "a", "body": GOOD, "x": 1}}),
+                    dict(good, options={"<b>": {"hash": "a", "body": GOOD}}),
+                    dict(good, options=[GOOD])):
+            self.assertFalse(M.mock_valid(bad, "T-001"), bad)
+
+
 class TestLatestMock(MockProject):
     def test_newest_valid_file_wins_and_symlinks_and_bad_json_are_skipped(self):
         self.dir.mkdir(parents=True)

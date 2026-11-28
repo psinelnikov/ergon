@@ -1654,6 +1654,114 @@ class TestMockSection(ServeFixture):
             self.assertEqual(re.findall(r"<script[^>]*>", page), [f'<script nonce="{nonce}">'] if path == "/review" else [])
 
 
+OPTION_SECTION = """
+## Options
+Crux: a table or a list
+- minimal: a table <i>row</i> per task
+  Optimizes for: one glance
+  Gives up: room on a phone
+  Regret if: it scrolls sideways
+- durable: a list with filters
+  Optimizes for: long queues
+  Gives up: a glance
+  Regret if: nobody filters
+- defer: nothing new
+  Optimizes for: no work
+  Gives up: the table
+  Regret if: people stay confused
+"""
+
+
+class TestOptionMocks(ServeFixture):
+    """T-324: a per-option `ergon mock` file draws each option's mock in its column on /review and
+    /t/T-NNN; a stale one isn't drawn, a missing one is named, and a task whose newest file has one
+    body shows it as before."""
+
+    def setUp(self):
+        super().setUp()
+        f = self.task_file("T-004")
+        f.write_text(re.sub(r"(?m)^touches:.*$", "touches: [ergon/cli.py]", f.read_text()) + OPTION_SECTION)
+        self.dir = self.runs / "mock"
+
+    def task(self):
+        from ergon import tasks as T
+        return T.parse(self.task_file("T-004"))
+
+    def write(self, options, stamp_="20261128-120000"):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / f"T-004-{stamp_}.json").write_text(json.dumps(
+            {"task": "T-004", "hash": "x", "generated": "2026-11-28T12:00:00+00:00", "model": "sonnet",
+             "cost": 0.1, "format": "layout/1", "options": options}))
+
+    def column(self, page, lens):
+        return page.split(f'<li class="option lensopt"><div class=lhead>{lens}: ')[1].split("</li>")[0]
+
+    def test_each_option_mock_in_its_column_stale_not_drawn_missing_named(self):
+        from ergon import mock as M
+        t = self.task()
+        opts = {o.lens: o for o in M.lens_options(t)}
+        other = {"where": "ergon board", "nodes": [{"type": "text", "text": "durable <b>view</b>", "mono": True}]}
+        self.write({"minimal": {"hash": M.option_hash(t, opts["minimal"]), "body": MOCK_BODY},
+                    "durable": {"hash": "0" * 16, "body": other}})
+        review = self.req("GET", "/review")[2]
+        page = self.req("GET", "/t/T-004")[2]
+        card = review.split('<section class=card id="T-004">')[1].split("</section>")[0]
+        for where, html, open_ in (("review", card, ""), ("page", page, " open")):
+            with self.subTest(where=where):
+                minimal = self.column(html, "minimal")
+                self.assertIn(f'<div class="cell f-mock"><details class=mock{open_}><summary>mock <span class=muted>'
+                              "· in /review · generated 2026-11-28T12:00:00+00:00 by sonnet</span></summary>", minimal)
+                self.assertIn('<p class="mh mh2">Planned &quot;card&quot; &lt;b&gt;bold&lt;/b&gt;</p>', minimal)
+                durable = self.column(html, "durable")
+                self.assertIn("<span class=mstale>mock stale</span>: this option or the brief changed since its "
+                              "mock was generated 2026-11-28T12:00:00+00:00; <code>ergon mock T-004</code> draws it again",
+                              durable)
+                self.assertNotIn("durable &lt;b&gt;view", html)  # stale: not drawn
+                self.assertIn("no mock for this option: <code>ergon mock T-004</code>", self.column(html, "defer"))
+                self.assertIn("drawn per option, in each option's column under Options", html)
+                self.assertNotIn("<b>bold", html)
+                self.assertNotIn("<i>row", html)
+        # editing the minimal option makes its mock stale too
+        f = self.task_file("T-004")
+        f.write_text(f.read_text().replace("Gives up: room on a phone", "Gives up: room on a small phone"))
+        page = self.req("GET", "/t/T-004")[2]
+        self.assertIn("<span class=mstale>mock stale</span>", self.column(page, "minimal"))
+        self.assertNotIn('class="mh mh2"', page)
+
+    def test_no_per_option_mock_shows_what_it_showed_before(self):
+        before = self.req("GET", "/t/T-004")[2]
+        self.assertNotIn("f-mock", before)
+        self.assertIn('<h2>Planned result</h2><p class="muted mock">no mock yet: <code>ergon mock T-004</code></p>', before)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "T-004-20261127-120000.json").write_text(json.dumps(
+            {"task": "T-004", "hash": S.brief_hash(self.task()), "generated": "2026-11-27T12:00:00+00:00",
+             "model": "sonnet", "cost": 0.1, "format": "layout/1", "body": MOCK_BODY}))
+        page = self.req("GET", "/t/T-004")[2]
+        self.assertNotIn("f-mock", page)
+        self.assertIn("<details class=mock open><summary>mock ", page.split("<h2>Planned result</h2>")[1])
+
+    def test_per_option_file_on_a_task_without_lens_options_is_named_stale(self):
+        self.write({"minimal": {"hash": "a", "body": MOCK_BODY}})
+        f = self.task_file("T-004")
+        f.write_text(f.read_text().split("\n## Options")[0] + "\n")
+        page = self.req("GET", "/t/T-004")[2]
+        self.assertIn("the newest mock was drawn per option and this task has no lens options now; "
+                      "<code>ergon mock T-004</code> draws it again", page)
+        self.assertNotIn('class="mh mh2"', page)
+
+    def test_every_field_in_use_puts_the_mock_in_the_last_cell(self):
+        from ergon import tasks as T
+        fields = {f.key: f"v {f.key}" for f in T.OPTION_FIELDS if not f.required}
+        o = T.LensOption("minimal", "a table", "x", "y", "z", **fields)
+        html = S.lens_grid([o], lambda n, x: False, lambda n, x: "", {"minimal": "<p>MOCK</p>"})
+        self.assertNotIn("f-mock", html)
+        self.assertIn("<p>MOCK</p></div></li>", html)
+        self.assertEqual(html.count("<div class=\"cell "), len(T.OPTION_FIELDS))
+        html = S.lens_grid([T.LensOption("minimal", "a", "x", "y", "z")], lambda n, x: False, lambda n, x: "",
+                           {"minimal": "<p>MOCK</p>"})
+        self.assertIn('<div class="cell f-mock"><p>MOCK</p></div></li>', html)
+
+
 class TestMockNodes(unittest.TestCase):
     """T-312: mock_nodes escapes every string, even ones mock.check_body would have refused."""
 
