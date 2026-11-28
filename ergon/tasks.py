@@ -807,11 +807,15 @@ def blocked_view(t, tasks, rows):
     if not blocked:
         out.update(pending="no `blocked` history row (blocked by hand?), nothing to diagnose", act=wait)
         return out
-    at = blocked.get("at")
-    of = [r for r in mine if r.get("block") == at]
+    bid, at = blocked.get("id"), blocked.get("at")
+
+    def names_it(r):  # by the block's id (T-363), or by its `at` for a blocked row with none (T-364)
+        return r.get("block_id") == bid if bid else not r.get("block_id") and r.get("block") == at
+
+    of = [r for r in mine if names_it(r)]
     diag = next((r for r in reversed(of) if r.get("event") == "diagnosed"), None)
     retries = [r for r in mine if r.get("event") == "diagnosis_next" and r.get("step") == "retry"
-               and r.get("moved") and r.get("block") != at]
+               and r.get("moved") and not names_it(r)]
     earlier = f" (retried at {hhmm(retries[-1].get('at'))} for an earlier block)" if retries else ""
     if not diag:
         failed = next((r for r in reversed(of) if r.get("event") == "diagnose_failed"), None)
