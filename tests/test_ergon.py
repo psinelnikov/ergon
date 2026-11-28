@@ -98,16 +98,18 @@ if tier == "REVIEW":
         limit_stop()
     print(json.dumps({"result": "looked\n" + verdict, "session_id": "r-1", "total_cost_usd": 0.02}))
     sys.exit()
-if tier == "BREAKDOWN":  # the task-breakdown agent: replies $FAKE_BREAKDOWN; logs its call to $FAKE_BREAKDOWN_SEEN
-    if os.environ.get("FAKE_BREAKDOWN_SEEN"):
-        with open(os.environ["FAKE_BREAKDOWN_SEEN"], "a") as f:
+if tier in ("BREAKDOWN", "DIAGNOSE"):  # the read-only agents: task-breakdown replies $FAKE_BREAKDOWN and logs its
+    # call to $FAKE_BREAKDOWN_SEEN; task-diagnose the same with $FAKE_DIAGNOSE, $FAKE_DIAGNOSE_SEEN and so on
+    p = "FAKE_" + tier
+    if os.environ.get(p + "_SEEN"):
+        with open(os.environ[p + "_SEEN"], "a") as f:
             f.write(json.dumps({"argv": sys.argv[1:-1], "prompt": prompt, "cwd": os.getcwd()}) + "\n")
-    if os.environ.get("FAKE_BREAKDOWN_WRITE"):  # a breakdown that doesn't stay read-only
-        open(os.environ["FAKE_BREAKDOWN_WRITE"], "a").write("oops\n")
+    if os.environ.get(p + "_WRITE"):  # an agent that doesn't stay read-only
+        open(os.environ[p + "_WRITE"], "a").write("oops\n")
     # $FAKE_BREAKDOWN_TOOLS: tool calls (a JSON list of {tool_name, tool_input}) as if the allowlist let them
     # through. As in Claude Code, each runs only if no PreToolUse hook in --settings denies it; each call and
     # the reasons it was denied go to $FAKE_BREAKDOWN_DECISIONS.
-    for call in json.loads(os.environ.get("FAKE_BREAKDOWN_TOOLS") or "[]"):
+    for call in json.loads(os.environ.get(p + "_TOOLS") or "[]"):
         denied = []
         for m in json.loads(sys.argv[sys.argv.index("--settings") + 1])["hooks"]["PreToolUse"]:
             if m["matcher"] in ("*", "") or re.fullmatch(m["matcher"], call["tool_name"]):
@@ -120,10 +122,10 @@ if tier == "BREAKDOWN":  # the task-breakdown agent: replies $FAKE_BREAKDOWN; lo
             subprocess.run(call["tool_input"]["command"], shell=True, capture_output=True)
         elif not denied and call["tool_name"] == "Write":
             open(call["tool_input"]["file_path"], "w").write(call["tool_input"].get("content", ""))
-        with open(os.environ["FAKE_BREAKDOWN_DECISIONS"], "a") as f:
+        with open(os.environ[p + "_DECISIONS"], "a") as f:
             f.write(json.dumps({"call": call, "denied": denied}) + "\n")
-    print(json.dumps({"result": os.environ.get("FAKE_BREAKDOWN", "nothing\nRESULT: blocked — no reply set"),
-                      "session_id": "b-1", "total_cost_usd": 0.05}))
+    print(json.dumps({"result": os.environ.get(p, "nothing\nRESULT: blocked — no reply set"),
+                      "session_id": tier[0].lower() + "-1", "total_cost_usd": 0.05}))
     sys.exit()
 if os.environ.get("FAKE_TRANSCRIPT_AGE"):
     import datetime
@@ -6618,7 +6620,7 @@ class TestBreakdown(DispatchProject):
         self.assertIn(f"At most {D.BREAKDOWN_MAX} blocks", md)
         self.assertIn(f"title over {D.BLOCK_TITLE_MAX} characters", D.BREAKDOWN_PROMPT.format_map(
             {k: "" for k in ("eid", "home", "again", "path", "brief", "rules", "policies", "protect", "companions",
-                             "existing", "max")} | {"title_max": D.BLOCK_TITLE_MAX}))
+                             "existing", "max")} | {"title_max": D.BLOCK_TITLE_MAX, "block": D.BLOCK_FORMAT}))
         # leading text of a refusal reason -> words in the instructions that state the rule
         rules = {
             "no END TASK line": "`END TASK` line",
@@ -6965,6 +6967,209 @@ class TestBreakdown(DispatchProject):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("budget cap $0.04 reached (spent $0.05)", r.stdout)
         self.assertEqual(len(self.calls()), 1)
+
+
+DIAGNOSE_FIX = """Read the log.
+DIAGNOSIS: tests/test_db.py:12 opens a socket to a database the sandbox doesn't have
+NEXT: fix
+TASK: Run the db tests against sqlite in memory
+tier: sonnet
+tier_why: one test module and its fixture
+category: bugfix
+touches: tests/test_db.py
+depends:
+## What
+Point the fixture at tests/test_db.py:12 to sqlite in memory.
+## Done when
+- the db tests pass with no database server
+END TASK
+"""
+
+
+class TestDiagnose(DispatchProject):
+    """T-335: `ergon diagnose T-ID` runs a read-only agent in a blocked task's kept worktree and
+    writes what it says to the task's Notes and a `diagnosed` history row; it files nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.seen = Path(self.tmp.name) / "diagnose.jsonl"
+        self.env["FAKE_DIAGNOSE_SEEN"] = str(self.seen)
+        self.env["FAKE_DIAGNOSE"] = ("Looked.\nDIAGNOSIS: the test database was down during the run\n"
+                                     "NEXT: retry — the database is back up")
+
+    def block(self, *titles):
+        """File, approve and dispatch one task per title; each worker commits, leaves T-NNN.txt
+        changed but uncommitted, and ends RESULT: blocked."""
+        for n, title in enumerate(titles or ("Make the thing",), 1):
+            self.ergon("new", "task", title, "--tier", "haiku")
+            stamp(self.task_file(f"T-{n:03d}"))
+        env = dict(self.env, FAKE_RESULT="RESULT: blocked — the test db is down", FAKE_DIRTY="1")
+        self.ergon("dispatch", env=env)
+        for n in range(1, len(titles or "x") + 1):
+            self.assertEqual(self.status(f"T-{n:03d}"), "blocked")
+
+    def calls(self):
+        return [json.loads(l) for l in self.seen.read_text().splitlines()] if self.seen.exists() else []
+
+    def rows(self, event, tid="T-001"):
+        return [r for r in history(self.root) if r["event"] == event and r["task"] == tid]
+
+    def status_of(self, tree):
+        return sh("git", "status", "--porcelain", "--untracked-files=all", cwd=tree).stdout
+
+    def test_writes_the_diagnosis_once_per_block(self):
+        self.block()
+        wt = self.root / ".claude" / "worktrees" / "T-001"
+        before = self.task_file("T-001").read_text()
+        out = self.ergon("diagnose", "T-001", "--budget", "1").stdout
+        self.assertIn("diagnosis: the test database was down during the run", out)
+        self.assertIn("next: retry — the database is back up", out)
+        blocked = self.rows("blocked")[-1]
+        rows = self.rows("diagnosed")
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row["block"], row["next"], row["note"], row["cost"], row["where"], row["warning"]),
+                         (blocked["at"], "retry", "the database is back up", 0.05, "worktree", None))
+        self.assertEqual(row["diagnosis"], "the test database was down during the run")
+        self.assertTrue((self.root / row["log"]).exists())
+        text = self.task_file("T-001").read_text()
+        self.assertIn(f"diagnose: diagnosis: the test database was down during the run; next: retry — the "
+                      f"database is back up (block of {blocked['at']}, $0.05, log {row['log']})", text)
+        # only the Notes grew: status, frontmatter and the brief are as they were; nothing was filed
+        self.assertEqual(self.status("T-001"), "blocked")
+        self.assertTrue(text.startswith(before.rstrip("\n")), text)
+        self.assertEqual(sorted(p.name[:5] for p in (self.root / "tasks").rglob("T-*.md")), ["T-001", "T-002"])
+        # it ran once, read-only, in the kept worktree, and its prompt carried the block
+        [call] = self.calls()
+        self.assertEqual(os.path.realpath(call["cwd"]), os.path.realpath(wt))
+        argv, prompt = call["argv"], call["prompt"]
+        self.assertEqual(argv[argv.index("--agent") + 1], "task-diagnose")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(argv[argv.index("--max-budget-usd") + 1], "1.0")
+        allowed = argv[argv.index("--allowedTools") + 1].split(",")
+        self.assertIn("Bash(git diff:*)", allowed)
+        self.assertFalse([a for a in allowed if a in ("Edit", "Write", "Bash")], allowed)
+        self.assertIn("Write", argv[argv.index("--disallowedTools") + 1].split(","))
+        agent = json.loads(argv[argv.index("--agents") + 1])["task-diagnose"]
+        self.assertEqual((agent["model"], agent["tools"]), ("opus", ["Read", "Grep", "Glob", "Bash"]))
+        hooks = json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"]
+        self.assertEqual(hooks[0]["matcher"], "*")
+        self.assertIn("hook guard --worker --read-only", hooks[0]["hooks"][0]["command"])
+        self.assertIn("the test db is down", prompt)  # the reason
+        self.assertIn('"event": "blocked"', prompt)  # the blocked row
+        self.assertIn("title: Make the thing", prompt)  # the brief
+        self.assertIn("did it", prompt)  # the run log's tail
+        self.assertIn("Do the thing (T-001)", prompt)  # git log of the branch against its base
+        self.assertIn("+++ b/T-001.txt\n@@ -0,0 +1 @@\n+work", prompt)  # its diff
+        self.assertIn(" M T-001.txt", prompt)  # what the worker left uncommitted
+        self.assertIn("Never touch prod.", prompt)  # the worker rules
+        fence = re.search(r"^<<<reason (\w+)>>>$", prompt, re.M).group(1)
+        self.assertIn(f"<<<end {fence}>>>", prompt)
+        # the same block again is refused, and asks nothing
+        r = self.ergon("diagnose", "T-001", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"refused: T-001's block of {blocked['at']} was already diagnosed", r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(len(self.rows("diagnosed")), 1)
+
+    def test_refuses_a_task_that_isnt_blocked_or_is_limited_or_asking(self):
+        self.ergon("new", "task", "Not yet", "--tier", "haiku")
+        r = self.ergon("diagnose", "T-001", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refused: T-001 is proposed, not blocked: only a blocked task is diagnosed", r.stderr)
+        f = self.task_file("T-001")
+        plain = f.read_text().replace("status: proposed", "status: blocked")
+        f.write_text(plain.replace("status: blocked", "status: blocked\nlimited: 2026-11-28T10:00:00Z worker"))
+        r = self.ergon("diagnose", "T-001", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refused: T-001 is parked by the usage limit (`limited: 2026-11-28T10:00:00Z worker`)", r.stderr)
+        f.write_text(plain.replace("status: blocked", "status: blocked\nasking: s-1"))
+        r = self.ergon("diagnose", "T-001", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refused: T-001 waits on an answer to its worker's question", r.stderr)
+        f.write_text(plain)  # blocked, but never by dispatch
+        r = self.ergon("diagnose", "T-001", check=False)
+        self.assertIn("refused: T-001 has no `blocked` history row to diagnose", r.stderr)
+        r = self.ergon("diagnose", "T-404", check=False)
+        self.assertIn("refused: no such task: T-404", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_no_next_line_or_a_refused_block_writes_next_none_with_a_warning(self):
+        self.block("One", "Two", "Three")
+        self.env["FAKE_DIAGNOSE"] = "DIAGNOSIS: the fixture needs a server"
+        out = self.ergon("diagnose", "T-001").stdout
+        self.assertIn("warning: the reply has no NEXT line; written as next: none", out)
+        [row] = self.rows("diagnosed")
+        self.assertEqual((row["next"], row["warning"], row["task_block"]), ("none", "the reply has no NEXT line", None))
+        self.assertIn("diagnosis: the fixture needs a server; next: none (the reply has no NEXT line)",
+                      self.task_file("T-001").read_text())
+        self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX.replace("## Done when\n- the db tests pass with no database server\n", "")
+        out = self.ergon("diagnose", "T-002").stdout
+        self.assertIn("warning: NEXT: fix's TASK block (Run the db tests against sqlite in memory) is refused: "
+                      "empty or missing `## Done when`; written as next: none", out)
+        self.assertEqual(self.rows("diagnosed", "T-002")[0]["next"], "none")
+        self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX
+        out = self.ergon("diagnose", "T-003").stdout
+        self.assertIn("next: fix — Run the db tests against sqlite in memory (sonnet, bugfix; touches: "
+                      "tests/test_db.py). Not filed", out)
+        [row] = self.rows("diagnosed", "T-003")
+        self.assertEqual(row["next"], "fix")
+        self.assertEqual((row["task_block"]["title"], row["task_block"]["tier"], row["task_block"]["touches"],
+                          row["task_block"]["done_when"]),
+                         ("Run the db tests against sqlite in memory", "sonnet", ["tests/test_db.py"],
+                          "- the db tests pass with no database server"))
+        self.assertIn("next: fix — Run the db tests against sqlite in memory (sonnet, bugfix; not filed)",
+                      self.task_file("T-003").read_text())
+        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 6)  # three tasks, three human tasks
+
+    def test_an_agent_that_writes_in_the_worktree_writes_nothing(self):
+        self.block()
+        self.env["FAKE_DIAGNOSE_WRITE"] = "T-001.txt"  # relative: in the worktree it runs in
+        r = self.ergon("diagnose", "T-001", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("a checkout or the task's worktree changed during the diagnosis", r.stdout)
+        self.assertNotIn("diagnosis:", self.task_file("T-001").read_text())
+        self.assertEqual(self.rows("diagnosed"), [])
+        [failed] = self.rows("diagnose_failed")
+        self.assertEqual(failed["cost"], 0.05)
+        del self.env["FAKE_DIAGNOSE_WRITE"]  # a run that wrote nothing doesn't use up the block
+        self.ergon("diagnose", "T-001")
+        self.assertEqual(len(self.rows("diagnosed")), 1)
+
+    def test_the_guard_runs_read_only_and_git_status_is_unchanged(self):
+        self.block()
+        wt = self.root / ".claude" / "worktrees" / "T-001"
+        main_before, wt_before = self.status_of(self.root), self.status_of(wt)
+        heads = [sh("git", "rev-parse", "HEAD", cwd=x).stdout for x in (self.root, wt)]
+        self.assertIn(" M T-001.txt", wt_before)  # the worker's uncommitted change is there to be read
+        decisions = Path(self.tmp.name) / "decisions.jsonl"
+        calls = [{"tool_name": "Bash", "tool_input": {"command": "echo oops >> T-001.txt"}},
+                 {"tool_name": "Bash", "tool_input": {"command": "git commit -qam sneaky"}},
+                 {"tool_name": "Bash", "tool_input": {"command": "git checkout -- T-001.txt"}},
+                 {"tool_name": "Write", "tool_input": {"file_path": str(wt / "T-001.txt"), "content": "x\n"}},
+                 {"tool_name": "Bash", "tool_input": {"command": "git diff && git log --oneline -1"}},
+                 {"tool_name": "Read", "tool_input": {"file_path": str(wt / "T-001.txt")}}]
+        self.env.update(FAKE_DIAGNOSE_TOOLS=json.dumps(calls), FAKE_DIAGNOSE_DECISIONS=str(decisions))
+        self.ergon("diagnose", "T-001")
+        seen = [json.loads(l) for l in decisions.read_text().splitlines()]
+        self.assertEqual([bool(s["denied"]) for s in seen], [True] * 4 + [False] * 2, seen)
+        for s in seen[:4]:
+            self.assertIn("is read-only", s["denied"][0])
+        self.assertEqual(self.status_of(wt), wt_before)
+        self.assertEqual(self.status_of(self.root), main_before)
+        self.assertEqual([sh("git", "rev-parse", "HEAD", cwd=x).stdout for x in (self.root, wt)], heads)
+        self.assertEqual(len(self.rows("diagnosed")), 1)
+
+    def test_with_the_worktree_gone_it_reads_the_branch_from_the_main_checkout(self):
+        self.block()
+        sh("git", "worktree", "remove", "--force", str(self.root / ".claude" / "worktrees" / "T-001"), cwd=self.root)
+        out = self.ergon("diagnose", "T-001").stdout
+        self.assertIn("in the main checkout", out)
+        [call] = self.calls()
+        self.assertEqual(os.path.realpath(call["cwd"]), os.path.realpath(self.root))
+        self.assertIn("the task's worktree is gone, so read task/T-001 through `git show", call["prompt"])
+        self.assertIn("Do the thing (T-001)", call["prompt"])  # the branch is still read through git
+        self.assertEqual(self.rows("diagnosed")[0]["where"], "main checkout")
 
 
 def history(root):

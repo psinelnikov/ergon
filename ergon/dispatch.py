@@ -593,8 +593,9 @@ def worker_agents():
 
 
 def worker_settings(read_only=False):
-    """The --settings that install the guard hook. read_only (the breakdown agent's, never a
-    worker's): the guard sees every tool call and refuses anything that may write (gates.read_only_reason)."""
+    """The --settings that install the guard hook. read_only (the breakdown and diagnosis agents',
+    never a worker's): the guard sees every tool call and refuses anything that may write
+    (gates.read_only_reason)."""
     cmd = f'python3 "{_config.PKG}" hook guard --worker{" --read-only" if read_only else ""} --project "{_config.HOME}"'
     return json.dumps({"hooks": {"PreToolUse": [
         {"matcher": "*" if read_only else _gates.GUARD_TOOLS, "hooks": [{"type": "command", "command": cmd}]}]}})
@@ -3163,30 +3164,8 @@ BLOCK_SECTIONS = ("what", "done when", "options", "notes")
 BLOCK_OPTIONS = (2, 4)  # a feature block's number of options, at least and at most
 BLOCK_TITLE_MAX = 120  # a TASK block's title, in characters; agents/task-breakdown.md states it (T-308)
 
-BREAKDOWN_PROMPT = """Break down epic {eid} into tasks.
-
-You run in the main checkout, {home}, and you are read-only. The dispatcher files your TASK blocks
-as `proposed` tasks in {eid} with `source: breakdown {eid}`. A human approves each one before it runs.
-{again}
-The epic's brief ({path}):
-
-{brief}
-{rules}{policies}{protect}{companions}
-{existing}
-
-First check the brief's `## Why` and `## When it's done`. If either is empty (no heading, or nothing but
-blank lines under it), write no TASK blocks: ask the human instead. Write one `QUESTION: <the question>`
-line per question, each followed by one `OPTIONS: <a> | <b> | …` line of at most 4 peer suggestions drawn
-from the brief and the code, none marked or ranked above another (the human may answer in their own words
-instead), and end with `RESULT: asking — <one line: which sections are empty>` as your last line. With
-either section empty nothing is filed, whatever you reply.
-
-Otherwise plan tasks that together make every "When it's done" item true. Write one block per task, in the
-order they should land, and end with `RESULT: done` as your last line. If the brief can't be broken down as
-it stands, write no blocks and end with `RESULT: blocked — <what a human must settle>` (with QUESTION: /
-OPTIONS: lines before it, as above, when a human's answer would settle it). Each block is exactly this:
-
-TASK: <title: what changes, one line>
+# A TASK block as the breakdown agent writes one; the diagnosis agent (diagnose.py) writes its fix the same way.
+BLOCK_FORMAT = """TASK: <title: what changes, one line>
 tier: <haiku | sonnet | opus | human>
 tier_why: <one line: why that tier>
 category: <feature | bugfix | refactor | chore; empty reads as feature>
@@ -3210,7 +3189,32 @@ Crux: <one line: what the choice turns on; it names no option>
 - risk: <approach, same three fields>
 - defer: <what happens if nothing is built now, same three fields>
 END TASK
+"""
 
+BREAKDOWN_PROMPT = """Break down epic {eid} into tasks.
+
+You run in the main checkout, {home}, and you are read-only. The dispatcher files your TASK blocks
+as `proposed` tasks in {eid} with `source: breakdown {eid}`. A human approves each one before it runs.
+{again}
+The epic's brief ({path}):
+
+{brief}
+{rules}{policies}{protect}{companions}
+{existing}
+
+First check the brief's `## Why` and `## When it's done`. If either is empty (no heading, or nothing but
+blank lines under it), write no TASK blocks: ask the human instead. Write one `QUESTION: <the question>`
+line per question, each followed by one `OPTIONS: <a> | <b> | …` line of at most 4 peer suggestions drawn
+from the brief and the code, none marked or ranked above another (the human may answer in their own words
+instead), and end with `RESULT: asking — <one line: which sections are empty>` as your last line. With
+either section empty nothing is filed, whatever you reply.
+
+Otherwise plan tasks that together make every "When it's done" item true. Write one block per task, in the
+order they should land, and end with `RESULT: done` as your last line. If the brief can't be broken down as
+it stands, write no blocks and end with `RESULT: blocked — <what a human must settle>` (with QUESTION: /
+OPTIONS: lines before it, as above, when a human's answer would settle it). Each block is exactly this:
+
+{block}
 `## Options` is a `Crux:` line and 2 to 4 lens options (`- <lens>: <approach>`, each with `Optimizes for:`,
 `Gives up:` and `Regret if:` lines), at most one per lens, written in the order minimal, durable, operator,
 risk, defer. The lenses are peers: the crux names no option, no option is marked or ranked, and a block
@@ -3302,7 +3306,7 @@ def breakdown_prompt(e, tasks):
         policies=REVIEW_POLICIES.format(policies=pol).replace("Do not raise a finding one of them settles",
                                                                 "Don't propose a task one of them rules out") if pol else "",
         protect=protect_text(), companions=f"\nCompanion repos:\n{comps}" if comps else "",
-        existing=existing_text(e["id"], tasks), max=BREAKDOWN_MAX, title_max=BLOCK_TITLE_MAX)
+        existing=existing_text(e["id"], tasks), max=BREAKDOWN_MAX, title_max=BLOCK_TITLE_MAX, block=BLOCK_FORMAT)
 
 
 def split_list(val):

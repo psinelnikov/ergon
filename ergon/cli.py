@@ -158,6 +158,17 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                tasks, and replies with TASK blocks. Each block that passes check's
                                rules is filed as a proposed task in the epic (source: breakdown
                                E-ID); a malformed one is refused with a warning. Only adds tasks
+  ergon diagnose T-ID [--budget USD] [--timeout MIN]
+                               one read-only `claude -p --agent task-diagnose` (opus) in the blocked
+                               task's kept worktree (the main checkout if it's gone) reads the
+                               block's reason, Notes, `blocked` row, run log tail, the branch's log,
+                               diff and uncommitted files, and the brief, and replies DIAGNOSIS: and
+                               one NEXT: fix (+ one TASK block) | retry — why | replan — note. Writes
+                               a `diagnosis:` Notes line and a `diagnosed` history row naming the
+                               block; files nothing. A missing NEXT or a refused block is written as
+                               next: none with a warning. Refuses a task that isn't blocked, is
+                               limited or asking, or whose block is already diagnosed. Nothing is
+                               written if a checkout or the worktree changed during the run
   ergon stats [--since DATE] [--epic E] [--approver NAME | --approvers]
                                read-only: per tier, runs / done / blocked / block rate / cost /
                                timeouts from <state>/runs/*.json, epic breakdown runs and cost from
@@ -246,8 +257,9 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                files). The state branch is the only thing ergon ever pushes, never
                                code. Never from an agent shell or a task/ branch
   ergon hook guard|stop        Claude Code hooks (the plugin wires them); not for humans.
-                               guard --read-only (the breakdown agent's) also refuses Edit, Write
-                               and any Bash that may write a file or change git state: only
+                               guard --read-only (the breakdown and diagnose agents') also
+                               refuses Edit, Write and any Bash that may write a file or change
+                               git state: only
                                read-only programs (git log/diff/show..., ergon show/next/check...,
                                ls, cat, grep...), no redirect to a file, and it fails closed
   ergon hook commit-msg FILE   the git hook `init --hooks` installs; not for humans
@@ -271,6 +283,7 @@ from pathlib import Path
 
 from . import concepts as _concepts
 from . import config as _config
+from . import diagnose as _diagnose
 from . import dispatch as _dispatch
 from . import fill as _fill
 from . import gates as _gates
@@ -701,13 +714,17 @@ def main():
     bd.add_argument("id", help="the epic, E-NNN")
     bd.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
     bd.add_argument("--timeout", type=int, default=60, help="minutes for the call (default 60)")
+    dg = sub.add_parser("diagnose", help="diagnose a blocked task's newest block into its Notes (runs claude -p, read-only)")
+    dg.add_argument("id", help="the task, T-NNN")
+    dg.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
+    dg.add_argument("--timeout", type=int, default=30, help="minutes for the call (default 30)")
     hk = sub.add_parser("hook")
     hk.add_argument("event", choices=["guard", "stop", "commit-msg"])
     hk.add_argument("msgfile", nargs="?", help="commit-msg: the file git passes")
     hk.add_argument("--worker", action="store_true", help="dispatch sets this: guard companion checkouts too")
     hk.add_argument("--read-only", action="store_true",
                     help="guard: refuse every tool but Read/Grep/Glob and read-only Bash, and fail closed "
-                         "(dispatch sets it for the breakdown agent)")
+                         "(dispatch sets it for the breakdown and diagnose agents)")
     hk.add_argument("--project", help="the project to guard (default: $CLAUDE_PROJECT_DIR, then the event's cwd)")
     args = ap.parse_args()
     if args.cmd == "hook":
@@ -753,7 +770,7 @@ def run(args):
         # (and tag) around their writes only, not the minutes claude takes to answer; new around its
         # write, not the questions it asks a person
         {"new": _tasks.new, "next": _tasks.nxt, "review": _tasks.review, "show": _tasks.show, "approve": _gates.approve, "reject": _gates.reject, "close": _gates.close, "accept": _gates.accept, "answer": _gates.answer, "choose": _gates.choose, "pin": _gates.pin,
-         "audit": _tasks.audit, "stats": _report.stats, "report": _report.report, "check": _tasks.check, "dispatch": _dispatch.dispatch, "breakdown": _dispatch.breakdown, "rules": rules,
+         "audit": _tasks.audit, "stats": _report.stats, "report": _report.report, "check": _tasks.check, "dispatch": _dispatch.dispatch, "breakdown": _dispatch.breakdown, "diagnose": _diagnose.diagnose, "rules": rules,
          "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "arch": _concepts.arch, "mock": _mock.mock, "sync": _shared.sync}[args.cmd](args)
 
 
