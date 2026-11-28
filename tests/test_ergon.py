@@ -10301,6 +10301,53 @@ class TestLearn(Project):
                 self.assertIn(why, t["_body"].partition("## Notes")[2])
                 self.ergon("approve", "T-004", inp="y\n", env=self.human())
 
+    def test_fact_keys_are_filed_under_their_option_and_a_reply_without_them_files_as_before(self):
+        """T-322: an option's optional fact keys and the class's settled_by land in ## Options; empty
+        or null ones are left out; the prompt names every key."""
+        opts = [dict(o) for o in self.LENS_OPTS]
+        opts[1].update(assumes="every handler is in Python", checked="the incidents' patches are all .py",
+                       you_ll_notice="ruff fails on `except:`", combines_with="durable — the rule now, the test later",
+                       touches="", precedent=None)
+        self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C, crux=self.CRUX, options=opts,
+                                                            settled_by="whether the mistake takes another shape")))
+        body = self.fields("T-004")["_body"]
+        self.assertIn(f"Crux: {self.CRUX}\n  Settled by: whether the mistake takes another shape\n- minimal:", body)
+        self.assertIn("  Regret if: the swallowing takes another shape\n  Assumes: every handler is in Python\n"
+                      "  Checked: the incidents' patches are all .py\n  You'll notice: ruff fails on `except:`\n"
+                      "  Combines with: durable — the rule now, the test later\n- durable:", body)
+        self.assertNotIn("Touches:", body.partition("## Options")[2])
+        self.assertNotIn("Precedent:", body)
+        self.ergon("check")
+        [prompt] = self.prompts()
+        from ergon import tasks as T
+        for label in [label for _, label in T.FACT_FIELDS]:
+            self.assertIn('"' + re.sub(r"\W+", "_", label.lower()).strip("_") + '"', prompt)
+        self.assertIn('"settled_by"', prompt)
+
+        for f in (self.root / "tasks").rglob("T-004-*.md"):  # the same reply without them: as before
+            f.unlink()
+        for r in (self.runs / "learn").glob("*.json"):
+            r.unlink()
+        self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C, crux=self.CRUX,
+                                                            options=self.LENS_OPTS)))
+        section = self.fields("T-004")["_body"].partition("## Options\n")[2].partition("\n## ")[0]
+        self.assertEqual(section, (
+            f"Crux: {self.CRUX}\n"
+            "- minimal: a ruff rule E722 in the static gate\n  Optimizes for: one line of config\n"
+            "  Gives up: only catches the bare form of the mistake\n  Regret if: the swallowing takes another shape\n"
+            "- durable: an AST test that flags every handler that drops its error\n  Optimizes for: catches the whole class\n"
+            "  Gives up: a test file to maintain\n  Regret if: the codebase stops using exceptions\n"
+            "- defer: leave it to review for now\n  Optimizes for: no new code to maintain\n"
+            "  Gives up: the check never runs automatically\n  Regret if: the mistake lands again next week\n"))
+
+    def test_a_fact_key_with_recommendation_wording_files_no_options(self):
+        opts = [dict(o) for o in self.LENS_OPTS]
+        opts[2]["assumes"] = "a test is the best place for it"
+        self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C, crux=self.CRUX, options=opts)))
+        body = self.fields("T-004")["_body"]
+        self.assertNotIn("## Options", body)
+        self.assertIn("the durable option uses recommendation wording (best) in `Assumes:`", body)
+
     def test_options_are_capped_at_four(self):
         many = self.LENS_OPTS + [dict(self.LENS_OPTS[0], lens=l) for l in ("operator", "risk")]
         self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C, crux=self.CRUX, options=many)))
@@ -10623,6 +10670,42 @@ class TestOptions(Project):
         self.assertIn("under half the median", self.refused(*c, "--option", "minimal: x | y | z | w", "--option", b,
                                                             "--option", b.replace("durable", "risk")))
 
+    def test_new_task_option_takes_fact_fields_after_the_fourth_part(self):
+        """T-322: `| <Label>: <text>` parts after the fourth are fact fields, in any order; the crux
+        takes `| Settled by:`; a part with no label continues the one before it, as before."""
+        agent = self.agent()
+        self.ergon("new", "task", "Feature", "--tier", "sonnet", "--crux", "speed or simplicity | Settled by: the data size",
+                   "--option", self.LENS_A + " | Touches: ergon/serve.py | Assumes: one worker | Assumes: per host",
+                   "--option", self.LENS_B + " | Note: only if we scale | You’ll notice: a .db file", env=agent)
+        text = self.options_text("T-001")
+        self.assertEqual(text, (
+            "Crux: speed or simplicity\n  Settled by: the data size\n"
+            "- minimal: keep one in-memory map\n  Optimizes for: speed of change\n  Gives up: no sharing between runs\n"
+            "  Regret if: runs grow large\n  Touches: ergon/serve.py\n  Assumes: one worker per host\n"
+            "- durable: store it in sqlite on disk\n  Optimizes for: survives restarts\n  Gives up: a schema to migrate\n"
+            "  Regret if: the data stays small | Note: only if we scale\n  You'll notice: a .db file\n"))
+        self.ergon("check")
+
+    def test_new_task_four_part_option_writes_what_it_always_did(self):
+        agent = self.agent()
+        self.ergon("new", "task", "Feature", "--tier", "sonnet", "--crux", "speed | or simplicity",
+                   "--option", self.LENS_A + " | and more", "--option", self.LENS_B, env=agent)
+        self.assertEqual(self.options_text("T-001"), (
+            "Crux: speed | or simplicity\n"
+            "- minimal: keep one in-memory map\n  Optimizes for: speed of change\n  Gives up: no sharing between runs\n"
+            "  Regret if: runs grow large | and more\n"
+            "- durable: store it in sqlite on disk\n  Optimizes for: survives restarts\n  Gives up: a schema to migrate\n"
+            "  Regret if: the data stays small\n"))
+
+    def test_new_task_refuses_a_fact_field_that_recommends_naming_it(self):
+        a, b, c = self.LENS_A, self.LENS_B, ("--crux", "what it turns on")
+        err = self.refused(*c, "--option", a + " | Assumes: the best store", "--option", b)
+        self.assertIn("the minimal option uses recommendation wording (best) in `Assumes:`", err)
+        err = self.refused("--crux", "what it turns on | Settled by: the preferred size", "--option", a, "--option", b)
+        self.assertIn("the crux's `Settled by:` uses recommendation wording (preferred)", err)
+        err = self.refused(*c, "--option", a + " | Checked:", "--option", b)
+        self.assertIn("`Checked:` with no text", err)
+
     def test_new_task_in_agent_shell_needs_options_for_a_feature(self):
         agent = self.agent()
         r = self.ergon("new", "task", "Feature", "--tier", "sonnet", check=False, env=agent)
@@ -10929,7 +11012,8 @@ class TestLensOptions(Project):
         self.assertEqual(ergon.tasks.lens_problems(crux, short), [
             "the minimal option has no Gives up",
             "the minimal option is under half the median option's length: give it the same care as the rest",
-            "the minimal option uses recommendation wording (best): the options are peers, none recommended"])
+            "the minimal option uses recommendation wording (best) in `Optimizes for:`: the options are peers, "
+            "none recommended"])
 
     def test_fact_fields_dont_count_toward_the_length_rule(self):
         crux, entries = ergon.tasks.parse_lens(self.FACTS)

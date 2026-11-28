@@ -546,10 +546,19 @@ def precedent_problems(entries, root):
     return out
 
 
+def _worded_parts(e):
+    """Where in option e recommendation wording sits: `the approach` and each field's `<Label>:`,
+    in OPTION_FIELDS order (its lens is no place for it, so a lens that is one word is left out)."""
+    labels = dict(LENS_FIELDS + FACT_FIELDS)
+    return (["the approach"] if RECOMMEND_WORDS.search(e.approach) else []) + [
+        f"`{labels[k]}:`" for k in tuple(k for k, _ in LENS_FIELDS) + e.given if RECOMMEND_WORDS.search(getattr(e, k))]
+
+
 def lens_problems(crux, entries, require_defer=False, root=_FILING_TREE):
     """Everything wrong with a lens-format set of options, one line each, or []. crux is a Crux or
     plain text; entries are LensOptions or mappings of their fields(). Checked: recommendation
-    wording (recommend, recommended, preferred, best, as whole words in any case) in the crux, its
+    wording (recommend, recommended, preferred, best, as whole words in any case; the line names the
+    option field it is in) in the crux, its
     `Settled by:` or any option's text and fields; an unknown or repeated lens; a missing or empty
     approach or required field; an optional field or `Settled by:` written with no text; a
     `Combines with:` naming a lens the section has no option for (or none); an option under half the
@@ -598,12 +607,13 @@ def lens_problems(crux, entries, require_defer=False, root=_FILING_TREE):
         half = _median([size(e) for e in entries]) / 2
         out += [f"the {e.lens} option is under half the median option's length: give it the same care as the rest"
                 for e in entries if size(e) < half]
-    for where, text in ([("the crux", str(crux or "")), (f"the crux's `{SETTLED_LABEL}:`", settled or "")]
-                        + [(f"the {e.lens} option", " ".join(e.fields().values())) for e in entries]):
+    for where, text, parts in ([("the crux", str(crux or ""), []), (f"the crux's `{SETTLED_LABEL}:`", settled or "", [])]
+                               + [(f"the {e.lens} option", " ".join(e.fields().values()), _worded_parts(e))
+                                  for e in entries]):
         words = sorted({w.lower() for w in RECOMMEND_WORDS.findall(text)})
         if words:
-            out.append(f"{where} uses recommendation wording ({', '.join(words)}): the options are peers, "
-                       f"none recommended")
+            out.append(f"{where} uses recommendation wording ({', '.join(words)})"
+                       + (f" in {', '.join(parts)}" if parts else "") + ": the options are peers, none recommended")
     if root is _FILING_TREE:
         root = getattr(_config, "REPO", None)
     out += precedent_problems(entries, root)
@@ -1650,15 +1660,43 @@ def ask_epic(title, why=None, when_done=None):
     return got["why"], got["when_done"]
 
 
+FLAG_FACT = re.compile(r"^(" + "|".join(_label_re(label) for _, label in FACT_FIELDS) + r")\s*:\s*(.*)$", re.I)
+FLAG_SETTLED = re.compile(r"^" + _label_re(SETTLED_LABEL) + r"\s*:\s*(.*)$", re.I)
+
+
 def _parse_lens_flag(text):
-    """One `--option "<lens>: <approach> | <optimizes for> | <gives up> | <regret if>"` as a mapping of
-    LensOption fields. A text with no `<word>:` prefix gets an empty lens; missing fields stay empty."""
+    """One `--option "<lens>: <approach> | <optimizes for> | <gives up> | <regret if>[ | <Label>: <text> ...]"`
+    as a mapping of LensOption fields. The first four parts go by position, as they always have; a
+    text with no `<word>:` prefix gets an empty lens and missing ones stay empty. A part after the
+    fourth that starts with a fact field's label (FACT_FIELDS, any case, in any order) gives that
+    field; any other continues the part before it, joined with ` | ` (so a Regret if holding ` | `,
+    or `Note: …`, reads as it did before fact fields existed). A label given twice continues its text."""
     parts = [x.strip() for x in text.split(" | ")]
     parts += [""] * (4 - len(parts))
     m = re.match(r"^([A-Za-z][\w-]*)\s*:\s*(.*)$", parts[0])
     lens, approach = (m[1], m[2]) if m else ("", parts[0])
-    return {"lens": lens, "approach": approach, "optimizes": parts[1], "gives_up": parts[2],
-            "regret": " | ".join(p for p in parts[3:] if p)}
+    out = {"lens": lens, "approach": approach, "optimizes": parts[1], "gives_up": parts[2], "regret": parts[3]}
+    key = "regret"
+    for p in parts[4:]:
+        if f := FLAG_FACT.match(p):
+            key = FIELD_BY_LABEL[_label_key(f[1])].key
+            out[key] = (out[key] + " " + f[2]).strip() if key in out else f[2]
+        elif p:
+            out[key] = " | ".join(x for x in (out[key], p) if x)
+    return out
+
+
+def _parse_crux_flag(text):
+    """`--crux "<what the choice turns on>[ | Settled by: <fact>]"` as a Crux: a part after the first
+    that starts with `Settled by:` gives its .settled_by; any other stays in the crux's text."""
+    parts = [x.strip() for x in str(text or "").split(" | ")]
+    head, settled = [parts[0]], None
+    for p in parts[1:]:
+        if m := FLAG_SETTLED.match(p):
+            settled = m[1] if settled is None else (settled + " " + m[1]).strip()
+        else:
+            head.append(p)
+    return Crux(" ".join(" | ".join(head).split()), settled)
 
 
 def new(args):
@@ -1678,7 +1716,7 @@ def _file_new(args, why, when_done):
         if args.category and args.category not in CATEGORIES:
             raise SystemExit(f"--category must be one of {CATEGORIES}")
         opts = [o for o in (" ".join(str(x).split()) for x in getattr(args, "option", None) or []) if o]
-        crux = " ".join(str(getattr(args, "crux", None) or "").split())
+        crux = _parse_crux_flag(" ".join(str(getattr(args, "crux", None) or "").split()))
         agent_feature = _gates.in_agent_shell() and category({"category": args.category}) == "feature"
         entries = [_parse_lens_flag(o) for o in opts]
         lens_mode = bool(crux) or any(e["lens"] in LENSES for e in entries) or (agent_feature and bool(opts))
