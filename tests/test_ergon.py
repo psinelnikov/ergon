@@ -54,21 +54,35 @@ when asked again for its evidence. $FAKE_WRITES = "<path>|<line>;..." has its fi
 file as that one line (a line of "-" deletes the file), and $FAKE_PROVE_FIX, in the same form, has a
 fix round the red-on-base proof asked for write those files, commit them and end RESULT: done.
 A $FAKE_STOPS kind `limit`, or a $FAKE_REVIEWS verdict `LIMIT`, ends the call the way the plan's
-usage limit does (is_error, a 429, the message $FAKE_LIMIT_TEXT) without committing anything."""
+usage limit does (is_error, a 429, the message $FAKE_LIMIT_TEXT) without committing anything. With
+$FAKE_LIMIT_IN = <secs> the message's reset is that long after the first worker's stop, kept in
+$FAKE_LIMIT_AT, so a slow start can't put it in the past; before that stop the probe isn't limited.
+A probe stops reporting the limit once the reset its message names has passed, as a real login does."""
 import json, os, re, subprocess, sys, time
+def limit_text(stop=False):
+    if os.environ.get("FAKE_LIMIT_IN"):
+        at_file = os.environ["FAKE_LIMIT_AT"]
+        if not os.path.exists(at_file):
+            if not stop:
+                return None
+            open(at_file, "w").write(str(int(time.time() + float(os.environ["FAKE_LIMIT_IN"]))))
+        return f"Claude AI usage limit reached|{open(at_file).read().strip()}"
+    return os.environ.get("FAKE_LIMIT_TEXT", "You've hit your 5-hour limit \u00b7 resets 10pm")
 def limit_stop():
     print(json.dumps({"type": "result", "subtype": "success", "is_error": True, "terminal_reason": "api_error",
                       "api_error_status": 429, "session_id": "s-1", "total_cost_usd": 0.01,
-                      "result": os.environ.get("FAKE_LIMIT_TEXT", "You've hit your 5-hour limit \u00b7 resets 10pm")}))
+                      "result": limit_text(stop=True)}))
     sys.exit()
 if "--agent" not in sys.argv:
     n = 0
     if os.environ.get("FAKE_PROBES"):
         n = len(open(os.environ["FAKE_PROBES"]).read()) if os.path.exists(os.environ["FAKE_PROBES"]) else 0
         open(os.environ["FAKE_PROBES"], "a").write("p")
-    reset = os.environ.get("FAKE_LIMIT_TEXT", "").rpartition("|")[2]
-    if os.environ.get("FAKE_PROBE_LIMIT") and not (reset.isdigit() and int(reset) <= time.time()):
-        limit_stop()  # as a real login: once the message's epoch reset has passed, the probe goes through
+    if os.environ.get("FAKE_PROBE_LIMIT"):
+        text = limit_text()
+        reset = re.search(r"\|(\d+)$", text or "")
+        if text and not (reset and int(reset[1]) <= time.time()):
+            limit_stop()
     seq = [x for x in os.environ.get("FAKE_FIVE_HOUR", "").split("|") if x]
     if seq:
         u, resets = float(seq[min(n, len(seq) - 1)]), int(os.environ.get("FAKE_RESETS_" + str(n), "1794935400"))
@@ -352,7 +366,21 @@ class Project(unittest.TestCase):
         return hits[0]
 
     def status(self, tid):
-        return re.search(r"^status: (\w+)", self.task_file(tid).read_text(), re.M).group(1)
+        # T-347: ergon rewrites a task file in place (truncate, then write), and a dispatch running beside
+        # the test (--watch) can be partway through that, or through moving the file, when this reads it:
+        # an empty or half-written file has no status line yet, so read again for a moment before failing
+        deadline = time.time() + 5
+        while True:
+            hits = list((self.root / "tasks").rglob(f"{tid}-*.md"))
+            try:
+                m = re.search(r"^status: (\w+)", hits[0].read_text(), re.M) if len(hits) == 1 else None
+            except FileNotFoundError:
+                m = None
+            if m or time.time() > deadline:
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(m, f"{tid}: no single task file with a status line: {hits}")
+        return m.group(1)
 
     def guard(self, tool, tool_input, *extra, env=None, cwd=None):
         event = json.dumps({"tool_name": tool, "tool_input": tool_input, "cwd": str(cwd or self.root)})
@@ -3310,6 +3338,62 @@ class TestDispatch(DispatchProject):
         self.assertIn("  Regret if: load grows", sec)
         self.assertNotIn("no options given", text)
         self.ergon("check")
+
+    LENS_FACTS = (LENS_FOUND.replace(
+        "CRUX: how much to keep in memory\n",
+        "CRUX: how much to keep in memory\nOPTION-FIELD: Settled by: how many worker processes serve reads\n").replace(
+        "regret if we need many workers\n",
+        "regret if we need many workers\n"
+        "OPTION-FIELD: Checked: grep -n Process ergon/ found no second worker\n"
+        "OPTION-FIELD: Touches: ergon/cache.py\n"
+        "  OPTION-FIELD: Assumes: one worker process\n"
+        "OPTION-FIELD: Combines with: defer \u2014 the LRU now, the disk read as the fallback\n"))
+
+    def test_found_feature_fact_fields_are_filed_in_table_order(self):
+        """T-321: OPTION-FIELD lines under an OPTION line land under that option, in OPTION_FIELDS order."""
+        self.found_run(self.LENS_FACTS)
+        text = self.task_file("T-002").read_text()
+        sec = text.partition("## Options\n")[2].partition("\n## ")[0]
+        self.assertIn("Crux: how much to keep in memory\n  Settled by: how many worker processes serve reads\n"
+                      "- minimal: an LRU of 1000 entries\n  Optimizes for: a small change\n  Gives up: shared state\n"
+                      "  Regret if: we need many workers\n  Touches: ergon/cache.py\n  Assumes: one worker process\n"
+                      "  Checked: grep -n Process ergon/ found no second worker\n"
+                      "  Combines with: defer \u2014 the LRU now, the disk read as the fallback\n- durable:", sec)
+        self.assertIn("- durable: a redis cache layer\n  Optimizes for: sharing across hosts\n  Gives up: simplicity\n"
+                      "  Regret if: redis goes away\n- defer:", sec)
+        self.assertNotIn("not filed", text)
+        self.ergon("check")
+        shown = self.ergon("show", "T-002").stdout
+        self.assertIn("Assumes: one worker process", shown)
+
+    def test_found_fact_field_with_recommendation_wording_files_no_options(self):
+        self.found_run(self.LENS_FACTS.replace("found no second worker", "found the best fit"))
+        text = self.task_file("T-002").read_text()
+        self.assertEqual(self.status("T-002"), "proposed")
+        self.assertNotIn("## Options", text)
+        self.assertIn("options from T-001 not filed: the minimal option uses recommendation wording (best)", text)
+
+    def test_found_fact_field_out_of_place_files_no_options(self):
+        # each line goes in before the OPTION line named: defer's is the first, durable's follows minimal's
+        for field, before, said in (("Touches: x.py", "defer", "before any OPTION line"),
+                                    ("Smell: odd", "durable", "label isn't a field"),
+                                    ("Settled by: x", "durable", "after an OPTION line"),
+                                    ("Undo cost:", "durable", "`Undo cost:` with no text")):
+            with self.subTest(said):
+                self.setUp()
+                at = f"OPTION: {before}:"
+                self.found_run(self.LENS_FOUND.replace(at, f"OPTION-FIELD: {field}\n{at}"))
+                text = self.task_file("T-002").read_text()
+                self.assertNotIn("## Options", text)
+                self.assertIn("options from T-001 not filed", text)
+                self.assertIn(said, text)
+
+    def test_found_three_fields_only_parse_as_before(self):
+        from ergon.dispatch import parse_found
+        [(_, _, extra)] = parse_found("FOUND: " + self.LENS_FOUND)
+        self.assertEqual([sorted(e) for e in extra["lens"]],
+                         [sorted(["lens", "approach", "optimizes", "gives_up", "regret"])] * 3)
+        self.assertEqual(sorted(extra), ["category", "crux", "lens"])
 
     def test_found_feature_malformed_lens_options_are_named(self):
         bad = self.LENS_FOUND.replace("OPTION: defer:", "OPTION: risk:").replace("gives up lookup speed", "gives up").replace(
@@ -6631,6 +6715,11 @@ class TestBreakdown(DispatchProject):
             "no `defer` option": None,
             "the {} option is under half": "under half the median option's length",
             "{} uses recommendation wording": "no wording that marks one as the pick",
+            # the optional fact fields (T-319), which a breakdown is asked for (T-321)
+            "the crux's `{}:` line has no text": "`Settled by:` label is never written with no text",
+            "the {} option has {} with no text": "a fact field or `Settled by:` label is never written with no text",
+            "the {} option's `Combines with:`": "a `Combines with:` names only lenses the block has an option for",
+            "the {} option's `Precedent:`": "a `Precedent:` `path:line` is a file and line in the checkout",
         }
 
         def lead(node):
@@ -6653,7 +6742,8 @@ class TestBreakdown(DispatchProject):
             return [x for e in t.elts for x in names(e)] if isinstance(t, ast.Tuple) else [getattr(t, "id", "")]
 
         reasons = set()
-        for fn in (D.parse_blocks, D.parse_block, D.check_block, D.file_blocks, T.lens_problems):
+        for fn in (D.parse_blocks, D.parse_block, D.check_block, D.file_blocks, T.lens_problems,
+                   T.precedent_problems):
             tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
             for node in ast.walk(tree):
                 val = None
@@ -6675,6 +6765,45 @@ class TestBreakdown(DispatchProject):
         for k in ("title is", "no END TASK line", "past the first", "<protect>", "{} uses recommendation wording"):
             self.assertTrue(any(r.startswith(k) for r in reasons), k)  # the extraction still finds them
 
+    def test_breakdown_files_fact_fields_and_refuses_one_that_recommends(self):
+        """T-321: a block's fact fields are filed with its options; recommendation wording in one refuses the block."""
+        self.new_epic()
+        approve_epic(self)
+        blk = "TASK: %s\ntier: haiku\ntier_why: w\ncategory: feature\ntouches:\ndepends:\n## What\nx\n## Done when\n- y\n%sEND TASK\n"
+        facts = LENS_OPTIONS.replace("Crux: how much to build now\n",
+                                     "Crux: how much to build now\n  Settled by: whether a second caller is planned\n").replace(
+            "  Regret if: a second caller shows up\n",
+            "  Regret if: a second caller shows up\n  Checked: git grep found one caller\n  Assumes: one caller\n")
+        self.env["FAKE_BREAKDOWN"] = (blk % ("Facts", facts)
+                                      + blk % ("Pushy", facts.replace("found one caller", "found the preferred caller"))
+                                      + "RESULT: done\n")
+        out = self.ergon("breakdown", "E-001").stdout
+        self.assertIn("block 2 refused (Pushy): `## Options`: the minimal option uses recommendation wording (preferred)", out)
+        text = self.task_file("T-001").read_text()
+        self.assertIn("Crux: how much to build now\n  Settled by: whether a second caller is planned\n- minimal:", text)
+        self.assertIn("  Regret if: a second caller shows up\n  Assumes: one caller\n  Checked: git grep found one caller\n"
+                      "- durable:", text)
+        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 1)
+        self.ergon("check")
+
+    def test_prompts_name_the_fact_fields(self):
+        """T-321: the worker, breakdown and reviewer prompts name every fact field, say they are
+        optional and ask for `Checked:` to record a check the agent ran."""
+        from ergon import dispatch as D, tasks as T
+        labels = [label for _, label in T.FACT_FIELDS]
+        self.assertIn(", ".join(f"`{l}`" for l in labels), D.FOUND_CLAUSE)  # written out, in table order
+        self.assertIn(", ".join(labels), D.REVIEW_FOUND)
+        texts = {"FOUND_CLAUSE": D.FOUND_CLAUSE, "BREAKDOWN_PROMPT": D.BREAKDOWN_PROMPT, "REVIEW_FOUND": D.REVIEW_FOUND}
+        for a in ("haiku", "sonnet", "opus", "breakdown"):
+            texts[a] = (ERGON.parent / "agents" / f"task-{a}.md").read_text()
+        for name, text in texts.items():
+            with self.subTest(name):
+                for l in labels + ["Settled by"] * (name != "REVIEW_FOUND"):
+                    self.assertIn(l, text)
+                self.assertIn("optional", text)
+                self.assertRegex(text, r"`Checked:` (?:what you ran|as a check the worker ran)")
+                self.assertNotIn("recommend", text.lower())
+
     def test_breakdown_refuses_a_one_option_feature_and_files_the_rest(self):
         self.new_epic()
         approve_epic(self)
@@ -6688,6 +6817,23 @@ class TestBreakdown(DispatchProject):
         self.assertNotIn("## Options", self.task_file("T-002").read_text())
         self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 2)
         self.ergon("check")
+
+    def test_breakdown_refuses_a_block_whose_precedent_isnt_there(self):
+        """T-320: a Precedent's path:line is checked when the block is filed; the other blocks file as usual."""
+        self.new_epic()
+        approve_epic(self)
+        blk = "TASK: %s\ntier: haiku\ntier_why: w\ncategory: feature\ntouches:\ndepends:\n## What\nx\n## Done when\n- y\n%sEND TASK\n"
+        cite = lambda where: LENS_OPTIONS.replace("  Regret if: a second caller shows up\n",
+                                                  f"  Regret if: a second caller shows up\n  Precedent: {where}\n")
+        self.env["FAKE_BREAKDOWN"] = (blk % ("Made up", cite("ergon/approve.py:88")) + blk % ("Too far", cite("README.md:9"))
+                                      + blk % ("Real", cite("README.md:1, as the readme greets")) + "RESULT: done\n")
+        out = self.ergon("breakdown", "E-001").stdout
+        self.assertIn("block 1 refused (Made up): `## Options`: the minimal option's `Precedent:` names "
+                      "ergon/approve.py:88, and there is no such file", out)
+        self.assertIn("block 2 refused (Too far): `## Options`: the minimal option's `Precedent:` names "
+                      "README.md:9, which is past the file's end (it has 1 lines)", out)
+        self.assertIn("Precedent: README.md:1, as the readme greets", self.task_file("T-001").read_text())
+        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 1)
 
     def new_epic_dir(self):
         return next((self.root / "tasks" / "epics").glob("E-001-*")).name
@@ -7779,9 +7925,10 @@ class TestSignedLocal(DispatchProject):
     # ---- accept, reject, close, answer and pin are signed too (T-229) ----
 
     def decisions(self):
-        """The decision messages in <state>/approvals/, oldest first."""
-        return [p.read_text() for p in sorted((self.root / "tasks" / "approvals").glob("*.txt"))
-                if not re.match(r"[TE]-\d+ sha256:", p.read_text())]
+        """The decision messages in <state>/approvals/, oldest first: by their `at` line, since the
+        file names only have the second and the pid, so two in one second sort by pid (T-344)."""
+        texts = [p.read_text() for p in (self.root / "tasks" / "approvals").glob("*.txt")]
+        return sorted((t for t in texts if not re.match(r"[TE]-\d+ sha256:", t)), key=lambda t: t.splitlines()[0])
 
     def undecided(self, tid, why, what="ready"):
         """next leaves tid out, check reports `why`, dispatch skips it: a decision on it is unsigned."""
@@ -8320,6 +8467,18 @@ class TestAutoApproveReview(DispatchProject):
         self.assertIn("hides security-sensitive work", prompt)
         self.assertEqual(self.status("T-002"), "ready")
 
+    def test_review_prompt_shows_each_options_fact_fields(self):
+        from ergon.dispatch import found_lines, parse_found
+        found = parse_found("FOUND: Cache it \u2014 slow\nCRUX: c\nOPTION-FIELD: Settled by: s\n"
+                            "OPTION: minimal: lru \u2014 optimizes for a \u2014 gives up b \u2014 regret if r\n"
+                            "OPTION-FIELD: Checked: ran x\nOPTION-FIELD: Touches: t.py\n"
+                            "OPTION: defer: none \u2014 optimizes for a \u2014 gives up b \u2014 regret if r\n")
+        self.assertIn("  crux: c\n    Settled by: s\n"
+                      "  option: minimal: lru \u2014 optimizes for a \u2014 gives up b \u2014 regret if r\n"
+                      "    Touches: t.py\n    Checked: ran x\n"
+                      "  option: defer: none \u2014 optimizes for a \u2014 gives up b \u2014 regret if r\n\n",
+                      found_lines(found))
+
     def test_review_prompt_without_found_lines_has_no_section(self):
         self.ergon("new", "task", "Reviewed", "--tier", "haiku")
         stamp(self.task_file("T-001"))
@@ -8829,7 +8988,10 @@ class TestUsageLimit(DispatchProject):
         self.ergon("new", "task", "Other", "--tier", "sonnet", "--touches", "b.py")
         stamp(self.task_file("T-002"))
         self.env["FAKE_STOPS"] = "limit|ok"
-        at = self.limit_at(4)
+        # T-341: the reset is 4s after the hit itself, not after the test's start, so a slow start under
+        # the parallel runner can't put it in the past (which made dispatch wait RETRY_MINUTES instead)
+        at_file = Path(self.tmp.name) / "limit_at"
+        self.env.update(FAKE_LIMIT_IN="4", FAKE_LIMIT_AT=str(at_file))
         p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2", "--jobs", "1",
                               "--budget-total", "5"], cwd=self.root, env=self.env, text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -8840,6 +9002,7 @@ class TestUsageLimit(DispatchProject):
             p.send_signal(signal.SIGINT)
         out = p.communicate(timeout=30)[0]
         self.assertIn("--watch waits for it", out)
+        at = int(at_file.read_text())
         import datetime
         launches = [datetime.datetime.fromisoformat(r["at"]).timestamp()
                     for r in history(self.root) if r["event"] == "dispatched"]
@@ -10173,6 +10336,53 @@ class TestLearn(Project):
                 self.assertIn(why, t["_body"].partition("## Notes")[2])
                 self.ergon("approve", "T-004", inp="y\n", env=self.human())
 
+    def test_fact_keys_are_filed_under_their_option_and_a_reply_without_them_files_as_before(self):
+        """T-322: an option's optional fact keys and the class's settled_by land in ## Options; empty
+        or null ones are left out; the prompt names every key."""
+        opts = [dict(o) for o in self.LENS_OPTS]
+        opts[1].update(assumes="every handler is in Python", checked="the incidents' patches are all .py",
+                       you_ll_notice="ruff fails on `except:`", combines_with="durable — the rule now, the test later",
+                       touches="", precedent=None)
+        self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C, crux=self.CRUX, options=opts,
+                                                            settled_by="whether the mistake takes another shape")))
+        body = self.fields("T-004")["_body"]
+        self.assertIn(f"Crux: {self.CRUX}\n  Settled by: whether the mistake takes another shape\n- minimal:", body)
+        self.assertIn("  Regret if: the swallowing takes another shape\n  Assumes: every handler is in Python\n"
+                      "  Checked: the incidents' patches are all .py\n  You'll notice: ruff fails on `except:`\n"
+                      "  Combines with: durable — the rule now, the test later\n- durable:", body)
+        self.assertNotIn("Touches:", body.partition("## Options")[2])
+        self.assertNotIn("Precedent:", body)
+        self.ergon("check")
+        [prompt] = self.prompts()
+        from ergon import tasks as T
+        for label in [label for _, label in T.FACT_FIELDS]:
+            self.assertIn('"' + re.sub(r"\W+", "_", label.lower()).strip("_") + '"', prompt)
+        self.assertIn('"settled_by"', prompt)
+
+        for f in (self.root / "tasks").rglob("T-004-*.md"):  # the same reply without them: as before
+            f.unlink()
+        for r in (self.runs / "learn").glob("*.json"):
+            r.unlink()
+        self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C, crux=self.CRUX,
+                                                            options=self.LENS_OPTS)))
+        section = self.fields("T-004")["_body"].partition("## Options\n")[2].partition("\n## ")[0]
+        self.assertEqual(section, (
+            f"Crux: {self.CRUX}\n"
+            "- minimal: a ruff rule E722 in the static gate\n  Optimizes for: one line of config\n"
+            "  Gives up: only catches the bare form of the mistake\n  Regret if: the swallowing takes another shape\n"
+            "- durable: an AST test that flags every handler that drops its error\n  Optimizes for: catches the whole class\n"
+            "  Gives up: a test file to maintain\n  Regret if: the codebase stops using exceptions\n"
+            "- defer: leave it to review for now\n  Optimizes for: no new code to maintain\n"
+            "  Gives up: the check never runs automatically\n  Regret if: the mistake lands again next week\n"))
+
+    def test_a_fact_key_with_recommendation_wording_files_no_options(self):
+        opts = [dict(o) for o in self.LENS_OPTS]
+        opts[2]["assumes"] = "a test is the best place for it"
+        self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C, crux=self.CRUX, options=opts)))
+        body = self.fields("T-004")["_body"]
+        self.assertNotIn("## Options", body)
+        self.assertIn("the durable option uses recommendation wording (best) in `Assumes:`", body)
+
     def test_options_are_capped_at_four(self):
         many = self.LENS_OPTS + [dict(self.LENS_OPTS[0], lens=l) for l in ("operator", "risk")]
         self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C, crux=self.CRUX, options=many)))
@@ -10495,6 +10705,42 @@ class TestOptions(Project):
         self.assertIn("under half the median", self.refused(*c, "--option", "minimal: x | y | z | w", "--option", b,
                                                             "--option", b.replace("durable", "risk")))
 
+    def test_new_task_option_takes_fact_fields_after_the_fourth_part(self):
+        """T-322: `| <Label>: <text>` parts after the fourth are fact fields, in any order; the crux
+        takes `| Settled by:`; a part with no label continues the one before it, as before."""
+        agent = self.agent()
+        self.ergon("new", "task", "Feature", "--tier", "sonnet", "--crux", "speed or simplicity | Settled by: the data size",
+                   "--option", self.LENS_A + " | Touches: ergon/serve.py | Assumes: one worker | Assumes: per host",
+                   "--option", self.LENS_B + " | Note: only if we scale | You’ll notice: a .db file", env=agent)
+        text = self.options_text("T-001")
+        self.assertEqual(text, (
+            "Crux: speed or simplicity\n  Settled by: the data size\n"
+            "- minimal: keep one in-memory map\n  Optimizes for: speed of change\n  Gives up: no sharing between runs\n"
+            "  Regret if: runs grow large\n  Touches: ergon/serve.py\n  Assumes: one worker per host\n"
+            "- durable: store it in sqlite on disk\n  Optimizes for: survives restarts\n  Gives up: a schema to migrate\n"
+            "  Regret if: the data stays small | Note: only if we scale\n  You'll notice: a .db file\n"))
+        self.ergon("check")
+
+    def test_new_task_four_part_option_writes_what_it_always_did(self):
+        agent = self.agent()
+        self.ergon("new", "task", "Feature", "--tier", "sonnet", "--crux", "speed | or simplicity",
+                   "--option", self.LENS_A + " | and more", "--option", self.LENS_B, env=agent)
+        self.assertEqual(self.options_text("T-001"), (
+            "Crux: speed | or simplicity\n"
+            "- minimal: keep one in-memory map\n  Optimizes for: speed of change\n  Gives up: no sharing between runs\n"
+            "  Regret if: runs grow large | and more\n"
+            "- durable: store it in sqlite on disk\n  Optimizes for: survives restarts\n  Gives up: a schema to migrate\n"
+            "  Regret if: the data stays small\n"))
+
+    def test_new_task_refuses_a_fact_field_that_recommends_naming_it(self):
+        a, b, c = self.LENS_A, self.LENS_B, ("--crux", "what it turns on")
+        err = self.refused(*c, "--option", a + " | Assumes: the best store", "--option", b)
+        self.assertIn("the minimal option uses recommendation wording (best) in `Assumes:`", err)
+        err = self.refused("--crux", "what it turns on | Settled by: the preferred size", "--option", a, "--option", b)
+        self.assertIn("the crux's `Settled by:` uses recommendation wording (preferred)", err)
+        err = self.refused(*c, "--option", a + " | Checked:", "--option", b)
+        self.assertIn("`Checked:` with no text", err)
+
     def test_new_task_in_agent_shell_needs_options_for_a_feature(self):
         agent = self.agent()
         r = self.ergon("new", "task", "Feature", "--tier", "sonnet", check=False, env=agent)
@@ -10546,6 +10792,11 @@ class TestLensOptions(Project):
           Gives up: simplicity, since redis is one more service to run
           Regret if: the load never grows and redis sits there idle
         """)
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "ergon").mkdir()  # FACTS' `Precedent: ergon/tasks.py:412` names a real line (T-320)
+        (self.root / "ergon" / "tasks.py").write_text("x = 1\n" * 420)
 
     def task(self, section, tid="T-001"):
         if not self.task_file_exists(tid):
@@ -10659,6 +10910,193 @@ class TestLensOptions(Project):
         self.assertEqual(ergon.tasks.lens_problems(opts.crux, opts, require_defer=True), [])
         self.assertEqual([o.fields() for o in opts], [e.fields() for e in sorted(entries, key=ergon.tasks._lens_rank)])
 
+    # T-319 (E-014): the optional fact fields under an option, and `Settled by:` under the crux.
+    FACTS = textwrap.dedent("""\
+        Crux: whether lookups must be fast now or can wait
+          Settled by: how many workers run in a year,
+            from the capacity plan
+        - minimal: an in-memory LRU inside each worker process, sized by config
+          Combines with: defer — an LRU now, and a look again at a million rows
+          Optimizes for: the least code and no new service to operate
+          Gives up: one cache shared across all of the workers
+          Regret if: we scale out to many workers and the hit rate collapses
+          Touches: ergon/cache.py, config.toml
+          Example weakness: with 4 workers each one misses the same key,
+            so a hot page is fetched four times
+          Example strength: one worker serves the dashboard and its page loads in 20 ms
+          You’ll notice: the second page load is instant
+          Tier fit: sonnet
+          Leaves behind: a `cache_size` config key
+          Undo cost: delete one module
+          Upgrade path: swap the LRU for redis behind the same call
+          Assumes: one worker per host
+          Checked: `grep -c worker deploy.toml` shows 1
+          Precedent: ergon/tasks.py:412
+          - Done when changes: adds a hit-rate line
+            to the stats
+        - durable: a redis cache that every worker shares, with a TTL per key
+          Optimizes for: one warm cache that survives restarts and deploys
+          Gives up: simplicity, since redis is one more service to run
+          Regret if: the load never grows and redis sits there idle
+        - defer: build nothing now and look again when the table passes a million rows
+          Optimizes for: no work today and nothing new to run
+          Gives up: faster lookups for the people using it now
+          Regret if: the slow page drives users away before we look again
+        """)
+    FACT_ORDER = ["Optimizes for", "Gives up", "Regret if", "Example strength", "Example weakness", "Touches", "Tier fit", "Leaves behind", "Undo cost",
+                  "Upgrade path", "Assumes", "Checked", "Precedent", "You'll notice", "Done when changes",
+                  "Combines with"]
+
+    def test_fact_fields_parse_and_print_in_one_order_the_three_first(self):
+        f = self.task(self.FACTS)
+        opts, _ = ergon.tasks.options(ergon.tasks.parse(f))
+        self.assertEqual(opts.crux, "whether lookups must be fast now or can wait")
+        self.assertEqual(opts.crux.settled_by, "how many workers run in a year, from the capacity plan")
+        m = opts[0]
+        self.assertEqual((m.touches, m.tier_fit, m.notice, m.precedent), (
+            "ergon/cache.py, config.toml", "sonnet", "the second page load is instant", "ergon/tasks.py:412"))
+        self.assertEqual(m.done_when_changes, "adds a hit-rate line to the stats")  # a bullet, and its continuation
+        self.assertEqual(m.combines_with, "defer — an LRU now, and a look again at a million rows")
+        self.assertEqual(m.regret, "we scale out to many workers and the hit rate collapses")
+        self.assertEqual(m.example_strength, "one worker serves the dashboard and its page loads in 20 ms")
+        self.assertEqual(m.example_weakness, "with 4 workers each one misses the same key, so a hot page is fetched four times")
+        self.assertEqual(opts[1].touches, "")
+        self.assertEqual(opts[1].example_strength, "")
+        self.assertEqual(opts[1].fields(), {  # an option without facts has the fields it always had
+            "lens": "durable", "approach": "a redis cache that every worker shares, with a TTL per key",
+            "optimizes": "one warm cache that survives restarts and deploys",
+            "gives_up": "simplicity, since redis is one more service to run",
+            "regret": "the load never grows and redis sits there idle"})
+        self.assertEqual([label for label, _ in m.field_lines()], self.FACT_ORDER)
+        self.assertEqual([f.label for f in ergon.tasks.OPTION_FIELDS], self.FACT_ORDER)
+        self.assertNotIn("T-001", self.check())
+        review = self.ergon("review").stdout
+        self.assertIn("AWAITING A CHOICE", review)
+        for out in (self.ergon("show", "T-001").stdout, review):
+            with self.subTest(out=out[:40]):
+                self.assertRegex(out, r"Crux: whether lookups.*\n\s+Settled by: how many workers run in a year, "
+                                      r"from the capacity plan\n")
+                block = out.split("minimal: an in-memory")[1].split("durable: a redis")[0]
+                labels = [l.strip().split(":")[0] for l in block.splitlines()[1:] if ":" in l]
+                self.assertEqual(labels, self.FACT_ORDER)
+                self.assertIn("Done when changes: adds a hit-rate line to the stats", block)
+                durable = out.split("durable: a redis")[1].split("defer: build")[0]
+                self.assertNotIn("Touches", durable)  # a fact an option lacks isn't printed
+        # the section written back reads the same
+        section = ergon.tasks.lens_section(opts.crux, opts)
+        self.assertIn("Crux: whether lookups must be fast now or can wait\n  Settled by: how many workers", section)
+        crux, again = ergon.tasks.parse_lens(section)
+        self.assertEqual(crux.settled_by, opts.crux.settled_by)
+        self.assertEqual([o.fields() for o in again], [o.fields() for o in opts])
+
+    def test_an_old_section_reads_checks_renders_and_digests_as_before(self):
+        # pinned from before the fact fields existed: a signed approval of such a task still verifies
+        lens = textwrap.dedent("""\
+            Chosen: minimal + durable by Pavel 2026-11-22
+            Crux: whether lookups must be fast now or can wait
+            - defer: build nothing now and look again when the table passes a million rows
+              Optimizes for: no work today and nothing new to run
+              Gives up: faster lookups for the people using it now
+              Regret if: the slow page drives users away before we look
+                again, maybe next year
+            - minimal: an in-memory LRU inside each worker process, sized by config
+              Optimizes for: the least code and no new service to operate
+              Gives up: one cache shared across all of the workers
+              Regret if: we scale out to many workers and the hit rate collapses
+            - durable: a redis cache that every worker shares, with a TTL per key
+              - Optimizes for: one warm cache that survives restarts and deploys
+              Gives up: simplicity, since redis is one more service to run
+              Regret if: the load never grows and redis sits there idle
+            """)
+        t = {"id": "T-009", "title": "Cache it", "tier": "sonnet", "touches": ["a.py"],
+             "_body": "## What\nx\n\n## Done when\n- y\n\n## Options\n" + lens + "\n## Notes\n"}
+        self.assertEqual(ergon.tasks.brief_digest(t), "1b80065ffec8ea02901d904a18d23c79600dbf89ae4160c12e11ff9ad684729a")
+        self.assertEqual(ergon.tasks.option_lines(t, ""), [
+            "Crux: whether lookups must be fast now or can wait",
+            "1. minimal: an in-memory LRU inside each worker process, sized by config  (chosen)",
+            "   Optimizes for: the least code and no new service to operate",
+            "   Gives up: one cache shared across all of the workers",
+            "   Regret if: we scale out to many workers and the hit rate collapses",
+            "2. durable: a redis cache that every worker shares, with a TTL per key  (chosen)",
+            "   Optimizes for: one warm cache that survives restarts and deploys",
+            "   Gives up: simplicity, since redis is one more service to run",
+            "   Regret if: the load never grows and redis sits there idle",
+            "3. defer: build nothing now and look again when the table passes a million rows",
+            "   Optimizes for: no work today and nothing new to run",
+            "   Gives up: faster lookups for the people using it now",
+            "   Regret if: the slow page drives users away before we look again, maybe next year"])
+        crux, entries = ergon.tasks.parse_lens(lens)
+        self.assertIsNone(crux.settled_by)
+        self.assertEqual(ergon.tasks.lens_section(crux, entries), (
+            "\n## Options\nCrux: whether lookups must be fast now or can wait\n"
+            "- minimal: an in-memory LRU inside each worker process, sized by config\n"
+            "  Optimizes for: the least code and no new service to operate\n"
+            "  Gives up: one cache shared across all of the workers\n"
+            "  Regret if: we scale out to many workers and the hit rate collapses\n"
+            "- durable: a redis cache that every worker shares, with a TTL per key\n"
+            "  Optimizes for: one warm cache that survives restarts and deploys\n"
+            "  Gives up: simplicity, since redis is one more service to run\n"
+            "  Regret if: the load never grows and redis sits there idle\n"
+            "- defer: build nothing now and look again when the table passes a million rows\n"
+            "  Optimizes for: no work today and nothing new to run\n"
+            "  Gives up: faster lookups for the people using it now\n"
+            "  Regret if: the slow page drives users away before we look again, maybe next year\n"))
+        self.assertEqual(ergon.tasks.lens_problems(crux, entries), [])
+        self.assertEqual(ergon.tasks.options_problems(t), [])
+        short = [entries[0], dict(entries[1].fields(), approach="x", optimizes="best", gives_up="")]
+        self.assertEqual(ergon.tasks.lens_problems(crux, short), [
+            "the minimal option has no Gives up",
+            "the minimal option is under half the median option's length: give it the same care as the rest",
+            "the minimal option uses recommendation wording (best) in `Optimizes for:`: the options are peers, "
+            "none recommended"])
+
+    def test_fact_fields_dont_count_toward_the_length_rule(self):
+        crux, entries = ergon.tasks.parse_lens(self.FACTS)
+        minimal = entries[0]  # every fact filled in
+        durable = ergon.tasks.LensOption("durable", "a redis cache shared by the workers", "one warm cache",
+                                         "one more service to run", "the load never grows")  # none
+        size = lambda e: len(" ".join(e.fields().values()))
+        self.assertGreater(size(minimal), 3 * size(durable))  # counting the facts would flag durable as short
+        minimal = ergon.tasks.LensOption(**dict(minimal.fields(), combines_with="durable — both"))
+        self.assertEqual(ergon.tasks.lens_problems(crux, [minimal, durable], root=self.root), [])
+        self.assertEqual(ergon.tasks.lens_problems(crux, [durable, minimal], root=self.root), [])
+
+    def test_fact_field_problems(self):
+        facts = self.FACTS
+        cases = {
+            "the minimal option uses recommendation wording (best)":
+                facts.replace("Undo cost: delete one module", "Undo cost: delete one module, the best undo"),
+            "the minimal option has `Assumes:` with no text: fill it in or leave it out":
+                facts.replace("Assumes: one worker per host", "Assumes:"),
+            "the minimal option has `Example strength:` with no text: fill it in or leave it out":
+                facts.replace("Example strength: one worker serves the dashboard and its page loads in 20 ms",
+                              "Example strength:"),
+            "the minimal option uses recommendation wording (preferred)":
+                facts.replace("so a hot page is fetched four times", "so a hot page is fetched four times, "
+                                                                     "the preferred trade"),
+            "the minimal option's `Combines with:` names 'operator', which the section has no option for "
+            "(its lenses: minimal, durable, defer)":
+                facts.replace("Combines with: defer —", "Combines with: defer, operator —"),
+            "the minimal option's `Combines with:` names no lens":
+                facts.replace("Combines with: defer —", "Combines with: —"),
+            "the crux's `Settled by:` line has no text":
+                facts.replace("  Settled by: how many workers run in a year,\n    from the capacity plan\n",
+                              "  Settled by:\n"),
+            "the crux's `Settled by:` uses recommendation wording (preferred)":
+                facts.replace("from the capacity plan", "from the preferred capacity plan"),
+        }
+        for want, section in cases.items():
+            with self.subTest(want):
+                self.task(section)
+                out = self.check()
+                self.assertIn("T-001: ## Options: " + want, out)
+                self.assertEqual(out.count("T-001: ## Options"), 1, out)
+        for ok in ("defer", "durable and defer — both", "Defer + durable: both", "durable/defer"):
+            with self.subTest(ok):
+                section = facts.replace("Combines with: defer — an LRU now, and a look again at a million rows",
+                                        f"Combines with: {ok}")
+                self.assertEqual(ergon.tasks.lens_problems(*ergon.tasks.parse_lens(section), root=self.root), [])
+
     def test_chosen_counts_in_lens_order(self):
         f = self.task("Chosen: 3 by Tester 2026-11-22\n" + self.LENS)
         _, chosen = ergon.tasks.options(ergon.tasks.parse(f))
@@ -10676,6 +11114,89 @@ class TestLensOptions(Project):
         for chosen, digest in want.items():
             t = {"id": "T-042", "title": "Cache it", "tier": "sonnet", "touches": ["ergon/tasks.py"], "_body": body % chosen}
             self.assertEqual(ergon.tasks.brief_digest(t), digest, chosen)
+
+
+class TestPrecedentCheck(Project):
+    """T-320: an option's `Precedent:` names a file:line a human can open. A filing refuses one that
+    isn't in the checkout it is filed from; `ergon check` only warns on an open task's (code moves)."""
+    SECTION = textwrap.dedent("""\
+        Crux: how much to build now
+        - minimal: do the smallest change that works
+          Optimizes for: speed of landing
+          Gives up: reuse later
+          Regret if: a second caller shows up
+          Precedent: %s
+        - durable: build a shared helper for every caller
+          Optimizes for: reuse by later work
+          Gives up: a bigger diff to review
+          Regret if: nothing else ever calls it
+        """)
+
+    def opts(self, precedent):
+        return ergon.tasks.parse_lens(self.SECTION % precedent)
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "ergon").mkdir()
+        (self.root / "ergon" / "tasks.py").write_text("".join(f"x{i} = {i}\n" for i in range(40)))
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "code", cwd=self.root)
+
+    def test_a_missing_file_or_line_is_named_a_real_one_and_prose_are_not(self):
+        P = ergon.tasks.precedent_problems
+        root = self.root
+        self.assertEqual(P(self.opts("ergon/nope.py:3")[1], root), [
+            f"the minimal option's `Precedent:` names ergon/nope.py:3, and there is no such file in {root}"])
+        self.assertEqual(P(self.opts("ergon/tasks.py:99999")[1], root), [
+            "the minimal option's `Precedent:` names ergon/tasks.py:99999, which is past the file's end (it has 40 lines)"])
+        self.assertEqual(P(self.opts("ergon/tasks.py:38-41, the same loop")[1], root), [
+            "the minimal option's `Precedent:` names ergon/tasks.py:38-41, which is past the file's end (it has 40 lines)"])
+        for fine in ("ergon/tasks.py:40", "ergon/tasks.py:3, where the loop starts", "README.md:1",
+                     "the retry loop in the old dispatcher, which callers copied",  # prose: not checked
+                     "ergon/nope.py with no line", "https://example.com/ergon/nope.py:3",
+                     "nope.md:4",  # a bare name not at the root may live anywhere
+                     "../outside/x.py:1"):
+            with self.subTest(fine):
+                self.assertEqual(P(self.opts(fine)[1], root), [])
+        self.assertEqual(P(self.opts("ergon/nope.py:3")[1], None), [])
+        crux, entries = self.opts("ergon/nope.py:3")
+        self.assertEqual(ergon.tasks.lens_problems(crux, entries, root=root)[-1:], P(entries, root))
+        self.assertEqual(ergon.tasks.lens_problems(crux, entries, root=None), [])
+
+    def file_task(self, precedent, tid):
+        self.ergon("new", "task", "Cache it", "--tier", "sonnet")
+        f = self.task_file(tid)
+        f.write_text(f.read_text().replace("\n## Notes", "\n## Options\n" + self.SECTION % precedent + "\n## Notes"))
+        return f
+
+    def test_check_warns_on_an_open_task_and_never_on_a_done_or_dropped_one(self):
+        for tid, status in (("T-001", "proposed"), ("T-002", "done"), ("T-003", "dropped")):
+            f = self.file_task("ergon/nope.py:3" if tid != "T-001" else "ergon/tasks.py:99999", tid)
+            text = f.read_text().replace("status: proposed", f"status: {status}")
+            if status == "done":
+                text = re.sub(r"^approved:.*$", "approved: Tester 2026-01-01", text, flags=re.M).replace(
+                    "## Options\n", "## Options\nChosen: minimal by Tester 2026-01-01\n")
+            f.write_text(text)
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 0, r.stdout)  # a warning: code moving on after filing fails nothing
+        self.assertIn("warning: T-001", r.stdout)
+        self.assertIn("the minimal option's `Precedent:` names ergon/tasks.py:99999, which is past the file's end",
+                      r.stdout)
+        self.assertNotIn("T-002", r.stdout)
+        self.assertNotIn("T-003", r.stdout)
+        self.assertNotIn("nope.py", r.stdout)
+
+    def test_a_filing_from_a_task_worktree_resolves_against_that_worktree(self):
+        wt = self.root / ".claude" / "worktrees" / "T-009"
+        sh("git", "worktree", "add", "-q", "-b", "task/T-009", str(wt), cwd=self.root)
+        (wt / "ergon" / "fresh.py").write_text("a = 1\nb = 2\n")  # only on the worktree's branch
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from ergon import config, tasks; config.configure(); "
+                "crux, e = tasks.parse_lens(sys.stdin.read()); print(tasks.lens_problems(crux, e))")
+        run = lambda cwd, where: sh(sys.executable, "-c", code, str(ERGON.parent), cwd=cwd, env=self.env,
+                                    inp=self.SECTION % where).stdout.strip()
+        self.assertEqual(run(wt, "ergon/fresh.py:2"), "[]")
+        self.assertIn("names ergon/fresh.py:2, and there is no such file in", run(self.root, "ergon/fresh.py:2"))
+        self.assertIn("names ergon/fresh.py:3, which is past the file's end (it has 2 lines)", run(wt, "ergon/fresh.py:3"))
 
 
 class TestLensChoose(Project):

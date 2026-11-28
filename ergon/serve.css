@@ -166,8 +166,24 @@ ul.tasks .score { font-weight: 600; font-variant-numeric: tabular-nums; }
 table.prio td.why b { font-weight: 500; }
 table.prio .pin { font-size: 0.85em; color: var(--warn); }
 .options { list-style: decimal inside; padding: 0; margin: 6px 0; display: flex; flex-direction: column; gap: 6px; }
-.options li, p.option { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); overflow-wrap: anywhere; }
-.options li.chosen, p.option.chosen { border-color: var(--ok); color: var(--ok); }
+.options > li, p.option { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); overflow-wrap: anywhere; }
+.options > li.chosen, p.option.chosen { border-color: var(--ok); color: var(--ok); }
+/* lens options side by side (serve.lens_grid): one column per option, each a subgrid spanning
+   17 rows (its head and the 16 tasks.OPTION_FIELDS), so a field's cells line up across columns and
+   rows no option fills collapse to nothing; on a narrow screen the columns stack into a list. */
+.lensgrid { list-style: none; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); column-gap: 8px; row-gap: 0; }
+.lensgrid .lensopt { display: grid; grid-row: span 17; grid-template-rows: subgrid; align-content: start; }
+.lensgrid .lhead { font-weight: 600; padding-bottom: 4px; }
+.lensgrid .cell { padding: 3px 0; border-top: 1px solid var(--line); }
+.lensgrid .cell:empty { min-height: 1em; }
+.lensgrid .fl, .crux + .settled { color: var(--muted); }
+.lensgrid .lensopt.chosen .fl { color: inherit; }
+.settled { margin-top: 0; }
+@media (max-width: 560px) {
+  .lensgrid { display: flex; flex-direction: column; gap: 6px; }
+  .lensgrid .lensopt { display: block; }
+  .lensgrid .cell:empty { display: none; }
+}
 .archpair { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; overflow-x: auto; }
 .archpair figure { margin: 0; }
 .archpair figcaption { color: var(--muted); font-size: 0.85em; margin-bottom: 2px; }

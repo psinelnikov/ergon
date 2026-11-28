@@ -25,7 +25,13 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                risk, defer) write an ## Options section a human picks from with
                                `ergon choose`. In an agent shell a feature (category feature or empty)
                                is refused without a crux and well-formed options; elsewhere plain
-                               --option text writes a numbered list
+                               --option text writes a numbered list. Fact fields go after the fourth
+                               part as `| <Label>: <text>` parts, in any order, any left out:
+                               --option "minimal: … | … | … | … | Assumes: one worker | Touches: ergon/x.py"
+                               (labels: Example strength, Example weakness, Touches, Tier fit, Leaves
+                               behind, Undo cost, Upgrade path, Assumes, Checked, Precedent, You'll
+                               notice, Done when changes, Combines with), and the crux's Settled by
+                               as --crux "<text> | Settled by: <fact>"
   ergon new epic "Title" [--why "<text>"] [--when-done "<text>"]
                                writes each answer word for word under ## Why / ## When it's done
                                of the brief. In a person's terminal it asks for each one not given:
@@ -475,10 +481,15 @@ def main():
     nw.add_argument("--epic")
     nw.add_argument("--touches")
     nw.add_argument("--source")
-    nw.add_argument("--crux", metavar="TEXT", help="task: one line saying what the choice between the options turns on")
+    nw.add_argument("--crux", metavar="TEXT", help="task: one line saying what the choice between the options turns on; "
+                         "\"<text> | Settled by: <fact>\" adds the fact whose answer picks the option")
     nw.add_argument("--option", action="append", metavar="TEXT",
                     help="task: one approach to choose from, \"<lens>: <approach> | <optimizes for> | <gives up> | "
                          "<regret if>\"; give it 2 to 4 times, one per lens (minimal, durable, operator, risk, defer). "
+                         "Optional fact fields follow the fourth part as \"| <Label>: <text>\" parts in any order, e.g. "
+                         "\"| Assumes: one worker | Touches: ergon/serve.py\" (labels: " + ", ".join(
+                             label for _, label in _tasks.FACT_FIELDS) + "); a part after the fourth with no label "
+                         "continues the one before it. "
                          "Writes an ## Options section a human picks from with `ergon choose`. In an agent shell a "
                          "feature (category feature or empty) needs --crux and well-formed options")
     nw.add_argument("--why", metavar="TEXT",

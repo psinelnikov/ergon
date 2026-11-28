@@ -90,6 +90,7 @@ different lens ({lenses}): "approach" is a one-line sketch, "optimizes_for" what
 "gives_up" what it costs, "regret_if" what would make you wish you had chosen another. Give each \
 option the same care, and do not rank the options or say one is preferred, in the crux or anywhere; "check" \
 stays the summary.
+- Optional fact keys, so the options read side by side: on an option, any of {fact_keys} ("example_strength" a concrete situation where its strength pays off, "example_weakness" one where its weakness bites, "touches" the files it changes, "precedent" a path:line already doing the same, "combines_with" "<lens>[, <lens>] — <what the pair gives>" naming only lenses the class has); on the class, "settled_by": the fact whose answer picks the option. Every one is optional: leave out a key you have no fact for rather than sending it empty. Write facts you can point at, not opinions, and none of them may favour one option. For each "assumes", say under "checked" what in the incidents or the prose above shows it.
 - "task": the ID of an open harden task listed below that this class is, or null for a new one.
 - "tier": haiku, sonnet or opus for the worker who writes the check (sonnet unless it is \
 mechanical or cross-cutting), with "tier_why" one line on why.
@@ -110,6 +111,13 @@ OPTION_MAX = 300
 NO_OPTIONS_NOTE = "No options were offered: a human writes the approaches, or chooses with `--own`."
 OPTION_FIELDS = (("lens", "lens"), ("approach", "approach"), ("optimizes", "optimizes_for"),
                  ("gives_up", "gives_up"), ("regret", "regret_if"))  # LensOption kwarg, reply key
+# The optional fact fields (tasks.FACT_FIELDS), each under its label in snake case (`You'll notice` is
+# "you_ll_notice"): LensOption kwarg, reply key. A key left out, null, empty or not a string isn't given.
+# Built on use: tasks imports dispatch, which imports this module.
+
+
+def fact_fields():
+    return tuple((k, re.sub(r"\W+", "_", label.lower()).strip("_")) for k, label in _tasks.FACT_FIELDS)
 
 
 def incident_time(iid):
@@ -224,6 +232,7 @@ def prompt(inc, tasks, offered, fence):
     if offered:
         listed = "\nOpen harden tasks:\n" + "\n".join(task_text(t, fence) for t in offered.values())
     return PROMPT.format(fence=fence, n=len(inc), title_max=TITLE_MAX, lenses=", ".join(_tasks.LENSES),
+                         fact_keys=", ".join(f'"{r}"' for _, r in fact_fields()),
                          tasks_intro=TASKS_INTRO if offered else "",
                          incidents="\n".join(incident_text(i, m, tasks, fence) for i, m in inc),
                          tasks=listed, prose=prose)
@@ -270,13 +279,16 @@ def options_of(c):
     out = []
     for o in raw:
         if isinstance(o, dict):
+            facts = {k: v for k, r in fact_fields() if (v := " ".join(text_field(o, r, OPTION_MAX).split()))}
             out.append(_tasks.LensOption(**{k: " ".join(text_field(o, r, OPTION_MAX).split())
-                                            for k, r in OPTION_FIELDS}))
+                                            for k, r in OPTION_FIELDS}, **facts))
     return out[:MAX_OPTIONS]
 
 
 def crux_of(c):
-    return " ".join(text_field(c, "crux", OPTION_MAX).split())
+    """A class's crux as a tasks.Crux, its .settled_by the reply's "settled_by" (None when it gives none)."""
+    settled = " ".join(text_field(c, "settled_by", OPTION_MAX).split())
+    return _tasks.Crux(" ".join(text_field(c, "crux", OPTION_MAX).split()), settled or None)
 
 
 def plan(classes, asked, offered):

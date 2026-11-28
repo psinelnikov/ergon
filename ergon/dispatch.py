@@ -42,6 +42,7 @@ from . import tasks as _tasks
 # No code is ever pushed. In shared mode the state branch is, to claim tasks (see "claims").
 
 # The FOUND line and its follow-up lines, as every worker prompt tells them (agents/task-*.md say the same).
+# The OPTION-FIELD labels are tasks.FACT_FIELDS' written out (tasks imports this module); a test keeps them equal.
 FOUND_CLAUSE = (
     "`FOUND: <title> — <why>` followed right after by `DONE WHEN: …` (required: at least one line per FOUND, "
     "what makes the follow-up finished; several lines are fine) and these optional lines: `TOUCHES: a, b`, "
@@ -51,6 +52,13 @@ FOUND_CLAUSE = (
     "choice turns on>` line and 2 to 4 peer lines `OPTION: <lens>: <approach> — optimizes for … — gives up … — "
     "regret if …`, one per lens (minimal, durable, operator, risk, defer), one of them `defer` (what happens if "
     "nothing is built now), none of them marked as better than the rest; a human chooses from them before approving it). "
+    "Under an OPTION line, optional `OPTION-FIELD: <label>: <text>` lines, one fact each, add facts to that option "
+    "(and an `OPTION-FIELD: Settled by: …` line right under the CRUX line names the fact whose answer picks the "
+    "option); the labels: `Example strength`, `Example weakness`, `Touches`, `Tier fit`, `Leaves behind`, "
+    "`Undo cost`, `Upgrade path`, `Assumes`, `Checked`, `Precedent`, `You'll notice`, `Done when changes`, "
+    "`Combines with`. Every one is "
+    "optional; write facts you can point at, not opinions, and for each `Assumes:` run a check of your own (a grep, "
+    "a test, reading the code) and write under `Checked:` what you ran and what it showed. "
     "If you find nothing to file, write no `FOUND:` line at all (never `FOUND: none`)")
 
 WORKER_PROMPT = """You are dispatched on {id}.
@@ -943,12 +951,48 @@ def parse_lens_option(val):
     return out
 
 
+def found_field_re():
+    """`<label>: <text>` for any OPTION_FIELDS label or `Settled by` (built on use: tasks imports this module)."""
+    return re.compile(r"^(" + "|".join(_tasks._label_re(label) for label in
+                                       [f.label for f in _tasks.OPTION_FIELDS] + [_tasks.SETTLED_LABEL])
+                      + r")\s*:\s*(.*?)\s*$", re.I)
+
+
+def found_field(cur, val):
+    """Read one `OPTION-FIELD: <label>: <text>` value into a FOUND's extra cur: `Settled by:` onto
+    its crux (cur["settled_by"]), any other OPTION_FIELDS label onto the last OPTION line's fields
+    (a repeated label continues its text). A line with an unknown label, a `Settled by:` after an
+    OPTION line or a field before any OPTION line is named in cur["field_problems"], so the options
+    aren't filed: a fact may not land on the wrong option or be lost."""
+    m = found_field_re().match(val)
+    bad = cur.setdefault("field_problems", [])
+    if not m:
+        bad.append(f"an `OPTION-FIELD: {val[:60]}` line whose label isn't a field (the fields: "
+                   f"{', '.join(label for _, label in _tasks.FACT_FIELDS)})")
+        return
+    label = _tasks._label_key(m[1])
+    if label == _tasks._label_key(_tasks.SETTLED_LABEL):
+        if cur.get("lens"):
+            bad.append(f"an `OPTION-FIELD: {_tasks.SETTLED_LABEL}:` line after an OPTION line: it goes right under CRUX")
+        else:
+            cur["settled_by"] = (cur.get("settled_by", "") + " " + m[2]).strip()
+        return
+    if not cur.get("lens"):
+        bad.append(f"an `OPTION-FIELD: {m[1]}:` line before any OPTION line: write it under its option")
+        return
+    key = _tasks.FIELD_BY_LABEL[label].key
+    e = cur["lens"][-1]
+    e[key] = (e.get(key, "") + " " + m[2]).strip()
+
+
 def parse_found(text):
     """[(title, why, extra)] from a worker's FOUND: lines. TOUCHES (once), DONE WHEN (repeatable)
     and TIER, CATEGORY and CRUX lines (once each) and OPTION lines (`<lens>: <approach> — optimizes for … —
-    gives up … — regret if …`, repeatable) directly after a FOUND line fill `extra`: touches, done, tier,
-    tier_why, category, crux, lens (a list of LensOption fields() dicts). An old `OPTIONS:` line is read
-    and dropped. A line md_trim would empty is ignored, and so is a tier or category that isn't one."""
+    gives up … — regret if …`, repeatable), each with its `OPTION-FIELD: <label>: <text>` lines under it
+    (found_field), directly after a FOUND line fill `extra`: touches, done, tier, tier_why, category,
+    crux, settled_by, lens (a list of LensOption fields() dicts, a fact field's key only when given)
+    and field_problems. An old `OPTIONS:` line is read and dropped. A line md_trim would empty is
+    ignored, and so is a tier or category that isn't one."""
     out, cur, bullets = [], None, False
     for line in text.splitlines():
         if bullets and cur is not None:  # `DONE WHEN:` with nothing after it: its `- item` lines are the items
@@ -966,7 +1010,7 @@ def parse_found(text):
                 cur = {}
                 out.append((md_trim(m[1]), md_trim(m[2]), cur))
             continue
-        m = re.match(r"^\W*(TOUCHES|DONE WHEN|TIER|CATEGORY|OPTIONS|CRUX|OPTION):\s*(.*?)\s*$", line)
+        m = re.match(r"^\W*(TOUCHES|DONE WHEN|TIER|CATEGORY|OPTIONS|CRUX|OPTION-FIELD|OPTION):\s*(.*?)\s*$", line)
         if not m:
             if line.strip():
                 cur = None
@@ -985,6 +1029,8 @@ def parse_found(text):
             cur.setdefault("crux", val)
         elif m[1] == "OPTION":
             cur.setdefault("lens", []).append(parse_lens_option(val))
+        elif m[1] == "OPTION-FIELD":
+            found_field(cur, val)
         elif m[1] == "CATEGORY":
             if "category" not in cur and val.lower() in FOUND_CATEGORIES:
                 cur["category"] = val.lower()
@@ -1078,9 +1124,10 @@ def file_found(t, found, epics, vouch=True):
         lens = extra.get("lens") or []
         problems = []
         if feature and (lens or extra.get("crux")):
-            problems = _tasks.lens_problems(extra.get("crux"), lens, require_defer=True)
+            crux = _tasks.Crux(extra.get("crux") or "", extra.get("settled_by"))
+            problems = (extra.get("field_problems") or []) + _tasks.lens_problems(crux, lens, require_defer=True)
             if not problems:
-                body = body.replace("\n## Notes", _tasks.lens_section(extra["crux"], lens) + "\n## Notes", 1)
+                body = body.replace("\n## Notes", _tasks.lens_section(crux, lens) + "\n## Notes", 1)
         sized = extra.get("tier")
         meta = {"id": tid, "title": title, "tier": sized or t["tier"],
                 "category": extra.get("category") or "", "status": "proposed",
@@ -1979,6 +2026,12 @@ approved by inheritance from this task. A missing category reads as feature, whi
 human. Fail the branch (`REVIEW: fail`) if one of those non-feature follow-ups is really new \
 behaviour a user would notice (a feature), or hides security-sensitive work (auth, signing, \
 secrets, permissions, audit logging, safety settings) behind `bugfix`, and say which line and why.
+The indented `<Label>: <text>` lines under an option are its optional fact fields (Example strength, \
+Example weakness, Touches, Tier fit, Leaves behind, Undo cost, Upgrade path, Assumes, Checked, Precedent, \
+You'll notice, Done when changes, Combines with), filed with it for the human who chooses. Each is \
+meant as a fact, not an opinion, and `Checked:` as a check the worker ran on that option's `Assumes:`; \
+a follow-up feature isn't this branch's work, so don't fail the branch over them, but say so if one \
+contradicts what you see in the code.
 """
 REVIEW_DIFF_MAX = 100_000  # characters inlined per diff; past that the reviewer runs git diff itself
 REVIEW_LINE = re.compile(r"^\W*REVIEW:\s*(pass|fail)\b[\s—:–-]*(.*)$")
@@ -2031,8 +2084,12 @@ def found_lines(found):
                    + f"\n  category: {extra.get('category') or '(none: reads as feature)'}; "
                    + f"tier: {extra.get('tier') or FINDERS}; touches: {touches}\n"
                    + (f"  crux: {extra['crux']}\n" if extra.get("crux") else "")
+                   + (f"    {_tasks.SETTLED_LABEL}: {extra['settled_by']}\n" if extra.get("settled_by") else "")
                    + "".join(f"  option: {e['lens']}: {e['approach']} — optimizes for {e['optimizes']} — "
-                             f"gives up {e['gives_up']} — regret if {e['regret']}\n" for e in extra.get("lens") or []))
+                             f"gives up {e['gives_up']} — regret if {e['regret']}\n"
+                             + "".join(f"    {label}: {e[key]}\n" for key, label in _tasks.FACT_FIELDS if e.get(key))
+                             for e in extra.get("lens") or [])
+                   + "".join(f"  not filed: {x}\n" for x in extra.get("field_problems") or []))
     return REVIEW_FOUND.format(lines="".join(out))
 
 
@@ -3183,17 +3240,30 @@ Crux: <one line: what the choice turns on; it names no option>
 - defer: <what happens if nothing is built now, same three fields>
 END TASK
 
+Under an option's three fields you may add optional fact fields, each an indented `<Label>: <text>`
+line, in this order: `Example strength:` (a concrete situation where its strength pays off),
+`Example weakness:` (one where its weakness bites), `Touches:`, `Tier fit:`, `Leaves behind:`,
+`Undo cost:`, `Upgrade path:`, `Assumes:`, `Checked:`, `Precedent:` (a `path:line` that must exist),
+`You'll notice:`, `Done when changes:` and `Combines with:` (`<lens>[, <lens>] — <what the pair gives>`,
+naming only lenses the block has). The `Crux:` line may carry an indented `Settled by:` line under it
+(the fact whose answer picks the option). Every one is optional: leave out what you don't know, and
+never write a label with no text. Write facts you can point at, not opinions. For each `Assumes:`, run
+a check of your own (a grep, reading the code, `git log`) and write under `Checked:` what you ran and
+what it showed. Fact fields don't count toward an option's length.
+
 `## Options` is a `Crux:` line and 2 to 4 lens options (`- <lens>: <approach>`, each with `Optimizes for:`,
 `Gives up:` and `Regret if:` lines), at most one per lens, written in the order minimal, durable, operator,
 risk, defer. The lenses are peers: the crux names no option, no option is marked or ranked, and a block
-that favours one option in its wording is refused. No option may be under half the median option's length. Every
+that favours one option in its wording (fact fields included) is refused. No option may be under half the median option's length. Every
 option stays within the epic's Goal and Constraints. A feature block needs it; a bugfix, refactor or
 chore block may leave it out. An old numbered list is refused. Blocks are numbered 1, 2, 3, … in the order you write them, and `depends` may name only an earlier
 block. Each block is checked as `ergon check` would check it. A block with a title over {title_max} characters
 (or one holding ` #` or starting with `[`), an unknown, missing or repeated field, an empty tier_why (or one holding ` #`
 or wrapped in `[...]`), a tier below a `[[protect]]` minimum for a path it touches, an unknown category, a touches:
 entry holding `[`, `]` or `#`, a depends: entry that isn't an earlier block or an existing undropped T-NNN, a feature
-with no options or an `## Options` section that breaks the lens rules (or has a `Chosen:` line), an unknown or
+with no options or an `## Options` section that breaks the lens rules (or has a `Chosen:` line, a fact field
+or `Settled by:` with no text, a `Combines with:` naming a lens the block has no option for, or a `Precedent:`
+`path:line` that isn't in the checkout), an unknown or
 repeated `## ` section, a single-`#` heading, an empty What or Done when, or a missing END TASK line is refused and
 never repaired. So is a block that depends on a refused one. At most
 {max} blocks are filed.
