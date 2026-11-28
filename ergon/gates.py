@@ -955,7 +955,8 @@ def accept(args):
                     verdict, why = _dispatch.land(t, base, wt, branch, pubs, accepted=who)
                     if verdict != "done":
                         _dispatch.put_status(tid, "blocked", f"couldn't land it for {who}: {why}", who="accept")
-                        _history.record("blocked", t, reason=f"couldn't land it for {who}: {why}", log=None, session=None, asked=False)
+                        _history.record("blocked", t, id=os.urandom(6).hex(), reason=f"couldn't land it for {who}: {why}",
+                                        log=None, session=None, asked=False)
                         print(f"  blocked  {tid}  {why}")
                         failed += 1
                         break
