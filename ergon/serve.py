@@ -1147,7 +1147,8 @@ def findings(t, tasks):
         out.append("not graded: no cod:, so it ranks at the neutral 50")
     if t.get("status") == "proposed" and _tasks.category(t) == "feature":
         if not _tasks.has_options(t):
-            out.append("a proposed feature with no ## Options: nothing offers the human a choice")
+            if not str(t.get(_tasks.SINGLE_KEY) or "").strip():  # T-349: `single:` files one variant, no choice
+                out.append("a proposed feature with no ## Options: nothing offers the human a choice")
         elif _tasks.choice_problem(t):
             out.append("has ## Options and no choice yet: a human runs ergon choose first")
     if blank(section(body, "Done when")):

@@ -605,7 +605,15 @@ class TestServe(ServeFixture):
         f = self.task_file("T-004")
         f.write_text(re.sub(r"^category: \w+\n", "", f.read_text(), flags=re.M).replace("\ntier:", "\ncategory: feature\ntier:", 1))
         _, _, review = self.req("GET", "/review")
-        self.assertIn("a proposed feature with no ## Options", review)
+        t004 = review.split('id="find-T-004"', 1)[1].split("</div>", 1)[0]
+        self.assertIn("a proposed feature with no ## Options", t004)
+        text = f.read_text()
+        f.write_text(text.replace("\ntier:", "\nsingle: one approach meets the rule\ntier:", 1))
+        _, _, review = self.req("GET", "/review")
+        t004 = review.split('id="find-T-004"', 1)[1].split("</div>", 1)[0]
+        self.assertIn("touches is empty", t004)  # the block is T-004's findings
+        self.assertNotIn("a proposed feature with no ## Options", t004)  # T-349: single: is one variant
+        f.write_text(text)
         self.add_options("T-004", "a", "b")
         _, _, review = self.req("GET", "/review")
         self.assertIn("has ## Options and no choice yet", review)
