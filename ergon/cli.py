@@ -250,6 +250,16 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                proposed task touching ui.serve or ui.stats (concept map) or
                                ergon/cli.py whose mock is missing or stale (it says which it
                                skips as current; name a task to mock it again). Never run by serve
+  ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]
+                               run every stale prep step, in order: fill, grade, tag, quiz, mock,
+                               arch (fill first: it edits briefs, making the others stale). A step
+                               with nothing stale makes no call. --budget caps each call; once
+                               --budget-total is spent no new step starts. Prints what each step
+                               wrote and the total cost, and writes a `prepped` history row with
+                               each step's cost. --dry-run lists, per step, what is stale. `prep`
+                               in .ergon.toml lists the steps that run (default all six): leave
+                               one out to turn it off, `prep = []` turns prep off. Never touches
+                               an approved brief's digest
   ergon sync [--init | --join] HUMAN ONLY, with [shared] in .ergon.toml (docs/shared-state.md):
                                commit pending state edits, fetch, merge and push the state branch.
                                --init creates it from local state (first person), --join checks
@@ -293,6 +303,7 @@ from . import history as _history
 from . import learn as _learn
 from . import mock as _mock
 from . import obsidian as _obsidian
+from . import prep as _prep
 from . import report as _report
 from . import serve as _serve
 from . import shared as _shared
@@ -659,6 +670,13 @@ def main():
     mk.add_argument("ids", nargs="*", metavar="T-ID", help="tasks to mock (default: proposed tasks that change something visible and have no current mock)")
     mk.add_argument("--model", default="sonnet", help="default sonnet")
     mk.add_argument("--budget", type=float, help="max USD per task (--max-budget-usd)")
+    pp = sub.add_parser("prep", help="run every stale prep step: fill, grade, tag, quiz, mock, arch (runs claude -p)",
+                        description="Run fill, grade, tag, quiz, mock and arch, in that order, each only on what is "
+                                    "stale and only if `prep` in .ergon.toml lists it (default: all six; [] turns prep off).")
+    pp.add_argument("--model", default="sonnet", help="default sonnet")
+    pp.add_argument("--budget", type=float, help="max USD per call (--max-budget-usd)")
+    pp.add_argument("--budget-total", type=float, help="max USD for the run: no new step starts once it is spent")
+    pp.add_argument("--dry-run", action="store_true", help="list, per step, what is stale; ask nothing, write nothing")
     sub.add_parser("check")
     sub.add_parser("tidy")
     sy = sub.add_parser("sync", help="HUMAN ONLY: commit, fetch, merge and push the shared state branch")
@@ -771,7 +789,7 @@ def run(args):
         # write, not the questions it asks a person
         {"new": _tasks.new, "next": _tasks.nxt, "review": _tasks.review, "show": _tasks.show, "approve": _gates.approve, "reject": _gates.reject, "close": _gates.close, "accept": _gates.accept, "answer": _gates.answer, "choose": _gates.choose, "pin": _gates.pin,
          "audit": _tasks.audit, "stats": _report.stats, "report": _report.report, "check": _tasks.check, "dispatch": _dispatch.dispatch, "breakdown": _dispatch.breakdown, "diagnose": _diagnose.diagnose, "rules": rules,
-         "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "arch": _concepts.arch, "mock": _mock.mock, "sync": _shared.sync}[args.cmd](args)
+         "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "arch": _concepts.arch, "mock": _mock.mock, "prep": _prep.prep, "sync": _shared.sync}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ EPIC_FILE = "EPIC.md"
 TASK_BRANCH = "task/"
 WORKER_TIERS = ["haiku", "sonnet", "opus"]
 TRACKER_ID = re.compile(r"\b[TE]-\d{3,}\b")
+PREP_STEPS = ("fill", "grade", "tag", "quiz", "mock", "arch")  # `ergon prep` runs them in this order
 
 CONFIG_TEMPLATE = """\
 # ergon: https://github.com/<you>/ergon. Paths are relative to this file (the main checkout).
@@ -69,6 +70,8 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 #                               # call, shown on /e/E-NNN); false: only `ergon journal` writes them
 # learn = true                  # after each dispatch run (and each --watch scan) with a newly caught incident,
 #                               # run `ergon learn`: one `claude -p` proposes harden tasks (under --budget-total)
+# prep = ["fill", "grade", "tag", "quiz", "mock", "arch"]  # the steps `ergon prep` runs, in this order,
+#                               # each only when something is stale; leave one out to turn it off, [] turns prep off
 # limit_probe = true            # read the plan's 5-hour window before and after each dispatch (two
 #                               # tiny haiku calls) to show each task's cost as a % of the limit
 # follow_up_depth = 3           # a worker's FOUND follow-up that is a bugfix, refactor or chore, not
@@ -289,7 +292,7 @@ def configure(start=None, need_config=True):
     every worktree shares one set of task files. Config paths resolve the same way."""
     global REPO, HOME, CFG, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, TASK_FILE, TASK_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
-        REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, \
+        REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, PREP, \
         FOLLOW_UP_DEPTH, FOLLOW_UPS, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
     REPO, HOME = git_toplevels(Path(start or os.getcwd()).resolve())
     # This checkout's config wins: it's tracked, so an epic branch that adds or changes it
@@ -388,6 +391,9 @@ def configure(start=None, need_config=True):
     LEARN = CFG.get("learn", False)  # dispatch runs `ergon learn` when new incidents wait (T-107)
     if not isinstance(LEARN, bool):
         raise NotConfigured(f"{CONFIG_FILE}: learn is true or false")
+    PREP = CFG.get("prep", list(PREP_STEPS))  # the steps `ergon prep` runs (T-327); [] turns it off
+    if not isinstance(PREP, list) or any(x not in PREP_STEPS for x in PREP):
+        raise NotConfigured(f"{CONFIG_FILE}: prep is a list of steps from {list(PREP_STEPS)}")
     COMPANIONS = []
     for c in CFG.get("companion") or []:
         if not c.get("path"):

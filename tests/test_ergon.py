@@ -11302,10 +11302,9 @@ terms = ["task"]
 """
 
 
-class TestPrepFunctions(Project):
-    """T-326: fill, grade, tag, quiz, mock and arch as functions: each due() lists only what is
-    stale, each run picks only that, returns {ran, wrote, cost, warning} and never raises on a
-    failed claude call."""
+class PrepProject(Project):
+    """A project with a concept map, four proposed tasks (two touching a visible part) and an
+    epic, with grade.call stood in for by a well-formed reply for each prep step."""
     config = 'concepts = "concepts.toml"\n'
 
     def setUp(self):
@@ -11365,6 +11364,12 @@ class TestPrepFunctions(Project):
 
     def check_shape(self, info):
         self.assertTrue({"ran", "wrote", "cost", "warning"} <= set(info), info)
+
+
+class TestPrepFunctions(PrepProject):
+    """T-326: fill, grade, tag, quiz, mock and arch as functions: each due() lists only what is
+    stale, each run picks only that, returns {ran, wrote, cost, warning} and never raises on a
+    failed claude call."""
 
     def test_grade_picks_only_stale_tasks(self):
         from ergon import grade as G
@@ -11499,6 +11504,111 @@ class TestPrepFunctions(Project):
         r = self.ergon("tag", check=False, env=clean_env(PATH="/usr/bin:/bin"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("ergon tag: `claude` isn't on PATH", r.stderr)
+
+
+
+class TestPrep(PrepProject):
+    """T-327: `ergon prep` runs fill, grade, tag, quiz, mock and arch in that order, each only on
+    what is stale and only when `prep` in .ergon.toml lists it, within --budget-total."""
+
+    def prep(self, *argv):
+        import argparse
+        from ergon import prep as P
+        args = argparse.Namespace(dry_run="--dry-run" in argv, model="sonnet", budget=1.0, budget_total=None)
+        with self.patched():
+            return self.quiet(P.prep, args)[1]
+
+    def rows(self):
+        from ergon import history as H
+        return [r for r in H.read() if r.get("event") == "prepped"]
+
+    def test_dry_run_lists_each_steps_stale_items_and_calls_nothing(self):
+        out = self.prep("--dry-run")
+        self.assertEqual(self.calls, [])
+        self.assertIn("fill   would run on 4: T-001 T-002 T-003 T-004", out)
+        self.assertIn("grade  would run on 4: T-001 T-002 T-003 T-004", out)
+        self.assertIn("mock   would run on 2: T-001 T-003", out)
+        self.assertIn("arch   would run on 1: E-001", out)
+        self.assertEqual(self.rows(), [])
+
+    def test_runs_the_stale_steps_in_order_then_nothing_is_stale(self):
+        out = self.prep()
+        self.assertEqual([who for who, _ in self.calls], ["fill", "grade", "tag", "quiz", "mock", "mock", "arch"])
+        self.assertIn("fill   wrote T-001 T-002 T-003 T-004; $0.25", out)
+        self.assertIn("mock   wrote T-001 T-003; $0.50", out)
+        self.assertIn("total  $1.75", out)
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["steps"], {"fill": 0.25, "grade": 0.25, "tag": 0.25, "quiz": 0.25,
+                                            "mock": 0.5, "arch": 0.25})
+        self.assertEqual(rows[0]["cost"], 1.75)
+        n = len(self.calls)
+        out = self.prep("--dry-run")
+        self.assertIn("nothing is stale; no call would be made", out)
+        out = self.prep()
+        self.assertIn("nothing is stale; no call made", out)
+        self.assertEqual((len(self.calls), len(self.rows())), (n, 1))
+        self.edit("T-002")  # an edited brief makes its grade, tags and quiz stale, nothing else
+        self.prep()
+        self.assertEqual(self.calls[n:], [("grade", self.calls[n][1]), ("tag", ["T-002"]), ("quiz", ["T-002"])])
+
+    def test_a_step_left_out_of_prep_is_skipped_and_dry_run_says_off(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + 'prep = ["grade", "quiz"]\n')
+        from ergon import config as _config
+        _config.configure(self.root)
+        out = self.prep("--dry-run")
+        for s in ("fill", "tag", "mock", "arch"):
+            self.assertIn(f"{s:<5}  off (left out of prep in .ergon.toml)", out)
+        self.assertIn("quiz   would run on 4", out)
+        out = self.prep()
+        self.assertEqual([who for who, _ in self.calls], ["grade", "quiz"])
+        self.assertIn("fill   off (left out of prep in .ergon.toml)", out)
+        self.assertEqual(self.rows()[0]["steps"], {"grade": 0.25, "quiz": 0.25})
+        cfg.write_text(cfg.read_text().replace('prep = ["grade", "quiz"]', "prep = []"))
+        _config.configure(self.root)
+        self.assertIn("ergon prep: off", self.prep())
+        cfg.write_text(cfg.read_text().replace("prep = []", 'prep = ["fill", "lint"]'))
+        r = self.ergon("check", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("prep is a list of steps from", r.stderr)
+
+    def test_prep_leaves_an_approved_briefs_digest_unchanged(self):
+        from ergon import tasks as _tasks
+        stamp(self.task_file("T-004"))
+        before = _tasks.brief_digest(_tasks.parse(self.task_file("T-004")))
+        self.prep()
+        after = self.task_file("T-004").read_text()
+        self.assertEqual(_tasks.brief_digest(_tasks.parse(self.task_file("T-004"))), before)
+        self.assertRegex(after, r"(?m)^cod: \d+")  # grade and tag did write it, outside the digest
+        self.assertRegex(after, r"(?m)^concepts: \[model\.tasks\]")
+        self.assertNotIn("It does x.", after)  # fill never wrote its brief
+        self.assertIn("It does x.", self.task_file("T-001").read_text())
+
+    def test_no_new_step_starts_once_the_total_is_spent(self):
+        import argparse
+        from ergon import prep as P
+        budgets = []
+        def fake(text, model, budget, who="grade", **kw):
+            budgets.append((who, budget))
+            return self.fake(text, model, budget, who, **kw)
+        args = argparse.Namespace(dry_run=False, model="sonnet", budget=1.0, budget_total=0.3)
+        with self.patched(fake):
+            _, out = self.quiet(P.prep, args)
+        self.assertEqual(budgets, [("fill", 0.3), ("grade", 0.3 - 0.25)])
+        self.assertIn("tag    the $0.30 cap is spent", out)
+        self.assertIn("total  $0.50", out)
+        self.assertEqual(self.rows()[0]["steps"], {"fill": 0.25, "grade": 0.25})
+
+    def test_the_command_and_its_setting_are_documented(self):
+        flat = lambda t: " ".join(t.split())
+        out = flat(self.ergon("-h").stdout)
+        self.assertIn("ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]", out)
+        self.assertIn("`prep = []` turns prep off", out)
+        for doc in (ERGON.parent / "README.md", ERGON.parent / "skills" / "ergon" / "SKILL.md"):
+            text = flat(doc.read_text())
+            self.assertIn("ergon prep", text, doc)
+            self.assertIn('prep = ["fill", "grade", "tag", "quiz", "mock", "arch"]', text, doc)
 
 
 if __name__ == "__main__":
