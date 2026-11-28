@@ -7070,7 +7070,7 @@ class TestDiagnose(DispatchProject):
         self.assertIn("diagnosis next: retry — moved to ready; it still waits on T-002", out)
         self.assertEqual(self.status("T-001"), "ready")
         self.assertIn("diagnose: diagnosis next: retry — moved to ready; it still waits on T-002; a second block "
-                      "for the same reason waits for a human", text)
+                      "for the same reason, or a second retry, waits for a human", text)
         self.assertEqual(self.front("T-001", before), self.front("T-001"))
         self.assertTrue(text.replace("status: ready", "status: blocked", 1).startswith(before.rstrip("\n")), text)
         self.assertEqual(sorted(p.name[:5] for p in (self.root / "tasks").rglob("T-*.md")), ["T-001", "T-002"])
@@ -7327,6 +7327,40 @@ class TestDiagnose(DispatchProject):
         self.assertIn("so NEXT: fix isn't acted on; it waits for a human", out)
         self.assertEqual(self.depends("T-001"), ["T-004"])  # the new block's human task, and no fix
         self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 4)
+
+    def test_a_second_retry_is_refused_for_a_reworded_reason_until_a_new_approval(self):
+        # T-362: one retry per approval, whatever the reason, so a worker's rewording can't earn a second
+        self.block()
+        self.ergon("diagnose", "T-001")
+        self.assertEqual(self.status("T-001"), "ready")
+        first = self.rows("diagnosis_next")[0]
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("depends: [T-002]", "depends: []"))
+        reworded = "RESULT: blocked — the database server could not be reached while the suite ran"
+        self.ergon("dispatch", "--ids", "T-001", env=dict(self.env, FAKE_RESULT=reworded))
+        self.assertEqual(self.status("T-001"), "blocked")
+        out = self.ergon("diagnose", "T-001").stdout
+        second = self.rows("diagnosis_next")[-1]
+        self.assertNotEqual(second["reason_key"], first["reason_key"])  # the same-reason rule alone misses it
+        self.assertIn(f"diagnosis next: retry refused — it was already retried once since its approval (the retry "
+                      f"of {first['at']}), and a second retry needs a new approval; it waits for a human", out)
+        self.assertEqual(self.status("T-001"), "blocked")
+        self.assertEqual((second["step"], second.get("moved")), ("retry", None))
+        self.assertIn("retried once since its approval", second["refused"])
+        self.assertEqual(len(self.rows("status")), 1)  # the first retry's, no second
+        # a human's new approval (an `approved` row, after the retry) earns one more retry
+        digest = self.rows("dispatched")[-1]["digest"]
+        path = self.root / "tasks" / "runs" / "history.jsonl"
+        with path.open("a") as h:
+            h.write(json.dumps(dict(at=second["at"], task="T-001", epic=None, event="approved", by="Tester",
+                                    digest=digest)) + "\n")
+        f.write_text(f.read_text().replace("status: blocked", "status: ready", 1).replace("depends: [T-003]",
+                                                                                          "depends: []"))
+        self.ergon("dispatch", "--ids", "T-001", env=dict(self.env, FAKE_RESULT=reworded + " again"))
+        self.assertEqual(self.status("T-001"), "blocked")
+        out = self.ergon("diagnose", "T-001").stdout
+        self.assertIn("diagnosis next: retry — moved to ready", out)
+        self.assertEqual(self.status("T-001"), "ready")
 
     def test_a_retry_is_refused_for_an_edited_brief(self):
         self.block()
