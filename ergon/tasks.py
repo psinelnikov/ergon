@@ -324,6 +324,32 @@ def brief_digest(t):
 # one option or a combination of several, written in LENSES order. A combination tells the worker
 # to build what the named options share and take each one's distinct part.
 
+# The smallest-thing rule (T-349) is the default test for every feature an agent proposes (`new
+# task`, a breakdown block, a worker's FOUND line, `ergon learn`). If one approach meets it, the
+# feature is filed as that one approach with no `## Options`, and a `single:` frontmatter line
+# saying why no second variant meets the rule, so the one-variant call is written down and can be
+# audited. Only when two or more variants meet it, and the pick is a human's, does it carry a crux
+# and those variants as lens options (still peers, none recommended). The invariants:
+#   - a task never has both `single:` and `## Options` (lint, and every filing path, refuse it);
+#   - `single:` is one line of text that survives frontmatter (single_problems);
+#   - an agent-filed feature has one or the other: filing requires it, `ergon check` warns on one
+#     that lacks both (a human's own feature needs neither).
+SMALLEST_RULE = ("Build the smallest thing that meets the real requirements, and make its invariants "
+                 "explicit so it can be hardened or replaced later.")
+SINGLE_KEY = "single"  # the frontmatter key; written only when given, after TASK_KEYS
+
+
+def single_problems(text):
+    """What is wrong with a `single:` value, one line each, or []: no text, or text that wouldn't
+    survive frontmatter (a ` #` starts a comment, `[...]` reads as a list)."""
+    text = " ".join(str(text or "").split())
+    if not text:
+        return ["`single:` has no text: say in one line why no second variant meets the smallest-thing rule"]
+    if re.search(r"(?:^|\s)#", text) or (text.startswith("[") and text.endswith("]")):
+        return ["`single:` would not survive frontmatter (a ` #` starts a comment, `[...]` a list)"]
+    return []
+
+
 OPTION_ITEM = re.compile(r"^\s*(\d+)[.)]\s+(.*?)\s*$")
 CHOSEN = re.compile(r"^Chosen:\s+(\d+|own|[A-Za-z][\w-]*(?:\s*\+\s*[A-Za-z][\w-]*)*)\s+by\s+(.+?)\s+"
                     r"(\d{4}-\d\d-\d\d)(?:\s+—\s+(.*?))?\s*$")
@@ -554,7 +580,7 @@ def _worded_parts(e):
         f"`{labels[k]}:`" for k in tuple(k for k, _ in LENS_FIELDS) + e.given if RECOMMEND_WORDS.search(getattr(e, k))]
 
 
-def lens_problems(crux, entries, require_defer=False, root=_FILING_TREE):
+def lens_problems(crux, entries, root=_FILING_TREE):
     """Everything wrong with a lens-format set of options, one line each, or []. crux is a Crux or
     plain text; entries are LensOptions or mappings of their fields(). Checked: recommendation
     wording (recommend, recommended, preferred, best, as whole words in any case; the line names the
@@ -563,7 +589,7 @@ def lens_problems(crux, entries, require_defer=False, root=_FILING_TREE):
     approach or required field; an optional field or `Settled by:` written with no text; a
     `Combines with:` naming a lens the section has no option for (or none); an option under half the
     median option's length, counting only the COUNTED_KEYS; a missing or empty crux; fewer than 2
-    or more than 4 options; with require_defer, no `defer` option; and (T-320) a `Precedent:` whose
+    or more than 4 options; and (T-320) a `Precedent:` whose
     `path:line` isn't in the checkout at root (precedent_problems). Every filing (new, FOUND,
     breakdown, learn) calls this, so by default root is the checkout ergon runs in, config.REPO: a
     task worktree when filed from one, so a file its branch added counts. root None skips that
@@ -600,8 +626,6 @@ def lens_problems(crux, entries, require_defer=False, root=_FILING_TREE):
                            f"it pairs with (`Combines with: <lens>[, <lens>] — <what the pair gives>`)")
             out += [f"the {e.lens} option's `Combines with:` names {x!r}, which the section has no option for "
                     f"(its lenses: {', '.join(have)})" for x in dict.fromkeys(named) if x not in have]
-    if require_defer and "defer" not in seen:
-        out.append("no `defer` option (what happens if nothing is built now)")
     size = lambda e: len(" ".join(x for x in (getattr(e, k) for k in COUNTED_KEYS) if x))
     if len(entries) >= 2:
         half = _median([size(e) for e in entries]) / 2
@@ -708,7 +732,7 @@ def options(t):
 
 def options_problems(t):
     """What is wrong with t's `## Options` section, one line each, or [] (also for no section). A
-    lens-format section is held to lens_problems (no `defer` required); a numbered one only needs
+    lens-format section is held to lens_problems; a numbered one only needs
     2 options."""
     if not has_options(t):
         return []
@@ -736,6 +760,30 @@ def options_problems(t):
     elif chosen and isinstance(chosen["option"], int) and not 1 <= chosen["option"] <= len(opts):
         out.append(f"## Options has `Chosen: {chosen['option']}`, but the list has {len(opts)} option(s)")
     return out
+
+
+AGENT_SOURCE = re.compile(r"^(?:T-\d{3,}|breakdown E-\d{3,}|learn)$")  # FOUND, breakdown, learn
+
+
+def single_lint(t):
+    """`ergon check`'s errors for t's `single:` line, one line each, or []: none when t has no
+    such key; else single_problems, and the line beside an `## Options` section (the two say
+    opposite things: one variant, or a choice of several)."""
+    if SINGLE_KEY not in t:
+        return []
+    out = list(single_problems(t.get(SINGLE_KEY)))
+    if has_options(t):
+        out.append(f"has both `{SINGLE_KEY}:` and ## Options: it is one variant or a choice of several, not "
+                   f"both; drop the one that doesn't hold")
+    return out
+
+
+def single_missing(t):
+    """Is t a proposed feature an agent filed (its source: a finding task, a breakdown or learn)
+    with neither `## Options` nor `single:`? Filing requires one of them since T-349; a task filed
+    before that, or edited by hand, is only warned about."""
+    return (t.get("status") == "proposed" and category(t) == "feature" and not has_options(t)
+            and not str(t.get(SINGLE_KEY) or "").strip() and bool(AGENT_SOURCE.match(str(t.get("source") or ""))))
 
 
 def lens_choice_problems(opts, lenses):
@@ -1279,6 +1327,10 @@ def review(args):
                 print(f"         why {t['tier']}: {t['tier_why']}")
             if choice_text(t):
                 print(f"         chosen {choice_text(t)}")
+            if str(t.get(SINGLE_KEY) or "").strip():
+                print(f"         single: {t[SINGLE_KEY]}")
+            elif single_missing(t):
+                print("         no options and no single: line: nobody said whether a second variant meets the rule")
             if apr and two_person(t):
                 print(f"         two-person: {apr.tally(t)}")
     if not waiting and not briefs:
@@ -1352,6 +1404,8 @@ def show(args):
         if has_options(t):
             print("OPTIONS  " + (f"chosen {choice_text(t)}" if choice_text(t) else
                                  f"no choice yet: `{choose_hint(t)}` (a human, in their own terminal)"))
+        elif str(t.get(SINGLE_KEY) or "").strip():
+            print(f"OPTIONS  none: one variant meets the smallest-thing rule ({t[SINGLE_KEY]})")
         print(f"PRIORITY  cod={t.get('cod', '')}  cod_why={t.get('cod_why', '')}  graded={t.get('graded', '')}"
               f"  unblocks={_pri.unblocks(t, tasks)}  p={_pri.score(t, tasks):.1f}")
         fus = follow_ups(t, tasks, open_only=False)
@@ -1717,15 +1771,30 @@ def _file_new(args, why, when_done):
             raise SystemExit(f"--category must be one of {CATEGORIES}")
         opts = [o for o in (" ".join(str(x).split()) for x in getattr(args, "option", None) or []) if o]
         crux = _parse_crux_flag(" ".join(str(getattr(args, "crux", None) or "").split()))
-        agent_feature = _gates.in_agent_shell() and category({"category": args.category}) == "feature"
+        feature = category({"category": args.category}) == "feature"
+        agent_feature = _gates.in_agent_shell() and feature
         entries = [_parse_lens_flag(o) for o in opts]
         lens_mode = bool(crux) or any(e["lens"] in LENSES for e in entries) or (agent_feature and bool(opts))
-        if agent_feature and not lens_mode:
+        single = getattr(args, "single", None)
+        single = None if single is None else " ".join(str(single).split())
+        if single is not None:
+            if not feature:
+                raise SystemExit(f"refused: --single is for a feature (this one is a {args.category}): "
+                                 "a bugfix, refactor or chore carries neither options nor --single")
+            if opts or crux:
+                raise SystemExit("refused: --single says no second variant meets the smallest-thing rule, so it "
+                                 "goes with no --crux or --option: give the options or --single, not both")
+            problems = single_problems(single)
+            if problems:
+                raise SystemExit("refused: " + "; ".join(problems))
+        elif agent_feature and not lens_mode:
             raise SystemExit(
-                "refused: in an agent shell a feature (--category feature, or none) needs --crux \"<what the choice "
-                "turns on>\" and 2 to 4 --option \"<lens>: <approach> | <optimizes for> | <gives up> | <regret if>\", "
-                f"one per lens ({', '.join(LENSES)}), so the human chooses how it is built before approving it. "
-                "If it isn't new behaviour a user would notice, give --category bugfix, refactor or chore")
+                f"refused: in an agent shell a feature (--category feature, or none) is judged by the smallest-thing "
+                f"rule: \"{SMALLEST_RULE}\" If one approach meets it, file that one with --single \"<why no second "
+                "variant meets the rule>\". Only when two or more meet it and the pick is a human's, give --crux "
+                "\"<what the choice turns on>\" and 2 to 4 --option \"<lens>: <approach> | <optimizes for> | "
+                f"<gives up> | <regret if>\", one per lens ({', '.join(LENSES)}). If it isn't new behaviour a user "
+                "would notice, give --category bugfix, refactor or chore")
         if lens_mode:
             problems = lens_problems(crux, entries)
             if problems:
@@ -1745,6 +1814,8 @@ def _file_new(args, why, when_done):
                 "source": args.source or "", "created": today(), "approved": "", "tier_why": "",
                 "_path": home / f"{tid}-{slug(args.title)}.md",
                 "_body": TASK_BODY.replace("\n## Notes", section + "\n## Notes") if section else TASK_BODY}
+        if single:
+            meta[SINGLE_KEY] = single
         dump(meta, TASK_KEYS)
         _history.record("created", meta, tier=args.tier, title=args.title, source=args.source or None, by="new")
     else:
@@ -2246,6 +2317,11 @@ def lint(warns=None):
                 errs.append(f"{where}: suppress_ok: {x!r} is a glob; it names files one by one (a glob exempts nothing)")
         if t.get("status") != "dropped":  # E-006: the options and the human's choice among them
             errs += [f"{where}: {why}" for why in options_problems(t)]
+            errs += [f"{where}: {why}" for why in single_lint(t)]
+            if warns is not None and single_missing(t):
+                warns.append(f"{where}: a proposed feature filed by an agent ({t.get('source')}) with neither "
+                             f"## Options nor a `single:` line: nobody wrote down whether a second variant meets "
+                             f"the smallest-thing rule; read its approach before approving it")
             if warns is not None and t.get("status") != "done" and has_options(t) and options(t)[0].crux is not None:
                 # T-320: refused at filing; afterwards code moves on, so a stale one only warns
                 warns += [f"{where}: ## Options: {why}" for why in precedent_problems(options(t)[0], _config.HOME)]

@@ -3402,7 +3402,7 @@ class TestDispatch(DispatchProject):
         text = self.task_file("T-002").read_text()
         self.assertEqual(self.status("T-002"), "proposed")
         self.assertNotIn("## Options", text)
-        for w in ("no `defer` option", "recommendation wording", "has no Gives up"):
+        for w in ("recommendation wording", "has no Gives up"):
             self.assertIn(w, text)
         self.assertIn("options from T-001 not filed", text)
 
@@ -3417,16 +3417,74 @@ class TestDispatch(DispatchProject):
         self.found_run("Cache it \u2014 slow\nOPTIONS: a | b")
         text = self.task_file("T-002").read_text()
         self.assertNotIn("## Options", text)
-        self.assertIn("no options given by T-001", text)
+        self.assertIn("neither a SINGLE line nor options from T-001", text)
 
-    def test_found_feature_without_options_gets_a_note(self):
+    def test_found_feature_with_neither_single_nor_options_gets_a_note(self):
         self.found_run("Cache it \u2014 slow~Other \u2014 x")
         for tid in ("T-002", "T-003"):
             text = self.task_file(tid).read_text()
             self.assertNotIn("## Options", text)
-            self.assertIn("no options given by T-001: choose an approach before approving, "
-                          "or add one with ergon choose --own", text)
+            self.assertNotIn("single:", text)
+            self.assertIn("neither a SINGLE line nor options from T-001: nobody said whether a second variant "
+                          "meets the smallest-thing rule", text)
             self.assertEqual(self.status(tid), "proposed")
+        r = self.ergon("check")  # filed before T-349's rule, or by hand: a warning, not a failure
+        self.assertIn("T-002: a proposed feature filed by an agent (T-001) with neither ## Options nor a `single:` "
+                      "line", r.stdout)
+        self.assertIn("no options and no single: line", self.ergon("review").stdout)
+
+    SINGLE_FOUND = ("Cache it \u2014 slow\nCATEGORY: feature\nDONE WHEN: lookups are cached\n"
+                    "SINGLE: one process serves reads, so an in-memory LRU is the only variant that meets the rule\n")
+
+    def test_found_feature_with_single_and_no_options_is_filed_proposed_with_no_note(self):
+        """T-349: one variant meets the smallest-thing rule, so the feature is filed as that one approach."""
+        self.found_run(self.SINGLE_FOUND)
+        t = ergon.tasks.parse(self.task_file("T-002"))
+        self.assertEqual(t["status"], "proposed")
+        self.assertEqual(t["single"], "one process serves reads, so an in-memory LRU is the only variant that "
+                                      "meets the rule")
+        self.assertNotIn("## Options", t["_body"])
+        for note in ("no options given", "neither a SINGLE", "not filed"):
+            self.assertNotIn(note, t["_body"])
+        r = self.ergon("check")
+        self.assertNotIn("warning: T-002", r.stdout)
+        self.assertIn("OPTIONS  none: one variant meets the smallest-thing rule (one process serves reads",
+                      self.ergon("show", "T-002").stdout)
+        self.assertIn("single: one process serves reads", self.ergon("review").stdout)
+        self.assertIsNone(ergon.tasks.choice_problem(t))  # approved as usual: no choice to wait on
+
+    def test_found_single_that_would_not_survive_frontmatter_is_named(self):
+        self.found_run(self.SINGLE_FOUND.replace("one process serves reads", "see issue #12"))
+        t = ergon.tasks.parse(self.task_file("T-002"))
+        self.assertNotIn("single", t)
+        self.assertIn("SINGLE line from T-001 not filed: `single:` would not survive frontmatter", t["_body"])
+        self.ergon("check")
+
+    def test_found_options_win_over_a_single_line(self):
+        self.found_run(self.LENS_FOUND + "SINGLE: only one fits\n")
+        t = ergon.tasks.parse(self.task_file("T-002"))
+        self.assertNotIn("single", t)
+        self.assertIn("## Options\nCrux: how much to keep in memory", t["_body"])
+        self.ergon("check")
+
+    def test_found_feature_options_without_defer_are_filed(self):
+        """T-349: the rule that one option must be `defer` is gone."""
+        found = "".join(l + "\n" for l in self.LENS_FOUND.splitlines() if not l.startswith("OPTION: defer:"))
+        self.found_run(found)
+        text = self.task_file("T-002").read_text()
+        sec = text.partition("## Options\n")[2].partition("\n## ")[0]
+        self.assertTrue(sec.startswith("Crux: how much to keep in memory\n- minimal: an LRU"), sec)
+        self.assertIn("- durable: a redis cache layer", sec)
+        self.assertNotIn("- defer", sec)
+        self.assertNotIn("not filed", text)
+        self.ergon("check")
+
+    def test_found_single_reaches_the_reviewer(self):
+        from ergon.dispatch import parse_found, found_lines
+        found = parse_found("FOUND: " + self.SINGLE_FOUND)
+        self.assertEqual(found[0][2]["single"], "one process serves reads, so an in-memory LRU is the only "
+                                                "variant that meets the rule")
+        self.assertIn("  single: one process serves reads", found_lines(found))
 
     def test_found_bugfix_options_are_ignored(self):
         self.found_run("Fix X \u2014 y breaks\nTOUCHES: a.py\nDONE WHEN: ok\nCATEGORY: bugfix\nCRUX: c\nOPTION: defer: a \u2014 optimizes for x \u2014 gives up y \u2014 regret if z", "--ids", "T-001")
@@ -6651,16 +6709,25 @@ class TestBreakdown(DispatchProject):
                    head % "category: chore\n",
                    head % "category: bugfix\n" + "## Options\nsome prose\n",
                    head % "category: epic\n" + good,
-                   head % "category: feature\n" + good + "Chosen: 1 by me 2026-01-01\n"]
+                   head % "category: feature\n" + good + "Chosen: 1 by me 2026-01-01\n",
+                   head % "category: feature\nsingle: one caller, so one helper is the only variant\n",
+                   head % "category: feature\nsingle: one caller\n" + good,
+                   head % "category: feature\nsingle:\n",
+                   head % "category: feature\nsingle: see #12\n",
+                   head % "category: feature\n" + good.replace("- defer:", "- risk:")]
         got = D.parse_blocks("".join(r + "END TASK\n" for r in replies))
         why = [w or D.check_block(n, f, {}, {}, set()) for n, f, w in got]
         self.assertIsNone(why[0])
         for i, word in ((1, "recommendation wording"), (2, "more than once"), (3, "has no Gives up"),
                         (4, "under half the median"), (5, "no `Crux:` line"), (6, "old numbered list"),
-                        (7, "a feature block needs 2 to 4 options"), (9, "not in lens format"),
-                        (10, "category 'epic' not in"), (11, "`Chosen:` line")):
+                        (7, "a feature block needs a `single:` line"), (9, "not in lens format"),
+                        (10, "category 'epic' not in"), (11, "`Chosen:` line"), (13, "not both"),
+                        (14, "`single:` has no text"), (15, "would not survive frontmatter")):
             self.assertIn(word, why[i] or "", i)
         self.assertIsNone(why[8])  # a chore may leave it out
+        self.assertIsNone(why[12])  # T-349: one variant, said why, and no options
+        self.assertEqual(got[12][1]["_single"], "one caller, so one helper is the only variant")
+        self.assertIsNone(why[16])  # no `defer` needed
 
     def test_breakdown_agent_is_told_every_block_refusal_rule(self):
         """T-308: each reason a TASK block can be refused for is named in the breakdown agent's
@@ -6673,7 +6740,7 @@ class TestBreakdown(DispatchProject):
         self.assertIn(f"At most {D.BREAKDOWN_MAX} blocks", md)
         self.assertIn(f"title over {D.BLOCK_TITLE_MAX} characters", D.BREAKDOWN_PROMPT.format_map(
             {k: "" for k in ("eid", "home", "again", "path", "brief", "rules", "policies", "protect", "companions",
-                             "existing", "max")} | {"title_max": D.BLOCK_TITLE_MAX}))
+                             "existing", "max", "rule")} | {"title_max": D.BLOCK_TITLE_MAX}))
         # leading text of a refusal reason -> words in the instructions that state the rule
         rules = {
             "no END TASK line": "`END TASK` line",
@@ -6682,12 +6749,12 @@ class TestBreakdown(DispatchProject):
             "unknown section": "only `## What`, `## Done when`, `## Options` and `## Notes`",
             "two `## ": "each at most once",
             "a line before `## What`": "No other text sits before `## What`",
-            "unknown field": "only `tier:`, `tier_why:`, `category:`, `touches:` and `depends:`",
+            "unknown field": "only `tier:`, `tier_why:`, `category:`, `single:`, `touches:` and `depends:`",
             "`{}:` given twice": "each once",
             "no title": "has a title",
             "title is": "at most 120 characters",
             "title would not survive": "holds no ` #` and doesn't start with `[`",
-            "no `{}:` line": "Every one but `category:` must be there",
+            "no `{}:` line": "Every one but `category:` and `single:` must be there",
             "tier {} not in": "one of `haiku`, `sonnet`, `opus`, `human`",
             "empty tier_why": "`tier_why:` is not empty",
             "tier_why would not survive": "isn't wrapped in `[...]`",
@@ -6697,7 +6764,11 @@ class TestBreakdown(DispatchProject):
             "`## Options` has a `Chosen:`": "no `Chosen:` line",
             "`## Options` is not in lens format": "no numbered list",
             "`## Options`: {}": "`## Options` (rule 6)",
-            "a feature block needs": "A feature block has one",
+            "a feature block needs": "a feature block with no `## Options` has one",
+            "a block with `## Options` has a `single:`": "a block with `## Options` never does",
+            # tasks.single_problems (T-349)
+            "`single:` has no text": "one line of text on why no second variant meets the rule",
+            "`single:` would not survive": "holding no ` #` and not wrapped in `[...]`",
             "a touches: entry": "entries hold no `[`, `]` or `#`",
             "<protect>": "not below a `[[protect]]` minimum",
             "depends on block {}, which isn't an earlier": "earlier block numbers",
@@ -6706,13 +6777,12 @@ class TestBreakdown(DispatchProject):
             "depends on {}, which doesn't exist": "existing T-NNN IDs",
             "depends on {}, which is dropped": "that aren't dropped",
             "depends: {} is neither": "nothing else",
-            # lens_problems (require_defer is never set for a breakdown)
+            # lens_problems
             "no `Crux:` line": "a non-empty `Crux:` line",
             "{} option(s)": "2 to 4 options",
             "unknown lens": "each a known lens used once",
             "the {} lens more than once": "each a known lens used once",
             "the {} option has no": "non-empty `Optimizes for:`, `Gives up:` and `Regret if:` lines",
-            "no `defer` option": None,
             "the {} option is under half": "under half the median option's length",
             "{} uses recommendation wording": "no wording that marks one as the pick",
             # the optional fact fields (T-319), which a breakdown is asked for (T-321)
@@ -6743,7 +6813,7 @@ class TestBreakdown(DispatchProject):
 
         reasons = set()
         for fn in (D.parse_blocks, D.parse_block, D.check_block, D.file_blocks, T.lens_problems,
-                   T.precedent_problems):
+                   T.precedent_problems, T.single_problems):
             tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
             for node in ast.walk(tree):
                 val = None
@@ -6785,6 +6855,38 @@ class TestBreakdown(DispatchProject):
                       "- durable:", text)
         self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 1)
         self.ergon("check")
+
+    def test_every_prompt_states_the_smallest_thing_rule(self):
+        """T-349: the worker, breakdown, learn and reviewer prompts, the agent files, the guide, the README
+        and `new task --help` state the rule and that options come only when two or more variants meet
+        it; none still asks for options on every feature, or for a `defer` option."""
+        from ergon import dispatch as D, learn as L, tasks as T
+        self.assertEqual(D.SMALLEST_RULE, T.SMALLEST_RULE)
+        flat = lambda x: " ".join(x.split())
+        texts = {"FOUND_CLAUSE": D.FOUND_CLAUSE, "WORKER_PROMPT": D.WORKER_PROMPT,
+                 "BREAKDOWN_PROMPT": D.BREAKDOWN_PROMPT.replace("{rule}", D.SMALLEST_RULE),
+                 "learn PROMPT": L.PROMPT.replace("{rule}", T.SMALLEST_RULE),
+                 "SKILL.md": (ERGON.parent / "skills" / "ergon" / "SKILL.md").read_text(),
+                 "README.md": (ERGON.parent / "README.md").read_text(),
+                 "new --help": self.ergon("new", "--help").stdout}
+        for a in ("haiku", "sonnet", "opus", "breakdown"):
+            texts[a] = (ERGON.parent / "agents" / f"task-{a}.md").read_text()
+        for name, text in texts.items():
+            with self.subTest(name):
+                text = flat(text)
+                self.assertIn(T.SMALLEST_RULE, text)
+                self.assertRegex(text, r"(?:two|2) or more (?:variants|checks) meet")
+                for old in ("never files one fixed approach", "one of them `defer`", "A feature needs a `CRUX",
+                            "a feature needs a `CRUX", "A feature block needs an `## Options`",
+                            "needs --crux and well-formed options"):
+                    self.assertNotIn(old, text)
+        for name in ("FOUND_CLAUSE", "haiku", "sonnet", "opus", "SKILL.md", "README.md"):
+            self.assertIn("SINGLE: <why no second variant meets the rule>", flat(texts[name]), name)
+        for name in ("WORKER_PROMPT", "haiku", "sonnet", "opus"):  # workers building a feature state its invariants
+            self.assertIn("state the invariants the change relies on, in the code", flat(texts[name]), name)
+        self.assertIn("single:", texts["breakdown"])
+        self.assertIn('"single"', texts["learn PROMPT"])
+        self.assertIn("--single", texts["new --help"])
 
     def test_prompts_name_the_fact_fields(self):
         """T-321: the worker, breakdown and reviewer prompts name every fact field, say they are
@@ -10295,7 +10397,7 @@ class TestLearn(Project):
         opts, chosen = options(t)
         self.assertEqual([o.lens for o in opts], ["minimal", "durable", "defer"])  # LENSES order
         self.assertEqual(opts.crux, self.CRUX)
-        self.assertNotIn("No options were offered", t["_body"])
+        self.assertNotIn("Neither options nor", t["_body"])
         self.ergon("check")
         r = self.ergon("approve", "T-004", inp="y\n", check=False, env=self.human())
         self.assertNotEqual(r.returncode, 0)
@@ -10303,6 +10405,28 @@ class TestLearn(Project):
         r = self.ergon("choose", "T-004", "durable", inp="y\n", check=False, env=self.human())
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.status("T-004"), "ready")  # the confirmed choice approved it
+
+    def test_a_single_check_is_filed_with_its_reason_and_no_options(self):
+        """T-349: a class whose one check meets the smallest-thing rule is filed with `single:`, no note."""
+        why = "one ruff rule catches every form the incidents show"
+        self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C, single=why)))
+        t = self.fields("T-004")
+        self.assertEqual(t["single"], why)
+        self.assertNotIn("## Options", t["_body"])
+        self.assertNotIn("Neither options nor", t["_body"])
+        r = self.ergon("check")
+        self.assertNotIn("warning: T-004", r.stdout)
+        self.ergon("approve", "T-004", inp="y\n", env=self.human())
+        # options win: a class that offers a valid set is a choice, whatever its single says
+        for f in (self.root / "tasks").rglob("T-004-*.md"):
+            f.unlink()
+        for f in (self.runs / "learn").glob("*.json"):
+            f.unlink()
+        self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C, single=why, crux=self.CRUX,
+                                                            options=self.LENS_OPTS)))
+        t = self.fields("T-004")
+        self.assertNotIn("single", t)
+        self.assertIn("## Options", t["_body"])
 
     def test_prompt_asks_for_a_crux_and_lens_options_with_no_ranking(self):
         self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C)))
@@ -10322,7 +10446,8 @@ class TestLearn(Project):
                  ("more than once", dict(crux=self.CRUX, options=rep)),
                  ("no `Crux:`", dict(options=self.LENS_OPTS)),
                  ("1 option(s)", {"crux": self.CRUX, "options": self.LENS_OPTS[:1]}),
-                 ("No options were offered", {}), ("No options were offered", {"options": "nope"})]
+                 ("Neither options nor", {}), ("Neither options nor", {"options": "nope"}),
+                 ("`single:` reason offered was left out", {"single": "see #12"})]
         for why, extra in cases:
             with self.subTest(why=why, extra=list(extra)):
                 for f in (self.root / "tasks").rglob("T-004-*.md"):
@@ -10332,7 +10457,8 @@ class TestLearn(Project):
                 self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C, **extra)))
                 t = self.fields("T-004")
                 self.assertNotIn("## Options", t["_body"])
-                self.assertIn("No options were offered", t["_body"])
+                self.assertIn("Neither options nor a `single:` reason were offered", t["_body"])
+                self.assertNotIn("single", t)
                 self.assertIn(why, t["_body"].partition("## Notes")[2])
                 self.ergon("approve", "T-004", inp="y\n", env=self.human())
 
@@ -10745,7 +10871,8 @@ class TestOptions(Project):
         agent = self.agent()
         r = self.ergon("new", "task", "Feature", "--tier", "sonnet", check=False, env=agent)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("needs --crux", r.stderr)
+        self.assertIn("judged by the smallest-thing rule", r.stderr)
+        self.assertIn("--single", r.stderr)
         self.assertNotIn("recommend", r.stderr)
         r = self.ergon("new", "task", "Feature", "--tier", "sonnet", "--category", "feature", "--option", "a",
                        check=False, env=agent)
@@ -10761,6 +10888,34 @@ class TestOptions(Project):
         self.assertNotIn("## Options", self.task_file("T-002").read_text())
         self.ergon("new", "task", "Human's feature", "--tier", "sonnet")  # outside an agent shell: optional
         self.assertNotIn("## Options", self.task_file("T-003").read_text())
+
+    def test_new_task_in_agent_shell_files_a_single_variant_feature(self):
+        """T-349: a feature with no --crux/--option is filed in an agent shell when --single says why no
+        second variant meets the smallest-thing rule; malformed options and mixed flags are still refused."""
+        agent = self.agent()
+        why = "one caller, so one helper is the only variant that meets the rule"
+        self.ergon("new", "task", "Feature", "--tier", "sonnet", "--category", "feature", "--single", why, env=agent)
+        t = self.task_file("T-001").read_text()
+        self.assertIn(f"\nsingle: {why}\n---\n", t)
+        self.assertNotIn("## Options", t)
+        self.assertEqual(self.status("T-001"), "proposed")
+        self.ergon("new", "task", "Empty category", "--tier", "sonnet", "--single", why, env=agent)  # reads as feature
+        self.assertIn(f"single: {why}", self.task_file("T-002").read_text())
+        for flags, said in ((["--single", why, "--crux", "c", "--option", self.LENS_A, "--option", self.LENS_B], "not both"),
+                            (["--single", why, "--category", "bugfix"], "--single is for a feature"),
+                            (["--single", "  "], "`single:` has no text"),
+                            (["--single", "see #12"], "would not survive frontmatter"),
+                            (["--crux", "c", "--option", self.LENS_A], "1 option(s)")):
+            with self.subTest(said):
+                r = self.ergon("new", "task", "Bad", "--tier", "sonnet", *flags, check=False, env=agent)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(said, r.stderr)
+        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 2)
+        self.ergon("new", "task", "Human's", "--tier", "sonnet", "--single", why)  # a human may give it too
+        r = self.ergon("check")
+        self.assertNotIn("warning:", r.stdout)
+        self.ergon("approve", "T-001", inp="y\n", env=self.human())  # no options: approved as usual
+        self.assertEqual(self.status("T-001"), "ready")
 
     def test_review_interactive_offers_choose(self):
         self.new_feature("a", "b")
@@ -10812,6 +10967,17 @@ class TestLensOptions(Project):
 
     def check(self):
         return self.ergon("check", check=False).stdout
+
+    def test_check_fails_a_single_line_beside_options_or_with_no_text(self):
+        """T-349: a task is one variant (`single:`) or a choice of several (`## Options`), never both."""
+        f = self.task(self.LENS)
+        f.write_text(f.read_text().replace("tier_why:", "tier_why:\nsingle: only one helper fits", 1))
+        self.assertIn("T-001: has both `single:` and ## Options", self.check())
+        self.ergon("new", "task", "One way", "--tier", "sonnet", "--single", "only one helper fits")
+        self.assertNotIn("T-002", self.check())
+        g = self.task_file("T-002")
+        g.write_text(g.read_text().replace("single: only one helper fits", "single:"))
+        self.assertIn("T-002: `single:` has no text", self.check())
 
     def test_options_come_back_in_lens_order_with_the_crux(self):
         f = self.task(self.LENS)
@@ -10886,11 +11052,9 @@ class TestLensOptions(Project):
     def test_lens_problems_and_lens_section_round_trip(self):
         _, entries = ergon.tasks.parse_lens(self.LENS)
         crux = "whether lookups must be fast now or can wait"
-        self.assertEqual(ergon.tasks.lens_problems(crux, entries, require_defer=True), [])
+        self.assertEqual(ergon.tasks.lens_problems(crux, entries), [])
         without = [e for e in entries if e.lens != "defer"]
-        self.assertEqual(ergon.tasks.lens_problems(crux, without, require_defer=True), [
-            "no `defer` option (what happens if nothing is built now)"])
-        self.assertEqual(ergon.tasks.lens_problems(crux, without), [])
+        self.assertEqual(ergon.tasks.lens_problems(crux, without), [])  # T-349: no `defer` required anywhere
         five = entries + [dict(e.fields(), lens=lens) for e, lens in zip(entries, ("operator", "risk"))]
         self.assertIn("5 option(s); it needs 2 to 4, one per lens", ergon.tasks.lens_problems(crux, five))
         # whole words only: `recommendation` and `bestow` are not recommendation wording
@@ -10907,7 +11071,7 @@ class TestLensOptions(Project):
         t = {"id": "T-009", "_body": "## What\nx\n" + section}
         opts, _ = ergon.tasks.options(t)
         self.assertEqual(ergon.tasks.options_problems(t), [])
-        self.assertEqual(ergon.tasks.lens_problems(opts.crux, opts, require_defer=True), [])
+        self.assertEqual(ergon.tasks.lens_problems(opts.crux, opts), [])
         self.assertEqual([o.fields() for o in opts], [e.fields() for e in sorted(entries, key=ergon.tasks._lens_rank)])
 
     # T-319 (E-014): the optional fact fields under an option, and `Settled by:` under the crux.
