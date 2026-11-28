@@ -25,8 +25,8 @@ written, as `next: none` with a warning. A reply with no DIAGNOSIS line writes n
 
 What it writes, under the state lock and after reading the task again: one `diagnosis:` line in
 the task's Notes and one `diagnosed` history row naming the block it read (the blocked row's
-`at`), with the next step, the checked TASK block, cost, log and session. A run that writes
-nothing records a `diagnose_failed` row instead, so its cost still shows. A task that isn't
+`at` as `block`, and its `id` as `block_id`: two blocks in one second share an `at`), with the
+next step, the checked TASK block, cost, log and session. A run that writes nothing records a `diagnose_failed` row instead, so its cost still shows. A task that isn't
 blocked, is parked by the usage limit (`limited:`) or on a worker's question (`asking:`), has no
 `blocked` row, or whose newest block already has a `diagnosed` row is refused before anything runs.
 
@@ -164,6 +164,24 @@ def blocked_row(tid):
     return rows[-1] if rows else None
 
 
+def block_fields(row):
+    """The fields a diagnose row names blocked row `row` by: `block`, its `at` (as before T-363), and
+    `block_id`, its `id`, when it has one; two blocks of one task in the same second share an `at`."""
+    return {"block": row.get("at"), **({"block_id": row["id"]} if row.get("id") else {})}
+
+
+def names_block(r, row):
+    """Whether diagnose row r names blocked row `row`: by its id, or by its `at` for a row with none."""
+    if row.get("id"):
+        return r.get("block_id") == row["id"]
+    return not r.get("block_id") and r.get("block") == row.get("at")
+
+
+def same_block(a, b):
+    """Whether blocked rows a and b are one block."""
+    return (a.get("id"), a.get("at")) == (b.get("id"), b.get("at"))
+
+
 def refusal(t, tid):
     """(why diagnose won't run on task t, None) or (None, the blocked row it reads)."""
     if not t:
@@ -179,7 +197,7 @@ def refusal(t, tid):
     row = blocked_row(tid)
     if not row:
         return f"{tid} has no `blocked` history row to diagnose (blocked by hand?)", None
-    done = [r for r in rows_of(tid, "diagnosed") if r.get("block") == row.get("at")]
+    done = [r for r in rows_of(tid, "diagnosed") if names_block(r, row)]
     if done:
         return (f"{tid}'s block of {row.get('at')} was already diagnosed at {done[-1].get('at')} "
                 f"(next: {done[-1].get('next')}); a new block can be diagnosed once it blocks again"), None
@@ -423,14 +441,14 @@ def run(t, row, args):
         info["reason"] = f"diagnose crashed: {err}"
     if not info["ok"]:
         info["seconds"] = round(time.monotonic() - start, 1)
-        _history.record("diagnose_failed", t, block=row.get("at"), reason=info["reason"], cost=info["cost"],
+        _history.record("diagnose_failed", t, **block_fields(row), reason=info["reason"], cost=info["cost"],
                         seconds=info["seconds"], log=info["log"], session=info.get("session"))
     return info
 
 
 def record_diagnosed(t, row, info):
     info["seconds"] = round(time.monotonic() - info["start"], 1)
-    _history.record("diagnosed", t, block=row.get("at"), diagnosis=info["diagnosis"], next=info["next"],
+    _history.record("diagnosed", t, **block_fields(row), diagnosis=info["diagnosis"], next=info["next"],
                     note=info.get("note") or None, task_block=info.get("block"), warning=info["warning"],
                     cost=info["cost"], seconds=info["seconds"], log=info["log"], session=info.get("session"),
                     where=info.get("where"))
@@ -483,7 +501,7 @@ def _run(t, row, args, log, info):
     with _gitops.state_lock("diagnose"):
         cur = _tasks.load(_config.ITEMS).get(t["id"])
         why, now = refusal(cur, t["id"])
-        if why or now.get("at") != row.get("at"):
+        if why or not same_block(now, row):
             return f"{why or 'it blocked again'} while the diagnosis ran; nothing written"
         _dispatch.add_note(cur, note_text(info, row), who="diagnose")
         _tasks.dump(cur, _tasks.TASK_KEYS)
@@ -494,7 +512,7 @@ def _run(t, row, args, log, info):
         except Exception as err:  # noqa: BLE001 - the diagnosis is written; its next step waits for a human
             text = f"not taken — it crashed ({one_line(str(err), 200)}); it waits for a human"
             info["step"] = {"step": "error", "text": text}
-            _history.record("diagnosis_next", cur, step="error", wanted=info["next"], block=row.get("at"),
+            _history.record("diagnosis_next", cur, step="error", wanted=info["next"], **block_fields(row),
                             error=one_line(str(err), 400))
     return None
 
@@ -633,7 +651,7 @@ def next_step(t, row, info, gate, epics):
     tid, kind = t["id"], info["next"]
     key = reason_key(row.get("reason"))
     tasks = _tasks.load(_config.ITEMS)
-    out = {"step": kind, "block": row.get("at"), "reason_key": key}
+    out = {"step": kind, **block_fields(row), "reason_key": key}
     before = retried_for(tid, key)
     if kind == "none" and not before:
         return None  # the diagnosis line already says why (its warning)

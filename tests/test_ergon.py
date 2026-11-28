@@ -7059,6 +7059,8 @@ class TestDiagnose(DispatchProject):
         self.assertEqual((row["block"], row["next"], row["note"], row["cost"], row["where"], row["warning"]),
                          (blocked["at"], "retry", "the database is back up", 0.05, "worktree", None))
         self.assertEqual(row["diagnosis"], "the test database was down during the run")
+        self.assertRegex(blocked["id"], r"^[0-9a-f]{12}$")
+        self.assertEqual(row["block_id"], blocked["id"])
         self.assertTrue((self.root / row["log"]).exists())
         text = self.task_file("T-001").read_text()
         self.assertIn(f"diagnose: diagnosis: the test database was down during the run; next: retry — the "
@@ -7113,6 +7115,34 @@ class TestDiagnose(DispatchProject):
         self.assertIn(f"refused: T-001's block of {blocked['at']} was already diagnosed", r.stderr)
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(len(self.rows("diagnosed")), 1)
+
+    def test_a_block_in_the_same_second_as_the_last_one_is_still_diagnosed(self):
+        # T-363: a block is named by its row's id, not its second-resolution `at`
+        self.block()
+        self.ergon("diagnose", "T-001")
+        first = self.rows("blocked")[-1]
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("status: ready", "status: blocked", 1))
+        path = self.root / "tasks" / "runs" / "history.jsonl"
+        with path.open("a") as h:  # blocked again, recorded in the same second as the first block
+            h.write(json.dumps(dict(first, id="0123456789ab")) + "\n")
+        self.ergon("diagnose", "T-001")
+        rows = self.rows("diagnosed")
+        self.assertEqual([(r["block"], r["block_id"]) for r in rows],
+                         [(first["at"], first["id"]), (first["at"], "0123456789ab")])
+        # a blocked row from before T-363, with no id, is still named by its `at`: once only
+        f.write_text(f.read_text().replace("status: ready", "status: blocked", 1))
+        legacy = {k: v for k, v in first.items() if k != "id"}
+        legacy["at"] = "2026-01-01T00:00:00+00:00"
+        with path.open("a") as h:
+            h.write(json.dumps(legacy) + "\n")
+        self.ergon("diagnose", "T-001")
+        last = self.rows("diagnosed")[-1]
+        self.assertEqual(last["block"], legacy["at"])
+        self.assertNotIn("block_id", last)
+        f.write_text(f.read_text().replace("status: ready", "status: blocked", 1))
+        r = self.ergon("diagnose", "T-001", check=False)
+        self.assertIn(f"refused: T-001's block of {legacy['at']} was already diagnosed", r.stderr)
 
     def test_refuses_a_task_that_isnt_blocked_or_is_limited_or_asking(self):
         self.ergon("new", "task", "Not yet", "--tier", "haiku")
@@ -7276,7 +7306,6 @@ class TestDiagnose(DispatchProject):
         f = self.task_file("T-001")  # the human task T-002 is out of the way (depends isn't in the brief)
         f.write_text(f.read_text().replace("depends: [T-002]", "depends: []"))
         env = dict(self.env, FAKE_RESULT="RESULT: blocked — the test db is down")
-        time.sleep(1.1)  # a block is named by its row's `at`, to the second
         self.ergon("dispatch", "--ids", "T-001", env=env)
         self.assertEqual(self.status("T-001"), "blocked")
         out = self.ergon("diagnose", "T-001").stdout
@@ -7292,7 +7321,6 @@ class TestDiagnose(DispatchProject):
         # once only, whatever NEXT says: a fix isn't filed either
         f.write_text(f.read_text().replace("status: blocked", "status: ready", 1).replace("depends: [T-003]",
                                                                                           "depends: []"))
-        time.sleep(1.1)
         self.ergon("dispatch", "--ids", "T-001", env=env)
         self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX
         out = self.ergon("diagnose", "T-001").stdout

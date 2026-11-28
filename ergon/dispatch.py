@@ -4592,7 +4592,9 @@ def dispatch(args):
                     put_status(t["id"], "blocked", f"{why}{info.get('rounds', '')} (log {info['log']}"
                                + (f", `claude --resume {info['session']}` in {wt}" if info.get("session") else "") + ")")
                     gate = re.search(r"verify \((\w+) gate\)", f"{why}{info.get('rounds', '')}")
-                    _history.record("blocked", t, reason=why, log=info.get("log"), session=info.get("session"),
+                    # id: names this block for diagnose, which a second-resolution `at` can't (T-363)
+                    _history.record("blocked", t, id=os.urandom(6).hex(), reason=why, log=info.get("log"),
+                                    session=info.get("session"),
                                     asked=bool(info.get("asked")),  # gate: the layer a red gate blocked it on
                                     **({"gate": gate[1]} if gate else {}))
                     print(f"  blocked  {t['id']}  {why}")
