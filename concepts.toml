@@ -224,6 +224,14 @@ terms = ["import", "obsidian", "vault", "gh#", "write_back", "intake"]
 introduced_by = "T-013"
 
 [[component]]
+id = "plan.prep"
+concern = "planning"
+files = ["ergon/prep.py"]
+terms = ["ergon prep", "prep", "stale step"]
+# introduced_by: b9544e0 added ergon prep (T-327)
+introduced_by = "T-327"
+
+[[component]]
 id = "plan.fill"
 concern = "planning"
 files = ["ergon/fill.py"]
