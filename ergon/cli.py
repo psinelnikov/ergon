@@ -111,7 +111,10 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                keeps a ready task back prints `capped` with which tasks.
                                --watch (needs --budget-total) keeps rescanning for newly ready
                                tasks every --interval seconds (default 30) until the cap is hit
-                               or Ctrl-C (stop launching, let workers finish; a second kills them)
+                               or Ctrl-C (stop launching, let workers finish; a second kills them).
+                               A task this run already ran launches again, without a restart,
+                               once you answer it (`ergon answer`) or move it back to ready
+                               (`ergon set`, `ergon approve`); left untouched, it isn't rerun.
                                A reviewer's fail (`review` in .ergon.toml) goes back to the worker
                                and is reviewed again, up to review_rounds times, then blocks.
                                A branch that conflicts with its base goes back to its worker to merge
@@ -684,7 +687,8 @@ def main():
                    help="use only this %% of --budget-total as the cap (default 100)")
     d.add_argument("--watch", action="store_true",
                    help="keep running: rescan for newly ready tasks until Ctrl-C or --budget-total is reached; "
-                        "after a usage-limit stop it waits for the reset, then resumes the parked tasks")
+                        "after a usage-limit stop it waits for the reset, then resumes the parked tasks; a task you answer or "
+                        "move back to ready meanwhile is relaunched without a restart")
     d.add_argument("--interval", type=float, default=30, help="seconds between rescans for newly approved tasks while workers run, and with --watch (default 30)")
     d.add_argument("--escalate", action="store_true",
                    help="when a worker reports blocked, retry once one tier up (haiku→sonnet→opus)")

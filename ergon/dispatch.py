@@ -145,6 +145,34 @@ def add_note(t, note, who="dispatch"):
     t["_body"] = (body if "## Notes" in body else body + "\n\n## Notes") + f"\n- {_tasks.today()} {who}: {note}\n"
 
 
+def history_size():
+    """The history file's size in bytes, 0 if there's none yet. Rows are only ever appended."""
+    try:
+        return os.path.getsize(_history.path())
+    except OSError:
+        return 0
+
+
+def history_since(offset):
+    """(byte offset, row) for each well-formed history row starting at or after `offset`."""
+    out = []
+    try:
+        with open(_history.path(), "rb") as f:
+            f.seek(offset)
+            pos = offset
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    r = None
+                if isinstance(r, dict) and "event" in r:
+                    out.append((pos, r))
+                pos += len(line)
+    except OSError:
+        pass
+    return out
+
+
 def put_status(tid, status, note=None, who="dispatch", drop=()):
     t = _tasks.load(_config.ITEMS)[tid]
     t["status"] = status
@@ -3690,6 +3718,9 @@ def dispatch(args):
     agents, settings = worker_agents(), worker_settings()
     reviewer = review_agent() if _config.REVIEW else None
     tried, skipped, results = set(), {}, []
+    # T-325: task id -> the history file's size when its worker returned (its verdict). A later
+    # scan lets a task back out of `tried` if it's ready with something new since then.
+    ended = {}
     breaks, broken = [], set()  # this run's breakdowns (their info), and the epics they ran on
     bheld = {}  # shared mode: epic id -> the other dispatcher's breakdown claim last reported
     learns, learn_asked = [], set()  # this run's learn runs (their info), and the incidents they sent
@@ -3714,6 +3745,21 @@ def dispatch(args):
             if lim and lim[0] > now:
                 return True
         return False
+
+    def readied(tasks):
+        """T-325: take out of `tried` each task that finished this run and is ready again with
+        something new since its verdict: an `answered:` mark (every launch drops it) or a `status`
+        or `approved` history row written after it (a human moved it back). It may still wait on
+        a dependency (a blocked run files one) like any ready task. Its verdict is used up when
+        it's taken for launch, so one that comes back with nothing new, or whose relaunch fails
+        before its worker starts, stays out."""
+        back = [i for i in ended if i in tried and (tasks.get(i) or {}).get("status") == "ready"]
+        rows = history_since(min(ended[i] for i in back)) if any(not tasks[i].get("answered") for i in back) else []
+        for tid in back:
+            if tasks[tid].get("answered") or any(
+                    r.get("task") == tid and r.get("event") in ("status", "approved") and off >= ended[tid]
+                    for off, r in rows):
+                tried.discard(tid)
 
     def eligible(tasks, limit_free=False):
         epics.update(_tasks.load(_config.EPICS))  # another run or session may have closed one
@@ -4534,6 +4580,7 @@ def dispatch(args):
         try:
             return one(t, *rest)
         finally:
+            ended[t["id"]] = history_size()  # T-325: rows from here on are after its verdict
             line.leave(t["id"])
 
     def shared(a, b):
@@ -4855,6 +4902,8 @@ def dispatch(args):
                             if cap is not None and spent() >= cap:
                                 capped = True
                             limited_until.clear()
+                            if not (capped or unsynced or limit_wait):
+                                readied(_tasks.load(_config.ITEMS))
                             queue = [] if capped or unsynced or limit_wait else \
                                 list(eligible(_tasks.load(_config.ITEMS), limit_free))
                             if first_ready is None and not unsynced and not limit_wait:
@@ -4881,6 +4930,7 @@ def dispatch(args):
                                 # "component") or fewer than `overlap` of them
                                 beside = [o["id"] for o, _ in sharing]
                                 tried.add(t["id"])
+                                ended.pop(t["id"], None)  # T-325: its last verdict is used up
                                 # An answered question rides along to the worker; the mark goes with
                                 # the launch, so a retry after this run starts over.
                                 answered = t.get("answered") or None

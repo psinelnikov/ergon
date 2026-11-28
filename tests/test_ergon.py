@@ -3064,6 +3064,35 @@ class TestDispatch(DispatchProject):
         out = p.communicate(timeout=30)[0]
         self.assertEqual(self.status("T-001"), "blocked", out)
 
+    def test_watch_relaunches_a_blocked_task_moved_back_to_ready_once_per_move(self):  # T-325
+        import time
+        self.ergon("new", "task", "Job A", "--tier", "sonnet", "--touches", "a.txt")
+        stamp(self.task_file("T-001"))
+        self.env["FAKE_RESULT"] = "RESULT: blocked — needs a hand"
+        dispatched = lambda: events(self.root, "T-001").count("dispatched")
+        p = self.watch("--budget-total", "0.03")
+        for n in (1, 2):
+            self.wait_status("T-001", "blocked", p)
+            time.sleep(1.5)  # several scans: nobody touched it, so it isn't relaunched
+            self.assertEqual((self.status("T-001"), dispatched()), ("blocked", n))
+            # a human moves it back: launched again once what the block asked for (it filed T-002,
+            # then T-003, as a dependency) is seen to, whichever comes first
+            if n == 1:
+                self.ergon("set", "T-001", "status=ready")
+                time.sleep(1)
+                self.assertEqual(dispatched(), 1)  # ready, but waits on T-002
+            self.ergon("set", "T-001", "depends=")
+            if n == 2:
+                self.ergon("set", "T-001", "status=ready")
+            end = time.time() + 30
+            while dispatched() == n and time.time() < end:
+                time.sleep(0.1)
+        out = p.communicate(timeout=30)[0]  # 3 x $0.01 reaches the cap: the watch ends by itself
+        self.assertEqual(p.returncode, 0, out)
+        self.assertEqual(dispatched(), 3, out)
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual(len(re.findall(r"(?m)^\s+doing\s+T-001\b", out)), 3, out)
+
     def test_overlapping_touches_run_in_sequence(self):
         for touches in ("shared.py", "a.py"):
             with self.subTest(touches):
@@ -9160,6 +9189,31 @@ class TestAsking(DispatchProject):
         self.assertEqual((rows[6]["session"], rows[6]["after"]), ("s-1", "answer"))
         sonnet = [l.split() for l in self.ergon("stats").stdout.splitlines() if l.startswith("sonnet")][0]
         self.assertEqual(sonnet[:4], ["sonnet", "2", "1", "0"])  # the question isn't a block
+
+    def test_watch_resumes_a_task_answered_mid_run(self):  # T-325
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2",
+                              "--budget-total", "0.02"], cwd=self.root, env=self.env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            end = time.time() + 30
+            while not re.search(r"(?m)^asking: s-1$", self.text()) and time.time() < end:
+                time.sleep(0.1)
+            self.assertEqual(self.status("T-001"), "blocked")
+            time.sleep(1)  # scans that find it unanswered leave it be
+            self.assertEqual(events(self.root, "T-001").count("dispatched"), 1)
+            r = self.answer("use json")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = p.communicate(timeout=30)[0]  # 2 x $0.01 reaches the cap: the watch ends by itself
+        finally:
+            if p.poll() is None:
+                p.kill()
+        self.assertEqual(p.returncode, 0, out)
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertIn("answer   T-001  resumed s-1", out)
+        calls = self.calls()
+        self.assertEqual([(c["agent"], c["resume"]) for c in calls], [("SONNET", None), ("SONNET", "s-1")])
+        self.assertIn("Answer: use json", calls[1]["prompt"])
+        self.assertEqual(events(self.root, "T-001").count("dispatched"), 2)
 
     def test_review_interactive_answers(self):
         """T-042: the interactive review walks asking tasks too and answers them as `ergon answer` does."""
