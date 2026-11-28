@@ -15,6 +15,20 @@ from ergon import tasks as _tasks  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 
+
+def configure(test):
+    """Point ergon.config at test.root for this test only (T-356, same as test_concepts T-351):
+    configure() rebinds the module's globals, and left pointed at a temp checkout that's gone once
+    the test ends, later tests that read config.REPO check against it. Restored at cleanup."""
+    saved = dict(vars(_config))
+
+    def restore():
+        for k in set(vars(_config)) - set(saved):
+            delattr(_config, k)
+        vars(_config).update(saved)
+    test.addCleanup(restore)
+    _config.configure(test.root)
+
 MAP = """\
 [[concern]]
 id = "visibility"
@@ -96,7 +110,7 @@ class MockProject(Project):
         return p.read_text().split() if p.exists() else []
 
     def task(self, tid):
-        _config.configure(self.root)
+        configure(self)
         return _tasks.load(_config.ITEMS)[tid]
 
 
@@ -126,7 +140,7 @@ class TestMock(MockProject):
         self.mock()
         self.assertEqual(sorted(self.asked()), ["T-001", "T-002", "T-003"])
         self.assertEqual(sorted(p.name[:5] for p in self.files()), ["T-001", "T-002", "T-003"])
-        _config.configure(self.root)
+        configure(self)
         tasks = _tasks.load(_config.ITEMS)
         self.assertEqual([i for i in sorted(tasks) if M.visible(tasks[i])], ["T-001", "T-002", "T-003", "T-005"])
 
@@ -296,7 +310,7 @@ class TestLatestMock(MockProject):
         elsewhere.write_text(json.dumps(dict(good, hash="evil")))
         (self.dir / "T-001-20260106-000000.json").symlink_to(elsewhere)
         (self.dir / "T-0001-20260107-000000.json").write_text(json.dumps(good))  # another task's name
-        _config.configure(self.root)
+        configure(self)
         self.assertEqual(M.latest_mock("T-001"), ("T-001-20260101-000000.json", good))
         self.assertEqual(M.latest_mock("T-002"), (None, None))
         (self.dir / "T-001-20260101-000000.json").unlink()
