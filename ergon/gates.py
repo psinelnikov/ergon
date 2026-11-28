@@ -3713,8 +3713,8 @@ def is_flat_epic(path):
         return False
 
 
-# ---------- read-only guard (`hook guard --read-only`, the breakdown agent's) ----------
-# The breakdown agent is read-only by its dontAsk allowlist and by dispatch's `git status` check
+# ---------- read-only guard (`hook guard --read-only`, the breakdown and diagnose agents') ----------
+# The breakdown and diagnose agents are read-only by their dontAsk allowlists and by dispatch's `git status` check
 # after the run. This is a third layer, so it is an allowlist too, not a list of known writes:
 # the tools that only read, and shell commands made only of programs that only read (git and
 # ergon only with their read verbs), with no redirect to a file, no heredoc, no variable
@@ -3738,7 +3738,7 @@ ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[.*\])?\+?=", re.S)
 SUBSCRIPT_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\[.*\]\+?=", re.S)
 # Redirects that write nowhere: to /dev/null, or from one descriptor to another (2>&1, >&2, >&-).
 HARMLESS_REDIRECT = re.compile(r"(?:[0-9]*|&)>>?\|?[ \t]*/dev/null(?![^\s;&|()<>])|[0-9]*>&(?:[0-9]+|-)(?![^\s;&|()<>])")
-READ_ONLY_MSG = ("the breakdown agent is read-only: {what}. Read files with Read, Grep and Glob, and run only "
+READ_ONLY_MSG = ("this agent is read-only: {what}. Read files with Read, Grep and Glob, and run only "
                  "read-only commands (git log/show/diff/grep/ls-files/blame/status, ergon show/next/board/check, "
                  "ls, cat, head, tail, wc, grep), one program at a time, with no redirect to a file")
 

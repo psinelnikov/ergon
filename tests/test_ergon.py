@@ -584,7 +584,7 @@ class TestBasics(Project):
         for cmd in refused:
             self.assertIn("read-only", read_only_reason("Bash", {"command": cmd}) or "", cmd)
         for cmd in ("echo x > README.md", "git commit -qm x", "rm README.md"):  # through the hook
-            self.assertIn("ergon guard: the breakdown agent is read-only", self.guard("Bash", {"command": cmd}, ro), cmd)
+            self.assertIn("ergon guard: this agent is read-only", self.guard("Bash", {"command": cmd}, ro), cmd)
         p = str(self.root / "README.md")
         for tool, inp in (("Write", {"file_path": p, "content": "x"}),
                           ("Edit", {"file_path": p, "old_string": "hi", "new_string": "ho"}),
@@ -6945,7 +6945,7 @@ class TestBreakdown(DispatchProject):
         seen = [json.loads(l) for l in decisions.read_text().splitlines()]
         self.assertEqual([bool(s["denied"]) for s in seen], [True] * 5 + [False] * 2, seen)
         for s in seen[:5]:
-            self.assertIn("ergon guard: the breakdown agent is read-only", s["denied"][0])
+            self.assertIn("ergon guard: this agent is read-only", s["denied"][0])
         self.assertEqual((self.root / "README.md").read_text(), "hi\n")
         self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=self.root).stdout, head)
         self.assertFalse((Path(self.tmp.name) / "out").exists())
