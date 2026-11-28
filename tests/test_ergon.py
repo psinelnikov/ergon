@@ -3334,6 +3334,62 @@ class TestDispatch(DispatchProject):
         self.assertNotIn("no options given", text)
         self.ergon("check")
 
+    LENS_FACTS = (LENS_FOUND.replace(
+        "CRUX: how much to keep in memory\n",
+        "CRUX: how much to keep in memory\nOPTION-FIELD: Settled by: how many worker processes serve reads\n").replace(
+        "regret if we need many workers\n",
+        "regret if we need many workers\n"
+        "OPTION-FIELD: Checked: grep -n Process ergon/ found no second worker\n"
+        "OPTION-FIELD: Touches: ergon/cache.py\n"
+        "  OPTION-FIELD: Assumes: one worker process\n"
+        "OPTION-FIELD: Combines with: defer \u2014 the LRU now, the disk read as the fallback\n"))
+
+    def test_found_feature_fact_fields_are_filed_in_table_order(self):
+        """T-321: OPTION-FIELD lines under an OPTION line land under that option, in OPTION_FIELDS order."""
+        self.found_run(self.LENS_FACTS)
+        text = self.task_file("T-002").read_text()
+        sec = text.partition("## Options\n")[2].partition("\n## ")[0]
+        self.assertIn("Crux: how much to keep in memory\n  Settled by: how many worker processes serve reads\n"
+                      "- minimal: an LRU of 1000 entries\n  Optimizes for: a small change\n  Gives up: shared state\n"
+                      "  Regret if: we need many workers\n  Touches: ergon/cache.py\n  Assumes: one worker process\n"
+                      "  Checked: grep -n Process ergon/ found no second worker\n"
+                      "  Combines with: defer \u2014 the LRU now, the disk read as the fallback\n- durable:", sec)
+        self.assertIn("- durable: a redis cache layer\n  Optimizes for: sharing across hosts\n  Gives up: simplicity\n"
+                      "  Regret if: redis goes away\n- defer:", sec)
+        self.assertNotIn("not filed", text)
+        self.ergon("check")
+        shown = self.ergon("show", "T-002").stdout
+        self.assertIn("Assumes: one worker process", shown)
+
+    def test_found_fact_field_with_recommendation_wording_files_no_options(self):
+        self.found_run(self.LENS_FACTS.replace("found no second worker", "found the best fit"))
+        text = self.task_file("T-002").read_text()
+        self.assertEqual(self.status("T-002"), "proposed")
+        self.assertNotIn("## Options", text)
+        self.assertIn("options from T-001 not filed: the minimal option uses recommendation wording (best)", text)
+
+    def test_found_fact_field_out_of_place_files_no_options(self):
+        # each line goes in before the OPTION line named: defer's is the first, durable's follows minimal's
+        for field, before, said in (("Touches: x.py", "defer", "before any OPTION line"),
+                                    ("Smell: odd", "durable", "label isn't a field"),
+                                    ("Settled by: x", "durable", "after an OPTION line"),
+                                    ("Undo cost:", "durable", "`Undo cost:` with no text")):
+            with self.subTest(said):
+                self.setUp()
+                at = f"OPTION: {before}:"
+                self.found_run(self.LENS_FOUND.replace(at, f"OPTION-FIELD: {field}\n{at}"))
+                text = self.task_file("T-002").read_text()
+                self.assertNotIn("## Options", text)
+                self.assertIn("options from T-001 not filed", text)
+                self.assertIn(said, text)
+
+    def test_found_three_fields_only_parse_as_before(self):
+        from ergon.dispatch import parse_found
+        [(_, _, extra)] = parse_found("FOUND: " + self.LENS_FOUND)
+        self.assertEqual([sorted(e) for e in extra["lens"]],
+                         [sorted(["lens", "approach", "optimizes", "gives_up", "regret"])] * 3)
+        self.assertEqual(sorted(extra), ["category", "crux", "lens"])
+
     def test_found_feature_malformed_lens_options_are_named(self):
         bad = self.LENS_FOUND.replace("OPTION: defer:", "OPTION: risk:").replace("gives up lookup speed", "gives up").replace(
             "a small change", "the best small change")
@@ -6624,11 +6680,11 @@ class TestBreakdown(DispatchProject):
             "no `defer` option": None,
             "the {} option is under half": "under half the median option's length",
             "{} uses recommendation wording": "no wording that marks one as the pick",
-            # the optional fact fields (T-319): a breakdown is asked for them by T-321, not yet
-            "the crux's `{}:` line has no text": None,
-            "the {} option has {} with no text": None,
-            "the {} option's `Combines with:`": None,
-            "the {} option's `Precedent:`": None,  # T-320: a Precedent's path:line that isn't in the checkout
+            # the optional fact fields (T-319), which a breakdown is asked for (T-321)
+            "the crux's `{}:` line has no text": "`Settled by:` label is never written with no text",
+            "the {} option has {} with no text": "a fact field or `Settled by:` label is never written with no text",
+            "the {} option's `Combines with:`": "a `Combines with:` names only lenses the block has an option for",
+            "the {} option's `Precedent:`": "a `Precedent:` `path:line` is a file and line in the checkout",
         }
 
         def lead(node):
@@ -6673,6 +6729,45 @@ class TestBreakdown(DispatchProject):
                 self.assertIn(rules[key], md, r)
         for k in ("title is", "no END TASK line", "past the first", "<protect>", "{} uses recommendation wording"):
             self.assertTrue(any(r.startswith(k) for r in reasons), k)  # the extraction still finds them
+
+    def test_breakdown_files_fact_fields_and_refuses_one_that_recommends(self):
+        """T-321: a block's fact fields are filed with its options; recommendation wording in one refuses the block."""
+        self.new_epic()
+        approve_epic(self)
+        blk = "TASK: %s\ntier: haiku\ntier_why: w\ncategory: feature\ntouches:\ndepends:\n## What\nx\n## Done when\n- y\n%sEND TASK\n"
+        facts = LENS_OPTIONS.replace("Crux: how much to build now\n",
+                                     "Crux: how much to build now\n  Settled by: whether a second caller is planned\n").replace(
+            "  Regret if: a second caller shows up\n",
+            "  Regret if: a second caller shows up\n  Checked: git grep found one caller\n  Assumes: one caller\n")
+        self.env["FAKE_BREAKDOWN"] = (blk % ("Facts", facts)
+                                      + blk % ("Pushy", facts.replace("found one caller", "found the preferred caller"))
+                                      + "RESULT: done\n")
+        out = self.ergon("breakdown", "E-001").stdout
+        self.assertIn("block 2 refused (Pushy): `## Options`: the minimal option uses recommendation wording (preferred)", out)
+        text = self.task_file("T-001").read_text()
+        self.assertIn("Crux: how much to build now\n  Settled by: whether a second caller is planned\n- minimal:", text)
+        self.assertIn("  Regret if: a second caller shows up\n  Assumes: one caller\n  Checked: git grep found one caller\n"
+                      "- durable:", text)
+        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 1)
+        self.ergon("check")
+
+    def test_prompts_name_the_fact_fields(self):
+        """T-321: the worker, breakdown and reviewer prompts name every fact field, say they are
+        optional and ask for `Checked:` to record a check the agent ran."""
+        from ergon import dispatch as D, tasks as T
+        labels = [label for _, label in T.FACT_FIELDS]
+        self.assertIn(", ".join(f"`{l}`" for l in labels), D.FOUND_CLAUSE)  # written out, in table order
+        self.assertIn(", ".join(labels), D.REVIEW_FOUND)
+        texts = {"FOUND_CLAUSE": D.FOUND_CLAUSE, "BREAKDOWN_PROMPT": D.BREAKDOWN_PROMPT, "REVIEW_FOUND": D.REVIEW_FOUND}
+        for a in ("haiku", "sonnet", "opus", "breakdown"):
+            texts[a] = (ERGON.parent / "agents" / f"task-{a}.md").read_text()
+        for name, text in texts.items():
+            with self.subTest(name):
+                for l in labels + ["Settled by"] * (name != "REVIEW_FOUND"):
+                    self.assertIn(l, text)
+                self.assertIn("optional", text)
+                self.assertRegex(text, r"`Checked:` (?:what you ran|as a check the worker ran)")
+                self.assertNotIn("recommend", text.lower())
 
     def test_breakdown_refuses_a_one_option_feature_and_files_the_rest(self):
         self.new_epic()
@@ -8336,6 +8431,18 @@ class TestAutoApproveReview(DispatchProject):
         self.assertIn("approved by inheritance", prompt)
         self.assertIn("hides security-sensitive work", prompt)
         self.assertEqual(self.status("T-002"), "ready")
+
+    def test_review_prompt_shows_each_options_fact_fields(self):
+        from ergon.dispatch import found_lines, parse_found
+        found = parse_found("FOUND: Cache it \u2014 slow\nCRUX: c\nOPTION-FIELD: Settled by: s\n"
+                            "OPTION: minimal: lru \u2014 optimizes for a \u2014 gives up b \u2014 regret if r\n"
+                            "OPTION-FIELD: Checked: ran x\nOPTION-FIELD: Touches: t.py\n"
+                            "OPTION: defer: none \u2014 optimizes for a \u2014 gives up b \u2014 regret if r\n")
+        self.assertIn("  crux: c\n    Settled by: s\n"
+                      "  option: minimal: lru \u2014 optimizes for a \u2014 gives up b \u2014 regret if r\n"
+                      "    Touches: t.py\n    Checked: ran x\n"
+                      "  option: defer: none \u2014 optimizes for a \u2014 gives up b \u2014 regret if r\n\n",
+                      found_lines(found))
 
     def test_review_prompt_without_found_lines_has_no_section(self):
         self.ergon("new", "task", "Reviewed", "--tier", "haiku")
