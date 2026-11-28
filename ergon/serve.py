@@ -594,6 +594,17 @@ def live_rows(rows, now):
     return "".join(out)
 
 
+def blocked_parts(t, tasks, rows):
+    """A blocked task's diagnosis and the step filed for it (tasks.blocked_view, T-338), as
+    escaped HTML lines: the agent's text is model output, escaped like task text."""
+    v = _tasks.blocked_view(t, tasks, rows)
+    if v["diagnosis"] is not None:
+        out = [f"diagnosis: {link_ids(esc(v['diagnosis']), tasks)}", f"next: {link_ids(esc(v['step']), tasks)}"]
+    else:
+        out = [esc(v["pending"]) + (f" (log {log_link(v['log'])})" if v["log"] else "")]
+    return out + [f"act: <code>{esc(v['act'])}</code>"]
+
+
 def board_page(nonce):
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
     rows = _history.read()
@@ -628,7 +639,9 @@ def board_page(nonce):
         if group:
             more = ' <a class=more href="/review">review them →</a>' if status == "proposed" else ""
             b.append(f'<h2 id="{status}">{esc(status.upper())} ({len(group)}){more}</h2><ul class=tasks>')
-            b.extend(task_li(t, tasks, last_review(trails.get(t["id"], [])) if status == "review" else "")
+            b.extend(task_li(t, tasks, last_review(trails.get(t["id"], [])) if status == "review" else
+                             f'<span class=flags><br>{"<br>".join(blocked_parts(t, tasks, rows))}</span>'
+                             if _tasks.is_blocked(t) else "")
                      for t in group)
             b.append("</ul>")
     parents = [(t, _tasks.follow_ups(t, tasks)) for t in sorted(tasks.values(), key=lambda t: t["id"])
@@ -901,7 +914,8 @@ def task_page(tid, nonce):
     t = tasks.get(tid)
     if not t:
         return None
-    trail = by_task(_history.read()).get(tid, [])
+    rows = _history.read()
+    trail = by_task(rows).get(tid, [])
     b = [f'<div class=top><a href="/">← board</a><span class=crumb>{esc(_config.HOME.name)}</span></div>',
          f'<h1>{esc(tid)} {esc(t.get("title"))}</h1>',
          f'<p><span class="status st-{esc(t["status"])}">{esc(t["status"])}</span> · '
@@ -915,6 +929,9 @@ def task_page(tid, nonce):
             b.append(f"<p>Q{n} {esc(q)}</p>")
             if o:
                 b.append("<ul class=options>" + "".join(f"<li>{esc(x)}</li>" for x in o) + "</ul>")
+
+    if _tasks.is_blocked(t):
+        b.append("<h2>Blocked</h2>" + "".join(f"<p>{p}</p>" for p in blocked_parts(t, tasks, rows)))
 
     fus = _tasks.follow_ups(t, tasks, open_only=False)
     if fus:

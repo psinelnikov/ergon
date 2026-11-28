@@ -7370,6 +7370,128 @@ class TestDiagnose(DispatchProject):
         self.assertEqual(self.front("T-001"), before)  # the replan asks for touches and tier; it changes neither
         [created] = self.rows("created", "T-003")
         self.assertEqual(created["by"], "diagnose")
+        # T-338: `ergon review` shows the diagnosis and the filed re-plan from the real rows
+        out = self.ergon("review").stdout
+        blocked = out.split("\nBLOCKED (1)", 1)[1]
+        self.assertIn("diagnosis: the task needs the companion repo it doesn't touch", blocked)
+        self.assertIn("next: re-plan T-003 (proposed)", blocked)
+        self.assertIn("act: ergon approve T-003", blocked)
+
+
+class TestReviewBlocked(Project):
+    """T-338: `ergon review`'s BLOCKED section, from history rows as diagnose.py writes them."""
+
+    AT = "2026-11-28T10:00:00+00:00"
+
+    def setUp(self):
+        super().setUp()
+        self.ergon("new", "task", "Stuck thing", "--tier", "sonnet")  # T-001, blocked
+        self.ergon("new", "task", "The fix", "--tier", "haiku")  # T-002, filed for it
+        self.set("T-001", "blocked")
+        self.rows = [dict(at=self.AT, task="T-001", epic=None, event="blocked", reason="the db is down",
+                          log="tasks/runs/T-001-20261128-100000.json")]
+
+    def set(self, tid, status, extra=""):
+        f = self.task_file(tid)
+        f.write_text(re.sub(r"^status: \w+$", f"status: {status}{extra}", f.read_text(), flags=re.M))
+
+    def add(self, event, at="2026-11-28T10:05:00+00:00", **kw):
+        self.rows.append(dict(at=at, task="T-001", epic=None, event=event, **kw))
+
+    def diagnosed(self, **kw):
+        self.add("diagnosed", block=self.AT, diagnosis="the test <db> was down", **kw)
+
+    def section(self):
+        path = self.root / "tasks" / "runs" / "history.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(r) + "\n" for r in self.rows))
+        out = self.ergon("review").stdout
+        self.assertIn("\nBLOCKED (1)", out)
+        return out.split("\nBLOCKED (1)", 1)[1]
+
+    def test_fix_proposed(self):
+        self.diagnosed(next="fix")
+        self.add("diagnosis_next", step="fix", block=self.AT, filed="T-002", status="proposed")
+        got = self.section()
+        self.assertIn("  T-001  sonnet  Stuck thing", got)
+        self.assertIn("diagnosis: the test <db> was down", got)
+        self.assertIn("next: fix T-002 (proposed)", got)
+        self.assertIn("act: ergon approve T-002", got)
+
+    def test_fix_ready(self):
+        self.set("T-002", "ready")
+        self.diagnosed(next="fix")
+        self.add("diagnosis_next", step="fix", block=self.AT, filed="T-002", status="ready")
+        got = self.section()
+        self.assertIn("next: fix T-002 (ready)", got)
+        self.assertIn("act: ergon dispatch (runs T-002, then T-001)", got)
+
+    def test_retried(self):
+        self.diagnosed(next="retry")
+        self.add("diagnosis_next", at="2026-11-28T10:07:00+00:00", step="retry", block=self.AT, moved=True)
+        got = self.section()
+        self.assertIn("next: retried at 10:07", got)
+        self.assertIn("act: ergon dispatch", got)
+
+    def test_replan(self):
+        self.diagnosed(next="replan")
+        self.add("diagnosis_next", step="replan", block=self.AT, filed="T-002", status="proposed")
+        got = self.section()
+        self.assertIn("next: re-plan T-002 (proposed)", got)
+        self.assertIn("act: ergon approve T-002 (a human task: you do it, then close it)", got)
+
+    def test_waits_for_you_after_a_repeated_block(self):
+        self.diagnosed(next="retry")
+        self.add("diagnosis_next", step="none", wanted="retry", block=self.AT,
+                 refused="it blocked again for the same reason (the db is down) after the retry of 09:00")
+        got = self.section()
+        self.assertIn("next: waits for you (it blocked again for the same reason (the db is down)", got)
+        self.assertIn("act: ergon show T-001, then `ergon set T-001 status=ready`", got)
+
+    def test_retry_refused_waits_for_you(self):
+        self.diagnosed(next="retry")
+        self.add("diagnosis_next", step="retry", block=self.AT, refused="its brief changed since it was approved")
+        self.assertIn("next: waits for you (its brief changed since it was approved)", self.section())
+
+    def test_no_next_step(self):
+        self.diagnosed(next="none", warning="the reply has no NEXT line")
+        self.assertIn("next: none (the reply has no NEXT line); waits for you", self.section())
+
+    def test_pending_keeps_the_log(self):
+        got = self.section()
+        self.assertIn("diagnosis pending (log tasks/runs/T-001-20261128-100000.json)", got)
+        self.assertIn("act: ergon diagnose T-001", got)
+        self.assertNotIn("diagnosis:", got)
+
+    def test_pending_after_an_earlier_retry(self):
+        self.add("diagnosis_next", at="2026-11-28T09:30:00+00:00", step="retry",
+                 block="2026-11-28T09:00:00+00:00", moved=True)
+        self.assertIn("diagnosis pending (retried at 09:30 for an earlier block)", self.section())
+
+    def test_diagnose_off(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text("diagnose = false\n" + cfg.read_text())
+        got = self.section()
+        self.assertIn("diagnose = false (log tasks/runs/T-001-20261128-100000.json)", got)
+        self.assertIn("act: ergon diagnose T-001", got)
+
+    def test_failed_diagnosis(self):
+        self.add("diagnose_failed", block=self.AT, reason="diagnose output wasn't JSON")
+        self.assertIn("diagnosis failed: diagnose output wasn't JSON", self.section())
+
+    def test_an_older_blocks_diagnosis_is_not_this_ones(self):
+        self.diagnosed(next="fix")
+        self.add("blocked", at="2026-11-28T11:00:00+00:00", reason="again", log="tasks/runs/T-001-2.json")
+        self.assertIn("diagnosis pending (log tasks/runs/T-001-2.json)", self.section())
+
+    def test_asking_and_limited_are_not_listed(self):
+        self.ergon("new", "task", "Asks", "--tier", "sonnet")  # T-003
+        self.ergon("new", "task", "Limited", "--tier", "sonnet")  # T-004
+        self.set("T-003", "blocked", "\nasking: s-1")
+        self.set("T-004", "blocked", "\nlimited: 2026-11-28T12:00:00Z worker")
+        got = self.section()  # BLOCKED (1): T-001 only
+        self.assertNotIn("T-003", got)
+        self.assertNotIn("T-004", got)
 
 
 def history(root):

@@ -1501,6 +1501,44 @@ class TestReviewGroups(ServeFixture):
         self.assertIn("&lt;script&gt;alert(&quot;x&quot;)", page)
 
 
+class TestBlocked(ServeFixture):
+    """T-338: a blocked task's diagnosis and filed next step on the board's BLOCKED group and on
+    /t/T-NNN, escaped (the diagnosis is model output), the filed task linked."""
+
+    def block(self, *extra):
+        f = self.task_file("T-002")
+        f.write_text(re.sub(r"^status: \w+$", "status: blocked", f.read_text(), flags=re.M))
+        at = "2026-11-16T14:00:00+00:00"
+        rows = [row(at, "T-002", "blocked", reason="red", log="tasks/runs/T-002-20261116-140000.json")]
+        rows += [dict(r, block=at) for r in extra]
+        with open(self.runs / "history.jsonl", "a") as h:
+            h.write("".join(json.dumps(r) + "\n" for r in rows))
+
+    def test_diagnosis_and_filed_fix_escaped_and_linked(self):
+        self.block(row("2026-11-16T14:05:00+00:00", "T-002", "diagnosed", diagnosis="cause " + HOSTILE),
+                   row("2026-11-16T14:05:01+00:00", "T-002", "diagnosis_next", step="fix", filed="T-005",
+                       status="proposed"))
+        for path in ("/", "/t/T-002"):
+            page = self.req("GET", path)[2]
+            self.assertNotIn("<script>alert", page)
+            self.assertNotIn("<img src=x", page)
+            self.assertIn("diagnosis: cause &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", page)
+            self.assertIn('next: fix <a href="/t/T-005">T-005</a> (proposed)', page)
+            self.assertIn("act: <code>ergon approve T-005</code>", page)
+        self.assertIn("<h2>Blocked</h2>", self.req("GET", "/t/T-002")[2])
+        board = self.req("GET", "/")[2]
+        group = re.search(r'<h2 id="blocked">.*?</ul>', board, re.S)[0]
+        self.assertIn("diagnosis: cause", group)
+
+    def test_pending_keeps_the_log(self):
+        self.block()
+        page = self.req("GET", "/t/T-002")[2]
+        self.assertIn('diagnosis pending (log <a href="/runs/T-002-20261116-140000.json">T-002-20261116-140000.json</a>)',
+                      page)
+        self.assertIn("act: <code>ergon diagnose T-002</code>", page)
+        self.assertNotIn("<h2>Blocked</h2>", self.req("GET", "/t/T-001")[2])
+
+
 MOCK_BODY = {"where": "/review", "nodes": [
     {"type": "heading", "level": 2, "text": 'Planned "card" <b>bold</b>'},
     {"type": "text", "text": "T-042 ready <img src=x>", "mono": True},

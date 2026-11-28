@@ -786,6 +786,78 @@ def limited(t):
     return limited_mark(t.get("limited")) if t.get("status") == "blocked" else None
 
 
+def is_blocked(t):
+    """Blocked by a fault: blocked, and neither parked on a question nor by the usage limit."""
+    return t.get("status") == "blocked" and not is_asking(t) and not t.get("limited")
+
+
+def blocked_view(t, tasks, rows):
+    """What `ergon review`, the board and /t/T-NNN say about blocked task t (T-338), from the
+    history `rows`: the newest `blocked` row and the `diagnosed` / `diagnose_failed` /
+    `diagnosis_next` rows naming it (diagnose.py). Returns {diagnosis (None when there is none),
+    pending (why there is none), step (the next step filed for it), filed (the task it filed, or
+    None), act (the command that acts on it), log (the blocked run's log)}. Read-only."""
+    tid = t["id"]
+    mine = [r for r in rows if r.get("task") == tid]
+    blocked = next((r for r in reversed(mine) if r.get("event") == "blocked"), None)
+    out = {"diagnosis": None, "pending": None, "step": None, "filed": None,
+           "act": f"ergon show {tid}", "log": (blocked or {}).get("log")}
+    wait = (f"ergon show {tid}, then `ergon set {tid} status=ready` to relaunch it or "
+            f"`ergon close {tid} --as dropped --reason R`")
+    if not blocked:
+        out.update(pending="no `blocked` history row (blocked by hand?), nothing to diagnose", act=wait)
+        return out
+    at = blocked.get("at")
+    of = [r for r in mine if r.get("block") == at]
+    diag = next((r for r in reversed(of) if r.get("event") == "diagnosed"), None)
+    retries = [r for r in mine if r.get("event") == "diagnosis_next" and r.get("step") == "retry"
+               and r.get("moved") and r.get("block") != at]
+    earlier = f" (retried at {hhmm(retries[-1].get('at'))} for an earlier block)" if retries else ""
+    if not diag:
+        failed = next((r for r in reversed(of) if r.get("event") == "diagnose_failed"), None)
+        if failed:
+            out["pending"] = f"diagnosis failed: {failed.get('reason')}"
+        elif _config.CFG.get("diagnose", True) is False:
+            out["pending"] = "diagnose = false"
+        else:
+            out["pending"] = "diagnosis pending"
+        out["pending"] += earlier
+        out["act"] = f"ergon diagnose {tid}"
+        return out
+    out["diagnosis"] = diag.get("diagnosis") or ""
+    step = next((r for r in reversed(of) if r.get("event") == "diagnosis_next"), None)
+    if not step:
+        why = diag.get("warning")
+        out.update(step="none" + (f" ({why})" if why else "") + "; waits for you", act=wait)
+        return out
+    kind, fid = step.get("step"), step.get("filed")
+    if kind in ("fix", "replan") and fid:
+        st = tasks.get(fid, {}).get("status") or step.get("status") or "?"
+        out["filed"] = fid
+        out["step"] = f"{'fix' if kind == 'fix' else 're-plan'} {fid} ({st})"
+        if st == "proposed":
+            out["act"] = f"ergon approve {fid}" + (" (a human task: you do it, then close it)" if kind == "replan" else "")
+        elif st in ("ready", "doing", "review"):
+            out["act"] = (f"ergon dispatch (runs {fid}, then {tid})" if kind == "fix" and st != "review"
+                          else f"ergon accept {fid}" if st == "review" else f"ergon show {fid}")
+        elif st == "done":
+            out["act"] = f"ergon set {tid} status=ready"
+        else:
+            out.update(step=out["step"] + "; waits for you", act=wait)
+    elif kind == "retry" and step.get("moved"):
+        out.update(step=f"retried at {hhmm(step.get('at'))}", act="ergon dispatch")
+    else:
+        why = step.get("refused") or step.get("error") or "no step taken"
+        out.update(step=f"waits for you ({why})", act=wait)
+    return out
+
+
+def hhmm(at):
+    """HH:MM of a history row's `at` (local ISO), or the text as it is."""
+    m = re.match(r"\d{4}-\d\d-\d\dT(\d\d:\d\d)", str(at or ""))
+    return m[1] if m else str(at or "?")
+
+
 # In shared mode a task dispatch held at `review` has its task/<ID> branch in one clone only (task
 # branches are never pushed). Dispatch's Note names that clone: `held: <user>@<host>`.
 HELD = re.compile(r"^- \d{4}-\d\d-\d\d dispatch: .*?\bheld: ([^\s)]+)", re.M)
@@ -1100,7 +1172,21 @@ def review(args):
             for n, (q, opts) in enumerate(_dispatch.asked(t)[0], 1):
                 print(f"         Q{n} {q}" + (f"  [{' | '.join(opts)}]" if opts else ""))
         print('\nfrom your own terminal:  ergon answer <ID> "<text>"   or   ergon answer <ID>  (pick from the options)')
-    held = sorted((t for t in tasks.values() if t["status"] == "review"), key=lambda t: t["id"])
+    stuck = sorted((t for t in tasks.values() if is_blocked(t)), key=lambda t: t["id"])
+    if stuck:
+        rows = _history.read()
+        print(f"\nBLOCKED ({len(stuck)}): each block's diagnosis and the step filed for it "
+              f"(the full text is in its Notes: ergon show <ID>)")
+        for t in stuck:
+            v = blocked_view(t, tasks, rows)
+            print(line(t, tasks))
+            if v["diagnosis"] is not None:
+                print(f"         diagnosis: {v['diagnosis']}")
+                print(f"         next: {v['step']}")
+            else:
+                print(f"         {v['pending']}" + (f" (log {v['log']})" if v["log"] else ""))
+            print(f"         act: {v['act']}")
+    held =sorted((t for t in tasks.values() if t["status"] == "review"), key=lambda t: t["id"])
     if held:
         print(f"\nAWAITING ACCEPTANCE ({len(held)}): finished branches, not merged")
         for t in held:
