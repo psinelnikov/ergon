@@ -165,10 +165,15 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                diff and uncommitted files, and the brief, and replies DIAGNOSIS: and
                                one NEXT: fix (+ one TASK block) | retry — why | replan — note. Writes
                                a `diagnosis:` Notes line and a `diagnosed` history row naming the
-                               block; files nothing. A missing NEXT or a refused block is written as
-                               next: none with a warning. Refuses a task that isn't blocked, is
-                               limited or asking, or whose block is already diagnosed. Nothing is
-                               written if a checkout or the worktree changed during the run
+                               block, then acts on NEXT: fix files the TASK block as a task the blocked
+                               one depends on; retry moves the task back to ready (only if its approval
+                               holds, and a red gate is green on the base); replan files a human task
+                               the blocked one depends on. Once only: a task that blocks again for the
+                               same reason after a retry gets no next step and waits for a human. A
+                               missing NEXT or a refused block is written as next: none with a warning.
+                               Refuses a task that isn't blocked, is limited or asking, or whose block
+                               is already diagnosed. Nothing is written if a checkout or the worktree
+                               changed during the run
   ergon stats [--since DATE] [--epic E] [--approver NAME | --approvers]
                                read-only: per tier, runs / done / blocked / block rate / cost /
                                timeouts from <state>/runs/*.json, epic breakdown runs and cost from
