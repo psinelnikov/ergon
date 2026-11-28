@@ -170,7 +170,9 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                holds, and a red gate is green on the base); replan files a human task
                                the blocked one depends on. Once only: a task that blocks again for the
                                same reason after a retry gets no next step and waits for a human. A
-                               missing NEXT or a refused block is written as next: none with a warning.
+                               second retry since the task's approval is refused whatever the reason;
+                               a new approval earns one more. A missing NEXT or a refused block is
+                               written as next: none with a warning.
                                Refuses a task that isn't blocked, is limited or asking, or whose block
                                is already diagnosed. Nothing is written if a checkout or the worktree
                                changed during the run
