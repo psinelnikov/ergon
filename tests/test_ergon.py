@@ -7512,6 +7512,17 @@ class TestReviewBlocked(Project):
         self.add("blocked", at="2026-11-28T11:00:00+00:00", reason="again", log="tasks/runs/T-001-2.json")
         self.assertIn("diagnosis pending (log tasks/runs/T-001-2.json)", self.section())
 
+    def test_a_same_second_reblock_reads_pending_until_diagnosed(self):
+        # T-364: two blocks in one second share an `at`; the block's id tells them apart
+        self.rows[0]["id"] = "aaaa"
+        self.diagnosed(next="fix", block_id="aaaa")
+        self.add("blocked", at=self.AT, id="bbbb", reason="again", log="tasks/runs/T-001-2.json")
+        got = self.section()
+        self.assertIn("diagnosis pending (log tasks/runs/T-001-2.json)", got)
+        self.assertNotIn("diagnosis:", got)
+        self.add("diagnosed", block=self.AT, block_id="bbbb", diagnosis="the second one")
+        self.assertIn("diagnosis: the second one", self.section())
+
     def test_asking_and_limited_are_not_listed(self):
         self.ergon("new", "task", "Asks", "--tier", "sonnet")  # T-003
         self.ergon("new", "task", "Limited", "--tier", "sonnet")  # T-004
