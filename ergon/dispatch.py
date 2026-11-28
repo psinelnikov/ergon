@@ -1140,9 +1140,10 @@ def file_found(t, found, epics, vouch=True):
     return made
 
 
-def file_human(t, why, epics):
-    """A worker reported `RESULT: blocked`: file a proposed human-tier task for what it asked
-    for and make the blocked task depend on it. Caller holds the state lock."""
+def file_human(t, why, epics, by="blocked"):
+    """A worker reported `RESULT: blocked` (or a diagnosis said `NEXT: replan`, by="diagnose"):
+    file a proposed human-tier task for what it asked for and make the blocked task depend on it.
+    Caller holds the state lock."""
     tid = _tasks.next_id(_config.ITEMS, "T")
     title = why if len(why) <= 100 else why[:97].rstrip() + "..."
     body = _tasks.TASK_BODY.replace("## What\n", f"## What\n{why}\n", 1)
@@ -1151,7 +1152,7 @@ def file_human(t, why, epics):
             "source": t["id"], "created": _tasks.today(), "approved": "", "tier_why": "",
             "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
     _tasks.dump(meta, _tasks.TASK_KEYS)
-    _history.record("created", meta, tier="human", title=title, source=t["id"], by="blocked")
+    _history.record("created", meta, tier="human", title=title, source=t["id"], by=by)
     cur = _tasks.load(_config.ITEMS)[t["id"]]
     cur["depends"] = list(cur.get("depends") or []) + [tid]
     _tasks.dump(cur, _tasks.TASK_KEYS)
@@ -1302,8 +1303,10 @@ def suppress_ok_paths(t):
 def approval_record(t):
     """What an `approved` history row records of t, and a launch's `dispatched` row too
     (approved_touches, approved_harden and approved_suppress_ok read it back): its touches:,
-    harden: and suppress_ok: as they are."""
-    return {"touches": list(t.get("touches") or []), "harden": harden_ids(t), "suppress_ok": suppress_ok_paths(t)}
+    harden: and suppress_ok: as they are, and its brief digest (diagnose's retry reads it back:
+    a task goes back to ready only on the brief that was approved)."""
+    return {"touches": list(t.get("touches") or []), "harden": harden_ids(t), "suppress_ok": suppress_ok_paths(t),
+            "digest": _tasks.brief_digest(t)}
 
 
 def _approved(t, key, rows=None):
@@ -4588,8 +4591,10 @@ def dispatch(args):
                 else:
                     put_status(t["id"], "blocked", f"{why}{info.get('rounds', '')} (log {info['log']}"
                                + (f", `claude --resume {info['session']}` in {wt}" if info.get("session") else "") + ")")
+                    gate = re.search(r"verify \((\w+) gate\)", f"{why}{info.get('rounds', '')}")
                     _history.record("blocked", t, reason=why, log=info.get("log"), session=info.get("session"),
-                                    asked=bool(info.get("asked")))
+                                    asked=bool(info.get("asked")),  # gate: the layer a red gate blocked it on
+                                    **({"gate": gate[1]} if gate else {}))
                     print(f"  blocked  {t['id']}  {why}")
                 if info.get("policy"):
                     cur = _tasks.load(_config.ITEMS)[t["id"]]
