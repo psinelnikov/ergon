@@ -5,6 +5,7 @@ Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discove
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,7 +32,8 @@ answer yet commits, then ends with $FAKE_ASK (QUESTION lines) and RESULT: asking
 without --agent it is dispatch's 5-hour-window probe: it counts itself in $FAKE_PROBES and, with
 $FAKE_FIVE_HOUR set (|-separated utilizations, the nth probe the nth, the last repeating), streams
 a rate_limit_event; without it, no window, as on an API key. With $FAKE_PROBE_LIMIT the probe
-itself ends the way a still-limited login does ($FAKE_LIMIT_TEXT). A worker writes its task ID over
+itself ends the way a still-limited login does ($FAKE_LIMIT_TEXT), until the epoch reset that text
+ends with (if any) has passed. A worker writes its task ID over
 $FAKE_SHARED (and $FAKE_PUB_SHARED in the companion) too, so two tasks conflict, and sleeps
 $FAKE_SLEEP_<TIER> first. Handed a conflict round, it merges each base named and keeps both sides
 of each conflicted file, then ends $FAKE_CONFLICT_RESULT (default RESULT: done), and so does an
@@ -2035,6 +2037,7 @@ class TestEpicQuestions(Project):
         for prompt in self.prompts(r):
             self.assertLessEqual(len(self.listed(prompt)), 4, prompt)
             self.assertIn("or your own words", prompt)
+            self.assertIn("several combine", prompt)
             self.assertNotIn("recommend", prompt.lower())
             self.assertNotIn("\x1b", prompt)
         return r
@@ -2092,7 +2095,7 @@ class TestEpicQuestions(Project):
         self.assertEqual([c["known"].get("answer") for c in self.calls()], [None, None, "vague"])
 
     def test_several_picked_numbers_combine_their_texts_with_no_clarifying_round(self):  # T-303
-        r = self.ask(answers=["1 and 4", "2 and 3 - if no UI work, show diagrams"])
+        r = self.ask(answers=["1 4", "2 and 3 - if no UI work, show diagrams"])
         ps = self.prompts(r)
         self.assertEqual(len(ps), 2, r.stdout)
         why, done = self.listed(ps[0]), self.listed(ps[1])
@@ -2114,6 +2117,8 @@ class TestEpicQuestions(Project):
         from ergon import tasks
         shown = ["Alpha", "Bravo.", "Charlie", "Delta"]
         for got, want in (("1 and 4", "Alpha. Delta."), ("2, 3", "Bravo. Charlie."), ("4+1", "Delta. Alpha."),
+                          ("1 4", "Alpha. Delta."), ("3  1 2", "Charlie. Alpha. Bravo."), ("1 3 - also X", "Alpha. Charlie. also X"),
+                          ("1 2 people wait", None), ("1 9", None),
                           ("2 & 2", "Bravo."), ("2 and 3 — also X, Y", "Bravo. Charlie. also X, Y"),
                           ("3: only for admins", "Charlie. only for admins"),
                           ("1 and 9 more", None), ("9 and 1 - also X", None), ("1, 2 people wait", None),
@@ -6506,6 +6511,36 @@ class TestBreakdown(DispatchProject):
 
     def field(self, tid, key):
         return re.search(rf"^{key}:[ \t]*(.*)$", self.task_file(tid).read_text(), re.M).group(1)
+
+    def test_ctrl_c_during_the_call_exits_on_one_line_and_kills_claude(self):
+        """T-309: Ctrl-C while `claude -p` runs prints no traceback, exits non-zero with one
+        `interrupted` line, and kills the call (it runs in its own session, so Ctrl-C can't reach
+        it). Nothing is left half-done: no run log, no history row, no task filed."""
+        from ergon import history
+        self.new_epic()
+        approve_epic(self)
+        pidfile = Path(self.tmp.name) / "claude.pid"
+        fake = Path(self.tmp.name) / "bin" / "claude"
+        fake.write_text(f"#!{sys.executable}\nimport os, time\n"
+                        f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+        p = subprocess.Popen([sys.executable, str(ERGON), "breakdown", "E-001"], cwd=self.root, env=self.env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 20
+        while not (pidfile.exists() and pidfile.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(pidfile.exists(), "the fake claude never started")
+        child = int(pidfile.read_text())
+        p.send_signal(signal.SIGINT)
+        out, err = p.communicate(timeout=20)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(err.strip(), "ergon breakdown: interrupted", err)
+        with self.assertRaises(OSError):  # killed and reaped by ergon, not left running on its own
+            os.kill(child, 0)
+        state = self.root / "tasks" / "runs"
+        self.assertFalse([r for r in history.read(state / "history.jsonl") if r["event"] == "breakdown"])
+        self.assertFalse(list((state / "breakdown").glob("*")))
+        self.assertFalse(list((self.root / "tasks" / "items").rglob("T-*.md")))
 
     def test_approved_empty_epic_gets_proposed_tasks_once(self):
         self.new_epic()
