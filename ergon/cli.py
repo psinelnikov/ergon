@@ -259,7 +259,10 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                each step's cost. --dry-run lists, per step, what is stale. `prep`
                                in .ergon.toml lists the steps that run (default all six): leave
                                one out to turn it off, `prep = []` turns prep off. Never touches
-                               an approved brief's digest
+                               an approved brief's digest. Dispatch runs it too: each scan that
+                               finds something stale runs one prep job in a --jobs slot, within
+                               its --budget and --budget-total (not while the cap is spent or the
+                               usage limit holds); --dry-run shows it as `would run  prep`
   ergon sync [--init | --join] HUMAN ONLY, with [shared] in .ergon.toml (docs/shared-state.md):
                                commit pending state edits, fetch, merge and push the state branch.
                                --init creates it from local state (first person), --join checks

@@ -325,6 +325,7 @@ def stamp(path):
 class Project(unittest.TestCase):
     config = ""
     journal = False  # finishing an epic would run `claude -p` for its journal entry; only tests of that turn it on
+    prep = False  # dispatch runs prep (claude -p) on stale proposed work (T-328); only tests of that turn it on
 
     def setUp(self):
         self.since = today()  # what the test's commands stamp is this day or a later one: see stamped()
@@ -338,6 +339,9 @@ class Project(unittest.TestCase):
         if not self.journal:
             cfg = self.root / ".ergon.toml"
             cfg.write_text("journal = false\n" + cfg.read_text())
+        if not self.prep:
+            cfg = self.root / ".ergon.toml"
+            cfg.write_text("prep = []\n" + cfg.read_text())
         sh("git", "add", "-A", cwd=self.root)
         sh("git", "commit", "-qm", "ergon", cwd=self.root)
 
@@ -11306,6 +11310,7 @@ class PrepProject(Project):
     """A project with a concept map, four proposed tasks (two touching a visible part) and an
     epic, with grade.call stood in for by a well-formed reply for each prep step."""
     config = 'concepts = "concepts.toml"\n'
+    prep = True
 
     def setUp(self):
         super().setUp()
@@ -11609,6 +11614,125 @@ class TestPrep(PrepProject):
             text = flat(doc.read_text())
             self.assertIn("ergon prep", text, doc)
             self.assertIn('prep = ["fill", "grade", "tag", "quiz", "mock", "arch"]', text, doc)
+
+
+
+class TestDispatchPrep(PrepProject):
+    """T-328: each dispatch scan that finds stale prep work runs one prep job in a --jobs slot,
+    within --budget-total; not while the cap is spent, the usage limit holds or prep is off."""
+
+    def setUp(self):
+        super().setUp()
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + "limit_probe = false\n")
+        sh("git", "commit", "-qam", "config", cwd=self.root)
+        self.bindir = Path(self.tmp.name) / "bin"
+        self.bindir.mkdir()
+        (self.bindir / "claude").write_text("#!/bin/sh\nexit 1\n")  # dispatch wants one on PATH; prep calls grade.call
+        (self.bindir / "claude").chmod(0o755)
+        from ergon import config as _config
+        _config.configure(self.root)
+
+    def dispatch(self, fn=None, **kw):
+        import argparse
+        from unittest import mock
+        from ergon import dispatch as D
+        a = dict(tier=None, epic=None, ids=None, max=None, jobs=3, permission_mode="auto", timeout=60,
+                 budget=1.0, budget_total=None, budget_pct=100, watch=False, interval=0.05, escalate=False,
+                 until_done=0, dry_run=False)
+        a.update(kw)
+        with self.patched(fn), mock.patch.dict(os.environ, {"PATH": f"{self.bindir}:{os.environ['PATH']}"}):
+            return self.quiet(D.dispatch, argparse.Namespace(**a))[1]
+
+    def prepped(self):
+        from ergon import history as H
+        return [r for r in H.read() if r.get("event") == "prepped"]
+
+    def test_a_plain_run_runs_one_prep_job_and_its_summary_shows_the_cost(self):
+        out = self.dispatch(dry_run=True)
+        self.assertIn("would run  prep  fill on T-001 T-002 T-003 T-004; grade on T-001 T-002 T-003 T-004", out)
+        self.assertIn("arch on E-001", out)
+        self.assertEqual(self.calls, [])
+        out = self.dispatch()
+        self.assertEqual([who for who, _ in self.calls], ["fill", "grade", "tag", "quiz", "mock", "mock", "arch"])
+        self.assertIn("1 prep run(s), $1.75: wrote E-001, T-001, T-002, T-003, T-004", out)
+        self.assertEqual(len(self.prepped()), 1)
+        n = len(self.calls)
+        out = self.dispatch()  # nothing stale: no job, no call
+        self.assertEqual(len(self.calls), n)
+        self.assertNotIn("prep run(s)", out)
+        self.assertNotIn("would run  prep", self.dispatch(dry_run=True))
+
+    def test_its_cost_counts_toward_the_budget_total(self):
+        budgets = []
+
+        def fake(text, model, budget, who="grade", **kw):
+            budgets.append((who, budget))
+            return self.fake(text, model, budget, who, **kw)
+        out = self.dispatch(fake, watch=True, budget_total=0.3)
+        self.assertEqual(budgets, [("fill", 0.3), ("grade", 0.3 - 0.25)])
+        self.assertIn("1 prep run(s), $0.50", out)
+        self.assertIn("budget cap $0.30 reached (spent $0.50)", out)
+
+    def test_no_prep_when_the_cap_is_spent_the_limit_holds_or_it_is_off(self):
+        from unittest import mock
+        from ergon import config as _config
+        from ergon import limits as _limits
+        out = self.dispatch(budget_total=1.0, budget_pct=0)  # a $0 cap: spent before anything starts
+        self.assertEqual(self.calls, [])
+        self.assertNotIn("prep run(s)", out)
+        # the usage limit holds: a parked task, and the probe says the limit is still on
+        self.ergon("new", "task", "Parked", "--tier", "sonnet", "--touches", "a.py")
+        f = self.task_file("T-005")
+        reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        f.write_text(f.read_text().replace("status: proposed", f"status: blocked\nlimited: {reset} worker"))
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text().replace("limit_probe = false\n", ""))
+        _config.configure(self.root)
+        with mock.patch.object(_limits, "probe", lambda: None), \
+                mock.patch.object(_limits, "active", lambda now=None: {"limited": {"resets_at": time.time() + 3600}}):
+            out = self.dispatch(max=1)
+        self.assertIn("still limited", out)
+        self.assertEqual(self.calls, [])
+        cfg.write_text(cfg.read_text().replace("prep = []\n", "") + "limit_probe = false\nprep = []\n")
+        _config.configure(self.root)
+        self.assertNotIn("would run  prep", self.dispatch(dry_run=True))
+        self.dispatch(max=1)  # max: a drain would wait for T-005's reset
+        self.assertEqual((self.calls, self.prepped()), ([], []))
+
+    def test_a_failing_step_is_not_asked_again_until_its_brief_changes(self):
+        from unittest import mock
+        from ergon import prep as P
+        calls, scans = [], []
+        real_due = P.due
+
+        def failing(text, model, budget, who="grade", **kw):
+            calls.append((who, "T-002" in text))
+            raise SystemExit(f"ergon {who}: claude failed (rate limited); nothing written")
+
+        def due():
+            scans.append(1)
+            if len(scans) == 8:  # a few scans in: a human edits T-002's brief
+                self.edit("T-002")
+            if len(scans) == 16:  # and later stops the watch
+                os.kill(os.getpid(), signal.SIGINT)
+            return real_due()
+        with mock.patch.object(P, "due", due):
+            out = self.dispatch(failing, watch=True, budget_total=5.0)
+        self.assertGreaterEqual(len(scans), 16)
+        rows = self.prepped()
+        self.assertEqual(len(rows), 2, out)  # once at the start, once after the edit; not every scan
+        self.assertEqual(rows[0]["cost"], 0)
+        first = len(calls) // 2
+        self.assertEqual(calls[:first], calls[first:])  # the second job asked the same steps again
+        self.assertIn("2 prep run(s), $0.00", out)
+
+    def test_docs_say_when_dispatch_runs_prep(self):
+        flat = lambda t: " ".join(t.split())
+        for doc in (ERGON.parent / "README.md", ERGON.parent / "skills" / "ergon" / "SKILL.md"):
+            text = flat(doc.read_text())
+            self.assertIn("`would run prep`", text, doc)  # flattened: the line itself has two spaces
+            self.assertIn("each dispatch scan", text, doc)
 
 
 if __name__ == "__main__":

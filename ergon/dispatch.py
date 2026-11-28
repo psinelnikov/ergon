@@ -3684,6 +3684,7 @@ def obsidian_write_back(dry=False):
 
 
 def dispatch(args):
+    from . import prep as _prep  # here, not at the top: prep reads config, which imports this module
     if args.watch and not args.budget_total:
         raise SystemExit("--watch needs --budget-total (a cap on spend, so an unattended watch can't run away)")
     if args.watch and args.dry_run:
@@ -3728,6 +3729,7 @@ def dispatch(args):
     breaks, broken = [], set()  # this run's breakdowns (their info), and the epics they ran on
     bheld = {}  # shared mode: epic id -> the other dispatcher's breakdown claim last reported
     learns, learn_asked = [], set()  # this run's learn runs (their info), and the incidents they sent
+    preps, prep_asked = [], set()  # this run's prep runs (their info), and the (step, id, brief digest) they saw stale
     first_ready = None  # ids ready at the run's first scan; a launch of any other says it was approved meanwhile
     cap = args.budget_total * args.budget_pct / 100 if args.budget_total else None
     limited_until = {}  # task id -> reset time of a task the usage limit still holds (this scan)
@@ -3738,7 +3740,7 @@ def dispatch(args):
 
     def spent():
         return (sum(r[3].get("cost", 0) for r in results) + sum(b.get("cost", 0) for b in breaks)
-                + sum(x.get("cost", 0) for x in learns))
+                + sum(x.get("cost", 0) for x in learns) + sum(x.get("cost", 0) for x in preps))
     NO_TOUCHES = "(none declared)"
     every_touch = {k for c in _config.COMPANIONS for k in c["touches"]}
 
@@ -3899,6 +3901,64 @@ def dispatch(args):
             failed = sync_state()
             if failed:
                 say_sync(f"learn's proposals not pushed yet ({failed}); the next sync pushes them")
+        return info
+
+    def prep_text(stale):
+        """Each step's stale items, the first 8 of a step by ID and the rest as a count."""
+        return "; ".join(f"{s} on {' '.join(got[:8])}" + (f" and {len(got) - 8} more" if len(got) > 8 else "")
+                         for s, got in stale.items() if got)
+
+    def prep_keys():
+        """(step, id, brief digest) for each item a prep step that is on calls stale."""
+        items = {**_tasks.load(_config.ITEMS), **_tasks.load(_config.EPICS)}
+        return {(s, i, _tasks.brief_digest(items[i]) if i in items else None)
+                for s, got in _prep.due().items() for i in (got or ())}
+
+    def prep_due():
+        """`prep` in .ergon.toml lists a step, and that step calls stale an item whose brief no
+        prep job of this run has seen stale yet (so a step whose reply keeps failing isn't asked
+        again every scan; editing the brief changes its digest, and it is asked again)."""
+        if not _config.PREP or args.dry_run:
+            return False
+        return bool(prep_keys() - prep_asked)
+
+    def prep_job():
+        """One `ergon prep` run (prep.run), its cost within --budget-total: each call is capped at
+        --budget and at what's left of the cap. Never raises; prints what each step wrote."""
+        with live_lock:
+            left = None if cap is None else cap - spent() - sum(live.values())
+        info = {"steps": {}, "skipped": {}, "cost": 0, "warnings": []}
+        try:
+            stale = _prep.due()
+            prep_asked.update(prep_keys())
+        except Exception as err:  # noqa: BLE001 - prep never takes dispatch down
+            info["warnings"].append(f"prep crashed: {err}")
+            print(f"  warning: prep crashed: {err}", file=sys.stderr, flush=True)
+            return info
+        if left is not None and left <= 0:
+            print(f"  prep     skipped: the ${cap:.2f} cap is spent", flush=True)
+            return info
+        print("  prep     " + prep_text(stale)
+              + (f"  (capped at ${left:.2f} left of the cap)" if left is not None else ""), flush=True)
+        try:
+            info = _prep.run(budget=args.budget, cap=left)
+        except Exception as err:  # noqa: BLE001 - a step's SystemExit is already a warning in prep.run
+            info["warnings"].append(f"prep crashed: {err}")
+            print(f"  warning: prep crashed: {err}", file=sys.stderr, flush=True)
+            return info
+        try:  # what is still stale after the run (a failed step, or a brief fill just wrote) waits for an edit
+            prep_asked.update(prep_keys())
+        except Exception:  # noqa: BLE001 - the next scan reads it again
+            pass
+        wrote = {s: sorted(i.get("wrote") or {}) for s, i in info["steps"].items()}
+        print("  prepped  " + ("; ".join(f"{s} wrote {' '.join(w) or 'nothing'}" for s, w in wrote.items())
+                               or "nothing") + f"  ${info['cost']:.2f}", flush=True)
+        for w in info["warnings"]:
+            print(f"  warning: prep: {w}", file=sys.stderr, flush=True)
+        if claims and any(wrote.values()):
+            failed = sync_state()
+            if failed:
+                say_sync(f"prep's writes not pushed yet ({failed}); the next sync pushes them")
         return info
 
     def round_stop(info, round_cost, rnd, kind="fix"):
@@ -4729,7 +4789,12 @@ def dispatch(args):
         if new:
             print(f"  would run  learn on {len(inc)} uncited incident(s) ({len(new)} new) after the run, "
                   "one `claude -p` with no tools, only proposing")
-        if not plan and not bplan:
+        pstale = {s: got for s, got in _prep.due().items() if got} if _config.PREP else {}
+        if pstale:
+            print("  would run  prep  " + prep_text(pstale)
+                  + ", one prep job in a --jobs slot, each call capped at --budget and at what's left of "
+                  "--budget-total")
+        if not plan and not bplan and not pstale:
             print("nothing to dispatch")
         obsidian_write_back(dry=True)
         if args.drain:
@@ -5020,6 +5085,10 @@ def dispatch(args):
                             if (args.watch and not capped and not unsynced and not limit_wait and len(running) < args.jobs
                                     and "learn" not in running.values() and learn_due()):
                                 running[pool.submit(learn_job)] = "learn"
+                            # stale prep work (fill, grade, tag, quiz, mock, arch): one prep job in a slot, every scan
+                            if (not capped and not unsynced and not limit_wait and len(running) < args.jobs
+                                    and "prep" not in running.values() and prep_due()):
+                                running[pool.submit(prep_job)] = "prep"
                         # while the usage limit holds, the next scan is at its reset — but a probe can
                         # clear it sooner (T-266), so with probes on it re-checks each interval
                         next_scan = time.monotonic() + (args.interval if probing
@@ -5041,6 +5110,10 @@ def dispatch(args):
                         if tid == "learn":
                             with live_lock:
                                 learns.append(f.result())
+                            continue
+                        if tid == "prep":
+                            with live_lock:
+                                preps.append(f.result())
                             continue
                         if tid.startswith("E-"):  # a breakdown
                             with live_lock:
@@ -5114,6 +5187,12 @@ def dispatch(args):
                 else:
                     print(f"  breakdown {b['epic']} {b['verdict']}: {b['reason']}. Dispatch won't run it again; "
                           f"`ergon breakdown {b['epic']}` does")
+    if preps:
+        wrote = sorted({i for x in preps for st in x["steps"].values() for i in (st.get("wrote") or {})})
+        warned = sum(len(x["warnings"]) for x in preps)
+        print(f"\n{len(preps)} prep run(s), ${sum(x.get('cost', 0) for x in preps):.2f}: "
+              + (f"wrote {', '.join(wrote)}" if wrote else "wrote nothing")
+              + (f", {warned} warning(s)" if warned else "") + ". `ergon prep --dry-run` lists what is still stale")
     if stopped:
         print("\ninterrupted: stopped launching" + ("; killed running workers" if KILL_ALL.is_set() else ""))
     held_back = sorted(i for i, t in _tasks.load(_config.ITEMS).items() if _tasks.limited(t)) if paused else []
