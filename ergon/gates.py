@@ -4132,7 +4132,7 @@ def commit_msg_reason(msg, tasks, epics=None):
         return None
     return ("ergon: commit refused. It cites tasks no human has approved:\n  " + "\n  ".join(bad) +
             "\nOnly a human approves a task (`ergon approve`, in their own terminal). Work only `ready` "
-            "tasks (`ergon next`); file new work with `ergon new task` (a feature needs a `--crux` and 2 to 4 lens `--option`s) and ask the user to approve it.")
+            "tasks (`ergon next`); file new work with `ergon new task` (a feature that one approach meets the smallest-thing rule for needs `--single \"<why>\"`; give `--crux` and 2 to 4 lens `--option`s only when two or more variants meet it) and ask the user to approve it.")
 
 
 def commit_msg_hook(args):

@@ -8010,6 +8010,10 @@ class TestSignedLocal(DispatchProject):
         r = sh("git", "commit", "--allow-empty", "-m", "Sneak (T-001)", cwd=self.root, check=False, env=self.env)
         self.assertEqual(r.returncode, 1)
         self.assertIn("T-001: approval doesn't verify: no signed approval", r.stderr)
+        # T-367: the refusal names --single for a one-variant feature, and options only for two or more variants
+        self.assertIn('--single "<why>"', r.stderr)
+        self.assertIn("only when two or more variants meet it", r.stderr)
+        self.assertNotIn("a feature needs a `--crux`", r.stderr)
         self.approve("T-001")
         r = sh("git", "commit", "--allow-empty", "-m", "Work (T-001)", cwd=self.root, check=False, env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
