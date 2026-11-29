@@ -79,6 +79,8 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # follow_ups = 10               # how many such auto-approved follow-ups one dispatch run works itself (they
 #                               # don't count toward --max, they do count toward --budget-total); past it
 #                               # they stay ready for the next run
+# nested_skip = ["vendor/upstream"]   # nested repos (gitlinks) dispatch must never work: every other one is a
+#                               # companion with no config (its path as name, its checkout's branch as trunk)
 
 # Take tasks from an Obsidian vault: `ergon obsidian` files each unticked checkbox line carrying #tag as a
 # proposed task (tier human). write_back = true also adds block ids and ticks done/dropped tasks' lines (never in an agent shell).
@@ -167,6 +169,8 @@ GATE_FILES = [CONFIG_FILE]  # [gates] protect, plus the config itself
 SUPPRESS = []  # [gates] suppress, compiled
 REPROS = "tests/harden"  # [gates] repros: a harden task's reproductions, <incident id>.patch
 TESTS = []  # [gates] tests: the project's test files, for the red-on-base proof
+NESTED_SKIP = []  # nested_skip: gitlink paths dispatch never treats as companions
+GITLINKS = {}  # every gitlink path -> None (a companion) or why not ("skip", "missing", "detached")
 PROVE_TIERS = list(WORKER_TIERS)  # [gates] prove_tiers: worker tiers whose branches get that proof
 PROTECT = []  # [[protect]] rules: {touches, min_tier, note}
 ACCEPT = []  # [[accept]] rules: {tiers, touches}
@@ -199,6 +203,19 @@ def committed_signing():
     except ValueError:  # TOMLDecodeError
         return None
     return cfg.get("signing") if isinstance(cfg, dict) else None
+
+
+def gitlink_paths(repo):
+    """The nested repos (gitlinks, mode 160000) in repo's index, as paths; [] if git can't say."""
+    r = subprocess.run(["git", "-C", str(repo), "ls-files", "-s"], capture_output=True, text=True)
+    return [] if r.returncode else [l.split("\t", 1)[1] for l in r.stdout.splitlines() if l.startswith("160000 ")]
+
+
+def checkout_branch(path):
+    """The branch the checkout at path is on, or None (detached, or no repo there)."""
+    r = subprocess.run(["git", "-C", str(path), "symbolic-ref", "-q", "--short", "HEAD"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() or None if not r.returncode else None
 
 
 def protect_hit(touch, pattern):
@@ -288,7 +305,7 @@ def configure(start=None, need_config=True):
     the main checkout: task state, worktrees, run logs and companion checkouts live there, so
     every worktree shares one set of task files. Config paths resolve the same way."""
     global REPO, HOME, CFG, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
-        RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, TASK_FILE, TASK_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
+        RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, \
         FOLLOW_UP_DEPTH, FOLLOW_UPS, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
     REPO, HOME = git_toplevels(Path(start or os.getcwd()).resolve())
@@ -397,7 +414,34 @@ def configure(start=None, need_config=True):
             "name": name, "path": HOME / c["path"], "rel": c["path"].strip("/"),
             "trunk": c.get("trunk", "main"),
             "touches": tuple(t.strip("/") for t in c.get("touches") or [name, c["path"]]),
-            "forbid_ids": bool(c.get("forbid_tracker_ids", False)), "policy": c.get("policy", "")})
+            "forbid_ids": bool(c.get("forbid_tracker_ids", False)), "policy": c.get("policy", ""),
+            "gitlink": False})
+    # Nested repos (T-370): each gitlink in the main checkout's index is a companion too, with no
+    # config: name, path and touches its path, trunk the branch its checkout is on, tracker IDs
+    # allowed. A [[companion]] at a gitlink's path keeps its own settings. nested_skip opts paths
+    # out, and a gitlink with no checkout, or one on no branch, isn't a companion either. GITLINKS
+    # maps every gitlink path to None (a companion: dispatchable) or why not: "skip", "missing" or
+    # "detached". A gitlink companion has "gitlink": True, so dispatch also moves the parent's pointer.
+    skip = CFG.get("nested_skip") or []
+    if not strings(skip):
+        raise NotConfigured(f"{CONFIG_FILE}: nested_skip is a list of nested repo paths")
+    NESTED_SKIP = [x.strip().strip("/") for x in skip]
+    GITLINKS = {}
+    listed = {c["rel"]: c for c in COMPANIONS}
+    for g in gitlink_paths(HOME):
+        if g in listed:
+            listed[g]["gitlink"], GITLINKS[g] = True, None
+            continue
+        if g in NESTED_SKIP:
+            GITLINKS[g] = "skip"
+        elif not (HOME / g / ".git").exists():
+            GITLINKS[g] = "missing"
+        elif not (trunk := checkout_branch(HOME / g)):
+            GITLINKS[g] = "detached"
+        else:
+            GITLINKS[g] = None
+            COMPANIONS.append({"name": g, "path": HOME / g, "rel": g, "trunk": trunk, "touches": (g,),
+                               "forbid_ids": False, "policy": "", "gitlink": True})
     # Opt-in shared task state (docs/shared-state.md): <state>/ becomes a git worktree of an
     # orphan branch that `ergon sync` fetches, merges and pushes. None: state is local-only, and
     # nothing touches git for it.

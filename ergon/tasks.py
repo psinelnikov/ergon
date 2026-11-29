@@ -1990,7 +1990,7 @@ def tracked_files():
             here |= {f"{g}/{f}" for f in walk(_config.REPO / g)}
     index = {"here": (_config.REPO, here)}
     for c in _config.COMPANIONS:
-        if _dispatch.has_checkout(c):
+        if _dispatch.has_checkout(c) and not c["gitlink"]:  # a gitlink's files are "here" already
             index[c["name"]] = (c["path"], set(walk(c["path"])))
     return index
 
@@ -2060,7 +2060,7 @@ def audit(args):
     log_lines = (_config.REPO / _config.LOG).read_text().count("\n") + 1 if _config.LOG and (_config.REPO / _config.LOG).exists() else 0
     retired = [(term, gate, note) for term, gate, note in retired_terms()
                if gate == "-" or tasks.get(gate, {}).get("status") == "done"]
-    every_touch = tuple(k for c in _config.COMPANIONS for k in c["touches"])
+    every_touch = tuple(k for c in _config.COMPANIONS if not c["gitlink"] for k in c["touches"])  # gitlink files are "here"
     found = {k: [] for k in ("deps", "cited", "touches", "cites", "retired", "source", "epics")}
 
     for i, t in sorted(open_.items()):

@@ -133,6 +133,12 @@ there, never in {shared}. {ids}Push neither repo; the dispatcher merges {branch}
 {ctrunk} and into {base}.
 """
 
+COMPANION_GITLINK = """Its path is a nested repo here (a gitlink), so {branch} must point at your
+work there: once you commit in {pub}, commit the bump in {wt} too (`git add {rel}`), citing {id}.
+Dispatch blocks a done whose gitlink {rel} isn't {pub}'s tip. If you merge {ctrunk} into it in a
+conflict round, commit that merge there and bump again; dispatch's own merges bump it themselves.
+"""
+
 COMPANION_NO_IDS = """Its commit messages never cite tracker IDs{policy}: your commit in {wt}, which
 cites {id}, names the {name} commit. """
 
@@ -147,10 +153,29 @@ def gitlinks():
             if l.startswith("160000")]
 
 
-def nested_touch(t, links):
+NESTED_WHY = {  # why a gitlink isn't dispatchable (config.GITLINKS), and how to make it so
+    "skip": "nested_skip in {cfg} opts it out of dispatch: take it off that list to dispatch the task",
+    "missing": "it has no checkout at {path}: check it out there, on its trunk branch, to dispatch the task",
+    "detached": "its checkout at {path} is on no branch: check out its trunk branch there (dispatch lands on "
+                "the branch it's on) to dispatch the task",
+}
+
+
+def nested_problem(t, links):
+    """Why t can't be dispatched for the nested repos (gitlinks) its touches: names, or None. A
+    gitlink that is a companion (config.GITLINKS maps it to None) gets its own worktree (prepare);
+    any other is empty in the task's worktree, and so is one under a directory touches: names."""
     for p in (x.strip("/") for x in t.get("touches") or []):
-        if any(p == g or p.startswith(g + "/") or g.startswith(p + "/") for g in links):
-            return p
+        for g in dict.fromkeys(list(_config.GITLINKS) + list(links)):
+            if p == g or p.startswith(g + "/"):
+                why = _config.GITLINKS.get(g, "missing")
+                if why:
+                    return (f"touches nested repo {g}, but "
+                            + NESTED_WHY[why].format(cfg=_config.CONFIG_FILE, path=_config.HOME / g)
+                            + ", or work it interactively")
+            elif g.startswith(p + "/"):
+                return (f"touches {p}, which holds nested repo {g}: name {g}, or paths in it, in touches: "
+                        f"to dispatch the task, or work it interactively")
     return None
 
 
@@ -819,10 +844,11 @@ def worker_prompt(t, base, wt, branch, pubs, veto=None, lines=None):
     except _gitops.GitError:
         pass
     retry += lines or (veto_lines(veto) if veto else review_retry(t))
-    links = gitlinks()
+    own = {c["name"]: pub for c, pub in pubs}
+    # Only the gitlinks this task has no worktree of are empty here (T-370)
+    links = [g for g in gitlinks() if g not in {c["rel"] for c, _ in pubs}]
     nested = (f"Nested repos ({', '.join(links)}) are empty in this worktree: if the task needs one, "
               "stop blocked.\n") if links else ""
-    own = {c["name"]: pub for c, pub in pubs}
     companions = ""
     for c in _config.COMPANIONS:
         if c["name"] in own:
@@ -830,7 +856,10 @@ def worker_prompt(t, base, wt, branch, pubs, veto=None, lines=None):
                                           id=t["id"], name=c["name"]) if c["forbid_ids"] else ""
             companions += COMPANION_OWN.format(name=c["name"], pub=own[c["name"]], shared=c["path"],
                                                branch=branch, ctrunk=c["trunk"], ids=ids, base=base)
-        else:
+            if c["gitlink"]:
+                companions += COMPANION_GITLINK.format(branch=branch, pub=own[c["name"]], wt=wt, rel=c["rel"],
+                                                       id=t["id"], ctrunk=c["trunk"])
+        elif not c["gitlink"]:  # an empty gitlink is in the Nested repos line
             companions += COMPANION_NONE.format(name=c["name"], shared=c["path"])
     rules = worker_rules()
     pol = policies_text()
@@ -2226,12 +2255,91 @@ def veto_lines(failed):
             + "Fix what it raised on this branch; it reviews again before this lands.\n")
 
 
+# ---------- nested repos (gitlinks) ----------
+# A companion whose path is a gitlink here (config.GITLINKS) lands like any companion, and the
+# parent's pointer moves with it (T-370). Invariants: (1) the gitlink on task/<ID> is the nested
+# task/<ID> tip whenever the gates run or the branch lands (done_checks blocks otherwise, and
+# dispatch's own merges re-bump it, bump_gitlink), and land() merges the nested branch into its
+# trunk before the parent branch into its base, so the gitlink that lands is reachable from the
+# nested trunk; (2) a worker never commits in the shared nested checkout: it gets its own worktree
+# (prepare), the guard refuses writes to the shared one, and done_checks blocks a commit on the
+# nested trunk, not on the branch, that cites the task.
+
+def gitlink_at(ref, rel, repo=None):
+    """The commit ref's tree records at the gitlink rel, or None."""
+    try:
+        out = _gitops.git("ls-tree", ref, "--", rel, cwd=repo).split()
+    except _gitops.GitError:
+        return None
+    return out[2] if len(out) >= 3 and out[0] == "160000" else None
+
+
+def gitlink_problem(t, base, branch, c):
+    """Why the gitlink c on the parent's branch doesn't hold (invariants above), or None. Raises GitError."""
+    rel, tip, got = c["rel"], _gitops.git("rev-parse", branch, cwd=c["path"]), gitlink_at(branch, c["rel"])
+    if got != tip:
+        was = gitlink_at(base, rel)
+        how = f"commit the bump in its worktree (`git add {rel}`) citing {t['id']}"
+        if got == was:
+            return (f"worker said done but {branch} doesn't bump nested repo {rel}: its gitlink is still "
+                    f"{base}'s ({(got or 'none')[:12]}), not {rel}'s {branch} tip {tip[:12]}; {how}")
+        return (f"worker said done but {branch}'s gitlink {rel} is {(got or 'none')[:12]}, not {rel}'s {branch} "
+                f"tip {tip[:12]} (a stale bump); {how}")
+    own = _gitops.git("log", "--no-merges", "--format=%B%x1e", f"{branch}..{c['trunk']}", raw=True, cwd=c["path"])
+    if re.search(rf"\b{t['id']}\b", own):
+        return (f"a commit on nested repo {rel}'s {c['trunk']} that isn't on {branch} cites {t['id']}: the worker "
+                f"committed in the shared checkout {c['path']}, which workers never change")
+    return None
+
+
+def bump_gitlink(t, wt, branch, c, by="dispatch"):
+    """Commit, in the parent's worktree wt, the gitlink c at the nested branch's tip, if the
+    branch records another commit there. After a merge that moved the nested tip, so the gates
+    rerun on (and land) a gitlink that points at the merge. Returns the bump commit or None.
+    Raises GitError."""
+    tip = _gitops.git("rev-parse", branch, cwd=c["path"])
+    if gitlink_at(branch, c["rel"]) == tip:
+        return None
+    _gitops.git("update-index", "--cacheinfo", f"160000,{tip},{c['rel']}", cwd=wt)
+    _gitops.git("commit", "-q", "-m", f"Bump {c['rel']} to {tip[:12]} ({t['id']})", cwd=wt)
+    commit = _gitops.git("rev-parse", "HEAD", cwd=wt)
+    _history.record("gitlink_bump", t, path=c["rel"], tip=tip, branch=branch, commit=commit, by=by)
+    return commit
+
+
+def bump_gitlinks(t, wt, branch, pubs, by="dispatch"):
+    for c, _ in pubs:
+        if c["gitlink"]:
+            bump_gitlink(t, wt, branch, c, by)
+
+
+def bumpable(base, files, pubs, repo=None):
+    """Of the files a merge of base into the parent's branch conflicts in, the gitlinks a bump
+    resolves: one the task has a worktree of, whose commit on base is on that repo's trunk. Once
+    dispatch merges the trunk in there and bumps (bump_gitlink), the branch's gitlink descends from
+    base's, and git fast-forwards it in the merge."""
+    out = set()
+    for c, _ in pubs:
+        if c["gitlink"] and c["rel"] in files:
+            theirs = gitlink_at(base, c["rel"], repo)
+            if theirs and _gitops.is_ancestor(theirs, c["trunk"], c["path"]):
+                out.add(c["rel"])
+    return out
+
+
 def done_checks(t, base, wt, branch, pubs):
-    """A worker's done claim holds: no uncommitted changes in its worktrees, and a commit on the
-    branch cites the task. None, or why not. Raises GitError."""
-    for tree in [wt] + [pub for _, pub in pubs]:
+    """A worker's done claim holds: no uncommitted changes in its worktrees, each gitlink it has a
+    worktree of bumped to that worktree's tip (gitlink_problem), and a commit on the branch cites
+    the task. None, or why not. Raises GitError."""
+    for tree in [pub for _, pub in pubs]:
         if _gitops.dirty_paths(tree):
             return f"worker said done but left uncommitted changes in {tree}"
+    for c, _ in pubs:  # before the parent's own status, which shows a missing bump as a change
+        failed = gitlink_problem(t, base, branch, c) if c["gitlink"] else None
+        if failed:
+            return failed
+    if _gitops.dirty_paths(wt):
+        return f"worker said done but left uncommitted changes in {wt}"
     msgs = _gitops.git("log", "--format=%B%x1e", f"{base}..{branch}", raw=True)
     if not re.search(rf"\b{t['id']}\b", msgs):
         return f"worker said done but no commit on {branch} cites {t['id']}"
@@ -2579,8 +2687,8 @@ def find_conflicts(base, wt, branch, pubs):
     out = []
     for c, b, repo, tree in spots:
         merged, files = _gitops.merge_tree(b, branch, repo)
-        if merged is not None:
-            continue
+        if merged is not None or (not c and not set(files) - bumpable(b, files, pubs)):
+            continue  # a parent conflict only in gitlinks: the merge pass bumps them (bump_gitlink)
         fork = _gitops.git("merge-base", b, branch, cwd=repo)
         out.append({"c": c, "base": b, "repo": repo, "tree": tree, "files": files, "fork": fork,
                     "tip": _gitops.git("rev-parse", b, cwd=repo),
@@ -2835,10 +2943,12 @@ def moved_bases(base, wt, branch, pubs):
         if _gitops.is_ancestor(tip, branch, repo):
             continue
         merged, files = _gitops.merge_tree(tip, branch, repo)
+        if merged is None and not c:  # gitlinks the pass bumps before it merges this in (merge_base_in)
+            files = sorted(set(files) - bumpable(tip, files, pubs))
         fork = _gitops.git("merge-base", tip, branch, cwd=repo)
-        out.append({"c": c, "base": b, "repo": repo, "tree": tree, "tip": tip, "fork": fork,
+        out.append({"c": c, "base": b, "repo": repo, "tree": tree, "tip": tip, "fork": fork, "parent": wt,
                     "log": _gitops.git("log", "--oneline", f"{fork}..{tip}", cwd=repo),
-                    "clean": merged is not None, "files": files})
+                    "clean": merged is not None or not files, "files": files})
     return out
 
 
@@ -2850,7 +2960,8 @@ def merge_base_in(t, s, branch, n, by):
     """Merge the moved base `s` (moved_bases') at the tip it recorded into the branch, in the
     task's worktree there: `git merge --no-edit -m "Merge <base> into task/<ID> (<ID>)"`, with no
     ID in a companion with forbid_tracker_ids. Sets s["commit"] and records a `merged_base` row
-    (`round` is the pass, n). Raises GitError, the merge aborted."""
+    (`round` is the pass, n). A nested repo's merge bumps its gitlink in the parent's worktree
+    (s["parent"]) right after. Raises GitError, the merge aborted."""
     c, tree = s["c"], str(s["tree"])
     msg = f"Merge {s['base']}" if c and c["forbid_ids"] else f"Merge {s['base']} into {branch} ({t['id']})"
     r = subprocess.run(["git", "-C", tree, "merge", "--no-edit", "-m", msg, s["tip"]], capture_output=True, text=True)
@@ -2861,6 +2972,8 @@ def merge_base_in(t, s, branch, n, by):
     s["commit"] = _gitops.git("rev-parse", "HEAD", cwd=tree)
     _history.record("merged_base", t, base=s["base"], tip=s["tip"], fork=s["fork"], branch=branch,
                     companion=c["name"] if c else None, commit=s["commit"], round=n, by=by)
+    if c and c["gitlink"]:  # the nested tip moved: the parent's gitlink follows before its own merge and the gates
+        bump_gitlink(t, s["parent"], branch, c, by)
 
 
 def merged_gates(t, base, wt, branch, pubs, rnd=None, tier=None):
@@ -2944,7 +3057,7 @@ def merged_refound(t, wt, pubs):
         c, tree = comps[name] if name else (None, wt)
         repo = c["path"] if c else None
         out.append({"c": c, "base": r["base"], "repo": repo, "tree": tree, "tip": r["tip"], "fork": r["fork"],
-                    "commit": r.get("commit"), "clean": True, "files": [],
+                    "commit": r.get("commit"), "clean": True, "files": [], "parent": wt,
                     "log": _gitops.git("log", "--oneline", f"{r['fork']}..{r['tip']}", cwd=repo)})
     return out
 
@@ -2956,6 +3069,12 @@ def land(t, base, wt, branch, pubs=(), accepted=None):
     who accepted it: task files are local, so history is the only lasting record."""
     kept = kept_note(wt, branch, pubs)
     for c, pub in pubs:
+        try:
+            failed = gitlink_problem(t, base, branch, c) if c["gitlink"] else None
+        except _gitops.GitError as err:
+            failed = str(err)
+        if failed:
+            return "blocked", f"{failed}. {kept}"
         if c["forbid_ids"]:
             leak = _config.TRACKER_ID.search(_gitops.git("log", "--format=%B", f"{c['trunk']}..{branch}", raw=True, cwd=c["path"]))
             if leak:
@@ -2981,6 +3100,12 @@ def land(t, base, wt, branch, pubs=(), accepted=None):
                                + (f". Already landed: {', '.join(landed)}" if landed else ""))
         landed.append(f"{c['name']} {c['trunk']}")
         tips.append({"name": c["name"], "trunk": c["trunk"], "commit": _gitops.tip(c["trunk"], c["path"])})
+        link = gitlink_at(branch, c["rel"]) if c["gitlink"] else None
+        if c["gitlink"] and not (link and _gitops.is_ancestor(link, c["trunk"], c["path"])):
+            # can't happen while the gitlink is the branch's tip (checked above) and that just merged
+            return "blocked", (f"the gitlink {c['rel']} on {branch} ({(link or 'none')[:12]}) isn't on {c['name']}'s "
+                               f"{c['trunk']} after its merge, so {branch} wasn't merged into {base}. {kept}. "
+                               f"Already landed: {', '.join(landed)}")
     try:
         _gitops.merge_into(base, branch, f"Merge {t['id']}: {t['title']}"
                    + (f"\n\nAccepted by {accepted}" if accepted else ""), no_ff=bool(accepted))
@@ -2993,7 +3118,10 @@ def land(t, base, wt, branch, pubs=(), accepted=None):
     # and leave the companion a stale entry: remove those first.
     left = ""
     for c, pub in pubs:
-        left += drop_worktree(pub, branch, c["path"])
+        gone = drop_worktree(pub, branch, c["path"])
+        if c["gitlink"] and not gone:  # an empty gitlink directory again, as a clean worktree has it
+            Path(pub).mkdir(parents=True, exist_ok=True)
+        left += gone
     left += drop_worktree(wt, branch) if not left else f"; left {wt} too"
     return "done", f"merged into {base}" + "".join(f" and {c['name']} {c['trunk']}" for c, _ in pubs) + left
 
@@ -3865,9 +3993,9 @@ def dispatch(args):
             if bad:  # e.g. path::fn, which [[protect]] and the other path rules wouldn't match
                 skipped[t["id"]] = f"touches: {bad[0]}"
                 continue
-            nested = nested_touch(t, links)
+            nested = nested_problem(t, links)
             if nested:
-                skipped[t["id"]] = f"touches nested repo {nested}: work it interactively"
+                skipped[t["id"]] = nested
                 continue
             missing = [c for c in _config.COMPANIONS if companion_touch(t, c) and not has_checkout(c)]
             if missing:
@@ -4202,6 +4330,8 @@ def dispatch(args):
             return v, w
         try:
             failed = conflict_checks(found, branch)
+            if not failed:  # a nested merge the worker didn't bump: the gates rerun on the bump
+                bump_gitlinks(t, wt, branch, pubs)
         except _gitops.GitError as err:
             failed = str(err)
         if failed:
@@ -4407,6 +4537,8 @@ def dispatch(args):
         try:
             found = conflict_refound(conflict, wt, pubs)
             failed = conflict_checks(found, branch)
+            if not failed:
+                bump_gitlinks(t, wt, branch, pubs)
         except _gitops.GitError as err:
             failed = str(err)
         if failed:

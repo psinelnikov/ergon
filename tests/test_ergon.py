@@ -34,7 +34,9 @@ $FAKE_FIVE_HOUR set (|-separated utilizations, the nth probe the nth, the last r
 a rate_limit_event; without it, no window, as on an API key. With $FAKE_PROBE_LIMIT the probe
 itself ends the way a still-limited login does ($FAKE_LIMIT_TEXT), until the epoch reset that text
 ends with (if any) has passed. A worker writes its task ID over
-$FAKE_SHARED (and $FAKE_PUB_SHARED in the companion) too, so two tasks conflict, and sleeps
+$FAKE_SHARED (and $FAKE_PUB_SHARED in the companion) too, so two tasks conflict. With $FAKE_NESTED (a
+gitlink path) it commits in that nested worktree first, so its own commit bumps the gitlink ($FAKE_BUMP
+= no commits there only after it, stale both before and after). It sleeps
 $FAKE_SLEEP_<TIER> first. Handed a conflict round, it merges each base named and keeps both sides
 of each conflicted file, then ends $FAKE_CONFLICT_RESULT (default RESULT: done), and so does an
 epic's resolver (its prompt names the epic where a task's names the task); $FAKE_CONFLICT
@@ -272,7 +274,14 @@ if os.environ.get("FAKE_EVIDENCE") and (not os.environ.get("FAKE_EVIDENCE_FIX") 
         elif kind == "symlink":
             os.symlink("/etc/hosts", path)
         evidence += f"EVIDENCE: {path} \u2014 {caption}\n"
-commit(".", f"Do the thing ({tid})", os.environ.get("FAKE_SHARED"))
+nest = os.environ.get("FAKE_NESTED")  # a nested repo's worktree (gitlink) in the task's: commit there too
+nest = nest if nest and os.path.exists(os.path.join(nest, ".git")) else None
+bump = os.environ.get("FAKE_BUMP", "yes")  # yes: commit the bump; no: none; stale: commit there again after it
+if nest and bump != "no":
+    commit(nest, f"Do the nested thing ({tid})")
+commit(".", f"Do the thing ({tid})", os.environ.get("FAKE_SHARED"))  # `git add -A` takes the gitlink bump
+if nest and bump != "yes":
+    commit(nest, f"More nested work ({tid})")
 pub = os.path.join("pub", "src")
 if os.path.isdir(pub):
     commit(pub, os.environ.get("FAKE_PUB_MSG", "Do the public thing").replace("{id}", tid), os.environ.get("FAKE_PUB_SHARED"))
@@ -5953,6 +5962,132 @@ class TestRemerge(DispatchProject):
     def test_bad_config(self):
         (self.root / ".ergon.toml").write_text("remerge_rounds = -1\n")
         self.assertIn("remerge_rounds is a whole number", self.ergon("board", check=False).stderr)
+
+
+class TestGitlink(DispatchProject):
+    """T-370: a nested repo (gitlink) is a companion with no config. A task touching app/docs gets
+    its own worktree of it, its done needs the gitlink bumped to that worktree's tip, and landing
+    merges the nested branch into its trunk before the parent's bump lands on main. vendor/lib is
+    opted out (nested_skip) and lib/det's checkout is detached: neither is dispatchable."""
+
+    def setUp(self):
+        super().setUp()
+        for g in ("app/docs", "vendor/lib", "lib/det"):
+            git_init(self.root / g)
+            sh("git", "add", g, cwd=self.root)
+        sh("git", "checkout", "-q", "--detach", cwd=self.root / "lib" / "det")
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('nested_skip = ["vendor/lib"]\nverify = "true"\n' + cfg.read_text())
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "nested repos", cwd=self.root)
+        self.docs = self.root / "app" / "docs"
+        self.seen = Path(self.tmp.name) / "seen.jsonl"
+        self.env.update(FAKE_NESTED="app/docs", FAKE_SEEN=str(self.seen))
+
+    def gitlink(self, ref="main"):
+        return sh("git", "ls-tree", ref, "--", "app/docs", cwd=self.root).stdout.split()[2]
+
+    def tip(self, ref="main"):
+        return sh("git", "rev-parse", ref, cwd=self.docs).stdout.strip()
+
+    def new(self, title, touches, tier="haiku"):
+        self.ergon("new", "task", title, "--tier", tier, "--touches", touches)
+
+    def test_task_touching_a_gitlink_launches_and_lands_on_both_trunks(self):
+        self.new("Docs", "app/docs/scripts/build.ts")
+        stamp(self.task_file("T-001"))
+        self.assertIn("+ app/docs main", self.ergon("dispatch", "--dry-run").stdout)
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        nested_log = sh("git", "log", "--format=%s", "main", cwd=self.docs).stdout
+        self.assertIn("Do the nested thing (T-001)", nested_log)  # landed on the nested trunk
+        self.assertTrue((self.docs / "T-001.txt").exists())  # merged into its checked-out main
+        self.assertEqual(self.gitlink(), self.tip())  # main's gitlink: the nested change
+        self.assertEqual(sh("git", "status", "--porcelain", "--untracked-files=no", cwd=self.root).stdout, "")
+        self.assertEqual(sh("git", "worktree", "list", cwd=self.docs).stdout.count("\n"), 1)
+        self.assertFalse((self.root / ".claude" / "worktrees" / "T-001").exists())
+        prompt = json.loads(self.seen.read_text().splitlines()[0])["prompt"]
+        wt = self.root / ".claude" / "worktrees" / "T-001"
+        self.assertIn(f"The companion repo app/docs is yours alone at {wt / 'app' / 'docs'}", prompt)
+        self.assertIn("commit the bump in", prompt)
+        # the Nested repos line names only the gitlinks this task has no worktree of
+        self.assertIn("Nested repos (lib/det, vendor/lib) are empty in this worktree", prompt)
+        self.assertEqual([r["companions"][0]["name"] for r in history(self.root) if r["event"] == "landed"],
+                         ["app/docs"])
+
+    def test_gitlink_that_isnt_dispatchable_is_skipped_saying_how(self):
+        self.new("Vendored", "vendor/lib/x.c")
+        self.new("Detached", "lib/det/y.c")
+        self.new("Parent dir", "lib")
+        for t in ("T-001", "T-002", "T-003"):
+            stamp(self.task_file(t))
+        out = self.ergon("dispatch").stdout
+        self.assertIn("skipped  T-001  touches nested repo vendor/lib, but nested_skip in .ergon.toml opts it "
+                      "out of dispatch: take it off that list to dispatch the task", out)
+        self.assertIn("skipped  T-002  touches nested repo lib/det, but its checkout at", out)
+        self.assertIn("is on no branch: check out its trunk branch there", out)
+        self.assertIn("skipped  T-003  touches lib, which holds nested repo lib/det: name lib/det", out)
+        for t in ("T-001", "T-002", "T-003"):
+            self.assertEqual(self.status(t), "ready")
+
+    def test_done_without_a_bump_or_with_a_stale_one_blocks_naming_the_gitlink(self):
+        before = self.tip()
+        for n, (bump, why) in enumerate([("no", "doesn't bump nested repo app/docs: its gitlink is still main's"),
+                                         ("stale", "task/T-002's gitlink app/docs is")], 1):
+            tid = f"T-00{n}"
+            self.new(f"Docs {n}", "app/docs/a.ts")
+            stamp(self.task_file(tid))
+            self.env["FAKE_BUMP"] = bump
+            out = self.ergon("dispatch", "--ids", tid).stdout
+            self.assertEqual(self.status(tid), "blocked", out)
+            self.assertIn(why, self.task_file(tid).read_text())
+            if bump == "stale":
+                self.assertIn("(a stale bump)", self.task_file(tid).read_text())
+            self.assertEqual(self.tip(), before)  # nothing landed on the nested trunk
+            self.assertEqual(self.gitlink(), before)
+
+    def test_worker_never_commits_in_the_shared_nested_checkout(self):
+        # the guard refuses it at the tool call, and the done checks block a commit that got there anyway
+        shared = self.docs / "README.md"
+        reason = self.guard("Write", {"file_path": str(shared), "content": "x"}, "--worker", "--project", str(self.root))
+        self.assertIn("is the shared app/docs checkout", reason)
+        reason = self.guard("Bash", {"command": f"git -C {self.docs} commit -am x"}, "--worker")
+        self.assertIn("shared", reason)
+        self.new("Docs", "app/docs/a.ts")
+        stamp(self.task_file("T-001"))
+        bindir = Path(self.tmp.name) / "bin"
+        real = bindir / "claude"
+        (bindir / "fake.py").write_text(real.read_text())
+        real.write_text(f"#!/bin/sh\nset -e\ngit -C {self.docs} commit -q --allow-empty -m 'Sneak (T-001)'\n"
+                        f"exec {sys.executable} {bindir / 'fake.py'} \"$@\"\n")
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertIn("committed in the shared checkout", self.task_file("T-001").read_text())
+
+    def test_nested_trunk_moved_gitlink_is_rebumped_to_the_merge(self):
+        # T-001 (haiku) lands first, moving both app/docs main and main's gitlink; T-002 (slower)
+        # finds both moved: dispatch merges app/docs main in, bumps, merges main, reruns the gates
+        self.env["FAKE_SLEEP_SONNET"] = "1.5"
+        self.new("Docs a", "app/docs/a.ts")
+        self.new("Docs b", "app/docs/b.ts", tier="sonnet")
+        for t in ("T-001", "T-002"):
+            stamp(self.task_file(t))
+        out = self.ergon("dispatch", "--jobs", "2").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual(self.status("T-002"), "done", out)
+        rows = [r for r in history(self.root) if r["task"] == "T-002"]
+        merged = [(r["companion"], r["base"]) for r in rows if r["event"] == "merged_base"]
+        self.assertEqual(merged, [("app/docs", "main"), (None, "main")])
+        bumps = [r for r in rows if r["event"] == "gitlink_bump"]
+        nested_merge = [r["commit"] for r in rows if r["event"] == "merged_base" and r["companion"]][0]
+        self.assertEqual([(r["path"], r["tip"], r["by"]) for r in bumps], [("app/docs", nested_merge, "dispatch")])
+        # what landed points at the merged tip, which is on the nested trunk
+        self.assertEqual(self.gitlink(), nested_merge)
+        self.assertEqual(self.tip(), nested_merge)
+        for t in ("T-001", "T-002"):
+            self.assertTrue((self.docs / f"{t}.txt").exists())
+        self.assertEqual(sh("git", "merge-base", "--is-ancestor", self.gitlink(), "main", cwd=self.docs,
+                            check=False).returncode, 0)
 
 
 class TestEpicConflict(DispatchProject):
