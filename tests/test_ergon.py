@@ -38,7 +38,8 @@ $FAKE_SHARED (and $FAKE_PUB_SHARED in the companion) too, so two tasks conflict.
 gitlink path) it commits in that nested worktree first, so its own commit bumps the gitlink ($FAKE_BUMP
 = no commits there only after it, stale both before and after). It sleeps
 $FAKE_SLEEP_<TIER> first. Handed a conflict round, it merges each base named and keeps both sides
-of each conflicted file, then ends $FAKE_CONFLICT_RESULT (default RESULT: done), and so does an
+of each conflicted file (a conflicted gitlink: it merges main in that nested worktree and stages the
+bump), then ends $FAKE_CONFLICT_RESULT (default RESULT: done), and so does an
 epic's resolver (its prompt names the epic where a task's names the task); $FAKE_CONFLICT
 = markers commits the markers, nomerge aborts the merge and commits something else, and still
 lands a conflicting commit on the main checkout's trunk after merging ($FAKE_CONFLICT_ADD: a line it adds to each file it resolves). With $FAKE_CONFLICT_ASK
@@ -188,6 +189,11 @@ if ("conflicts with its base" in prompt or "It stopped in conflict round" in pro
                                    capture_output=True, text=True).stdout.split()
             for name in names:
                 path = os.path.join(tree, name)
+                if os.path.isdir(path):  # a gitlink: merge the nested trunk there, commit, then stage the bump
+                    subprocess.run(["git", "-C", path, "merge", "--no-edit", "-m", f"Merge main ({tid})", "main"],
+                                   check=True, capture_output=True)
+                    subprocess.run(["git", "-C", tree, "add", name], check=True)
+                    continue
                 if mode != "markers":
                     keep = [l for l in open(path) if not l.startswith(("<<<<<<< ", "=======", ">>>>>>> "))]
                     open(path, "w").writelines(keep + [os.environ.get("FAKE_CONFLICT_ADD", "")])
@@ -6088,6 +6094,46 @@ class TestGitlink(DispatchProject):
             self.assertTrue((self.docs / f"{t}.txt").exists())
         self.assertEqual(sh("git", "merge-base", "--is-ancestor", self.gitlink(), "main", cwd=self.docs,
                             check=False).returncode, 0)
+
+    def test_conflict_round_on_a_gitlink_merges_the_nested_trunk_and_bumps(self):
+        # T-371: T-001 lands first, moving app/docs main, main's gitlink and shared.txt; T-002's
+        # parent branch then conflicts in shared.txt and in the gitlink, while its nested branch
+        # merges cleanly. Dispatch can't bump its way out (shared.txt), so a conflict round runs,
+        # and the worker merges app/docs main in its nested worktree, commits, and stages the bump.
+        (self.root / "shared.txt").write_text("base\n")
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text("conflict_rounds = 1\n" + cfg.read_text())
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "shared file", cwd=self.root)
+        self.env.update(FAKE_SLEEP_SONNET="1.5", FAKE_SHARED="shared.txt")
+        self.new("Docs a", "app/docs/a.ts")
+        self.new("Docs b", "app/docs/b.ts", tier="sonnet")
+        for t in ("T-001", "T-002"):
+            stamp(self.task_file(t))
+        out = self.ergon("dispatch", "--jobs", "2").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual(self.status("T-002"), "done", out)
+        rows = [r for r in history(self.root) if r["task"] == "T-002"]
+        conflicts = [(r["files"], r["base"], r["companion"]) for r in rows if r["event"] == "conflict"]
+        self.assertEqual(conflicts, [(["app/docs", "shared.txt"], "main", None)])  # the parent's, gitlink included
+        prompt = [json.loads(l)["prompt"] for l in self.seen.read_text().splitlines()
+                  if "conflicts with its base" in json.loads(l)["prompt"]]
+        self.assertEqual(len(prompt), 1)
+        self.assertIn("conflict round, commit that merge there and bump again", prompt[0])
+        # the worker's nested merge, not dispatch's: no merged_base row and no dispatch bump for app/docs
+        self.assertEqual([r for r in rows if r["event"] == "merged_base" and r["companion"]], [])
+        self.assertEqual([r for r in rows if r["event"] == "gitlink_bump" and r["by"] == "dispatch"], [])
+        nested_merge = sh("git", "rev-parse", "main^{/Merge main \\(T-002\\)}", cwd=self.docs).stdout.strip()
+        self.assertEqual(len(sh("git", "rev-list", "--parents", "-n", "1", nested_merge,
+                                cwd=self.docs).stdout.split()), 3)  # a real merge in the nested repo
+        # what landed: main's gitlink is the nested trunk's tip, and holds both tasks' nested work
+        self.assertEqual(self.gitlink(), self.tip())
+        self.assertEqual(sh("git", "merge-base", "--is-ancestor", nested_merge, self.gitlink(), cwd=self.docs,
+                            check=False).returncode, 0)
+        for t in ("T-001", "T-002"):
+            self.assertTrue((self.docs / f"{t}.txt").exists())
+        self.assertEqual((self.root / "shared.txt").read_text(), "T-002\nT-001\n")  # both sides survive
+        self.assertEqual(sh("git", "status", "--porcelain", "--untracked-files=no", cwd=self.root).stdout, "")
 
 
 class TestEpicConflict(DispatchProject):
