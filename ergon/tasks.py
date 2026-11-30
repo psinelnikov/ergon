@@ -2244,6 +2244,14 @@ def lint(warns=None):
         for d in t.get("depends") or []:
             if d not in tasks:
                 errs.append(f"{where}: depends on missing {d}")
+        # T-390: a dependency only counts when it's done, so a dropped one leaves a ready or proposed
+        # task waiting forever. A warning, not an error: nothing is malformed, a human decides
+        # whether the work still needs doing. Clearing it is editing depends: to the live ones.
+        dead = [d for d in t.get("depends") or [] if tasks.get(d, {}).get("status") == "dropped"]
+        if dead and t.get("status") in ("ready", "proposed") and warns is not None:
+            keep = ",".join(d for d in t["depends"] if d not in dead)
+            warns.append(f"{where}: {t['status']}, but depends on dropped {', '.join(dead)}, so it waits forever; "
+                         f"clear it with `ergon set {t['id']} depends={keep}` (or drop {t['id']} too)")
         if t.get("status") not in ("done", "dropped"):
             errs += [f"{where}: {why}" for why in protect_problems(t)]
     for e in epics.values():
