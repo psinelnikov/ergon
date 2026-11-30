@@ -3,6 +3,11 @@ trunk = "main"                  # epics branch from and merge back into this
 state = "tasks"                 # task files: <state>/items, <state>/epics, dispatch logs <state>/runs
 worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 concepts = "concepts.toml"
+budget_cap = 50          # USD/24h, or "20%" of the 5-hour window
+[standing]
+jobs = 3
+interval = 30
+# budget = <usd per call>
 # map = "map"                   # cards whose "-> task T-NNN" links `check` keeps honest
 # log = "TODO.md"               # the log a task's `source: TODO.md:<line>` cites
 # retired = "tasks/audit-retired.txt"   # `term | gate | note` rows for `audit`
