@@ -360,8 +360,11 @@ def release_breakdown(eid, mine, push=False):
 # the breakdown claim is: two claims from one tip both change it, and the remote's stands. While the
 # claim is held, no other dispatcher (another clone, or another dispatch in this checkout) starts a
 # diagnosis of the task. Once it ends, the `diagnosed` history row keeps this checkout from doing that
-# block again; another clone's history has its own blocks. Invariant: only dispatch in shared mode
-# takes or checks it; `ergon diagnose T-ID` by hand neither takes nor checks one.
+# block again; another clone's history has its own blocks. In local mode (T-377) the claim is the same
+# field, written to the task file under the state lock and never committed or pushed: two dispatch
+# processes in one checkout (only a standing dispatch refuses a second, T-374) check and take it under
+# that one lock, so only one of them diagnoses a block. Invariant: only dispatch takes or checks it, in
+# either mode; `ergon diagnose T-ID` by hand neither takes nor checks one.
 
 DIAGNOSE_CLAIM = "diagnosing"
 
@@ -372,10 +375,11 @@ def diagnose_claim(t, now=None):
 
 
 def claim_diagnosis(tid, row, minutes):
-    """Shared mode, under the state lock, after the scan's sync: write a diagnosis claim on task tid
-    (whose newest block is history row `row`) in a commit naming this clone, and push it. Returns
-    (the claim's value, None) if this dispatcher holds it now, else (None, why not): then no claim of
-    this clone's is left."""
+    """Under the state lock, after the scan (and in shared mode its sync): write a diagnosis claim on
+    task tid (whose newest block is history row `row`). Shared mode commits it naming this clone and
+    pushes it; local mode only writes the task file, which the other dispatch processes of this
+    checkout read under the same lock (T-377). Returns (the claim's value, None) if this dispatcher
+    holds it now, else (None, why not): then no claim of this clone's is left."""
     from . import diagnose as _diagnose  # here: diagnose imports this module
     t = _tasks.load(_config.ITEMS).get(tid)
     held = diagnose_claim(t)
@@ -387,6 +391,8 @@ def claim_diagnosis(tid, row, minutes):
     mine = f"{_tasks.clone_id()} until {until:{CLAIM_UNTIL}} ({os.urandom(4).hex()})"
     t[DIAGNOSE_CLAIM] = mine
     _tasks.dump(t, _tasks.TASK_KEYS)
+    if not _config.SHARED:  # T-377: the scan read t under this lock, so nothing else moved it since
+        return mine, None
     _shared.commit_pending("dispatch", body=f"Diagnosis of {tid} claimed by {_tasks.clone_id()} in "
                                             f"{_config.HOME} ({os.getpid()})")
     try:
@@ -421,6 +427,8 @@ def release_diagnosis(tid, mine, push=False):
         return
     t.pop(DIAGNOSE_CLAIM)
     _tasks.dump(t, _tasks.TASK_KEYS)
+    if not _config.SHARED:  # T-377: a local claim is never committed
+        return
     _shared.commit_pending("dispatch")
     if push:
         try:
@@ -4472,7 +4480,7 @@ def run_dispatch(args):
     ended = {}
     breaks, broken = [], set()  # this run's breakdowns (their info), and the epics they ran on
     bheld = {}  # shared mode: epic id -> the other dispatcher's breakdown claim last reported
-    dheld = {}  # shared mode: task id -> the other dispatcher's diagnosis claim last reported (T-373)
+    dheld = {}  # task id -> the other dispatcher's diagnosis claim last reported (T-373; local mode too, T-377)
     learns, learn_asked = [], set()  # this run's learn runs (their info), and the incidents they sent
     diags, diag_asked = [], set()  # this run's diagnoses (their info), and the blocks (diag_key) sent to one
     preps, prep_asked = [], set()  # this run's prep runs (their info), and the (step, id, brief digest) they saw stale
@@ -4722,8 +4730,8 @@ def run_dispatch(args):
             if why or "killed by a second Ctrl-C" in str(row.get("reason") or "") \
                     or diag_key(t["id"], row) in diag_asked:
                 continue
-            held = diagnose_claim(t) if _config.SHARED else None
-            if held:  # shared mode: another dispatcher is diagnosing it now (T-373)
+            held = diagnose_claim(t)
+            if held:  # another dispatcher (another clone, or another dispatch here) is diagnosing it now (T-373, T-377)
                 if dheld.get(t["id"]) != held:  # once per claim, not per scan
                     dheld[t["id"]] = held
                     print(f"  claimed  diagnose {t['id']}  another dispatcher holds it ({claim_holder(held)}); "
@@ -6014,7 +6022,9 @@ def run_dispatch(args):
                                 d, drow = dq.pop(0)
                                 diag_asked.add(diag_key(d["id"], drow))
                                 dmine = None
-                                if claims:  # pushed before the opus call, as a breakdown's claim is (T-373)
+                                if not args.dry_run:  # shared: pushed before the opus call, as a breakdown's
+                                    # claim is (T-373); local: written under this lock for this checkout's
+                                    # other dispatch processes (T-377)
                                     dmine, lost = claim_diagnosis(d["id"], drow, args.timeout)
                                     if lost:
                                         print(f"  claimed  diagnose {d['id']}  {lost}", flush=True)

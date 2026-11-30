@@ -7531,6 +7531,40 @@ class TestDispatchDiagnose(DispatchProject):
                                 "id": "abcdefabcde0", "reason": "the test db is down"}) + "\n")
         self.assertIn("would run  diagnose T-001", self.ergon("dispatch", "--dry-run").stdout)
 
+    def test_two_dispatch_processes_in_one_checkout_diagnose_one_block_once(self):
+        # T-377: in local mode the diagnosis claim (`diagnosing:` on the task file, under the state lock)
+        # is taken too, so a second dispatch process in this checkout leaves the block alone while it runs
+        self.env["FAKE_DIAGNOSE"] = "DIAGNOSIS: the test db was down\nNEXT: replan — a human picks a db"
+        self.ergon("dispatch", "--ids", "T-001", "--budget-total", "0.01")  # the worker's $0.01 holds the diagnosis
+        self.assertEqual(self.status("T-001"), "blocked")
+        self.assertEqual(self.lines(self.seen), [])
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--ids", "T-001"], cwd=self.root,
+                             env=dict(self.env, FAKE_SLEEP="4"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True)
+        try:
+            for _ in range(200):  # until the first's claim is on the task file (its diagnosis is running then)
+                if "\ndiagnosing: " in self.task_file("T-001").read_text():
+                    break
+                time.sleep(0.05)
+            self.assertRegex(self.task_file("T-001").read_text(), r"(?m)^diagnosing: \S+ until "
+                                                                  r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \([0-9a-f]{8}\)$")
+            r = self.ergon("dispatch", "--ids", "T-001")
+            self.assertIn("claimed  diagnose T-001  another dispatcher holds it (", r.stdout)
+            self.assertNotIn("read-only, the block of", r.stdout)
+            dry = self.ergon("dispatch", "--dry-run").stdout
+            self.assertIn("claimed  diagnose T-001  another dispatcher holds it", dry)
+            self.assertNotIn("would run  diagnose", dry)
+            out, err = p.communicate(timeout=120)
+        finally:
+            if p.poll() is None:
+                p.kill()
+        self.assertEqual(p.returncode, 0, out + err)
+        self.assertIn("diagnosed T-001  the test db was down", out)
+        self.assertEqual(len(self.lines(self.seen)), 1)  # one opus call for the one block
+        self.assertNotIn("\ndiagnosing:", self.task_file("T-001").read_text())  # released as it ended
+        self.ergon("dispatch", "--ids", "T-001")  # diagnosed now: no dispatch runs it again
+        self.assertEqual(len(self.lines(self.seen)), 1)
+
 
 class TestReviewBlocked(Project):
     """T-338: `ergon review`'s BLOCKED section, from history rows as diagnose.py writes them."""
