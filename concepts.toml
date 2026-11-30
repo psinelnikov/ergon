@@ -80,7 +80,7 @@ introduced_by = "T-136"
 [[component]]
 id = "dispatch.worker"
 concern = "dispatch"
-files = ["ergon/dispatch.py", "agents"]
+files = ["ergon/dispatch.py", "ergon/diagnose.py", "agents"]
 fns = ["prepare", "run_worker", "worker_prompt", "worker_rules", "worker_agents", "worker_settings"]
 terms = ["worker", "prompt"]
 # introduced_by: run_worker and the task-* agents came with the initial import 1bbbb87; T-005 only added the reviewer agent
@@ -222,6 +222,14 @@ fns = ["obsidian", "tick", "add_ids", "import_issue"]
 terms = ["import", "obsidian", "vault", "gh#", "write_back", "intake"]
 # introduced_by: 7368062 added ergon import gh#N, the first intake (Obsidian was T-155); the suggested T-023 67d5131 only moved tasks.py
 introduced_by = "T-013"
+
+[[component]]
+id = "plan.prep"
+concern = "planning"
+files = ["ergon/prep.py"]
+terms = ["ergon prep", "prep", "stale step"]
+# introduced_by: b9544e0 added ergon prep (T-327)
+introduced_by = "T-327"
 
 [[component]]
 id = "plan.fill"

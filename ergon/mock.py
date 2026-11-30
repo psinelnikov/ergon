@@ -339,16 +339,17 @@ def check_options(reply, lenses):
     return errs
 
 
-def mock_task(t, model="sonnet", budget=None):
-    """Ask claude for task t's mock, check it and write it. Returns the path; SystemExit (nothing
-    written) when the call fails or the reply doesn't hold. A task with lens options gets one mock
-    per option from the one call (OPTIONS_PROMPT)."""
+def mock_task(t, model="sonnet", budget=None, with_cost=False):
+    """Ask claude for task t's mock, check it and write it. Returns the path (with_cost: the path
+    and claude's cost); SystemExit (nothing written) when the call fails or the reply doesn't hold.
+    A task with lens options gets one mock per option from the one call (OPTIONS_PROMPT)."""
     digest = _serve.brief_hash(t)
     fence = secrets.token_hex(8)
     opts = lens_options(t)
     brief = _grade.brief(t, fence).rstrip("\n")
     if opts:
-        return mock_options(t, opts, digest, fence, brief, model, budget)
+        path, cost = mock_options(t, opts, digest, fence, brief, model, budget)
+        return (path, cost) if with_cost else path
     text = PROMPT.format(tid=t["id"], fence=fence, brief=brief, max_nodes=MAX_NODES, max_depth=MAX_DEPTH)
     d = _grade.call(text, model, budget, "mock")
     body = mock_reply(d.get("result"))
@@ -361,7 +362,49 @@ def mock_task(t, model="sonnet", budget=None):
                          + "\n  ".join(errs[:20]))
     out = {"task": t["id"], "hash": digest, "generated": _history.now(), "model": model,
            "cost": d.get("total_cost_usd"), "format": FORMAT, "body": body}
-    return write(out, t["id"])
+    path = write(out, t["id"])
+    return (path, out["cost"]) if with_cost else path
+
+
+def candidates(tasks, cmap=None):
+    """The proposed tasks that change something visible, by ID."""
+    cmap = the_map() if cmap is None else cmap
+    return [i for i in sorted(tasks) if tasks[i].get("status") == "proposed" and visible(tasks[i], cmap)]
+
+
+def due(tasks=None):
+    """The proposed tasks that change something visible and whose mock is missing or stale."""
+    tasks = _tasks.load(_config.ITEMS) if tasks is None else tasks
+    return [i for i in candidates(tasks) if mock_stale(tasks[i], latest_mock(i)[1])]
+
+
+def run(model="sonnet", budget=None, todo=None):
+    """One mock run over `todo` (task IDs, default `due()`), one claude call per task. Returns
+    {ran, wrote {id: path}, cost, warning} and failed {id: message}: a task whose call fails or
+    whose mock doesn't hold gets nothing, its message joins the warning and the others still run."""
+    tasks = _tasks.load(_config.ITEMS)
+    todo = due(tasks) if todo is None else todo
+    info = dict(_grade.info_of(), failed={})
+    spent = None
+    for tid in todo:
+        t = tasks.get(tid)
+        if not t:
+            info["failed"][tid] = f"no such task: {tid}"
+            continue
+        info["ran"].append(tid)
+        print(f"ergon mock: asking {model} about {tid}", flush=True)
+        try:
+            path, cost = mock_task(t, model, budget, with_cost=True)
+        except SystemExit as err:
+            info["failed"][tid] = str(err)
+            continue
+        print(f"wrote {path.relative_to(_config.HOME)}")
+        info["wrote"][tid] = path
+        if isinstance(cost, (int, float)):
+            spent = (spent or 0) + cost
+    info["cost"], info["raw_cost"] = spent or 0, spent
+    info["warning"] = "\n".join(info["failed"].values()) or None
+    return info
 
 
 def mock_options(t, opts, digest, fence, brief, model, budget):
@@ -383,12 +426,12 @@ def mock_options(t, opts, digest, fence, brief, model, budget):
     out = {"task": t["id"], "hash": digest, "generated": _history.now(), "model": model,
            "cost": d.get("total_cost_usd"), "format": FORMAT,
            "options": {o.lens: {"hash": option_hash(t, o), "body": reply["options"][o.lens]} for o in opts}}
-    return write(out, t["id"])
+    return write(out, t["id"]), out["cost"]
 
 
 def mock(args):
     """`ergon mock [T-NNN ...]`: write each named task's mock, or with no IDs every proposed task
-    that changes something visible. Exits non-zero if any task got no mock."""
+    that changes something visible and has no current mock. Exits non-zero if any task got no mock."""
     tasks = _tasks.load(_config.ITEMS)
     if args.ids:
         bad = [i for i in args.ids if i not in tasks]
@@ -396,21 +439,21 @@ def mock(args):
             raise SystemExit(f"no such task: {' '.join(bad)}")
         todo = list(dict.fromkeys(args.ids))
     else:
-        cmap = the_map()
-        todo = [i for i in sorted(tasks) if tasks[i].get("status") == "proposed" and visible(tasks[i], cmap)]
+        seen = candidates(tasks)
+        todo = due(tasks)
+        if seen and not todo:
+            print(f"every proposed task that touches a visible part has a current mock ({' '.join(seen)}); "
+                  "name tasks to mock them again")
+            return
+        fresh = [i for i in seen if i not in todo]
+        if fresh:
+            print(f"skip {' '.join(fresh)}: mock current (name a task to mock it again)")
     if not todo:
         print("no proposed task touches a visible part (" + ", ".join(VISIBLE_COMPONENTS + VISIBLE_FILES)
               + "); name tasks to mock them anyway")
         return
-    failed = 0
-    for tid in todo:
-        print(f"ergon mock: asking {args.model} about {tid}", flush=True)
-        try:
-            path = mock_task(tasks[tid], args.model, args.budget)
-        except SystemExit as err:
-            print(err, file=sys.stderr)
-            failed += 1
-            continue
-        print(f"wrote {path.relative_to(_config.HOME)}")
-    if failed:
+    info = run(args.model, args.budget, todo)
+    for msg in info["failed"].values():
+        print(msg, file=sys.stderr)
+    if info["failed"]:
         sys.exit(1)

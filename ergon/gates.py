@@ -740,10 +740,15 @@ def review_interactive(args):
                         t = _tasks.parse(t["_path"])
                         print(err)
                         continue
+                    freed = release_retries({t["id"]}, reason).get(t["id"], [])  # T-361, before t is written
                     _tasks.dump(t, _tasks.TASK_KEYS)
                     if sign:
-                        _gitops.sign_state("reject", [f"{_gitops.REJECT_TRAILER}: {t['id']}"], [t["_path"]])
-                _history.record("rejected", t, by=approver(), reason=reason, **{"from": "proposed", "to": "dropped"}, **sig)
+                        _gitops.sign_state("reject", [f"{_gitops.REJECT_TRAILER}: {t['id']}"],
+                                           [t["_path"]] + [d["_path"] for d in freed])
+                _history.record("rejected", t, by=approver(), reason=reason, **{"from": "proposed", "to": "dropped"},
+                                **({"released": [d["id"] for d in freed]} if freed else {}), **sig)
+                for d in freed:
+                    print(f"  {d['id']} no longer waits on {t['id']}: its diagnosis's retry runs at the next dispatch")
                 tally["dropped"] += 1
                 break
             if choice == "t":
@@ -771,6 +776,29 @@ def review_interactive(args):
     print("\n" + "  ".join(f"{k} {v}" for k, v in tally.items()))
 
 
+def release_retries(dropped, reason):
+    """T-361: rejecting a proposed human task that a diagnosis's retry still waits on
+    (tasks.retry_waits: the question its block filed) takes it out of that task's depends:, with
+    a Note, so the retry runs at the next dispatch. Call it under the state lock, before the
+    dropped tasks are written as dropped (retry_waits reads them as proposed). Any other task
+    that depends on a dropped one is left as it is. Writes each released task; returns
+    {dropped id: [released task, ...]}."""
+    out = {}
+    if not dropped:
+        return out
+    tasks, rows = _tasks.load(_config.ITEMS), _history.read()
+    for d in sorted(tasks.values(), key=lambda x: x["id"]):
+        hid = _tasks.retry_waits(d, tasks, rows)
+        if hid not in dropped:
+            continue
+        d["depends"] = [x for x in d.get("depends") or [] if x != hid]
+        _dispatch.add_note(d, f"{hid}, the question its block filed, was rejected by {approver()} ({reason}); "
+                              f"the diagnosis's retry no longer waits on it", who="review")
+        _tasks.dump(d, _tasks.TASK_KEYS)
+        out.setdefault(hid, []).append(d)
+    return out
+
+
 def reject(args):
     """HUMAN ONLY. A proposed task is dropped. A task in `review` goes back to `ready` with the
     reason in its Notes; its branch and worktree stay, so the next dispatch picks up from them
@@ -778,7 +806,8 @@ def reject(args):
     and a send-back is what the next worker is told to fix. An epic ID whose brief is proposed
     drops the brief alone, as approving it approves the brief alone: its proposed tasks stay
     proposed, and aren't offered or started while the epic is dropped (`_tasks.epic_problem`);
-    naming the epic again drops them. On any other epic, its ID names its proposed tasks."""
+    naming the epic again drops them. On any other epic, its ID names its proposed tasks.
+    Dropping the human task a diagnosis's retry still waits on releases that retry (release_retries)."""
     if _config.SHARED:  # act on the latest state, and publish the result
         sync_for_count(args.ids, what="rejection")
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
@@ -835,13 +864,18 @@ def reject(args):
         # [signing]: one signature over what this rejection writes, before any of it is written (T-229)
         sig = _gitops.sign_decisions([("reject", t["id"], _gitops.ended_digest("reject", t)) for t in briefs + todo]
                                      + [("reject", t["id"], _gitops.sent_back_digest(t)) for t in back])
+        freed = release_retries({t["id"] for t in todo}, args.reason)  # before todo is written as dropped
         for t in briefs + todo + back:
             _tasks.dump(t, _tasks.EPIC_KEYS if _tasks.is_epic(t) else _tasks.TASK_KEYS)
         if sign:
             _gitops.sign_state("reject", [f"{_gitops.REJECT_TRAILER}: {t['id']}" for t in briefs + todo + back],
-                               [t["_path"] for t in briefs + todo + back])
+                               [t["_path"] for t in briefs + todo + back]
+                               + [d["_path"] for ds in freed.values() for d in ds])
         for t in briefs + todo:
-            _history.record("rejected", t, by=approver(), reason=args.reason, **{"from": "proposed", "to": "dropped"}, **sig)
+            _history.record("rejected", t, by=approver(), reason=args.reason, **{"from": "proposed", "to": "dropped"},
+                            **({"released": [d["id"] for d in freed[t["id"]]]} if t["id"] in freed else {}), **sig)
+            for d in freed.get(t["id"], []):
+                print(f"  {d['id']} no longer waits on {t['id']}: its diagnosis's retry runs at the next dispatch")
         for t in back:
             _history.record("rejected", t, by=approver(), reason=args.reason, **{"from": "review", "to": "ready"}, **sig)
     print(", ".join(x for x in (f"dropped {len(briefs)} epic brief(s)" if briefs else "",
@@ -955,7 +989,8 @@ def accept(args):
                     verdict, why = _dispatch.land(t, base, wt, branch, pubs, accepted=who)
                     if verdict != "done":
                         _dispatch.put_status(tid, "blocked", f"couldn't land it for {who}: {why}", who="accept")
-                        _history.record("blocked", t, reason=f"couldn't land it for {who}: {why}", log=None, session=None, asked=False)
+                        _history.record("blocked", t, id=os.urandom(6).hex(), reason=f"couldn't land it for {who}: {why}",
+                                        log=None, session=None, asked=False)
                         print(f"  blocked  {tid}  {why}")
                         failed += 1
                         break
@@ -3875,8 +3910,8 @@ def is_flat_epic(path):
         return False
 
 
-# ---------- read-only guard (`hook guard --read-only`, the breakdown agent's) ----------
-# The breakdown agent is read-only by its dontAsk allowlist and by dispatch's `git status` check
+# ---------- read-only guard (`hook guard --read-only`, the breakdown and diagnose agents') ----------
+# The breakdown and diagnose agents are read-only by their dontAsk allowlists and by dispatch's `git status` check
 # after the run. This is a third layer, so it is an allowlist too, not a list of known writes:
 # the tools that only read, and shell commands made only of programs that only read (git and
 # ergon only with their read verbs), with no redirect to a file, no heredoc, no variable
@@ -3900,7 +3935,7 @@ ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[.*\])?\+?=", re.S)
 SUBSCRIPT_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\[.*\]\+?=", re.S)
 # Redirects that write nowhere: to /dev/null, or from one descriptor to another (2>&1, >&2, >&-).
 HARMLESS_REDIRECT = re.compile(r"(?:[0-9]*|&)>>?\|?[ \t]*/dev/null(?![^\s;&|()<>])|[0-9]*>&(?:[0-9]+|-)(?![^\s;&|()<>])")
-READ_ONLY_MSG = ("the breakdown agent is read-only: {what}. Read files with Read, Grep and Glob, and run only "
+READ_ONLY_MSG = ("this agent is read-only: {what}. Read files with Read, Grep and Glob, and run only "
                  "read-only commands (git log/show/diff/grep/ls-files/blame/status, ergon show/next/board/check, "
                  "ls, cat, head, tail, wc, grep), one program at a time, with no redirect to a file")
 

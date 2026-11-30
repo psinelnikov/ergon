@@ -27,6 +27,7 @@ from . import dispatch as _dispatch
 from . import gates as _gates
 from . import gitops as _gitops
 from . import history as _history
+from . import limits as _limits
 from . import shared as _shared
 
 
@@ -1066,6 +1067,106 @@ def limited(t):
     return limited_mark(t.get("limited")) if t.get("status") == "blocked" else None
 
 
+def is_blocked(t):
+    """Blocked by a fault: blocked, and neither parked on a question nor by the usage limit."""
+    return t.get("status") == "blocked" and not is_asking(t) and not t.get("limited")
+
+
+def blocked_view(t, tasks, rows):
+    """What `ergon review`, the board and /t/T-NNN say about blocked task t (T-338), from the
+    history `rows`: the newest `blocked` row and the `diagnosed` / `diagnose_failed` /
+    `diagnosis_next` rows naming it (diagnose.py). Returns {diagnosis (None when there is none),
+    pending (why there is none), step (the next step filed for it), filed (the task it filed, or
+    None), act (the command that acts on it), log (the blocked run's log)}. Read-only."""
+    tid = t["id"]
+    mine = [r for r in rows if r.get("task") == tid]
+    blocked = next((r for r in reversed(mine) if r.get("event") == "blocked"), None)
+    out = {"diagnosis": None, "pending": None, "step": None, "filed": None,
+           "act": f"ergon show {tid}", "log": (blocked or {}).get("log")}
+    wait = (f"ergon show {tid}, then `ergon set {tid} status=ready` to relaunch it or "
+            f"`ergon close {tid} --as dropped --reason R`")
+    if not blocked:
+        out.update(pending="no `blocked` history row (blocked by hand?), nothing to diagnose", act=wait)
+        return out
+    bid, at = blocked.get("id"), blocked.get("at")
+
+    def names_it(r):  # by the block's id (T-363), or by its `at` for a blocked row with none (T-364)
+        return r.get("block_id") == bid if bid else not r.get("block_id") and r.get("block") == at
+
+    of = [r for r in mine if names_it(r)]
+    diag = next((r for r in reversed(of) if r.get("event") == "diagnosed"), None)
+    retries = [r for r in mine if r.get("event") == "diagnosis_next" and r.get("step") == "retry"
+               and r.get("moved") and not names_it(r)]
+    earlier = f" (retried at {hhmm(retries[-1].get('at'))} for an earlier block)" if retries else ""
+    if not diag:
+        failed = next((r for r in reversed(of) if r.get("event") == "diagnose_failed"), None)
+        if failed:
+            out["pending"] = f"diagnosis failed: {failed.get('reason')}"
+        elif _config.CFG.get("diagnose", True) is False:
+            out["pending"] = "diagnose = false"
+        else:
+            out["pending"] = "diagnosis pending"
+        out["pending"] += earlier
+        out["act"] = f"ergon diagnose {tid}"
+        return out
+    out["diagnosis"] = diag.get("diagnosis") or ""
+    step = next((r for r in reversed(of) if r.get("event") == "diagnosis_next"), None)
+    if not step:
+        why = diag.get("warning")
+        out.update(step="none" + (f" ({why})" if why else "") + "; waits for you", act=wait)
+        return out
+    kind, fid = step.get("step"), step.get("filed")
+    if kind in ("fix", "replan") and fid:
+        st = tasks.get(fid, {}).get("status") or step.get("status") or "?"
+        out["filed"] = fid
+        out["step"] = f"{'fix' if kind == 'fix' else 're-plan'} {fid} ({st})"
+        if st == "proposed":
+            out["act"] = f"ergon approve {fid}" + (" (a human task: you do it, then close it)" if kind == "replan" else "")
+        elif st in ("ready", "doing", "review"):
+            out["act"] = (f"ergon dispatch (runs {fid}, then {tid})" if kind == "fix" and st != "review"
+                          else f"ergon accept {fid}" if st == "review" else f"ergon show {fid}")
+        elif st == "done":
+            out["act"] = f"ergon set {tid} status=ready"
+        else:
+            out.update(step=out["step"] + "; waits for you", act=wait)
+    elif kind == "retry" and step.get("moved"):
+        out.update(step=f"retried at {hhmm(step.get('at'))}", act="ergon dispatch")
+    else:
+        why = step.get("refused") or step.get("error") or "no step taken"
+        out.update(step=f"waits for you ({why})", act=wait)
+    return out
+
+
+def retry_waits(t, tasks, rows):
+    """T-361: the human task that task t, moved back to ready by a diagnosis's retry, still waits
+    on, or None. That is the proposed human task t's block filed for its worker's question
+    (diagnose.filed_by_block, named as `human` on the retry's `diagnosis_next` row). The retry
+    leaves the dependency: `ergon review` lists t, and `ergon reject <it>` drops it and takes it
+    out of t's depends: (gates.release_retries). Holds only while t is ready, the retry is for
+    t's newest block, the task is still in t's depends: and nobody has acted on it (proposed)."""
+    if t.get("status") != "ready":
+        return None
+    mine = [r for r in rows if r.get("task") == t["id"]]
+    blocked = next((r for r in reversed(mine) if r.get("event") == "blocked"), None)
+    step = next((r for r in reversed(mine) if r.get("event") == "diagnosis_next"), None)
+    if not blocked or not step or step.get("step") != "retry" or not step.get("moved"):
+        return None
+    bid = blocked.get("id")
+    if not (step.get("block_id") == bid if bid else not step.get("block_id") and step.get("block") == blocked.get("at")):
+        return None  # the retry was for an earlier block
+    hid = step.get("human")
+    h = tasks.get(hid) or {}
+    if hid in (t.get("depends") or []) and h.get("tier") == "human" and h.get("status") == "proposed":
+        return hid
+    return None
+
+
+def hhmm(at):
+    """HH:MM of a history row's `at` (local ISO), or the text as it is."""
+    m = re.match(r"\d{4}-\d\d-\d\dT(\d\d:\d\d)", str(at or ""))
+    return m[1] if m else str(at or "?")
+
+
 # In shared mode a task dispatch held at `review` has its task/<ID> branch in one clone only (task
 # branches are never pushed). Dispatch's Note names that clone: `held: <user>@<host>`.
 HELD = re.compile(r"^- \d{4}-\d\d-\d\d dispatch: .*?\bheld: ([^\s)]+)", re.M)
@@ -1265,12 +1366,101 @@ def _epic_checkout(e):
     return f"on {branch} (branch only: ergon start {e['id']} for a worktree)"
 
 
+# ---------- dispatch's state and spend, for `ergon board`, `ergon review` and serve (T-331) ----------
+# Read-only: dispatch_status() (dispatch/status.json) for the state, the history (as budget_cap
+# counts it) for the spend. Invariants, checked in tests: SPEND_KINDS maps every history.SPEND_EVENTS
+# event to one of dispatch.STATUS_KINDS, so the kinds partition the cap's spend and sum to
+# cap_state()'s `spent`; AUTO_KINDS are the steps dispatch takes on its own, beside the workers it
+# runs and their reviews. A new kind of automatic call needs a row here, or its spend isn't shown.
+SPEND_KINDS = {"worker_end": "workers", "review": "reviews", "breakdown": "breakdowns", "learned": "learn",
+               "prepped": "prep", "diagnosed": "diagnose", "diagnose_failed": "diagnose"}
+AUTO_KINDS = ("breakdowns", "learn", "prep", "diagnose")
+
+
+def dispatch_start_cmd():
+    """The command that starts dispatch: --standing needs budget_cap, --watch a --budget-total without one."""
+    return "ergon dispatch --standing" if _config.BUDGET_CAP else "ergon dispatch --watch --budget-total <USD>"
+
+
+def _usd(x):
+    return f"${float(x or 0):.2f}"
+
+
+def dispatch_view(now=None, rows=None):
+    """Dispatch's state and spend as board, review and serve show them (JSON-safe): {"state":
+    running | paused | stopped | not running, "line": the state line, "spend_line": spend and what's
+    left (None when nothing tells), "start": the command that starts it (None while it runs),
+    "period": what the spend covers, "kinds": {kind: USD}, "auto_kinds", "auto": AUTO_KINDS' sum, "spent", "left":
+    USD (None: no cap, or a % cap with no rate yet)}. With budget_cap the spend is the cap's period,
+    from the history, whichever runs made it; without it, the status file's run."""
+    now = time.time() if now is None else now
+    rec = _dispatch.dispatch_status(now=now)
+    clock = lambda t: _limits.clock(t, now) if isinstance(t, (int, float)) and not isinstance(t, bool) else None
+    state, why = rec.get("state"), str(rec.get("why") or "")
+    if state == "stopped" and why == "never ran":
+        state, line = "not running", "dispatch: not running"
+    elif state == "running":
+        line = f"dispatch  running since {clock(rec.get('started')) or '?'} ({rec.get('mode') or '?'})"
+    elif state == "paused":
+        until = clock(rec.get("until"))
+        line = f"dispatch  paused until {until}: {why}" if until else f"dispatch  paused: {why}"
+    else:
+        state = "stopped"
+        line = f"dispatch  stopped: {'cap reached' if why == 'cap' else why or 'unknown'}"
+    cap = _dispatch.cap_state(rows=rows, now=now)
+    kinds = {k: 0.0 for k in _dispatch.STATUS_KINDS}
+    if cap:
+        rows = _history.read() if rows is None else rows
+        groups = {}
+        for r in rows:
+            if r.get("event") in SPEND_KINDS:
+                groups.setdefault(SPEND_KINDS[r["event"]], []).append(r)
+        for k, g in groups.items():  # history.spend's own filter, so this sums to cap["spent"]
+            kinds[k] = round(sum(x for _, x in _history.spend(g, since=now - cap["span"])), 4)
+        period = f"the last {_dispatch.SPAN_NAMES[cap['cap']['window']]}"
+        left = cap["left"]
+        of = f"budget_cap {_dispatch.cap_amount(cap)}" if cap["cap"]["unit"] == "pct" else f"budget_cap {cap['cap']['text']}"
+        money = lambda x: _dispatch.cap_money(cap, x)
+    else:
+        for k, v in (rec.get("spend") or {}).items():
+            if k in kinds and isinstance(v, (int, float)) and not isinstance(v, bool):
+                kinds[k] = round(float(v), 4)
+        period, left, of, money = "this run", rec.get("cap_left"), "its --budget-total", _usd
+        if not isinstance(left, (int, float)) or isinstance(left, bool):
+            left = None
+    spent, auto = round(sum(kinds.values()), 4), round(sum(kinds[k] for k in AUTO_KINDS), 4)
+    spend_line = None
+    if cap or isinstance(rec.get("spend"), dict):  # a run that wrote its spend, even none yet
+        parts = ", ".join(f"{k} {_usd(kinds[k])}" for k in AUTO_KINDS if kinds[k])
+        spend_line = (f"spent {money(spent)} in {period}: automatic steps {money(auto)}"
+                      + (f" ({parts})" if parts else "") + f", workers and reviews {money(spent - auto)}")
+        if left is not None:
+            spend_line += f"; {money(max(left, 0))} left of {of}"
+        elif cap:
+            spend_line += f"; left unknown ({of})"
+    return {"state": state, "line": line, "spend_line": spend_line,
+            "start": None if state in ("running", "paused") else dispatch_start_cmd(),
+            "period": period, "kinds": kinds, "auto_kinds": list(AUTO_KINDS), "auto": auto, "spent": spent,
+            "left": None if left is None else round(max(left, 0), 4)}
+
+
+def print_dispatch(now=None):
+    """dispatch_view()'s lines, for `ergon board` and `ergon review`."""
+    v = dispatch_view(now)
+    print(v["line"])
+    if v["spend_line"]:
+        print(f"  {v['spend_line']}")
+    if v["start"]:
+        print(f"  start it: {v['start']}  (from your own terminal)")
+
+
 def board(args):
     tasks, epics = load(_config.ITEMS), load(_config.EPICS)
     shown = [t for t in tasks.values()
              if (not args.tier or t["tier"] == args.tier)
              and (not args.epic or t.get("epic") == args.epic)
              and (args.all or t["status"] not in ("done", "dropped"))]
+    print_dispatch()
     for status in TASK_STATUSES:
         group = sorted((t for t in shown if t["status"] == status),
                        key=lambda t: (TIERS.index(t["tier"]), t["id"]))
@@ -1334,6 +1524,7 @@ def review(args):
     if args.interactive:
         return _gates.review_interactive(args)
     tasks, epics = load(_config.ITEMS), load(_config.EPICS)
+    print_dispatch()
     proposed = [t for t in tasks.values() if t["status"] == "proposed"]
     # a task with options and no choice can't be approved yet: it waits on `ergon choose` first
     choosing = sorted((t for t in proposed if choice_problem(t)), key=lambda t: t["id"])
@@ -1384,7 +1575,33 @@ def review(args):
             for n, (q, opts) in enumerate(_dispatch.asked(t)[0], 1):
                 print(f"         Q{n} {q}" + (f"  [{' | '.join(opts)}]" if opts else ""))
         print('\nfrom your own terminal:  ergon answer <ID> "<text>"   or   ergon answer <ID>  (pick from the options)')
-    held = sorted((t for t in tasks.values() if t["status"] == "review"), key=lambda t: t["id"])
+    stuck = sorted((t for t in tasks.values() if is_blocked(t)), key=lambda t: t["id"])
+    # T-361: a retried task waiting on a proposed human task (a cheap filter before the history is read)
+    maybe = [t for t in tasks.values() if t["status"] == "ready" and any(
+        tasks.get(d, {}).get("tier") == "human" and tasks[d]["status"] == "proposed" for d in t.get("depends") or [])]
+    rows = _history.read() if stuck or maybe else []
+    if stuck:
+        print(f"\nBLOCKED ({len(stuck)}): each block's diagnosis and the step filed for it "
+              f"(the full text is in its Notes: ergon show <ID>)")
+        for t in stuck:
+            v = blocked_view(t, tasks, rows)
+            print(line(t, tasks))
+            if v["diagnosis"] is not None:
+                print(f"         diagnosis: {v['diagnosis']}")
+                print(f"         next: {v['step']}")
+            else:
+                print(f"         {v['pending']}" + (f" (log {v['log']})" if v["log"] else ""))
+            print(f"         act: {v['act']}")
+    retried = sorted(((t, h) for t in maybe if (h := retry_waits(t, tasks, rows))), key=lambda x: x[0]["id"])
+    if retried:
+        print(f"\nRETRIED, WAITING ON ITS QUESTION ({len(retried)}): a diagnosis moved each back to ready, but the "
+              f"human task its block filed (the worker's question) still holds it")
+        for t, hid in retried:
+            print(line(t, tasks))
+            print(f"         question {hid}: {tasks[hid]['title']}")
+            print(f"         act: ergon reject {hid} --reason R  (drops the question; {t['id']} runs at the next "
+                  f"dispatch)   or   ergon approve {hid}, do it, then close it")
+    held =sorted((t for t in tasks.values() if t["status"] == "review"), key=lambda t: t["id"])
     if held:
         print(f"\nAWAITING ACCEPTANCE ({len(held)}): finished branches, not merged")
         for t in held:
@@ -2366,6 +2583,14 @@ def lint(warns=None):
         for d in t.get("depends") or []:
             if d not in tasks:
                 errs.append(f"{where}: depends on missing {d}")
+        # T-390: a dependency only counts when it's done, so a dropped one leaves a ready or proposed
+        # task waiting forever. A warning, not an error: nothing is malformed, a human decides
+        # whether the work still needs doing. Clearing it is editing depends: to the live ones.
+        dead = [d for d in t.get("depends") or [] if tasks.get(d, {}).get("status") == "dropped"]
+        if dead and t.get("status") in ("ready", "proposed") and warns is not None:
+            keep = ",".join(d for d in t["depends"] if d not in dead)
+            warns.append(f"{where}: {t['status']}, but depends on dropped {', '.join(dead)}, so it waits forever; "
+                         f"clear it with `ergon set {t['id']} depends={keep}` (or drop {t['id']} too)")
         if t.get("status") not in ("done", "dropped"):
             errs += [f"{where}: {why}" for why in protect_problems(t)]
     for e in epics.values():

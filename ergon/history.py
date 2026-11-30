@@ -85,6 +85,40 @@ def read(p=None):
     return out
 
 
+# The rows that each record one run of a `claude -p` call dispatch makes, with its `cost` (USD):
+# workers and their fix rounds and resolvers (worker_end), reviews, breakdowns, learn, prep (one
+# `prepped` row sums its steps, whose own graded/filled/tagged rows are left out so nothing counts
+# twice) and diagnoses. A row whose `by` names a hand-run command (`ergon breakdown`, `ergon learn`)
+# isn't dispatch's and doesn't count; a row with no `by` does. `window` rows sum a run's calls again
+# and never count. A new automatic call dispatch makes must write one of these rows, or budget_cap
+# can't see it.
+SPEND_EVENTS = ("worker_end", "review", "breakdown", "learned", "prepped", "diagnosed", "diagnose_failed")
+
+
+def epoch(at):
+    """A row's `at` as epoch seconds, or None when it doesn't read."""
+    try:
+        return datetime.datetime.fromisoformat(str(at)).timestamp()
+    except ValueError:
+        return None
+
+
+def spend(rows, since=None):
+    """[(epoch seconds, USD)] of dispatch's claude -p calls (SPEND_EVENTS) among `rows`, oldest
+    first, from `since` (epoch seconds) on. Spend is read back from the history, never kept in a
+    process, so a dispatch restarted after a crash sees what the last one spent. Never raises."""
+    out = []
+    for r in rows:
+        if r.get("event") not in SPEND_EVENTS or r.get("by") not in (None, "dispatch"):
+            continue
+        cost, at = r.get("cost"), epoch(r.get("at"))
+        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost <= 0 or at is None:
+            continue
+        if since is None or at >= since:
+            out.append((at, float(cost)))
+    return sorted(out)
+
+
 _OUTSIDE = re.compile(r"^outside:|Ctrl-C|dispatch was interrupted|past the \$[\d.]+ cap", re.I)
 _STAMP = re.compile(r"^(?P<who>.*?)\s+(?P<day>\d{4}-\d{2}-\d{2})\s*$")
 

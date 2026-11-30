@@ -110,6 +110,8 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
   ergon dispatch [--tier T] [--epic E] [--ids T-1,T-2] [--max N] [--jobs J]
                       [--budget-total USD [--budget-pct P]] [--watch [--interval SEC]]
                       [--until-done N] [--dry-run]
+  ergon dispatch --standing [--foreground] | --stop | --status
+  ergon dispatch --unit launchd|systemd [--write]
                                run ready tasks headless, one worktree + task/<ID> branch each,
                                merge each finished branch into its epic branch (and, for a task
                                touching a companion repo, that repo's local trunk).
@@ -121,9 +123,24 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                runs and nothing is launchable; a held or `limited` task keeps it
                                alive until it can launch. A cap (--max, follow_ups, budget) that
                                keeps a ready task back prints `capped` with which tasks.
-                               --watch (needs --budget-total) keeps rescanning for newly ready
-                               tasks every --interval seconds (default 30) until the cap is hit
-                               or Ctrl-C (stop launching, let workers finish; a second kills them)
+                               --watch (needs --budget-total, or budget_cap) keeps rescanning for
+                               newly ready tasks every --interval seconds (default 30) until the
+                               cap is hit or Ctrl-C (stop launching, let workers finish; a second
+                               kills them). Under --watch every claude -p call passes
+                               --max-budget-usd: --budget, else budget_call in .ergon.toml, never
+                               more than what's left of the cap.
+                               budget_cap in .ergon.toml caps dispatch's spend across runs, read
+                               back from the history so a restart doesn't reset it, over a
+                               rolling span: a number is USD over the last 24 hours, "20%" is 20
+                               points of the plan's 5-hour window over the last 5 hours,
+                               "20%/7d" 20 points of the weekly window over the last 7 days (a %
+                               cap is refused on an API key, which has no window). No launch or
+                               job starts once it would cross it; --watch then waits for old
+                               spend to leave the span. --dry-run prints its period, its amount
+                               in both units, what was spent and what's left.
+                               A task this run already ran launches again, without a restart,
+                               once you answer it (`ergon answer`) or move it back to ready
+                               (`ergon set`, `ergon approve`); left untouched, it isn't rerun.
                                A reviewer's fail (`review` in .ergon.toml) goes back to the worker
                                and is reviewed again, up to review_rounds times, then blocks.
                                A branch that conflicts with its base goes back to its worker to merge
@@ -135,6 +152,22 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                remerge_rounds (default 3); then it blocks, and accept does the same.
                                A run's finished tasks on a common branch land one at a time, those
                                with more passes first; waiting uses up no pass.
+                               --standing (HUMAN ONLY, needs budget_cap) runs --watch detached
+                               from the terminal and returns: it outlives the shell, logs to
+                               <state>/runs/dispatch-<time>.log, and takes jobs, interval and
+                               budget (per call) from [standing] in .ergon.toml. One per
+                               checkout: a second start is refused, naming the running one's
+                               pid and log. A loop that crashes restarts after [standing]
+                               backoff seconds (default 10, doubling), up to restarts (default
+                               5) crashes in a row. --stop: no new launches, running workers
+                               finish, it exits (`stopped: --stop`). --status prints its state.
+                               --standing --foreground runs the same standing dispatch without
+                               detaching (lock, log, status and --stop as above): what a login
+                               unit runs. --unit launchd|systemd prints that unit for this
+                               checkout (absolute ergon path, this checkout, this PATH, restart
+                               on failure but not after --stop); --write (HUMAN ONLY) also saves
+                               it to ~/Library/LaunchAgents or ~/.config/systemd/user. ergon never
+                               loads or starts it: README shows the launchctl/systemctl steps.
 
                                `overlap` in .ergon.toml (default 1): how many running tasks may
                                share a touches: path. Above 1, tasks sharing one run side by side,
@@ -167,6 +200,29 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                tasks, and replies with TASK blocks. Each block that passes check's
                                rules is filed as a proposed task in the epic (source: breakdown
                                E-ID); a malformed one is refused with a warning. Only adds tasks
+  ergon diagnose T-ID [--budget USD] [--timeout MIN]
+                               one read-only `claude -p --agent task-diagnose` (opus) in the blocked
+                               task's kept worktree (the main checkout if it's gone) reads the
+                               block's reason, Notes, `blocked` row, run log tail, the branch's log,
+                               diff and uncommitted files, and the brief, and replies DIAGNOSIS: and
+                               one NEXT: fix (+ one TASK block) | retry — why | replan — note. Writes
+                               a `diagnosis:` Notes line and a `diagnosed` history row naming the
+                               block, then acts on NEXT: fix files the TASK block as a task the blocked
+                               one depends on; retry moves the task back to ready (only if its approval
+                               holds, and a red gate is green on the base); replan files a human task
+                               the blocked one depends on. Once only: a task that blocks again for the
+                               same reason after a retry gets no next step and waits for a human. A
+                               second retry since the task's approval is refused whatever the reason;
+                               a new approval earns one more. A missing NEXT or a refused block is
+                               written as next: none with a warning.
+                               Refuses a task that isn't blocked, is limited or asking, or whose block
+                               is already diagnosed. Nothing is written if a checkout or the worktree
+                               changed during the run
+                               `diagnose = true` in .ergon.toml (the default) has dispatch run it on
+                               every undiagnosed block each scan, in a --jobs slot within the caps
+                               (not a limit park, a question or a second Ctrl-C), once per block;
+                               a worker's RESULT: blocked then files no human task (replan does).
+                               `diagnose = false` turns it off. --dry-run: `would run  diagnose T-ID`
   ergon stats [--since DATE] [--epic E] [--approver NAME | --approvers]
                                read-only: per tier, runs / done / blocked / block rate / cost /
                                timeouts from <state>/runs/*.json, epic breakdown runs and cost from
@@ -246,7 +302,21 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                it exits non-zero. Writes <state>/runs/mock/T-NNN-<time>.json with
                                the brief's hash, so an edited brief makes it stale. No IDs: every
                                proposed task touching ui.serve or ui.stats (concept map) or
-                               ergon/cli.py. Never run by serve
+                               ergon/cli.py whose mock is missing or stale (it says which it
+                               skips as current; name a task to mock it again). Never run by serve
+  ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]
+                               run every stale prep step, in order: fill, grade, tag, quiz, mock,
+                               arch (fill first: it edits briefs, making the others stale). A step
+                               with nothing stale makes no call. --budget caps each call; once
+                               --budget-total is spent no new step starts. Prints what each step
+                               wrote and the total cost, and writes a `prepped` history row with
+                               each step's cost. --dry-run lists, per step, what is stale. `prep`
+                               in .ergon.toml lists the steps that run (default all six): leave
+                               one out to turn it off, `prep = []` turns prep off. Never touches
+                               an approved brief's digest. Dispatch runs it too: each scan that
+                               finds something stale runs one prep job in a --jobs slot, within
+                               its --budget and --budget-total (not while the cap is spent or the
+                               usage limit holds); --dry-run shows it as `would run  prep`
   ergon sync [--init | --join] HUMAN ONLY, with [shared] in .ergon.toml (docs/shared-state.md):
                                commit pending state edits, fetch, merge and push the state branch.
                                --init creates it from local state (first person), --join checks
@@ -254,8 +324,9 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                files). The state branch is the only thing ergon ever pushes, never
                                code. Never from an agent shell or a task/ branch
   ergon hook guard|stop        Claude Code hooks (the plugin wires them); not for humans.
-                               guard --read-only (the breakdown agent's) also refuses Edit, Write
-                               and any Bash that may write a file or change git state: only
+                               guard --read-only (the breakdown and diagnose agents') also
+                               refuses Edit, Write and any Bash that may write a file or change
+                               git state: only
                                read-only programs (git log/diff/show..., ergon show/next/check...,
                                ls, cat, grep...), no redirect to a file, and it fails closed
   ergon hook commit-msg FILE   the git hook `init --hooks` installs; not for humans
@@ -279,6 +350,7 @@ from pathlib import Path
 
 from . import concepts as _concepts
 from . import config as _config
+from . import diagnose as _diagnose
 from . import dispatch as _dispatch
 from . import fill as _fill
 from . import gates as _gates
@@ -288,6 +360,7 @@ from . import history as _history
 from . import learn as _learn
 from . import mock as _mock
 from . import obsidian as _obsidian
+from . import prep as _prep
 from . import report as _report
 from . import serve as _serve
 from . import shared as _shared
@@ -370,27 +443,50 @@ def quiz_items(text):
     return _grade.reply_json(text, lambda v: isinstance(v, list))
 
 
-def quiz(args):
-    tasks = _tasks.load(_config.ITEMS)
+QUIZ_PER = 2  # questions per task: `ergon quiz --per`'s default
+
+
+def quiz_plan(tasks, all_=False):
+    """(proposed {id: task}, kept questions, {id: task} to ask about): the questions still current
+    in the newest quiz are kept, and only proposed tasks without one are asked (all with all_)."""
     proposed = {i: t for i, t in sorted(tasks.items()) if t["status"] == "proposed"}
-    if not proposed:
-        print("nothing is proposed: no quiz to write")
-        return
-    _, old = (None, None) if args.all else _serve.latest_quiz()
+    _, old = (None, None) if all_ else _serve.latest_quiz()
     keep = _serve.current_questions(old, tasks)[0] if old else []
     have = {q["task"] for q in keep}
-    ask = {i: t for i, t in proposed.items() if i not in have}
+    return proposed, keep, {i: t for i, t in proposed.items() if i not in have}
+
+
+def quiz_due(tasks=None):
+    """The proposed tasks with no current question in the newest quiz."""
+    return list(quiz_plan(_tasks.load(_config.ITEMS) if tasks is None else tasks)[2])
+
+
+def quiz_run(model="sonnet", budget=None, per=QUIZ_PER, all_=False):
+    """One quiz run: one claude call over the proposed tasks with no current question (`quiz_due`;
+    every proposed task with all_), writing a new quiz file that keeps the current questions.
+    Returns {ran, wrote {id: [questions]}, cost, warning} and, for `ergon quiz`'s summary, raw_cost,
+    path, kept, dropped and missed. A failed call or a reply with no usable question is the
+    warning; nothing is written then."""
+    tasks = _tasks.load(_config.ITEMS)
+    _, keep, ask = quiz_plan(tasks, all_)
+    info = dict(_grade.info_of(ask), path=None, kept=len(keep), dropped=0, missed=[])
     if not ask:
-        print("every proposed task already has current questions in the newest quiz; --all to write them again")
-        return
+        return info
     hashes = {i: _serve.brief_hash(t) for i, t in ask.items()}
-    prompt = QUIZ_PROMPT.format(per=args.per, briefs="\n".join(quiz_brief(t) for t in ask.values()))
-    print(f"ergon quiz: asking {args.model} about {len(ask)} task(s): {' '.join(ask)}", flush=True)
-    d = _grade.call(prompt, args.model, args.budget, "quiz")
+    prompt = QUIZ_PROMPT.format(per=per, briefs="\n".join(quiz_brief(t) for t in ask.values()))
+    print(f"ergon quiz: asking {model} about {len(ask)} task(s): {' '.join(ask)}", flush=True)
+    try:
+        d = _grade.call(prompt, model, budget, "quiz")
+    except SystemExit as err:
+        info["warning"] = str(err)
+        return info
+    cost = d.get("total_cost_usd")
+    info.update(cost=_grade.info_of((), cost)["cost"], raw_cost=cost)
     items = quiz_items(d.get("result"))
     if items is None:
-        raise SystemExit(f"ergon quiz: claude's reply wasn't a JSON array of questions; nothing written:\n"
-                         f"{str(d.get('result'))[:500]}")
+        info["warning"] = (f"ergon quiz: claude's reply wasn't a JSON array of questions; nothing written:\n"
+                           f"{str(d.get('result'))[:500]}")
+        return info
     new, dropped = [], 0
     for q in items:
         q = _serve.valid_question(dict(q, hash="") if isinstance(q, dict) else q)
@@ -399,9 +495,10 @@ def quiz(args):
             continue
         new.append(dict(q, hash=hashes[q["task"]]))
     if not new:
-        raise SystemExit(f"ergon quiz: none of claude's {len(items)} question(s) was usable; nothing written")
-    out = {"generated": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "model": args.model,
-           "cost": d.get("total_cost_usd"), "tasks": dict({q["task"]: q["hash"] for q in keep}, **hashes),
+        info["warning"] = f"ergon quiz: none of claude's {len(items)} question(s) was usable; nothing written"
+        return info
+    out = {"generated": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "model": model,
+           "cost": cost, "tasks": dict({q["task"]: q["hash"] for q in keep}, **hashes),
            "questions": keep + new}
     folder = _serve.quiz_dir()
     folder.mkdir(parents=True, exist_ok=True)
@@ -412,14 +509,29 @@ def quiz(args):
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n")
     tmp.replace(path)
-    cost = d.get("total_cost_usd")
-    print(f"wrote {path.relative_to(_config.HOME)}: {len(new)} new question(s)"
-          + (f", {len(keep)} kept" if keep else "") + (f", {dropped} unusable dropped" if dropped else "")
-          + (f"; ${float(cost):.2f}" if isinstance(cost, (int, float)) else "")
-          + ". Open /review in `ergon serve`.")
-    missed = [i for i in ask if i not in {q["task"] for q in new}]
-    if missed:
-        print(f"no usable question on {' '.join(missed)}: run `ergon quiz` again for them")
+    for q in new:
+        info["wrote"].setdefault(q["task"], []).append(q["question"])
+    info.update(path=path, dropped=dropped, missed=[i for i in ask if i not in info["wrote"]])
+    return info
+
+
+def quiz(args):
+    proposed, _, ask = quiz_plan(_tasks.load(_config.ITEMS), args.all)
+    if not proposed:
+        print("nothing is proposed: no quiz to write")
+        return
+    if not ask:
+        print("every proposed task already has current questions in the newest quiz; --all to write them again")
+        return
+    info = quiz_run(args.model, args.budget, args.per, args.all)
+    if info["warning"]:
+        raise SystemExit(info["warning"])
+    new, keep = sum(map(len, info["wrote"].values())), info["kept"]
+    print(f"wrote {info['path'].relative_to(_config.HOME)}: {new} new question(s)"
+          + (f", {keep} kept" if keep else "") + (f", {info['dropped']} unusable dropped" if info["dropped"] else "")
+          + _grade.money(info["raw_cost"]) + ". Open /review in `ergon serve`.")
+    if info["missed"]:
+        print(f"no usable question on {' '.join(info['missed'])}: run `ergon quiz` again for them")
 
 
 def journal(args):
@@ -624,9 +736,16 @@ def main():
     ar.add_argument("--model", default="sonnet", help="default sonnet")
     ar.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
     mk = sub.add_parser("mock", help="write a script-free mock of proposed UI tasks' planned result (runs claude -p)")
-    mk.add_argument("ids", nargs="*", metavar="T-ID", help="tasks to mock (default: proposed tasks that change something visible)")
+    mk.add_argument("ids", nargs="*", metavar="T-ID", help="tasks to mock (default: proposed tasks that change something visible and have no current mock)")
     mk.add_argument("--model", default="sonnet", help="default sonnet")
     mk.add_argument("--budget", type=float, help="max USD per task (--max-budget-usd)")
+    pp = sub.add_parser("prep", help="run every stale prep step: fill, grade, tag, quiz, mock, arch (runs claude -p)",
+                        description="Run fill, grade, tag, quiz, mock and arch, in that order, each only on what is "
+                                    "stale and only if `prep` in .ergon.toml lists it (default: all six; [] turns prep off).")
+    pp.add_argument("--model", default="sonnet", help="default sonnet")
+    pp.add_argument("--budget", type=float, help="max USD per call (--max-budget-usd)")
+    pp.add_argument("--budget-total", type=float, help="max USD for the run: no new step starts once it is spent")
+    pp.add_argument("--dry-run", action="store_true", help="list, per step, what is stale; ask nothing, write nothing")
     sub.add_parser("check")
     sub.add_parser("tidy")
     sy = sub.add_parser("sync", help="HUMAN ONLY: commit, fetch, merge and push the shared state branch")
@@ -657,19 +776,22 @@ def main():
                         "every eligible task and auto-approved follow-up launches (follow_ups is ignored) until "
                         "nothing runs and nothing is launchable; --budget-total, if given, still caps it, "
                         "and with no cap the run says spend is uncapped. With --max N follow_ups applies")
-    d.add_argument("--jobs", type=int, default=3, help="workers at once (default 3)")
+    d.add_argument("--jobs", type=int, help="workers at once (default 3)")
     d.add_argument("--permission-mode", default="auto",
                    choices=["auto", "acceptEdits", "dontAsk", "bypassPermissions"])
     d.add_argument("--timeout", type=int, default=60, help="minutes per worker (default 60)")
-    d.add_argument("--budget", type=float, help="max USD per worker (--max-budget-usd)")
+    d.add_argument("--budget", type=float, help="max USD per claude -p call (--max-budget-usd); under --watch "
+                                                "it defaults to budget_call in .ergon.toml")
     d.add_argument("--budget-total", type=float,
                    help="max USD for the whole run: stop launching once finished workers' cost reaches it")
     d.add_argument("--budget-pct", type=float, default=100,
                    help="use only this %% of --budget-total as the cap (default 100)")
     d.add_argument("--watch", action="store_true",
-                   help="keep running: rescan for newly ready tasks until Ctrl-C or --budget-total is reached; "
-                        "after a usage-limit stop it waits for the reset, then resumes the parked tasks")
-    d.add_argument("--interval", type=float, default=30, help="seconds between rescans for newly approved tasks while workers run, and with --watch (default 30)")
+                   help="keep running: rescan for newly ready tasks until Ctrl-C or --budget-total is reached "
+                        "(budget_cap in .ergon.toml may stand in for it: the watch then waits while it is spent); "
+                        "after a usage-limit stop it waits for the reset, then resumes the parked tasks; a task you answer or "
+                        "move back to ready meanwhile is relaunched without a restart")
+    d.add_argument("--interval", type=float, help="seconds between rescans for newly approved tasks while workers run, and with --watch (default 30)")
     d.add_argument("--escalate", action="store_true",
                    help="when a worker reports blocked, retry once one tier up (haiku→sonnet→opus)")
     d.add_argument("--until-done", type=int, default=0, metavar="N",
@@ -677,17 +799,48 @@ def main():
                         "run up to N more rounds on the same branch, resuming its session or starting a fresh "
                         "worker, also for a fix-round or conflict-round worker (default 0: it blocks)")
     d.add_argument("--dry-run", action="store_true")
+    sd = d.add_mutually_exclusive_group()
+    sd.add_argument("--standing", action="store_true",
+                    help="HUMAN ONLY: start --watch detached from this terminal (its own session), output to "
+                         "<state>/runs/dispatch-<time>.log, and return. jobs, interval and budget (per call) come "
+                         "from [standing] in .ergon.toml; needs budget_cap. One per checkout: a second start is "
+                         "refused with the running one's pid and log. A loop that crashes is restarted after "
+                         "[standing] backoff seconds (doubling), up to [standing] restarts times in a row")
+    sd.add_argument("--stop", action="store_true",
+                    help="HUMAN ONLY: stop the standing dispatch: no new launches, running workers finish, then it "
+                         "exits (status.json says `stopped: --stop`); a second --stop kills them")
+    sd.add_argument("--unit", choices=["launchd", "systemd"],
+                    help="print a user unit (launchd plist or systemd .service) that runs this checkout's "
+                         "`dispatch --standing --foreground` at login, with the absolute ergon path, this checkout "
+                         "as its working directory, this shell's PATH and a restart-on-failure policy; it never "
+                         "loads or starts it. The install steps go to stderr")
+    d.add_argument("--write", action="store_true",
+                   help="HUMAN ONLY, with --unit: also save the unit to ~/Library/LaunchAgents or "
+                        "~/.config/systemd/user (one per checkout), never loading it")
+    d.add_argument("--foreground", action="store_true",
+                   help="HUMAN ONLY, with --standing: run the standing dispatch in this process (what a "
+                        "--unit runs): the same lock, log, status and --stop, no detaching")
+    sd.add_argument("--status", action="store_true",
+                    help="print what dispatch is doing now (<state>/runs/dispatch/status.json, a dead or silent "
+                         "one read as stopped) and the standing dispatch's pid and log")
+    d.add_argument("--standing-role", choices=["supervisor", "loop"], help=argparse.SUPPRESS)  # --standing's own processes
+    d.add_argument("--standing-lock-fd", type=int, help=argparse.SUPPRESS)  # the supervisor's inherited lock
+    d.add_argument("--standing-restarts", type=int, default=0, help=argparse.SUPPRESS)  # restarts so far, for status.json
     bd = sub.add_parser("breakdown", help="break an approved epic down into proposed tasks (runs claude -p, read-only)")
     bd.add_argument("id", help="the epic, E-NNN")
     bd.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
     bd.add_argument("--timeout", type=int, default=60, help="minutes for the call (default 60)")
+    dg = sub.add_parser("diagnose", help="diagnose a blocked task's newest block into its Notes (runs claude -p, read-only)")
+    dg.add_argument("id", help="the task, T-NNN")
+    dg.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
+    dg.add_argument("--timeout", type=int, default=30, help="minutes for the call (default 30)")
     hk = sub.add_parser("hook")
     hk.add_argument("event", choices=["guard", "stop", "commit-msg"])
     hk.add_argument("msgfile", nargs="?", help="commit-msg: the file git passes")
     hk.add_argument("--worker", action="store_true", help="dispatch sets this: guard companion checkouts too")
     hk.add_argument("--read-only", action="store_true",
                     help="guard: refuse every tool but Read/Grep/Glob and read-only Bash, and fail closed "
-                         "(dispatch sets it for the breakdown agent)")
+                         "(dispatch sets it for the breakdown and diagnose agents)")
     hk.add_argument("--project", help="the project to guard (default: $CLAUDE_PROJECT_DIR, then the event's cwd)")
     args = ap.parse_args()
     if args.cmd == "hook":
@@ -712,7 +865,15 @@ def main():
     finally:  # no lock is held here: epics this command finished get their journal entry now
         if not interrupted:  # after a Ctrl-C, no new claude call; `ergon journal` writes stale entries later
             try:
-                _gitops.flush_journals()
+                # a dispatch's journal calls are capped like its others (call_budget); none past its caps
+                left = getattr(args, "left", None) if args.cmd == "dispatch" else None
+                left = left() if callable(left) else None
+                if left is not None and left <= 0 and _gitops.JOURNAL_QUEUE:
+                    _gitops.JOURNAL_QUEUE[:] = []  # stale now: `ergon journal` writes them later
+                    if _config.JOURNAL:
+                        print("journal entries not written: the spend cap is reached; `ergon journal` writes them")
+                else:
+                    _gitops.flush_journals(_dispatch.call_budget(args) if args.cmd == "dispatch" else None)
             except KeyboardInterrupt:
                 raise SystemExit(f"\nergon {args.cmd or 'board'}: interrupted while writing journal entries") from None
 
@@ -733,8 +894,8 @@ def run(args):
         # (and tag) around their writes only, not the minutes claude takes to answer; new around its
         # write, not the questions it asks a person
         {"new": _tasks.new, "next": _tasks.nxt, "review": _tasks.review, "show": _tasks.show, "approve": _gates.approve, "reject": _gates.reject, "close": _gates.close, "accept": _gates.accept, "answer": _gates.answer, "choose": _gates.choose, "pin": _gates.pin,
-         "audit": _tasks.audit, "stats": _report.stats, "report": _report.report, "check": _tasks.check, "dispatch": _dispatch.dispatch, "breakdown": _dispatch.breakdown, "rules": rules,
-         "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "arch": _concepts.arch, "mock": _mock.mock, "sync": _shared.sync}[args.cmd](args)
+         "audit": _tasks.audit, "stats": _report.stats, "report": _report.report, "check": _tasks.check, "dispatch": _dispatch.dispatch, "breakdown": _dispatch.breakdown, "diagnose": _diagnose.diagnose, "rules": rules,
+         "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "arch": _concepts.arch, "mock": _mock.mock, "prep": _prep.prep, "sync": _shared.sync}[args.cmd](args)
 
 
 if __name__ == "__main__":

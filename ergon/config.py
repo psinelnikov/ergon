@@ -31,6 +31,7 @@ EPIC_FILE = "EPIC.md"
 TASK_BRANCH = "task/"
 WORKER_TIERS = ["haiku", "sonnet", "opus"]
 TRACKER_ID = re.compile(r"\b[TE]-\d{3,}\b")
+PREP_STEPS = ("fill", "grade", "tag", "quiz", "mock", "arch")  # `ergon prep` runs them in this order
 
 CONFIG_TEMPLATE = """\
 # ergon: https://github.com/<you>/ergon. Paths are relative to this file (the main checkout).
@@ -69,8 +70,22 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 #                               # call, shown on /e/E-NNN); false: only `ergon journal` writes them
 # learn = true                  # after each dispatch run (and each --watch scan) with a newly caught incident,
 #                               # run `ergon learn`: one `claude -p` proposes harden tasks (under --budget-total)
+# diagnose = false              # by default dispatch runs `ergon diagnose` (one opus call, in a --jobs slot,
+#                               # within the caps) on each block without a diagnosis yet, this run's or an
+#                               # earlier one's (not a usage-limit park, a question or a second Ctrl-C), and its
+#                               # next step replaces the human task a worker's RESULT: blocked files; false: neither
+# prep = ["fill", "grade", "tag", "quiz", "mock", "arch"]  # the steps `ergon prep` runs, in this order,
+#                               # each only when something is stale; leave one out to turn it off, [] turns prep off
 # limit_probe = true            # read the plan's 5-hour window before and after each dispatch (two
 #                               # tiny haiku calls) to show each task's cost as a % of the limit
+# budget_cap = 20               # what dispatch may spend on claude -p calls, counted from the history so a
+#                               # restart doesn't reset it: USD over the last 24 hours (rolling), or
+#                               # "20%" = 20 points of the plan's 5-hour window over the last 5 hours,
+#                               # "20%/7d" = 20 points of the weekly window over the last 7 days (a
+#                               # subscription only: an API key has no window, and a % cap is refused).
+#                               # No launch or job starts once it would cross it; --watch runs on it alone
+# budget_call = 2               # USD per claude -p call under --watch when --budget isn't given (without
+#                               # either, each call is capped at what's left of the cap)
 # follow_up_depth = 3           # a worker's FOUND follow-up that is a bugfix, refactor or chore, not
 #                               # tier human, with touches: none under [[protect]], goes straight to
 #                               # ready, approved by inheritance from the task that found it, up to
@@ -178,6 +193,12 @@ EVIDENCE = []  # [[evidence]] rules: {tiers, touches}; a matching task's done ne
 TWO_PERSON = []  # [[two_person]] rules: {tiers, touches}; shared mode only
 FOLLOW_UP_DEPTH = 3  # follow_up_depth: see tasks.auto_approval
 FOLLOW_UPS = 10  # follow_ups: auto-approved follow-ups one dispatch run works
+BUDGET_CAP = None  # budget_cap, as budget_cap() reads it: dispatch's spend cap across runs (T-329)
+BUDGET_CALL = None  # budget_call: USD per claude -p call under --watch when --budget isn't given
+STANDING = None  # [standing], as standing() reads it: what `ergon dispatch --standing` runs with (T-332)
+# The span of history a budget_cap counts, by its window: a USD cap counts the last 24 hours, a %
+# cap the span of the plan window it is a share of. Rolling, so no edge refills it all at once.
+CAP_SPANS = {"24h": 24 * 3600, "5h": 5 * 3600, "7d": 7 * 24 * 3600}
 
 
 def signed():
@@ -229,6 +250,52 @@ def protect_hit(touch, pattern):
 
 class NotConfigured(Exception):
     pass
+
+
+def budget_cap(v):
+    """budget_cap's value read: None (unset), or {"amount", "unit": "usd" | "pct", "window": "24h" |
+    "5h" | "7d", "text"}. A number is USD over a rolling 24 hours: the only spelling an API key can
+    honour. "N%" (or "N%/5h") is N points of the plan's 5-hour window, "N%/7d" N points of the
+    weekly one, each over that window's span. Anything else, or an amount of 0 or less (or a %
+    above 100), raises NotConfigured."""
+    if v is None:
+        return None
+    bad = NotConfigured(f'{CONFIG_FILE}: budget_cap is USD (a number, like 20), or a share of the plan\'s '
+                        f'window: "20%" (the 5-hour one) or "20%/7d" (the weekly one)')
+    if isinstance(v, bool):
+        raise bad
+    if isinstance(v, (int, float)):
+        if v <= 0:
+            raise bad
+        return {"amount": float(v), "unit": "usd", "window": "24h", "text": f"${float(v):.2f}"}
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*%\s*(?:/\s*(5h|7d))?\s*", v) if isinstance(v, str) else None
+    if not m or not 0 < float(m[1]) <= 100:
+        raise bad
+    return {"amount": float(m[1]), "unit": "pct", "window": m[2] or "5h", "text": f"{float(m[1]):g}%"
+            + ("/7d" if m[2] == "7d" else "")}
+
+
+def standing(v):
+    """[standing] read, defaults filled in: {"jobs", "interval", "budget", "restarts", "backoff"}.
+    jobs and interval are what `dispatch --jobs/--interval` take; budget is USD per claude -p call
+    (None: budget_call, as under --watch). restarts is how many crashes in a row the standing
+    dispatch restarts its loop after (0: none), backoff the seconds before the first restart (each
+    next one waits twice as long). Anything else raises NotConfigured."""
+    v = {} if v is None else v
+    num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+    bad = NotConfigured(f"{CONFIG_FILE}: [standing] takes jobs (a whole number, 1 or more), interval and backoff "
+                        f"(seconds above 0), budget (USD per call, above 0) and restarts (a whole number, 0 or more)")
+    if not isinstance(v, dict) or any(k not in ("jobs", "interval", "budget", "restarts", "backoff") for k in v):
+        raise bad
+    out = {"jobs": v.get("jobs", 3), "interval": v.get("interval", 30), "budget": v.get("budget"),
+           "restarts": v.get("restarts", 5), "backoff": v.get("backoff", 10)}
+    if (not num(out["jobs"]) or out["jobs"] != int(out["jobs"]) or out["jobs"] < 1
+            or not num(out["restarts"]) or out["restarts"] != int(out["restarts"]) or out["restarts"] < 0
+            or not num(out["interval"]) or out["interval"] <= 0 or not num(out["backoff"]) or out["backoff"] <= 0
+            or (out["budget"] is not None and (not num(out["budget"]) or out["budget"] <= 0))):
+        raise bad
+    out["jobs"], out["restarts"] = int(out["jobs"]), int(out["restarts"])
+    return out
 
 
 def mini_toml(text, name=CONFIG_FILE):
@@ -306,8 +373,8 @@ def configure(start=None, need_config=True):
     every worktree shares one set of task files. Config paths resolve the same way."""
     global REPO, HOME, CFG, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
-        REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, \
-        FOLLOW_UP_DEPTH, FOLLOW_UPS, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
+        REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
+        FOLLOW_UP_DEPTH, FOLLOW_UPS, BUDGET_CAP, BUDGET_CALL, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
     REPO, HOME = git_toplevels(Path(start or os.getcwd()).resolve())
     # This checkout's config wins: it's tracked, so an epic branch that adds or changes it
     # (adopting ergon, say) works before it merges. A worktree cut from a base that predates
@@ -405,6 +472,21 @@ def configure(start=None, need_config=True):
     LEARN = CFG.get("learn", False)  # dispatch runs `ergon learn` when new incidents wait (T-107)
     if not isinstance(LEARN, bool):
         raise NotConfigured(f"{CONFIG_FILE}: learn is true or false")
+    # dispatch diagnoses each block in a --jobs slot (T-337), and then files no human task for a
+    # worker's RESULT: blocked: the diagnosis's replan does. On unless set false, as the blocked
+    # view (tasks.blocked_view) reads it too.
+    DIAGNOSE = CFG.get("diagnose", True)
+    if not isinstance(DIAGNOSE, bool):
+        raise NotConfigured(f"{CONFIG_FILE}: diagnose is true or false")
+    PREP = CFG.get("prep", list(PREP_STEPS))  # the steps `ergon prep` runs (T-327); [] turns it off
+    if not isinstance(PREP, list) or any(x not in PREP_STEPS for x in PREP):
+        raise NotConfigured(f"{CONFIG_FILE}: prep is a list of steps from {list(PREP_STEPS)}")
+    BUDGET_CAP = budget_cap(CFG.get("budget_cap"))  # dispatch's spend cap across runs (T-329)
+    BUDGET_CALL = CFG.get("budget_call")
+    if BUDGET_CALL is not None and (isinstance(BUDGET_CALL, bool) or not isinstance(BUDGET_CALL, (int, float))
+                                    or BUDGET_CALL <= 0):
+        raise NotConfigured(f"{CONFIG_FILE}: budget_call is USD per call, a number above 0")
+    STANDING = standing(CFG.get("standing"))  # `ergon dispatch --standing`'s jobs, interval, budget (T-332)
     COMPANIONS = []
     for c in CFG.get("companion") or []:
         if not c.get("path"):

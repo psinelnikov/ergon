@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -188,6 +189,33 @@ class TestServe(ServeFixture):
         self.assertEqual(doing["spent"], 1.5)  # its worker and reviewer so far
         self.assertEqual(doing["last"], "dispatched")
         self.assertAlmostEqual(doing["since_ts"], S.parse_at("2026-11-16T13:12:00+00:00"))
+
+    def test_dispatch_state_and_spend_on_board_and_live_json(self):
+        # T-331: the Dispatch section, escaped, and the same view in /live.json for serve.js to redraw.
+        page = self.req("GET", "/")[2]
+        self.assertIn("<b id=dispatch-line>dispatch: not running</b>", page)
+        self.assertIn("<code id=dispatch-cmd>ergon dispatch --watch --budget-total &lt;USD&gt;</code>", page)
+        d = self.runs / "dispatch"
+        d.mkdir()
+        now = time.time()
+        (d / "status.json").write_text(json.dumps(
+            {"pid": os.getpid(), "started": now, "mode": "watch", "interval": 30, "beat": now, "last_scan": now,
+             "state": "paused", "why": "sync failed: " + HOSTILE, "until": None,
+             "spend": {"workers": 1.5, "prep": 0.25, "diagnose": 0.5}, "spent": 2.25, "cap_left": 3}))
+        page = self.req("GET", "/")[2]
+        sec = page[page.index("id=dispatch>"):page.index("</table>", page.index("id=dispatch>"))]
+        self.assertNotIn("<script>", sec)
+        self.assertNotIn("<img", sec)
+        self.assertIn("dispatch  paused: sync failed: &lt;script&gt;", sec)
+        self.assertIn("automatic steps $0.75 (prep $0.25, diagnose $0.50)", sec)
+        self.assertIn("$3.00 left of its --budget-total", sec)
+        self.assertIn("<tr><td>prep</td><td>automatic</td><td class=num>$0.25</td></tr>", sec)
+        self.assertIn("<tr><td>workers</td><td>worker</td><td class=num>$1.50</td></tr>", sec)
+        self.assertIn("<p id=dispatch-start hidden>", sec)  # paused: no start command
+        v = json.loads(self.req("GET", "/live.json")[2])["dispatch"]
+        self.assertEqual((v["state"], v["start"], v["auto"], v["left"]), ("paused", None, 0.75, 3))
+        self.assertEqual(v["kinds"]["diagnose"], 0.5)
+        self.assertIn("prep", v["auto_kinds"])
 
     def test_questions_in_lens_order_on_review_and_task_page(self):
         # T-258: the open questions list lens options in lens order, none recommended, on /review and /t/T-NNN.
@@ -1597,6 +1625,81 @@ class TestReviewGroups(ServeFixture):
         self.assertIn(f"<code class=cmd>{APPROVE} T-004 T-006 T-007</code>", self.region(page, "T-004") or self.region(page, "T-006"))
         self.assertNotIn("<img", page)
         self.assertIn("&lt;script&gt;alert(&quot;x&quot;)", page)
+
+
+class TestBlocked(ServeFixture):
+    """T-338: a blocked task's diagnosis and filed next step on the board's BLOCKED group and on
+    /t/T-NNN, escaped (the diagnosis is model output), the filed task linked."""
+
+    def block(self, *extra):
+        f = self.task_file("T-002")
+        f.write_text(re.sub(r"^status: \w+$", "status: blocked", f.read_text(), flags=re.M))
+        at = "2026-11-16T14:00:00+00:00"
+        rows = [row(at, "T-002", "blocked", reason="red", log="tasks/runs/T-002-20261116-140000.json")]
+        rows += [dict(r, block=at) for r in extra]
+        with open(self.runs / "history.jsonl", "a") as h:
+            h.write("".join(json.dumps(r) + "\n" for r in rows))
+
+    def test_diagnosis_and_filed_fix_escaped_and_linked(self):
+        self.block(row("2026-11-16T14:05:00+00:00", "T-002", "diagnosed", diagnosis="cause " + HOSTILE),
+                   row("2026-11-16T14:05:01+00:00", "T-002", "diagnosis_next", step="fix", filed="T-005",
+                       status="proposed"))
+        for path in ("/", "/t/T-002"):
+            page = self.req("GET", path)[2]
+            self.assertNotIn("<script>alert", page)
+            self.assertNotIn("<img src=x", page)
+            self.assertIn("diagnosis: cause &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", page)
+            self.assertIn('next: fix <a href="/t/T-005">T-005</a> (proposed)', page)
+            self.assertIn("act: <code>ergon approve T-005</code>", page)
+        self.assertIn("<h2>Blocked</h2>", self.req("GET", "/t/T-002")[2])
+        board = self.req("GET", "/")[2]
+        group = re.search(r'<h2 id="blocked">.*?</ul>', board, re.S)[0]
+        self.assertIn("diagnosis: cause", group)
+
+    def test_pending_keeps_the_log(self):
+        self.block()
+        page = self.req("GET", "/t/T-002")[2]
+        self.assertIn('diagnosis pending (log <a href="/runs/T-002-20261116-140000.json">T-002-20261116-140000.json</a>)',
+                      page)
+        self.assertIn("act: <code>ergon diagnose T-002</code>", page)
+        self.assertNotIn("<h2>Blocked</h2>", self.req("GET", "/t/T-001")[2])
+
+
+class TestRetried(ServeFixture):
+    """T-389: a task a diagnosis's retry moved back to ready, still waiting on the human task its
+    block filed (tasks.retry_waits), on the board and /t/T-NNN with its question (escaped, linked)
+    and the reject act, as `ergon review` lists it."""
+
+    def retry(self, block_id="b1"):
+        f = self.task_file("T-004")
+        f.write_text(re.sub(r"^depends:.*$", "depends: [T-005]",
+                            re.sub(r"^status: \w+$", "status: ready", f.read_text(), flags=re.M), flags=re.M))
+        f = self.task_file("T-005")  # the question: a hostile title
+        f.write_text(re.sub(r"^title:.*$", "title: Why? <script>alert(1)</script> & co", f.read_text(), flags=re.M))
+        rows = [row("2026-11-30T10:00:00+00:00", "T-004", "blocked", id="b1", reason="asked"),
+                row("2026-11-30T10:05:00+00:00", "T-004", "diagnosis_next", step="retry", moved=True,
+                    block_id=block_id, human="T-005")]
+        with open(self.runs / "history.jsonl", "a") as h:
+            h.write("".join(json.dumps(r) + "\n" for r in rows))
+
+    def test_board_and_task_page_list_the_question_and_its_act(self):
+        self.retry()
+        board = self.req("GET", "/")[2]
+        group = re.search(r"<h2 id=retried>Retried, waiting on its question \(1\)</h2>.*?</ul>", board, re.S)[0]
+        task = self.req("GET", "/t/T-004")[2]
+        self.assertIn("<h2>Retried, waiting on its question</h2>", task)
+        for page in (group, task):
+            self.assertNotIn("<script>alert", page)
+            self.assertNotIn("<img src=x", page)
+            self.assertIn('question <a href="/t/T-005">T-005</a>: Why? &lt;script&gt;alert(1)&lt;/script&gt; &amp; co', page)
+            self.assertIn("act: <code>ergon reject T-005 --reason R</code> (drops the question; T-004 runs at "
+                          "the next dispatch)", page)
+        self.assertIn('href="/t/T-004"', group)
+
+    def test_a_retry_for_an_earlier_block_is_not_listed(self):
+        self.retry(block_id="older")
+        self.assertNotIn("id=retried", self.req("GET", "/")[2])
+        self.assertNotIn("Retried, waiting", self.req("GET", "/t/T-004")[2])
 
 
 MOCK_BODY = {"where": "/review", "nodes": [

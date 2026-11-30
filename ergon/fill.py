@@ -310,13 +310,14 @@ def checkout_of(branch):
                 print(f"ergon fill: couldn't remove the worktree at {wt}: {err}")
 
 
-def run_batch(batch, tasks, epics, args, where=None, folder=None):
+def run_batch(batch, tasks, epics, model, budget=None, where=None, folder=None):
     """Ask claude about one batch, in `folder` (a checkout of `where`, None for the trunk), and
-    write what it gave. Returns the record row."""
+    write what it gave. Returns the record row. SystemExit (nothing written for the batch) when
+    the claude call fails or its reply isn't a tasks map."""
     digests = {i: _tasks.brief_digest(tasks[i]) for i in batch}
     text = prompt(batch, tasks, epics, secrets.token_hex(8), where)
-    print(f"ergon fill: asking {args.model} about {' '.join(batch)}" + (f" (on {where})" if where else ""), flush=True)
-    d = _grade.call(text, args.model, args.budget, "fill", read_only_in=str(folder or _config.HOME), timeout=TIMEOUT)
+    print(f"ergon fill: asking {model} about {' '.join(batch)}" + (f" (on {where})" if where else ""), flush=True)
+    d = _grade.call(text, model, budget, "fill", read_only_in=str(folder or _config.HOME), timeout=TIMEOUT)
     got = reply_object(d.get("result"))
     if got is None:
         raise SystemExit(f"ergon fill: claude's reply wasn't a JSON object with a tasks map; nothing written "
@@ -335,7 +336,7 @@ def run_batch(batch, tasks, epics, args, where=None, folder=None):
                 skipped.append(i)
                 continue
             path = t["_path"]
-            new, wrote, note = apply(path.read_text(), part, args.model)
+            new, wrote, note = apply(path.read_text(), part, model)
             if wrote:
                 path.write_text(new)
                 written[i] = wrote
@@ -344,6 +345,53 @@ def run_batch(batch, tasks, epics, args, where=None, folder=None):
     row = {"tasks": list(batch), "asked": batch, "base": where, "cost": d.get("total_cost_usd"), "written": written,
            "skipped": skipped, "dropped": dropped, "raised": notes, "prompt": text, "reply": d.get("result")}
     return row
+
+
+def due(tasks=None):
+    """{id: [blank parts]} for every task fill would ask about with no IDs: proposed tasks with a
+    gap, and any task with no category."""
+    return pick(_tasks.load(_config.ITEMS) if tasks is None else tasks)[0]
+
+
+def run(model="sonnet", budget=None, todo=None):
+    """One fill run over `todo` ({id: parts}, default `due()`), one claude call per batch. Returns
+    {ran, wrote {id: [parts]}, cost, warning} and, for `ergon fill`'s summary, rows and record.
+    A failed claude call or an unreadable reply stops the run there with the warning; the batches
+    before it stay written and recorded."""
+    tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
+    todo = pick(tasks)[0] if todo is None else todo
+    info = dict(_grade.info_of(), rows=[], record=None)
+    groups = {}  # base branch (None: the trunk) -> its task IDs
+    for i in todo:
+        groups.setdefault(base_of(tasks[i], epics), []).append(i)
+    rows, cost = info["rows"], 0.0
+    try:
+        for where, ids in groups.items():
+            calls = -(-len(ids) // BATCH)
+            size = -(-len(ids) // calls)  # even batches: 9 tasks are 5 + 4, not 8 + 1
+            with checkout_of(where) as folder:
+                for n in range(0, len(ids), size):
+                    try:
+                        row = run_batch({i: todo[i] for i in ids[n:n + size]}, tasks, epics, model, budget,
+                                        where, folder)
+                    except SystemExit as err:
+                        info["warning"] = str(err)
+                        return info
+                    rows.append(row)
+                    cost += row["cost"] if isinstance(row["cost"], (int, float)) else 0
+                    for i, wrote in row["written"].items():
+                        print(f"  {i}  filled {', '.join(wrote)}"
+                              + (f"  ({row['raised'][i]})" if i in row["raised"] else ""))
+    finally:
+        info["ran"] = [i for r in rows for i in r["tasks"]]
+        info["cost"] = info["raw_cost"] = cost
+        if rows:
+            info["wrote"] = {i: w for r in rows for i, w in r["written"].items()}
+            info["record"] = _grade.write_record({"generated": _history.now(), "model": model, "cost": cost,
+                                                  "batches": rows}, "fill")
+            _history.record("filled", None, tasks=info["wrote"], model=model, cost=cost,
+                            dropped=sum(len(r["dropped"]) for r in rows))
+    return info
 
 
 def fill(args):
@@ -362,36 +410,18 @@ def fill(args):
             where = base_of(tasks[i], epics)
             print(f"  {i}  {', '.join(want)}  ({tasks[i]['title']})" + (f"  on {where}" if where else ""))
         return
-    groups = {}  # base branch (None: the trunk) -> its task IDs
-    for i in todo:
-        groups.setdefault(base_of(tasks[i], epics), []).append(i)
-    rows, cost = [], 0.0
-    try:
-        for where, ids in groups.items():
-            calls = -(-len(ids) // BATCH)
-            size = -(-len(ids) // calls)  # even batches: 9 tasks are 5 + 4, not 8 + 1
-            with checkout_of(where) as folder:
-                for n in range(0, len(ids), size):
-                    row = run_batch({i: todo[i] for i in ids[n:n + size]}, tasks, epics, args, where, folder)
-                    rows.append(row)
-                    cost += row["cost"] if isinstance(row["cost"], (int, float)) else 0
-                    for i, wrote in row["written"].items():
-                        print(f"  {i}  filled {', '.join(wrote)}"
-                              + (f"  ({row['raised'][i]})" if i in row["raised"] else ""))
-    finally:
-        if rows:
-            written = {i: w for r in rows for i, w in r["written"].items()}
-            record = _grade.write_record({"generated": _history.now(), "model": args.model, "cost": cost,
-                                          "batches": rows}, "fill")
-            _history.record("filled", None, tasks=written, model=args.model, cost=cost,
-                            dropped=sum(len(r["dropped"]) for r in rows))
-            left = [i for r in rows for i in r["tasks"] if i not in written]
-            skip = [i for r in rows for i in r["skipped"]]
-            print(f"filled {len(written)} task(s); ${cost:.2f}")
-            if left:
-                print(f"claude left these as they were (nothing it could work out, or changed meanwhile): {' '.join(left)}")
-            if skip:
-                print(f"brief or status changed while asking, not written: {' '.join(skip)}")
-            print(f"record: {record.relative_to(_config.HOME)}")
-            if written:
-                print("read what was filled before approving: `ergon review` or `ergon show ID`")
+    info = run(args.model, args.budget, todo)
+    rows, written = info["rows"], info["wrote"]
+    if rows:
+        left = [i for r in rows for i in r["tasks"] if i not in written]
+        skip = [i for r in rows for i in r["skipped"]]
+        print(f"filled {len(written)} task(s); ${info['cost']:.2f}")
+        if left:
+            print(f"claude left these as they were (nothing it could work out, or changed meanwhile): {' '.join(left)}")
+        if skip:
+            print(f"brief or status changed while asking, not written: {' '.join(skip)}")
+        print(f"record: {info['record'].relative_to(_config.HOME)}")
+        if written:
+            print("read what was filled before approving: `ergon review` or `ergon show ID`")
+    if info["warning"]:
+        raise SystemExit(info["warning"])
