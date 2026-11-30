@@ -227,6 +227,11 @@ STATUS_BOUND = ("approved", "asking", "answered", "limited")
 # claims"). It merges three-way like any field, which makes it compare-and-set: every claim is a
 # value of its own, so a field both sides changed means two claims, and the remote's stands.
 BREAKDOWN_CLAIM = "breakdown"
+# A blocked task's `diagnosing:` is dispatch's claim on diagnosing it (dispatch.py, DIAGNOSE_CLAIM,
+# T-373), compare-and-set the same way. Invariant: equal to dispatch.DIAGNOSE_CLAIM (a test checks).
+DIAGNOSE_CLAIM = "diagnosing"
+# (field, whether the file is an epic) -> what the claim is on, for the dropped-claim message
+CLAIMS = {(BREAKDOWN_CLAIM, True): "breakdown", (DIAGNOSE_CLAIM, False): "diagnosis"}
 DATED = re.compile(r"^- (\d{4}-\d{2}-\d{2})\b")
 
 
@@ -388,10 +393,10 @@ def merge_item(key, base, ours, theirs, epic=False):
         if k in out or k == "id":
             continue
         out[k], clash = three_way(b.get(k), o.get(k), t.get(k))
-        if clash and epic and k == BREAKDOWN_CLAIM:
-            # a breakdown claim is compare-and-set like status: each claim is a different value,
-            # so two clones claiming from one tip both change it, and the remote's push came first
-            said.append(f"{key}: dropped this clone's breakdown claim: {remote()} "
+        if clash and (k, epic) in CLAIMS:
+            # a breakdown or diagnosis claim is compare-and-set like status: each claim is a different
+            # value, so two clones claiming from one tip both change it, and the remote's push came first
+            said.append(f"{key}: dropped this clone's {CLAIMS[k, epic]} claim: {remote()} "
                         + (f"has it claimed by {t.get(k)}" if t.get(k) else "had it claimed and released")
                         + " first")
         elif clash:
