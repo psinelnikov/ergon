@@ -1330,7 +1330,7 @@ HUMAN_VERBS = {"approve", "reject", "close", "accept", "answer", "sync", "pin", 
 CODE_RUNNER = re.compile(r"(?:ba|da|z|k|mk|c|tc|fi|a)?sh|busybox|eval|env|ssh|su|watch|script|tmux|screen|"
                          r"parallel|flock|expect|osascript|python[0-9.]*|pypy[0-9.]*|perl|ruby|node|nodejs|"
                          r"deno|bun|php|lua|tclsh|[gmn]?awk")
-GUARD_TOOLS = "Edit|Write|MultiEdit|Bash"
+GUARD_TOOLS = "Edit|Write|MultiEdit|NotebookEdit|Bash"
 GIT_WRITE = re.compile(r"\bgit\b[^;&|]*\s(add|commit|checkout|switch|reset|restore|merge|rebase|"
                        r"cherry-pick|revert|stash|apply|am|pull|push|fetch|branch|tag|worktree|"
                        r"clean|update-ref|commit-tree|notes|gc|prune)\b")
@@ -3529,6 +3529,168 @@ def shared_companion_reason(tool, inp):
     return None
 
 
+# ---------- the trunk's checkout (T-346) ----------
+# Code changes only through an approved task, worked in its own worktree (dispatch makes one per
+# task, `ergon start` one per epic). An agent's edit of a tracked file in the main checkout leaves a
+# local change there that makes dispatch's merges fail ("Your local changes ... would be overwritten
+# by merge"), so the guard refuses it: Edit, Write, MultiEdit and NotebookEdit, and the shell writes
+# whose target it can name (trunk_write_targets). Invariants:
+# - the trunk's checkout is _config.HOME, the main worktree, whatever branch it has checked out;
+# - a path counts when it resolves inside HOME to a file `git ls-files` lists there, or to a
+#   directory holding one, outside the state directory, the worktrees directory and .claude/
+#   (scratch; task and epic worktrees live there by default). A task or epic worktree and a
+#   companion checkout are other checkouts, so HOME's ls-files never lists their files;
+# - a new, untracked file isn't refused: it can't make a merge fail over local changes;
+# - a speed bump, not security: a write whose target it can't name (python -c, git apply, xargs,
+#   a $VAR path) passes, and so does anything a human runs in their own shell.
+
+TRUNK_MSG = ("{rel} is tracked in the trunk's checkout ({home}), and an agent never changes code there: "
+             "code changes only inside an approved task's worktree, which dispatch makes. File this change "
+             "as a task with `ergon new task \"<title>\"` and wait for a human to approve it, or ask the user to "
+             "make it themselves")
+_TRACKED = {}  # HOME -> (tracked files, the directories holding them), casefolded; one ls-files per hook call
+
+
+def _trunk_tracked():
+    home = _config.HOME
+    if home not in _TRACKED:
+        try:
+            out = _gitops.git("ls-files", "-z", raw=True, cwd=home)
+        except _gitops.GitError:
+            out = ""
+        files = {f.casefold() for f in out.split("\0") if f}
+        dirs = {""} if files else set()
+        for f in files:
+            parts = f.split("/")
+            dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
+        _TRACKED[home] = (files, dirs)
+    return _TRACKED[home]
+
+
+def trunk_file(path, cwd=None):
+    """path relative to the trunk's checkout if it names a tracked file there, or a directory
+    holding one, outside the state, the worktrees directory and .claude/; else None. A relative
+    path is read from cwd (default: the trunk's checkout). Compared casefolded, as a
+    case-insensitive filesystem (macOS's default) reads a name."""
+    if not path or "\0" in path:
+        return None
+    try:
+        p = Path(os.path.join(cwd or _config.HOME, os.path.expanduser(path))).resolve()
+        rel = p.relative_to(Path(_config.HOME).resolve())
+    except (ValueError, OSError, RuntimeError):
+        return None
+    if rel.parts[:1] == (".claude",):
+        return None
+    for d in (_config.STATE, _config.WORKTREES):
+        try:
+            p.relative_to(Path(d).resolve())
+            return None
+        except (ValueError, OSError, RuntimeError):
+            pass
+    key = "" if rel == Path(".") else rel.as_posix()
+    files, dirs = _trunk_tracked()
+    return (key or ".") if key.casefold() in files or key.casefold() in dirs else None
+
+
+def trunk_edit_reason(path):
+    """Why an Edit, Write, MultiEdit or NotebookEdit of path must not run because it changes a
+    tracked file in the trunk's checkout, or None."""
+    rel = trunk_file(path)
+    return TRUNK_MSG.format(rel=rel, home=_config.HOME) if rel else None
+
+
+# The shell writes whose targets trunk_write_targets names: each of these programs writes or removes
+# every operand, or (cp, install, ln) its last one or its -t directory.
+WRITES_ALL = {"tee", "rm", "mv", "truncate", "shred", "unlink", "rmdir"}
+WRITES_LAST = {"cp", "install", "ln"}
+# Programs that run the next one: the program they start is the one that writes.
+WRAPPERS = {"sudo", "doas", "env", "command", "builtin", "exec", "nice", "nohup", "time", "timeout", "stdbuf"}
+REDIRECT_TARGET = re.compile(r"(?:&>>?|>>?\|?|>&)[ \t]*(\"[^\"]*\"|'[^']*'|[^\s;&|()<>'\"]+)")
+
+
+def _writer(words):
+    """(the program a simple command runs, its arguments): past assignments and wrappers (sudo, env,
+    nice, ...) and their options; `git rm` / `git mv` as rm / mv."""
+    i = 0
+    while i < len(words) and (ASSIGNMENT.match(words[i]) or _program(words[i]) in WRAPPERS):
+        i += 1
+        while i < len(words) and (words[i].startswith("-") or words[i].isdigit()):
+            i += 1
+    if i >= len(words):
+        return "", []
+    prog, rest = _program(words[i]), words[i + 1:]
+    if prog == "git":
+        k = 0
+        while k < len(rest) and rest[k].startswith("-"):
+            k += 2 if rest[k] in GIT_OPT_ARG else 1
+        if k < len(rest) and rest[k] in ("rm", "mv"):
+            return rest[k], rest[k + 1:]
+    return prog, rest
+
+
+def _write_operands(prog, args):
+    """The words a writing program writes or removes, by its arguments; [] for any other program."""
+    ops, opts = [], True
+    for a in args:
+        if opts and a == "--":
+            opts = False
+        elif not (opts and a.startswith("-") and a != "-"):
+            ops.append(a)
+    if prog in WRITES_ALL:
+        return ops
+    if prog in WRITES_LAST:
+        for k, a in enumerate(args):
+            if a in ("-t", "--target-directory") and k + 1 < len(args):
+                return [args[k + 1]]
+            if a.startswith("--target-directory="):
+                return [a.split("=", 1)[1]]
+        return ops[-1:] if len(ops) > 1 else []
+    if prog == "sed" and any(a.startswith("--in-place") or re.match(r"-[A-Za-z]*i", a) for a in args):
+        return ops
+    if prog == "perl" and any(re.match(r"-[A-Za-z]*i", a) for a in args):
+        return ops
+    if prog == "dd":
+        return [a[3:] for a in args if a.startswith("of=")]
+    return []
+
+
+def trunk_write_targets(cmd, dirs, depth=0):
+    """The paths a shell command writes that it can name, each joined to the directories the shell may
+    be in (after a `cd` or `pushd` before it): a redirect's target, and the operands of the programs
+    _write_operands knows. Text handed to a shell or interpreter (bash -c, a heredoc fed to sh) is read
+    the same way. Text it can't split names nothing."""
+    try:
+        cmds = shell_commands(cmd)[0]
+    except (ValueError, RecursionError):
+        return []
+    redirected = {t[1:-1] if t[:1] in "\"'" else t for t in REDIRECT_TARGET.findall(cmd)}
+    dirs, out = set(dirs), []
+    for words, docs in cmds:
+        prog, args = _writer(words)
+        targets = [w for w in words if w in redirected] + _write_operands(prog, args)
+        out += [os.path.join(d, os.path.expanduser(t)) for t in targets for d in dirs
+                if t and not re.search(r"[$`]", t)]
+        runs = bool(prog) and CODE_RUNNER.fullmatch(prog)
+        live = [d for d, expands in docs if runs or (expands and re.search(r"\$\(|`", d))]
+        if depth < 4:
+            for t in (args if runs else []) + live:
+                if t != cmd:
+                    out += trunk_write_targets(t, dirs, depth + 1)
+        if prog in ("cd", "pushd") and len(dirs) < MAX_CWDS:
+            target = os.path.expanduser(next((w for w in args if not w.startswith("-")), "~"))
+            dirs |= {os.path.normpath(os.path.join(d, target)) for d in dirs}
+    return out
+
+
+def trunk_write_reason(cmd, cwd):
+    """Why a shell command must not run because it writes a tracked file in the trunk's checkout, or None."""
+    for path in trunk_write_targets(cmd, {cwd}):
+        rel = trunk_file(path)
+        if rel:
+            return TRUNK_MSG.format(rel=rel, home=_config.HOME)
+    return None
+
+
 POLICY_MSG = "the policies file is written by a human only (the p answer of the interactive review); propose one with a `POLICY: <title> — <why>` line"
 
 
@@ -3949,12 +4111,18 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
         if hit and names_outside_data(cmd, _config.TASK_DIR_IN_CMD, cwd or str(_config.HOME)):
             return (f"don't write task files from the shell: this command contains `{' '.join(hit.group(0).split())}` "
                     "and names items/ or epics/; use `ergon new` / `ergon set` for state, Edit for a task's body")
+        why = trunk_write_reason(cmd, cwd or str(_config.HOME))
+        if why:
+            return why
         return config_write_reason(cmd, cwd or str(_config.HOME))
-    path = inp.get("file_path", "")
+    path = inp.get("file_path") or inp.get("notebook_path") or ""
     if is_policies(path):
         return POLICY_MSG
     if is_runs(path):
         return RUNS_MSG
+    why = trunk_edit_reason(path)
+    if why:
+        return why
     why = config_edit_reason(path, tool, inp)
     if why:
         return why
@@ -4167,7 +4335,7 @@ def commit_msg_reason(msg, tasks, epics=None):
         return None
     return ("ergon: commit refused. It cites tasks no human has approved:\n  " + "\n  ".join(bad) +
             "\nOnly a human approves a task (`ergon approve`, in their own terminal). Work only `ready` "
-            "tasks (`ergon next`); file new work with `ergon new task` (a feature needs a `--crux` and 2 to 4 lens `--option`s) and ask the user to approve it.")
+            "tasks (`ergon next`); file new work with `ergon new task` (a feature that one approach meets the smallest-thing rule for needs `--single \"<why>\"`; give `--crux` and 2 to 4 lens `--option`s only when two or more variants meet it) and ask the user to approve it.")
 
 
 def commit_msg_hook(args):

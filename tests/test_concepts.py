@@ -17,6 +17,20 @@ from ergon import tasks as T  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 
+
+def configure(test):
+    """Point ergon.config at test.root for this test only (T-351): configure() rebinds the module's
+    globals, and left pointed at a temp checkout that's gone once the test ends, later tests that read
+    config.REPO (lens_problems' default Precedent root) check against it. Restored at cleanup."""
+    saved = dict(vars(_config))
+
+    def restore():
+        for k in set(vars(_config)) - set(saved):
+            delattr(_config, k)
+        vars(_config).update(saved)
+    test.addCleanup(restore)
+    _config.configure(test.root)
+
 MAP = """\
 # a fixture map: two concerns, four components
 [[concern]]
@@ -298,8 +312,18 @@ class TestRelatedFiles(ConceptProject):
         self.assertEqual(C.rarity({"T-001": {"a"}}), {"a": 0.0})
         self.assertEqual(C.rarity({}), {})
 
+    def test_configure_is_undone_after_the_test(self):
+        # T-351: a test's configure() must not leave config.REPO on its temp checkout for later tests
+        before = dict(vars(_config))
+        inner = unittest.FunctionTestCase(lambda: None)
+        inner.root = self.root
+        configure(inner)
+        self.assertEqual(_config.REPO, self.root)
+        inner.doCleanups()
+        self.assertEqual(dict(vars(_config)), before)
+
     def test_no_git_reads_nothing(self):
-        _config.configure(self.root)
+        configure(self)
         with mock.patch.object(C.subprocess, "run", side_effect=FileNotFoundError("git")):
             self.assertIsNone(C.task_files())
             t = {"id": "T-001"}
@@ -428,7 +452,7 @@ class TestOrigins(ConceptProject):
         self.assertNotIn("core.f", out)
         self.assertIn('silenced (introduced_by = "none"): core.e', out)
         self.assertIn("A suggestion is a guess", out)
-        _config.configure(self.root)
+        configure(self)
         got = C.origins(C.read_map()[0], T.load(_config.ITEMS))
         self.assertEqual({k: v["suggest"] for k, v in got.items()},
                          {"core.a": ["T-001"], "core.b": [], "core.c": [], "core.d": []})
@@ -457,7 +481,7 @@ class TestOrigins(ConceptProject):
         self.assertIn("introduced_by 'nope' isn't a task ID (T-NNN) or \"none\"", r.stdout)
 
     def test_a_silenced_component_has_no_introducer(self):
-        _config.configure(self.root)
+        configure(self)
         cmap, errs = C.read_map()
         self.assertEqual(errs, [])
         self.assertIsNone(cmap["components"]["core.e"]["introduced_by"])
@@ -476,7 +500,7 @@ class TestOrigins(ConceptProject):
         self.assertIn("ergon related --origins", self.ergon("-h").stdout)
 
     def test_no_git_suggests_nothing(self):
-        _config.configure(self.root)
+        configure(self)
         with mock.patch.object(C.subprocess, "run", side_effect=FileNotFoundError("git")):
             self.assertEqual(C.origins(C.read_map()[0]), {})
 
@@ -572,7 +596,7 @@ class TestCoverage(ConceptProject):
         self.assertEqual(self.ergon("hook", "stop", inp=event).stdout.strip(), "")
 
     def test_no_git_leaves_check_as_it_was(self):
-        _config.configure(self.root)
+        configure(self)
         tasks = T.load(_config.ITEMS)
         with mock.patch.object(C, "tracked_files", return_value=None):
             errs, warns = C.lint(tasks)
@@ -596,14 +620,14 @@ class TestNoMap(Project):
             self.assertIn('no concept map: set concepts = "<path>" in .ergon.toml', r.stderr)
         self.assertNotIn("CONCEPTS", self.ergon("show", "T-001").stdout)
         from ergon import serve as S
-        _config.configure(self.root)
+        configure(self)
         self.assertNotIn("<h2>Related</h2>", S.task_page("T-001", "n"))
 
 
 class TestTaskPage(ConceptProject):
     def test_task_page_shows_the_same_lists(self):
         from ergon import serve as S
-        _config.configure(self.root)
+        configure(self)
         page = S.task_page("T-001", "n")
         rel = page.split("<h2>Related</h2>")[1].split("<h2>")[0]
         self.assertIn("approval.auto, approval.guard", rel)
@@ -753,7 +777,7 @@ class TestArch(ConceptProject):
         self.assertIn("touches: ergon/picture.py, ergon/serve.py", epic)
         self.assertNotIn("T-008", epic)  # dropped
         self.assertIn("- approval.guard (approval): terms: guard, heredoc", prompt)
-        _config.configure(self.root)
+        configure(self)
         self.assertEqual(C.latest_arch("E-001"), (p.name, d))
 
     def test_a_map_that_does_not_hold_writes_nothing(self):
@@ -791,7 +815,7 @@ class TestArch(ConceptProject):
         elsewhere.write_text(json.dumps(dict(good, hash="evil")))
         (self.arch_dir / "E-001-20260105-000000.json").symlink_to(elsewhere)
         (self.arch_dir / "E-0001-20260106-000000.json").write_text(json.dumps(good))  # other epic's name
-        _config.configure(self.root)
+        configure(self)
         self.assertEqual(C.latest_arch("E-001"), ("E-001-20260101-000000.json", good))
         self.assertEqual(C.latest_arch("E-002"), (None, None))
         (self.arch_dir / "E-001-20260101-000000.json").unlink()
@@ -801,7 +825,7 @@ class TestArch(ConceptProject):
         self.arch(json.dumps({"change": True, "map": self.planned()}))
 
         def stale():
-            _config.configure(self.root)
+            configure(self)
             epics, tasks = T.load(_config.EPICS), T.load(_config.ITEMS)
             return C.arch_stale(epics["E-001"], tasks, C.latest_arch("E-001")[1])
 
@@ -842,7 +866,7 @@ class TestHoldByComponent(DispatchProject):
             stamp(self.task_file(tid))
             set_field(self.task_file(tid), "concepts", f"[{ids}]")
             if tid == "T-001" or tag_two:
-                _config.configure(self.root)
+                configure(self)
                 digest = T.brief_digest(T.load(_config.ITEMS)[tid])
                 set_field(self.task_file(tid), "tagged", f"2026-01-01 {digest[:12]}")
 
@@ -899,7 +923,7 @@ class TestHoldByComponent(DispatchProject):
             tid = f"T-{i:03d}"
             stamp(self.task_file(tid))
             set_field(self.task_file(tid), "concepts", f"[{tags}]")
-            _config.configure(self.root)
+            configure(self)
             digest = T.brief_digest(T.load(_config.ITEMS)[tid])
             set_field(self.task_file(tid), "tagged", f"2026-01-01 {digest[:12]}")
 
@@ -1098,7 +1122,7 @@ class TestFunctionTouchDispatch(FnDispatch):
     def test_a_protect_rule_still_sees_the_file(self):
         cfg = self.root / ".ergon.toml"
         cfg.write_text(cfg.read_text() + '\n[[protect]]\ntouches = ["ergon/gates.py"]\nmin_tier = "opus"\n')
-        _config.configure(self.root)
+        configure(self)
         self.assertEqual(T.protect_problems({"tier": "sonnet", "touches": ["ergon/gates.py/::hook"]}),
                          ["touches ergon/gates.py/::hook (protect ergon/gates.py) needs tier opus+, is sonnet"])
 

@@ -20,12 +20,24 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                edit / skip)
   ergon show ID
   ergon new task "Title" --tier sonnet [--epic E-001] [--touches a,b] [--source LOG.md:42]
-                      [--category C] [--crux "<text>"] [--option "<lens>: <approach> | <optimizes for> | <gives up> | <regret if>" ...]
-                               --crux and 2 to 4 --options (one per lens: minimal, durable, operator,
-                               risk, defer) write an ## Options section a human picks from with
-                               `ergon choose`. In an agent shell a feature (category feature or empty)
-                               is refused without a crux and well-formed options; elsewhere plain
-                               --option text writes a numbered list
+                      [--category C] [--single "<why>" | --crux "<text>" --option "<lens>: <approach> | <optimizes for> | <gives up> | <regret if>" ...]
+                               A feature is judged by the smallest-thing rule: "Build the smallest
+                               thing that meets the real requirements, and make its invariants
+                               explicit so it can be hardened or replaced later." If one variant meets
+                               it, file that one with --single "<why no second variant meets the
+                               rule>" (a `single:` line, no ## Options). Only when two or more meet it
+                               and the pick is a human's, --crux and 2 to 4 --options (one per lens:
+                               minimal, durable, operator, risk, defer) write an ## Options section a
+                               human picks from with `ergon choose`. In an agent shell a feature
+                               (category feature or empty) is refused with neither, or with malformed
+                               options; elsewhere both are optional, and plain --option text writes
+                               a numbered list. Fact fields go after the fourth
+                               part as `| <Label>: <text>` parts, in any order, any left out:
+                               --option "minimal: … | … | … | … | Assumes: one worker | Touches: ergon/x.py"
+                               (labels: Example strength, Example weakness, Touches, Tier fit, Leaves
+                               behind, Undo cost, Upgrade path, Assumes, Checked, Precedent, You'll
+                               notice, Done when changes, Combines with), and the crux's Settled by
+                               as --crux "<text> | Settled by: <fact>"
   ergon new epic "Title" [--why "<text>"] [--when-done "<text>"]
                                writes each answer word for word under ## Why / ## When it's done
                                of the brief. In a person's terminal it asks for each one not given:
@@ -587,12 +599,24 @@ def main():
     nw.add_argument("--epic")
     nw.add_argument("--touches")
     nw.add_argument("--source")
-    nw.add_argument("--crux", metavar="TEXT", help="task: one line saying what the choice between the options turns on")
+    nw.add_argument("--crux", metavar="TEXT", help="task: one line saying what the choice between the options turns on; "
+                         "\"<text> | Settled by: <fact>\" adds the fact whose answer picks the option")
     nw.add_argument("--option", action="append", metavar="TEXT",
                     help="task: one approach to choose from, \"<lens>: <approach> | <optimizes for> | <gives up> | "
                          "<regret if>\"; give it 2 to 4 times, one per lens (minimal, durable, operator, risk, defer). "
-                         "Writes an ## Options section a human picks from with `ergon choose`. In an agent shell a "
-                         "feature (category feature or empty) needs --crux and well-formed options")
+                         "Optional fact fields follow the fourth part as \"| <Label>: <text>\" parts in any order, e.g. "
+                         "\"| Assumes: one worker | Touches: ergon/serve.py\" (labels: " + ", ".join(
+                             label for _, label in _tasks.FACT_FIELDS) + "); a part after the fourth with no label "
+                         "continues the one before it. "
+                         "Writes an ## Options section a human picks from with `ergon choose`. Give options only when "
+                         "two or more variants meet the smallest-thing rule (see --single); in an agent shell a "
+                         "feature (category feature or empty) needs --single, or --crux and well-formed options")
+    nw.add_argument("--single", metavar="WHY",
+                    help="task, a feature: one line on why no second variant meets the smallest-thing rule, \""
+                         + _tasks.SMALLEST_RULE + "\" The feature is filed as its one approach, with a `single:` "
+                         "line and no ## Options, and a human approves it as usual. Refused beside --crux or "
+                         "--option, and on a bugfix, refactor or chore; in an agent shell a feature needs it or "
+                         "options")
     nw.add_argument("--why", metavar="TEXT",
                     help="epic: why the person wants it, written word for word under ## Why (refused for a task). Not given: "
                          "asked for in a person's terminal, with up to 4 suggestions (pick one or several) or your own words, until it names "

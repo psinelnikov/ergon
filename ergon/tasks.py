@@ -1,5 +1,6 @@
 """Task and epic files: parse, dump, load, views, writes, audit, lint."""
 import argparse
+import collections
 import datetime
 import fcntl
 import fnmatch
@@ -135,7 +136,15 @@ def render(meta, keys):
 
 
 def dump(meta, keys):
-    meta["_path"].write_text(render(meta, keys))
+    """Write a task file atomically: a temp file beside it, then os.replace, so a parallel reader
+    (dispatch --jobs N) sees the old file or the new one, never a half-written one."""
+    path = meta["_path"]
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(render(meta, keys))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def files(kind):
@@ -300,6 +309,14 @@ def brief_digest(t):
 #   - defer: <approach>
 #     …
 #
+# Under an option it may also carry optional fact fields (E-014), so options read side by side:
+# `Example strength:` and `Example weakness:` (a concrete situation where its strength pays off, and
+# one where its weakness bites), `Touches:`, `Tier fit:`, `Leaves behind:`, `Undo cost:`, `Upgrade path:`, `Assumes:`, `Checked:`,
+# `Precedent:`, `You'll notice:`, `Done when changes:` and `Combines with:` (`<lens>[, <lens>] — <what
+# the pair gives>`), and the `Crux:` line an indented `Settled by:` line under it (the fact whose
+# answer picks the option). OPTION_FIELDS is the one table every reader, check and printer takes
+# them from; a section without them reads, checks and renders as it did before they existed.
+#
 # A section with a `Crux:` line or a `- <word>: …` bullet is lens format; any other is the old
 # numbered list, read and checked as before. `options(t)` gives a lens section's options in LENSES
 # order whatever order they were written in, so an old `Chosen: <N>` counts in that order.
@@ -308,45 +325,182 @@ def brief_digest(t):
 # one option or a combination of several, written in LENSES order. A combination tells the worker
 # to build what the named options share and take each one's distinct part.
 
+# The smallest-thing rule (T-349) is the default test for every feature an agent proposes (`new
+# task`, a breakdown block, a worker's FOUND line, `ergon learn`). If one approach meets it, the
+# feature is filed as that one approach with no `## Options`, and a `single:` frontmatter line
+# saying why no second variant meets the rule, so the one-variant call is written down and can be
+# audited. Only when two or more variants meet it, and the pick is a human's, does it carry a crux
+# and those variants as lens options (still peers, none recommended). The invariants:
+#   - a task never has both `single:` and `## Options` (lint, and every filing path, refuse it);
+#   - `single:` is one line of text that survives frontmatter (single_problems);
+#   - an agent-filed feature has one or the other: filing requires it, `ergon check` warns on one
+#     that lacks both (a human's own feature needs neither).
+SMALLEST_RULE = ("Build the smallest thing that meets the real requirements, and make its invariants "
+                 "explicit so it can be hardened or replaced later.")
+SINGLE_KEY = "single"  # the frontmatter key; written only when given, after TASK_KEYS
+
+
+def single_problems(text):
+    """What is wrong with a `single:` value, one line each, or []: no text, or text that wouldn't
+    survive frontmatter (a ` #` starts a comment, `[...]` reads as a list)."""
+    text = " ".join(str(text or "").split())
+    if not text:
+        return ["`single:` has no text: say in one line why no second variant meets the smallest-thing rule"]
+    if re.search(r"(?:^|\s)#", text) or (text.startswith("[") and text.endswith("]")):
+        return ["`single:` would not survive frontmatter (a ` #` starts a comment, `[...]` a list)"]
+    return []
+
+
 OPTION_ITEM = re.compile(r"^\s*(\d+)[.)]\s+(.*?)\s*$")
 CHOSEN = re.compile(r"^Chosen:\s+(\d+|own|[A-Za-z][\w-]*(?:\s*\+\s*[A-Za-z][\w-]*)*)\s+by\s+(.+?)\s+"
                     r"(\d{4}-\d\d-\d\d)(?:\s+—\s+(.*?))?\s*$")
 RECOMMENDED = re.compile(r"\s*\((?:recommended)\)\s*$", re.I)
 LENSES = ("minimal", "durable", "operator", "risk", "defer")
-LENS_FIELDS = (("optimizes", "Optimizes for"), ("gives_up", "Gives up"), ("regret", "Regret if"))
+OptionField = collections.namedtuple("OptionField", "key label required counted measure")  # a row of OPTION_FIELDS
+
+
+def _field(key, label, required=False, counted=False, measure=""):
+    return OptionField(key, label, required, counted, measure)
+
+
+# Every field a lens option carries under its bullet, in the one order they are written, shown and
+# checked in: key (the LensOption attribute), label (the `<Label>:` line), required (lens_problems
+# names one missing or empty; an optional one may be left out, but not written with no text),
+# counted (its text counts toward the option's length for the "half the median" rule; the optional
+# facts don't, so nobody pads an option to keep up with one that has them) and measure ("" or the
+# measure its text starts with: "count" for a number like `Size: ~120 lines`, "fraction" for `n/m`
+# like `Complexity: 2/5`; lens_problems names a measured field whose text has none, and serve draws
+# it as a fraction bar). The labels' names stay clear of the LENSES words: a `<lens>:` bullet also
+# reads as a `<Label>:` line, so a field named after a lens would swallow that lens's bullet.
+OPTION_FIELDS = (
+    _field("optimizes", "Optimizes for", True, True),
+    _field("gives_up", "Gives up", True, True),
+    _field("regret", "Regret if", True, True),
+    _field("size", "Size", measure="count"),
+    _field("complexity", "Complexity", measure="fraction"),
+    _field("uncertainty", "Uncertainty", measure="fraction"),
+    _field("reuse", "Reuse", measure="fraction"),
+    _field("example_strength", "Example strength"),
+    _field("example_weakness", "Example weakness"),
+    _field("touches", "Touches"),
+    _field("tier_fit", "Tier fit"),
+    _field("leaves_behind", "Leaves behind"),
+    _field("undo_cost", "Undo cost"),
+    _field("upgrade_path", "Upgrade path"),
+    _field("assumes", "Assumes"),
+    _field("checked", "Checked"),
+    _field("precedent", "Precedent"),
+    _field("notice", "You'll notice"),
+    _field("done_when_changes", "Done when changes"),
+    _field("combines_with", "Combines with"),
+)
+LENS_FIELDS = tuple((f.key, f.label) for f in OPTION_FIELDS if f.required)  # the three every option has
+FACT_FIELDS = tuple((f.key, f.label) for f in OPTION_FIELDS if not f.required)  # the optional facts
+SETTLED_LABEL = "Settled by"  # the optional line under `Crux:`
 CRUX = re.compile(r"^crux:\s*(.*?)\s*$", re.I)
 LENS_ITEM = re.compile(r"^[-*]\s+([A-Za-z][\w-]*)\s*:\s*(.*?)\s*$")  # unindented: `- <lens>: <approach>`
-LENS_FIELD = re.compile(r"^\s*(?:[-*]\s+)?(optimizes for|gives up|regret if)\s*:\s*(.*?)\s*$", re.I)
-LENS_KEYS = ("lens", "approach") + tuple(k for k, _ in LENS_FIELDS)  # LensOption.fields()' keys
+
+
+def _label_re(label):
+    """A field label as a regex alternative: as written, any case, a typographic apostrophe too."""
+    return re.escape(label.lower()).replace("'", "['’]")
+
+
+def _label_key(text):
+    return text.lower().replace("’", "'")
+
+
+LENS_FIELD = re.compile(r"^\s*(?:[-*]\s+)?(" + "|".join(_label_re(f.label) for f in OPTION_FIELDS)
+                        + r")\s*:\s*(.*?)\s*$", re.I)
+SETTLED_BY = re.compile(r"^\s*(?:[-*]\s+)?" + _label_re(SETTLED_LABEL) + r"\s*:\s*(.*?)\s*$", re.I)
+FIELD_BY_LABEL = {_label_key(f.label): f for f in OPTION_FIELDS}
+LENS_KEYS = ("lens", "approach") + tuple(k for k, _ in LENS_FIELDS)  # what LensOption.fields() always has
+FACT_KEYS = tuple(k for k, _ in FACT_FIELDS)
+COUNTED_KEYS = ("lens", "approach") + tuple(f.key for f in OPTION_FIELDS if f.counted)
 RECOMMEND_WORDS = re.compile(r"\b(recommend(?:ed)?|preferred|best)\b", re.I)  # `(recommended)` too
+COMBINES_HEAD = re.compile(r"\s*[—–]\s*|\s+-\s+|[:;(]")  # ends the lens list of `Combines with:`
+COMBINES_SEP = re.compile(r"\s*(?:[,+&/]|\band\b|\bor\b)\s*", re.I)
+_MEASURE = re.compile(r"^~?\s*(\d[\d,]*)\s*(?:/\s*(\d+))?\s*(.*?)\s*$")  # the number(s) a measure starts with
+
+
+def measure(f, text):
+    """The measure a measured field's text starts with, as (num, den): den the denominator of an
+    `n/m` measure (a "fraction" field, `Complexity: 2/5 — two parsers`) or None for a bare count
+    (a "count" field, `Size: ~120 lines`). None when f measures nothing or text doesn't start with
+    its kind of measure (an `n/m` field needs the `/m`, 0 <= n <= m; a count a bare number)."""
+    if not f.measure:
+        return None
+    m = _MEASURE.match(text or "")
+    if not m or bool(m[2]) != (f.measure == "fraction"):
+        return None
+    num, den = int(m[1].replace(",", "")), int(m[2] or 0)
+    if f.measure == "fraction" and (den == 0 or num > den):
+        return None
+    return num, den or None
+
+
+def _one(x):
+    return " ".join(str(x or "").split())
 
 
 class LensOption(str):
     """One lens-format option. It reads as `<lens>: <approach>` wherever an option's text is shown
-    or recorded, and carries .lens, .approach and the LENS_FIELDS (.optimizes, .gives_up, .regret),
-    each with its whitespace collapsed."""
+    or recorded, and carries .lens, .approach and an attribute per OPTION_FIELDS key (.optimizes,
+    .gives_up, .regret, .touches, …, .combines_with), each with its whitespace collapsed ('' for a
+    fact it doesn't carry). .given lists, in table order, the optional facts it was given (an empty
+    one included, which lens_problems names), as keyword arguments that aren't None."""
 
-    def __new__(cls, lens, approach, optimizes="", gives_up="", regret=""):
-        one = lambda x: " ".join(str(x or "").split())
-        lens, approach = one(lens).lower(), one(approach)
+    def __new__(cls, lens, approach, optimizes="", gives_up="", regret="", **facts):
+        unknown = sorted(set(facts) - set(FACT_KEYS))
+        if unknown:
+            raise TypeError(f"LensOption has no field {', '.join(unknown)} (the fields: {', '.join(FACT_KEYS)})")
+        lens, approach = _one(lens).lower(), _one(approach)
         o = super().__new__(cls, f"{lens}: {approach}")
-        o.lens, o.approach, o.optimizes, o.gives_up, o.regret = lens, approach, one(optimizes), one(gives_up), one(regret)
+        o.lens, o.approach, o.optimizes, o.gives_up, o.regret = lens, approach, _one(optimizes), _one(gives_up), _one(regret)
+        for k in FACT_KEYS:
+            setattr(o, k, _one(facts.get(k)))
+        o.given = tuple(k for k in FACT_KEYS if facts.get(k) is not None)
         return o
 
     def fields(self):
-        """{lens, approach, optimizes, gives_up, regret}."""
-        return {k: getattr(self, k) for k in LENS_KEYS}
+        """{lens, approach, optimizes, gives_up, regret}, and each optional fact it was given."""
+        return {k: getattr(self, k) for k in LENS_KEYS + self.given}
+
+    def field_lines(self):
+        """[(label, text)] of its fields in OPTION_FIELDS order: the required ones always, an optional
+        one when it has text."""
+        return [(f.label, getattr(self, f.key)) for f in OPTION_FIELDS if f.required or getattr(self, f.key)]
+
+
+class Crux(str):
+    """A lens section's `Crux:` text, carrying .settled_by: the `Settled by:` line under it (its
+    whitespace collapsed), None when there is none and '' when it is written with no text."""
+
+    def __new__(cls, text="", settled_by=None):
+        o = super().__new__(cls, text or "")
+        o.settled_by = None if settled_by is None else _one(settled_by)
+        return o
 
 
 class Options(list):
     """What `options(t)` lists. .crux is None for a numbered section, and the `Crux:` line's text
-    ('' when it has none) for a lens-format one."""
+    ('' when it has none) for a lens-format one, as a Crux (with its .settled_by)."""
     crux = None
 
 
 def _lens_option(e):
-    """e as a LensOption: e may be one already, or a mapping with LensOption.fields()' keys."""
-    return e if isinstance(e, LensOption) else LensOption(**{k: e.get(k, "") for k in LENS_KEYS})
+    """e as a LensOption: e may be one already, or a mapping with LensOption.fields()' keys (an
+    optional fact's key left out, or None, when it isn't given)."""
+    if isinstance(e, LensOption):
+        return e
+    return LensOption(**{k: e.get(k, "") for k in LENS_KEYS}, **{k: e[k] for k in FACT_KEYS if k in e})
+
+
+def combined_lenses(text):
+    """The lenses a `Combines with:` value names, lower-cased, in order: the words before its first
+    ` — `, `:`, `;` or `(`, split on commas, `+`, `&`, `/`, `and` and `or`."""
+    head = COMBINES_HEAD.split(str(text or ""), maxsplit=1)[0]
+    return [w.strip().lower() for w in COMBINES_SEP.split(head) if w.strip()]
 
 
 def _lens_rank(e):
@@ -359,21 +513,30 @@ def is_lens_section(text):
 
 
 def parse_lens(text):
-    """(crux, entries) of lens-format text: crux the first `Crux:` line's text ('' without one),
-    entries a LensOption per `- <lens>: <approach>` bullet in the order written, with the field lines
-    under it. An indented line that is no field continues the text before it. `Chosen:` lines, and
-    lines outside any option, are left out."""
-    crux, entries, cur, last = None, [], None, None
+    """(crux, entries) of lens-format text: crux the first `Crux:` line's text ('' without one) as a
+    Crux, with the `Settled by:` line right under it as .settled_by; entries a LensOption per
+    `- <lens>: <approach>` bullet in the order written, with the field lines (any OPTION_FIELDS
+    label) under it. An indented line that is no field continues the text before it (the crux's
+    own text excepted). `Chosen:` lines, and lines outside any option, are left out."""
+    crux, settled, entries, cur, last = None, None, [], None, None
     for l in text.split("\n"):
         if not l.strip() or l.strip().startswith("Chosen:"):
             continue
         if m := CRUX.match(l):
-            crux = m[1] if crux is None else crux
-            cur = None
+            first = crux is None
+            crux = m[1] if first else crux
+            cur, last = None, ("crux" if first else None)
             continue
+        if cur is None and last in ("crux", "settled_by"):
+            if m := SETTLED_BY.match(l):
+                settled, last = ((settled or "") + " " + m[1]).strip(), "settled_by"
+                continue
+            if last == "settled_by" and l[:1].isspace():
+                settled = (settled + " " + l.strip()).strip()
+                continue
         if (m := LENS_FIELD.match(l)) and cur is not None:
-            last = dict((label.lower(), k) for k, label in LENS_FIELDS)[m[1].lower()]
-            cur[last] = (cur[last] + " " + m[2]).strip()
+            last = FIELD_BY_LABEL[_label_key(m[1])].key
+            cur[last] = (cur.get(last, "") + " " + m[2]).strip()
         elif m := LENS_ITEM.match(l):
             cur = {"lens": m[1], "approach": m[2], **{k: "" for k, _ in LENS_FIELDS}}
             entries.append(cur)
@@ -381,8 +544,8 @@ def parse_lens(text):
         elif cur is not None and l[:1].isspace():
             cur[last] = (cur[last] + " " + l.strip()).strip()
         else:
-            cur = None
-    return crux or "", [_lens_option(e) for e in entries]
+            cur, last = None, None
+    return Crux(crux or "", settled), [_lens_option(e) for e in entries]
 
 
 def _median(xs):
@@ -391,19 +554,84 @@ def _median(xs):
     return xs[mid] if len(xs) % 2 else (xs[mid - 1] + xs[mid]) / 2
 
 
-def lens_problems(crux, entries, require_defer=False):
-    """Everything wrong with a lens-format set of options, one line each, or []. entries are
-    LensOptions or mappings of their fields(). Checked: recommendation wording (recommend,
-    recommended, preferred, best, as whole words in any case) in the crux or any option; an unknown
-    or repeated lens; a missing or empty approach or field; an option under half the median
-    option's length; a missing or empty crux; fewer than 2 or more than 4 options; and, with
-    require_defer, no `defer` option."""
+_FILING_TREE = object()  # lens_problems' default root: the checkout ergon runs in (config.REPO)
+
+
+def precedent_problems(entries, root):
+    """Each option's `Precedent:` that names a `path:line` a human can't open in the checkout at
+    root, one line each, or []: a file that isn't there, or one shorter than the line (the end of a
+    `path:lo-hi` range). Paths are read as /review's missing-citation findings read them (CITE): a
+    Precedent with no `path:line` (prose only, or a path with no line) isn't checked, nor a URL, nor a
+    bare file name that isn't at the root (it may live anywhere), nor a path that is absolute or
+    leaves root. root None checks nothing."""
+    if root is None:
+        return []
+    base = Path(root).resolve()
+    out = []
+    for e in (_lens_option(x) for x in entries):
+        text, seen = e.precedent, set()
+        for m in CITE.finditer(text):
+            path, lo, hi = m[1], m[2], m[3]
+            if not lo or "://" in text[max(0, m.start() - 8):m.end()] or (path, lo, hi) in seen:
+                continue
+            seen.add((path, lo, hi))
+            if path.startswith(("/", "~")) or "\\" in path:
+                continue
+            p = (base / path).resolve()
+            if p == base or base not in p.parents:
+                continue
+            if "/" not in path and not p.exists():
+                continue
+            cite = f"{path}:{lo}{'-' + hi if hi else ''}"
+            if not p.is_file():
+                out.append(f"the {e.lens} option's `Precedent:` names {cite}, and there is no such file in {base}")
+                continue
+            try:
+                with open(p, "rb") as f:
+                    data = f.read()
+            except OSError:
+                continue
+            n = data.count(b"\n") + (0 if data.endswith(b"\n") or not data else 1)
+            if int(hi or lo) > n:
+                out.append(f"the {e.lens} option's `Precedent:` names {cite}, which is past the file's end "
+                           f"(it has {n} lines)")
+    return out
+
+
+def _worded_parts(e):
+    """Where in option e recommendation wording sits: `the approach` and each field's `<Label>:`,
+    in OPTION_FIELDS order (its lens is no place for it, so a lens that is one word is left out)."""
+    labels = dict(LENS_FIELDS + FACT_FIELDS)
+    return (["the approach"] if RECOMMEND_WORDS.search(e.approach) else []) + [
+        f"`{labels[k]}:`" for k in tuple(k for k, _ in LENS_FIELDS) + e.given if RECOMMEND_WORDS.search(getattr(e, k))]
+
+
+def lens_problems(crux, entries, root=_FILING_TREE):
+    """Everything wrong with a lens-format set of options, one line each, or []. crux is a Crux or
+    plain text; entries are LensOptions or mappings of their fields(). Checked: recommendation
+    wording (recommend, recommended, preferred, best, as whole words in any case; the line names the
+    option field it is in) in the crux, its
+    `Settled by:` or any option's text and fields; an unknown or repeated lens; a missing or empty
+    approach or required field; an optional field or `Settled by:` written with no text; a measured
+    field (OPTION_FIELDS' .measure) whose text doesn't start with its measure; a
+    `Combines with:` naming a lens the section has no option for (or none); an option under half the
+    median option's length, counting only the COUNTED_KEYS; a missing or empty crux; fewer than 2
+    or more than 4 options; and (T-320) a `Precedent:` whose
+    `path:line` isn't in the checkout at root (precedent_problems). Every filing (new, FOUND,
+    breakdown, learn) calls this, so by default root is the checkout ergon runs in, config.REPO: a
+    task worktree when filed from one, so a file its branch added counts. root None skips that
+    check (`ergon check` only warns on it, against the main checkout: code moves after filing)."""
     entries = [_lens_option(e) for e in entries]
+    settled = getattr(crux, "settled_by", None)
     out = []
     if not " ".join(str(crux or "").split()):
         out.append("no `Crux:` line, or an empty one: say in one line what the choice turns on")
+    if settled == "":
+        out.append(f"the crux's `{SETTLED_LABEL}:` line has no text: name the fact whose answer picks the "
+                   f"option, or leave the line out")
     if not 2 <= len(entries) <= 4:
         out.append(f"{len(entries)} option(s); it needs 2 to 4, one per lens")
+    have = [e.lens for e in entries]
     seen = []
     for e in entries:
         if e.lens not in LENSES:
@@ -414,30 +642,53 @@ def lens_problems(crux, entries, require_defer=False):
         missing = [label for key, label in (("approach", "approach"),) + LENS_FIELDS if not getattr(e, key)]
         if missing:
             out.append(f"the {e.lens or '(no lens)'} option has no {', '.join(missing)}")
-    if require_defer and "defer" not in seen:
-        out.append("no `defer` option (what happens if nothing is built now)")
-    size = lambda e: len(" ".join(x for x in e.fields().values() if x))
+        blank = [f"`{label}:`" for key, label in FACT_FIELDS if key in e.given and not getattr(e, key)]
+        if blank:
+            out.append(f"the {e.lens or '(no lens)'} option has {', '.join(blank)} with no text: fill "
+                       f"{'it' if len(blank) == 1 else 'each'} in or leave {'it' if len(blank) == 1 else 'them'} out")
+        for f in OPTION_FIELDS:
+            if f.measure and f.key in e.given and getattr(e, f.key) and measure(f, getattr(e, f.key)) is None:
+                hint = f"`n/m`, like `{f.label}: 2/5`" if f.measure == "fraction" \
+                    else f"a count, like `{f.label}: ~120 lines`"
+                out.append(f"the {e.lens or '(no lens)'} option's `{f.label}:` doesn't start with a "
+                           f"measure ({hint}), so it can't be compared")
+        if e.combines_with:
+            named = combined_lenses(e.combines_with)
+            if not named:
+                out.append(f"the {e.lens} option's `Combines with:` names no lens: start it with the lenses "
+                           f"it pairs with (`Combines with: <lens>[, <lens>] — <what the pair gives>`)")
+            out += [f"the {e.lens} option's `Combines with:` names {x!r}, which the section has no option for "
+                    f"(its lenses: {', '.join(have)})" for x in dict.fromkeys(named) if x not in have]
+    size = lambda e: len(" ".join(x for x in (getattr(e, k) for k in COUNTED_KEYS) if x))
     if len(entries) >= 2:
         half = _median([size(e) for e in entries]) / 2
         out += [f"the {e.lens} option is under half the median option's length: give it the same care as the rest"
                 for e in entries if size(e) < half]
-    for where, text in [("the crux", str(crux or ""))] + [(f"the {e.lens} option", " ".join(e.fields().values()))
-                                                         for e in entries]:
+    for where, text, parts in ([("the crux", str(crux or ""), []), (f"the crux's `{SETTLED_LABEL}:`", settled or "", [])]
+                               + [(f"the {e.lens} option", " ".join(e.fields().values()), _worded_parts(e))
+                                  for e in entries]):
         words = sorted({w.lower() for w in RECOMMEND_WORDS.findall(text)})
         if words:
-            out.append(f"{where} uses recommendation wording ({', '.join(words)}): the options are peers, "
-                       f"none recommended")
+            out.append(f"{where} uses recommendation wording ({', '.join(words)})"
+                       + (f" in {', '.join(parts)}" if parts else "") + ": the options are peers, none recommended")
+    if root is _FILING_TREE:
+        root = getattr(_config, "REPO", None)
+    out += precedent_problems(entries, root)
     return out
 
 
 def lens_section(crux, entries):
-    """The lens-format `## Options` section for crux and entries (LensOptions or mappings of their
-    fields()): the crux first, then the options in LENSES order (unknown lenses last), none marked."""
+    """The lens-format `## Options` section for crux (a Crux or plain text) and entries (LensOptions
+    or mappings of their fields()): the crux first, with its `Settled by:` line when it has text,
+    then the options in LENSES order (unknown lenses last), none marked, each with its
+    field_lines()."""
     entries = sorted((_lens_option(e) for e in entries), key=_lens_rank)
     lines = ["", "## Options", f"Crux: {' '.join(str(crux or '').split())}"]
+    if getattr(crux, "settled_by", None):
+        lines.append(f"  {SETTLED_LABEL}: {crux.settled_by}")
     for e in entries:
         lines.append(f"- {e.lens}: {e.approach}")
-        lines += [f"  {label}: {getattr(e, key)}" for key, label in LENS_FIELDS]
+        lines += [f"  {label}: {text}" for label, text in e.field_lines()]
     return "\n".join(lines) + "\n"
 
 
@@ -467,7 +718,8 @@ def options(t):
     """(options, chosen) of t's `## Options` section. options: an Options list. For a numbered
     section, the list's texts in order (a trailing `(recommended)` taken off), and .crux None. For
     a lens-format one, a LensOption per option in LENSES order whatever order they were written in
-    (unknown lenses last, as written), and .crux the `Crux:` text. chosen: the first `Chosen:` line
+    (unknown lenses last, as written), and .crux the `Crux:` text as a Crux (with its
+    .settled_by). chosen: the first `Chosen:` line
     as {"option", "lenses", "text", "by", "date", "line"}, or None when there is none. option is
     N (an int), "own", or the named lenses joined by ` + ` as written (`minimal + operator`);
     lenses the lenses it names, lower-cased, as written ([] for own or a number on a numbered
@@ -513,7 +765,7 @@ def options(t):
 
 def options_problems(t):
     """What is wrong with t's `## Options` section, one line each, or [] (also for no section). A
-    lens-format section is held to lens_problems (no `defer` required); a numbered one only needs
+    lens-format section is held to lens_problems; a numbered one only needs
     2 options."""
     if not has_options(t):
         return []
@@ -521,7 +773,7 @@ def options_problems(t):
     out = []
     if opts.crux is not None:
         text = sections(t.get("_body") or "", "options").split("\n")
-        out += [f"## Options: {why}" for why in lens_problems(opts.crux, opts)]
+        out += [f"## Options: {why}" for why in lens_problems(opts.crux, opts, root=None)]
         if sum(bool(CRUX.match(l)) for l in text) > 1:
             out.append("## Options has more than one `Crux:` line")
         if any(OPTION_ITEM.match(l) and not l[:1].isspace() for l in text):
@@ -541,6 +793,30 @@ def options_problems(t):
     elif chosen and isinstance(chosen["option"], int) and not 1 <= chosen["option"] <= len(opts):
         out.append(f"## Options has `Chosen: {chosen['option']}`, but the list has {len(opts)} option(s)")
     return out
+
+
+AGENT_SOURCE = re.compile(r"^(?:T-\d{3,}|breakdown E-\d{3,}|learn)$")  # FOUND, breakdown, learn
+
+
+def single_lint(t):
+    """`ergon check`'s errors for t's `single:` line, one line each, or []: none when t has no
+    such key; else single_problems, and the line beside an `## Options` section (the two say
+    opposite things: one variant, or a choice of several)."""
+    if SINGLE_KEY not in t:
+        return []
+    out = list(single_problems(t.get(SINGLE_KEY)))
+    if has_options(t):
+        out.append(f"has both `{SINGLE_KEY}:` and ## Options: it is one variant or a choice of several, not "
+                   f"both; drop the one that doesn't hold")
+    return out
+
+
+def single_missing(t):
+    """Is t a proposed feature an agent filed (its source: a finding task, a breakdown or learn)
+    with neither `## Options` nor `single:`? Filing requires one of them since T-349; a task filed
+    before that, or edited by hand, is only warned about."""
+    return (t.get("status") == "proposed" and category(t) == "feature" and not has_options(t)
+            and not str(t.get(SINGLE_KEY) or "").strip() and bool(AGENT_SOURCE.match(str(t.get("source") or ""))))
 
 
 def lens_choice_problems(opts, lenses):
@@ -617,17 +893,21 @@ def set_chosen(body, line):
 
 def option_lines(t, indent="  "):
     """The lines that show t's options, none recommended, every chosen option marked. A lens-format
-    section gives its crux, then each lens with its fields in LENSES order; a numbered one its list."""
+    section gives its crux (and its `Settled by:` under it), then each lens in LENSES order with its
+    field_lines() (the three required fields, then each optional fact it has, in OPTION_FIELDS
+    order); a numbered one its list."""
     opts, chosen = options(t)
     out = []
     if opts.crux is not None:
         out.append(f"{indent}Crux: {opts.crux}")
+        if getattr(opts.crux, "settled_by", None):
+            out.append(f"{indent}  {SETTLED_LABEL}: {opts.crux.settled_by}")
     for n, o in enumerate(opts, 1):
         picked = bool(chosen) and bool(chosen["text"]) and (
             o.lens in chosen["lenses"] if isinstance(o, LensOption) else chosen["option"] == n)
         out.append(f"{indent}{n}. {o}" + ("  (chosen)" if picked else ""))
         if isinstance(o, LensOption):
-            out += [f"{indent}   {label}: {getattr(o, key)}" for key, label in LENS_FIELDS]
+            out += [f"{indent}   {label}: {text}" for label, text in o.field_lines()]
     if chosen and chosen["option"] == "own":
         out.append(f"{indent}own. {chosen['text']}  (chosen)")
     return out
@@ -1270,6 +1550,10 @@ def review(args):
                 print(f"         why {t['tier']}: {t['tier_why']}")
             if choice_text(t):
                 print(f"         chosen {choice_text(t)}")
+            if str(t.get(SINGLE_KEY) or "").strip():
+                print(f"         single: {t[SINGLE_KEY]}")
+            elif single_missing(t):
+                print("         no options and no single: line: nobody said whether a second variant meets the rule")
             if apr and two_person(t):
                 print(f"         two-person: {apr.tally(t)}")
     if not waiting and not briefs:
@@ -1369,6 +1653,8 @@ def show(args):
         if has_options(t):
             print("OPTIONS  " + (f"chosen {choice_text(t)}" if choice_text(t) else
                                  f"no choice yet: `{choose_hint(t)}` (a human, in their own terminal)"))
+        elif str(t.get(SINGLE_KEY) or "").strip():
+            print(f"OPTIONS  none: one variant meets the smallest-thing rule ({t[SINGLE_KEY]})")
         print(f"PRIORITY  cod={t.get('cod', '')}  cod_why={t.get('cod_why', '')}  graded={t.get('graded', '')}"
               f"  unblocks={_pri.unblocks(t, tasks)}  p={_pri.score(t, tasks):.1f}")
         fus = follow_ups(t, tasks, open_only=False)
@@ -1677,15 +1963,43 @@ def ask_epic(title, why=None, when_done=None):
     return got["why"], got["when_done"]
 
 
+FLAG_FACT = re.compile(r"^(" + "|".join(_label_re(label) for _, label in FACT_FIELDS) + r")\s*:\s*(.*)$", re.I)
+FLAG_SETTLED = re.compile(r"^" + _label_re(SETTLED_LABEL) + r"\s*:\s*(.*)$", re.I)
+
+
 def _parse_lens_flag(text):
-    """One `--option "<lens>: <approach> | <optimizes for> | <gives up> | <regret if>"` as a mapping of
-    LensOption fields. A text with no `<word>:` prefix gets an empty lens; missing fields stay empty."""
+    """One `--option "<lens>: <approach> | <optimizes for> | <gives up> | <regret if>[ | <Label>: <text> ...]"`
+    as a mapping of LensOption fields. The first four parts go by position, as they always have; a
+    text with no `<word>:` prefix gets an empty lens and missing ones stay empty. A part after the
+    fourth that starts with a fact field's label (FACT_FIELDS, any case, in any order) gives that
+    field; any other continues the part before it, joined with ` | ` (so a Regret if holding ` | `,
+    or `Note: …`, reads as it did before fact fields existed). A label given twice continues its text."""
     parts = [x.strip() for x in text.split(" | ")]
     parts += [""] * (4 - len(parts))
     m = re.match(r"^([A-Za-z][\w-]*)\s*:\s*(.*)$", parts[0])
     lens, approach = (m[1], m[2]) if m else ("", parts[0])
-    return {"lens": lens, "approach": approach, "optimizes": parts[1], "gives_up": parts[2],
-            "regret": " | ".join(p for p in parts[3:] if p)}
+    out = {"lens": lens, "approach": approach, "optimizes": parts[1], "gives_up": parts[2], "regret": parts[3]}
+    key = "regret"
+    for p in parts[4:]:
+        if f := FLAG_FACT.match(p):
+            key = FIELD_BY_LABEL[_label_key(f[1])].key
+            out[key] = (out[key] + " " + f[2]).strip() if key in out else f[2]
+        elif p:
+            out[key] = " | ".join(x for x in (out[key], p) if x)
+    return out
+
+
+def _parse_crux_flag(text):
+    """`--crux "<what the choice turns on>[ | Settled by: <fact>]"` as a Crux: a part after the first
+    that starts with `Settled by:` gives its .settled_by; any other stays in the crux's text."""
+    parts = [x.strip() for x in str(text or "").split(" | ")]
+    head, settled = [parts[0]], None
+    for p in parts[1:]:
+        if m := FLAG_SETTLED.match(p):
+            settled = m[1] if settled is None else (settled + " " + m[1]).strip()
+        else:
+            head.append(p)
+    return Crux(" ".join(" | ".join(head).split()), settled)
 
 
 def new(args):
@@ -1705,16 +2019,31 @@ def _file_new(args, why, when_done):
         if args.category and args.category not in CATEGORIES:
             raise SystemExit(f"--category must be one of {CATEGORIES}")
         opts = [o for o in (" ".join(str(x).split()) for x in getattr(args, "option", None) or []) if o]
-        crux = " ".join(str(getattr(args, "crux", None) or "").split())
-        agent_feature = _gates.in_agent_shell() and category({"category": args.category}) == "feature"
+        crux = _parse_crux_flag(" ".join(str(getattr(args, "crux", None) or "").split()))
+        feature = category({"category": args.category}) == "feature"
+        agent_feature = _gates.in_agent_shell() and feature
         entries = [_parse_lens_flag(o) for o in opts]
         lens_mode = bool(crux) or any(e["lens"] in LENSES for e in entries) or (agent_feature and bool(opts))
-        if agent_feature and not lens_mode:
+        single = getattr(args, "single", None)
+        single = None if single is None else " ".join(str(single).split())
+        if single is not None:
+            if not feature:
+                raise SystemExit(f"refused: --single is for a feature (this one is a {args.category}): "
+                                 "a bugfix, refactor or chore carries neither options nor --single")
+            if opts or crux:
+                raise SystemExit("refused: --single says no second variant meets the smallest-thing rule, so it "
+                                 "goes with no --crux or --option: give the options or --single, not both")
+            problems = single_problems(single)
+            if problems:
+                raise SystemExit("refused: " + "; ".join(problems))
+        elif agent_feature and not lens_mode:
             raise SystemExit(
-                "refused: in an agent shell a feature (--category feature, or none) needs --crux \"<what the choice "
-                "turns on>\" and 2 to 4 --option \"<lens>: <approach> | <optimizes for> | <gives up> | <regret if>\", "
-                f"one per lens ({', '.join(LENSES)}), so the human chooses how it is built before approving it. "
-                "If it isn't new behaviour a user would notice, give --category bugfix, refactor or chore")
+                f"refused: in an agent shell a feature (--category feature, or none) is judged by the smallest-thing "
+                f"rule: \"{SMALLEST_RULE}\" If one approach meets it, file that one with --single \"<why no second "
+                "variant meets the rule>\". Only when two or more meet it and the pick is a human's, give --crux "
+                "\"<what the choice turns on>\" and 2 to 4 --option \"<lens>: <approach> | <optimizes for> | "
+                f"<gives up> | <regret if>\", one per lens ({', '.join(LENSES)}). If it isn't new behaviour a user "
+                "would notice, give --category bugfix, refactor or chore")
         if lens_mode:
             problems = lens_problems(crux, entries)
             if problems:
@@ -1734,6 +2063,8 @@ def _file_new(args, why, when_done):
                 "source": args.source or "", "created": today(), "approved": "", "tier_why": "",
                 "_path": home / f"{tid}-{slug(args.title)}.md",
                 "_body": TASK_BODY.replace("\n## Notes", section + "\n## Notes") if section else TASK_BODY}
+        if single:
+            meta[SINGLE_KEY] = single
         dump(meta, TASK_KEYS)
         _history.record("created", meta, tier=args.tier, title=args.title, source=args.source or None, by="new")
     else:
@@ -1908,7 +2239,7 @@ def tracked_files():
             here |= {f"{g}/{f}" for f in walk(_config.REPO / g)}
     index = {"here": (_config.REPO, here)}
     for c in _config.COMPANIONS:
-        if _dispatch.has_checkout(c):
+        if _dispatch.has_checkout(c) and not c["gitlink"]:  # a gitlink's files are "here" already
             index[c["name"]] = (c["path"], set(walk(c["path"])))
     return index
 
@@ -1978,7 +2309,7 @@ def audit(args):
     log_lines = (_config.REPO / _config.LOG).read_text().count("\n") + 1 if _config.LOG and (_config.REPO / _config.LOG).exists() else 0
     retired = [(term, gate, note) for term, gate, note in retired_terms()
                if gate == "-" or tasks.get(gate, {}).get("status") == "done"]
-    every_touch = tuple(k for c in _config.COMPANIONS for k in c["touches"])
+    every_touch = tuple(k for c in _config.COMPANIONS if not c["gitlink"] for k in c["touches"])  # gitlink files are "here"
     found = {k: [] for k in ("deps", "cited", "touches", "cites", "retired", "source", "epics")}
 
     for i, t in sorted(open_.items()):
@@ -2235,6 +2566,14 @@ def lint(warns=None):
                 errs.append(f"{where}: suppress_ok: {x!r} is a glob; it names files one by one (a glob exempts nothing)")
         if t.get("status") != "dropped":  # E-006: the options and the human's choice among them
             errs += [f"{where}: {why}" for why in options_problems(t)]
+            errs += [f"{where}: {why}" for why in single_lint(t)]
+            if warns is not None and single_missing(t):
+                warns.append(f"{where}: a proposed feature filed by an agent ({t.get('source')}) with neither "
+                             f"## Options nor a `single:` line: nobody wrote down whether a second variant meets "
+                             f"the smallest-thing rule; read its approach before approving it")
+            if warns is not None and t.get("status") != "done" and has_options(t) and options(t)[0].crux is not None:
+                # T-320: refused at filing; afterwards code moves on, so a stale one only warns
+                warns += [f"{where}: ## Options: {why}" for why in precedent_problems(options(t)[0], _config.HOME)]
             if t.get("status") in NEEDS_APPROVAL and has_options(t) and options(t)[1] is None:
                 errs.append(f"{where}: {t['status']}, but its ## Options has no `Chosen:` line: a human chooses "
                             f"(`{choose_hint(t)}`) before a task is approved, so edit it back to proposed "

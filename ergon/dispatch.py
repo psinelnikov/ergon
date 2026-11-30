@@ -41,22 +41,48 @@ from . import tasks as _tasks
 # checkout, on a task/<ID> branch there too, which lands on the companion's local trunk first.
 # No code is ever pushed. In shared mode the state branch is, to claim tasks (see "claims").
 
+# tasks.SMALLEST_RULE written out (tasks imports this module, so it can't be read from there at
+# import time); a test keeps them equal and checks every agent prompt states it.
+SMALLEST_RULE = ("Build the smallest thing that meets the real requirements, and make its invariants "
+                 "explicit so it can be hardened or replaced later.")
+
 # The FOUND line and its follow-up lines, as every worker prompt tells them (agents/task-*.md say the same).
+# The OPTION-FIELD labels are tasks.FACT_FIELDS' written out (tasks imports this module); a test keeps them equal.
 FOUND_CLAUSE = (
     "`FOUND: <title> — <why>` followed right after by `DONE WHEN: …` (required: at least one line per FOUND, "
     "what makes the follow-up finished; several lines are fine) and these optional lines: `TOUCHES: a, b`, "
     "`TIER: haiku|sonnet|opus|human — <why>`, `CATEGORY: feature|bugfix|refactor|chore` (feature: new behaviour "
     "a user would notice; bugfix: existing behaviour is wrong, security holes included; refactor: same "
-    "behaviour, better code; chore: docs, help text, tests, config, tooling); a feature needs a `CRUX: <what the "
-    "choice turns on>` line and 2 to 4 peer lines `OPTION: <lens>: <approach> — optimizes for … — gives up … — "
-    "regret if …`, one per lens (minimal, durable, operator, risk, defer), one of them `defer` (what happens if "
-    "nothing is built now), none of them marked as better than the rest; a human chooses from them before approving it). "
+    "behaviour, better code; chore: docs, help text, tests, config, tooling); judge a feature by the smallest-thing "
+    "rule, \"" + SMALLEST_RULE + "\" If one approach meets it, give that one and a `SINGLE: <why no second variant "
+    "meets the rule>` line, and a human approves it as usual. Only when two or more variants meet it and the pick "
+    "is a genuine human decision, give instead a `CRUX: <what the choice turns on>` line and those variants as 2 to "
+    "4 peer lines `OPTION: <lens>: <approach> — optimizes for … — gives up … — regret if …`, one per lens (minimal, "
+    "durable, operator, risk, defer; most real choices are minimal vs durable), none of them marked as better than "
+    "the rest; a human chooses from them before approving it. "
+    "Under an OPTION line, optional `OPTION-FIELD: <label>: <text>` lines, one fact each, add facts to that option "
+    "(and an `OPTION-FIELD: Settled by: …` line right under the CRUX line names the fact whose answer picks the "
+    "option); the labels: `Size`, `Complexity`, `Uncertainty`, `Reuse`, `Example strength`, `Example weakness`, `Touches`, `Tier fit`, `Leaves behind`, "
+    "`Undo cost`, `Upgrade path`, `Assumes`, `Checked`, `Precedent`, `You'll notice`, `Done when changes`, "
+    "`Combines with`. Every one is "
+    "optional; write facts you can point at, not opinions — `Size` starts with a count (`Size: ~120 lines`), "
+    "`Complexity`, `Uncertainty` and `Reuse` with an `n/5` measure (`Complexity: 2/5`) — and for each `Assumes:` "
+    "run a check of your own (a grep, "
+    "a test, reading the code) and write under `Checked:` what you ran and what it showed. "
     "If you find nothing to file, write no `FOUND:` line at all (never `FOUND: none`)")
+
+# What every worker is told about building a feature (agents/task-*.md say the same).
+INVARIANTS_CLAUSE = (
+    "If this task is a feature, build it by the smallest-thing rule, \"" + SMALLEST_RULE + "\" Build the smallest "
+    "thing that meets its real requirements, and state the invariants the change relies on, in the code (a "
+    "comment, an assertion) or in its tests, so it can be hardened or replaced later.")
 
 WORKER_PROMPT = """You are dispatched on {id}.
 
 Working tree: {wt} (a git worktree of this repo), on branch {branch}, cut from {base}.
 {retry}{nested}{companions}{rules}{gates}
+"""+INVARIANTS_CLAUSE+"""
+
 Work you find but don't do: end your final message with one line per item, before the RESULT line,
 """+FOUND_CLAUSE+""". The dispatcher files each as a task: a feature as proposed, for a human to approve. A bugfix, refactor or chore with TOUCHES may go straight to ready, approved by inheritance from this task, so label each one honestly: new behaviour is a feature, and the reviewer fails a branch that dresses one up.
 To prove the work runs, end a line `EVIDENCE: <path in this worktree> — <what it shows>` for each
@@ -109,6 +135,12 @@ there, never in {shared}. {ids}Push neither repo; the dispatcher merges {branch}
 {ctrunk} and into {base}.
 """
 
+COMPANION_GITLINK = """Its path is a nested repo here (a gitlink), so {branch} must point at your
+work there: once you commit in {pub}, commit the bump in {wt} too (`git add {rel}`), citing {id}.
+Dispatch blocks a done whose gitlink {rel} isn't {pub}'s tip. If you merge {ctrunk} into it in a
+conflict round, commit that merge there and bump again; dispatch's own merges bump it themselves.
+"""
+
 COMPANION_NO_IDS = """Its commit messages never cite tracker IDs{policy}: your commit in {wt}, which
 cites {id}, names the {name} commit. """
 
@@ -123,10 +155,29 @@ def gitlinks():
             if l.startswith("160000")]
 
 
-def nested_touch(t, links):
+NESTED_WHY = {  # why a gitlink isn't dispatchable (config.GITLINKS), and how to make it so
+    "skip": "nested_skip in {cfg} opts it out of dispatch: take it off that list to dispatch the task",
+    "missing": "it has no checkout at {path}: check it out there, on its trunk branch, to dispatch the task",
+    "detached": "its checkout at {path} is on no branch: check out its trunk branch there (dispatch lands on "
+                "the branch it's on) to dispatch the task",
+}
+
+
+def nested_problem(t, links):
+    """Why t can't be dispatched for the nested repos (gitlinks) its touches: names, or None. A
+    gitlink that is a companion (config.GITLINKS maps it to None) gets its own worktree (prepare);
+    any other is empty in the task's worktree, and so is one under a directory touches: names."""
     for p in (x.strip("/") for x in t.get("touches") or []):
-        if any(p == g or p.startswith(g + "/") or g.startswith(p + "/") for g in links):
-            return p
+        for g in dict.fromkeys(list(_config.GITLINKS) + list(links)):
+            if p == g or p.startswith(g + "/"):
+                why = _config.GITLINKS.get(g, "missing")
+                if why:
+                    return (f"touches nested repo {g}, but "
+                            + NESTED_WHY[why].format(cfg=_config.CONFIG_FILE, path=_config.HOME / g)
+                            + ", or work it interactively")
+            elif g.startswith(p + "/"):
+                return (f"touches {p}, which holds nested repo {g}: name {g}, or paths in it, in touches: "
+                        f"to dispatch the task, or work it interactively")
     return None
 
 
@@ -912,10 +963,11 @@ def worker_prompt(t, base, wt, branch, pubs, veto=None, lines=None):
     except _gitops.GitError:
         pass
     retry += lines or (veto_lines(veto) if veto else review_retry(t))
-    links = gitlinks()
+    own = {c["name"]: pub for c, pub in pubs}
+    # Only the gitlinks this task has no worktree of are empty here (T-370)
+    links = [g for g in gitlinks() if g not in {c["rel"] for c, _ in pubs}]
     nested = (f"Nested repos ({', '.join(links)}) are empty in this worktree: if the task needs one, "
               "stop blocked.\n") if links else ""
-    own = {c["name"]: pub for c, pub in pubs}
     companions = ""
     for c in _config.COMPANIONS:
         if c["name"] in own:
@@ -923,7 +975,10 @@ def worker_prompt(t, base, wt, branch, pubs, veto=None, lines=None):
                                           id=t["id"], name=c["name"]) if c["forbid_ids"] else ""
             companions += COMPANION_OWN.format(name=c["name"], pub=own[c["name"]], shared=c["path"],
                                                branch=branch, ctrunk=c["trunk"], ids=ids, base=base)
-        else:
+            if c["gitlink"]:
+                companions += COMPANION_GITLINK.format(branch=branch, pub=own[c["name"]], wt=wt, rel=c["rel"],
+                                                       id=t["id"], ctrunk=c["trunk"])
+        elif not c["gitlink"]:  # an empty gitlink is in the Nested repos line
             companions += COMPANION_NONE.format(name=c["name"], shared=c["path"])
     rules = worker_rules()
     pol = policies_text()
@@ -1060,12 +1115,48 @@ def parse_lens_option(val):
     return out
 
 
+def found_field_re():
+    """`<label>: <text>` for any OPTION_FIELDS label or `Settled by` (built on use: tasks imports this module)."""
+    return re.compile(r"^(" + "|".join(_tasks._label_re(label) for label in
+                                       [f.label for f in _tasks.OPTION_FIELDS] + [_tasks.SETTLED_LABEL])
+                      + r")\s*:\s*(.*?)\s*$", re.I)
+
+
+def found_field(cur, val):
+    """Read one `OPTION-FIELD: <label>: <text>` value into a FOUND's extra cur: `Settled by:` onto
+    its crux (cur["settled_by"]), any other OPTION_FIELDS label onto the last OPTION line's fields
+    (a repeated label continues its text). A line with an unknown label, a `Settled by:` after an
+    OPTION line or a field before any OPTION line is named in cur["field_problems"], so the options
+    aren't filed: a fact may not land on the wrong option or be lost."""
+    m = found_field_re().match(val)
+    bad = cur.setdefault("field_problems", [])
+    if not m:
+        bad.append(f"an `OPTION-FIELD: {val[:60]}` line whose label isn't a field (the fields: "
+                   f"{', '.join(label for _, label in _tasks.FACT_FIELDS)})")
+        return
+    label = _tasks._label_key(m[1])
+    if label == _tasks._label_key(_tasks.SETTLED_LABEL):
+        if cur.get("lens"):
+            bad.append(f"an `OPTION-FIELD: {_tasks.SETTLED_LABEL}:` line after an OPTION line: it goes right under CRUX")
+        else:
+            cur["settled_by"] = (cur.get("settled_by", "") + " " + m[2]).strip()
+        return
+    if not cur.get("lens"):
+        bad.append(f"an `OPTION-FIELD: {m[1]}:` line before any OPTION line: write it under its option")
+        return
+    key = _tasks.FIELD_BY_LABEL[label].key
+    e = cur["lens"][-1]
+    e[key] = (e.get(key, "") + " " + m[2]).strip()
+
+
 def parse_found(text):
     """[(title, why, extra)] from a worker's FOUND: lines. TOUCHES (once), DONE WHEN (repeatable)
-    and TIER, CATEGORY and CRUX lines (once each) and OPTION lines (`<lens>: <approach> — optimizes for … —
-    gives up … — regret if …`, repeatable) directly after a FOUND line fill `extra`: touches, done, tier,
-    tier_why, category, crux, lens (a list of LensOption fields() dicts). An old `OPTIONS:` line is read
-    and dropped. A line md_trim would empty is ignored, and so is a tier or category that isn't one."""
+    and TIER, CATEGORY, SINGLE and CRUX lines (once each) and OPTION lines (`<lens>: <approach> — optimizes for … —
+    gives up … — regret if …`, repeatable), each with its `OPTION-FIELD: <label>: <text>` lines under it
+    (found_field), directly after a FOUND line fill `extra`: touches, done, tier, tier_why, category,
+    single, crux, settled_by, lens (a list of LensOption fields() dicts, a fact field's key only when given)
+    and field_problems. An old `OPTIONS:` line is read and dropped. A line md_trim would empty is
+    ignored, and so is a tier or category that isn't one."""
     out, cur, bullets = [], None, False
     for line in text.splitlines():
         if bullets and cur is not None:  # `DONE WHEN:` with nothing after it: its `- item` lines are the items
@@ -1083,7 +1174,7 @@ def parse_found(text):
                 cur = {}
                 out.append((md_trim(m[1]), md_trim(m[2]), cur))
             continue
-        m = re.match(r"^\W*(TOUCHES|DONE WHEN|TIER|CATEGORY|OPTIONS|CRUX|OPTION):\s*(.*?)\s*$", line)
+        m = re.match(r"^\W*(TOUCHES|DONE WHEN|TIER|CATEGORY|OPTIONS|SINGLE|CRUX|OPTION-FIELD|OPTION):\s*(.*?)\s*$", line)
         if not m:
             if line.strip():
                 cur = None
@@ -1100,8 +1191,12 @@ def parse_found(text):
                 cur["touches"] = [x for x in (md_trim(x) for x in val.split(",")) if x]
         elif m[1] == "CRUX":
             cur.setdefault("crux", val)
+        elif m[1] == "SINGLE":
+            cur.setdefault("single", val)
         elif m[1] == "OPTION":
             cur.setdefault("lens", []).append(parse_lens_option(val))
+        elif m[1] == "OPTION-FIELD":
+            found_field(cur, val)
         elif m[1] == "CATEGORY":
             if "category" not in cur and val.lower() in FOUND_CATEGORIES:
                 cur["category"] = val.lower()
@@ -1831,11 +1926,15 @@ def file_found(t, found, epics, vouch=True):
             body = body.rstrip("\n") + "\n" + NO_DONE_WHEN_NOTE.format(id=tid) + "\n"
         feature = (extra.get("category") or "feature") == "feature"
         lens = extra.get("lens") or []
-        problems = []
+        problems, single, single_bad = [], None, []
         if feature and (lens or extra.get("crux")):
-            problems = _tasks.lens_problems(extra.get("crux"), lens, require_defer=True)
+            crux = _tasks.Crux(extra.get("crux") or "", extra.get("settled_by"))
+            problems = (extra.get("field_problems") or []) + _tasks.lens_problems(crux, lens)
             if not problems:
-                body = body.replace("\n## Notes", _tasks.lens_section(extra["crux"], lens) + "\n## Notes", 1)
+                body = body.replace("\n## Notes", _tasks.lens_section(crux, lens) + "\n## Notes", 1)
+        elif feature and extra.get("single") is not None:  # T-349: one variant meets the smallest-thing rule
+            single_bad = _tasks.single_problems(extra["single"])
+            single = None if single_bad else " ".join(extra["single"].split())
         sized = extra.get("tier")
         meta = {"id": tid, "title": title, "tier": sized or t["tier"],
                 "category": extra.get("category") or "", "status": "proposed",
@@ -1844,6 +1943,8 @@ def file_found(t, found, epics, vouch=True):
                 "tier_why": (extra.get("tier_why") or "") if sized else
                 f"tier of the task that found it ({t['id']}); size it before approving",
                 "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
+        if single:
+            meta[_tasks.SINGLE_KEY] = single
         auto = _tasks.auto_approval(meta, t, tasks) if vouch else None
         if auto:
             meta["status"], meta["approved"] = "ready", auto[0]
@@ -1853,10 +1954,14 @@ def file_found(t, found, epics, vouch=True):
             meta["_body"] = meta["_body"].rstrip("\n") + (
                 f"\noptions from {t['id']} not filed: " + "; ".join(problems)
                 + ". Choose an approach before approving, or add one with ergon choose --own\n")
-        elif feature and not lens:
+        elif feature and single_bad:
             meta["_body"] = meta["_body"].rstrip("\n") + (
-                f"\nno options given by {t['id']}: choose an approach before approving, "
-                "or add one with ergon choose --own\n")
+                f"\nSINGLE line from {t['id']} not filed: " + "; ".join(single_bad)
+                + ". Read its approach before approving it\n")
+        elif feature and not lens and not single:
+            meta["_body"] = meta["_body"].rstrip("\n") + (
+                f"\nneither a SINGLE line nor options from {t['id']}: nobody said whether a second variant "
+                "meets the smallest-thing rule. Read its approach before approving it\n")
         _tasks.dump(meta, _tasks.TASK_KEYS)
         _history.record("created", meta, tier=meta["tier"], title=title, source=t["id"], by="found")
         if auto:
@@ -2737,6 +2842,15 @@ approved by inheritance from this task. A missing category reads as feature, whi
 human. Fail the branch (`REVIEW: fail`) if one of those non-feature follow-ups is really new \
 behaviour a user would notice (a feature), or hides security-sensitive work (auth, signing, \
 secrets, permissions, audit logging, safety settings) behind `bugfix`, and say which line and why.
+The indented `<Label>: <text>` lines under an option are its optional fact fields (Size, Complexity, \
+Uncertainty, Reuse, Example strength, \
+Example weakness, Touches, Tier fit, Leaves behind, Undo cost, Upgrade path, Assumes, Checked, Precedent, \
+You'll notice, Done when changes, Combines with), filed with it for the human who chooses. Each is \
+meant as a fact, not an opinion, and `Checked:` as a check the worker ran on that option's `Assumes:`; \
+a follow-up feature isn't this branch's work, so don't fail the branch over them, but say so if one \
+contradicts what you see in the code. A `single:` line under a feature is the worker's reason why no second \
+variant meets the smallest-thing rule, so it is filed as one approach with no options; say so if the code \
+shows a second variant that meets it.
 """
 REVIEW_DIFF_MAX = 100_000  # characters inlined per diff; past that the reviewer runs git diff itself
 REVIEW_LINE = re.compile(r"^\W*REVIEW:\s*(pass|fail)\b[\s—:–-]*(.*)$")
@@ -2788,9 +2902,14 @@ def found_lines(found):
         out.append(f"- {title}" + (f" — {why}" if why else "")
                    + f"\n  category: {extra.get('category') or '(none: reads as feature)'}; "
                    + f"tier: {extra.get('tier') or FINDERS}; touches: {touches}\n"
+                   + (f"  single: {extra['single']}\n" if extra.get("single") and not extra.get("lens") else "")
                    + (f"  crux: {extra['crux']}\n" if extra.get("crux") else "")
+                   + (f"    {_tasks.SETTLED_LABEL}: {extra['settled_by']}\n" if extra.get("settled_by") else "")
                    + "".join(f"  option: {e['lens']}: {e['approach']} — optimizes for {e['optimizes']} — "
-                             f"gives up {e['gives_up']} — regret if {e['regret']}\n" for e in extra.get("lens") or []))
+                             f"gives up {e['gives_up']} — regret if {e['regret']}\n"
+                             + "".join(f"    {label}: {e[key]}\n" for key, label in _tasks.FACT_FIELDS if e.get(key))
+                             for e in extra.get("lens") or [])
+                   + "".join(f"  not filed: {x}\n" for x in extra.get("field_problems") or []))
     return REVIEW_FOUND.format(lines="".join(out))
 
 
@@ -2898,12 +3017,91 @@ def veto_lines(failed):
             + "Fix what it raised on this branch; it reviews again before this lands.\n")
 
 
+# ---------- nested repos (gitlinks) ----------
+# A companion whose path is a gitlink here (config.GITLINKS) lands like any companion, and the
+# parent's pointer moves with it (T-370). Invariants: (1) the gitlink on task/<ID> is the nested
+# task/<ID> tip whenever the gates run or the branch lands (done_checks blocks otherwise, and
+# dispatch's own merges re-bump it, bump_gitlink), and land() merges the nested branch into its
+# trunk before the parent branch into its base, so the gitlink that lands is reachable from the
+# nested trunk; (2) a worker never commits in the shared nested checkout: it gets its own worktree
+# (prepare), the guard refuses writes to the shared one, and done_checks blocks a commit on the
+# nested trunk, not on the branch, that cites the task.
+
+def gitlink_at(ref, rel, repo=None):
+    """The commit ref's tree records at the gitlink rel, or None."""
+    try:
+        out = _gitops.git("ls-tree", ref, "--", rel, cwd=repo).split()
+    except _gitops.GitError:
+        return None
+    return out[2] if len(out) >= 3 and out[0] == "160000" else None
+
+
+def gitlink_problem(t, base, branch, c):
+    """Why the gitlink c on the parent's branch doesn't hold (invariants above), or None. Raises GitError."""
+    rel, tip, got = c["rel"], _gitops.git("rev-parse", branch, cwd=c["path"]), gitlink_at(branch, c["rel"])
+    if got != tip:
+        was = gitlink_at(base, rel)
+        how = f"commit the bump in its worktree (`git add {rel}`) citing {t['id']}"
+        if got == was:
+            return (f"worker said done but {branch} doesn't bump nested repo {rel}: its gitlink is still "
+                    f"{base}'s ({(got or 'none')[:12]}), not {rel}'s {branch} tip {tip[:12]}; {how}")
+        return (f"worker said done but {branch}'s gitlink {rel} is {(got or 'none')[:12]}, not {rel}'s {branch} "
+                f"tip {tip[:12]} (a stale bump); {how}")
+    own = _gitops.git("log", "--no-merges", "--format=%B%x1e", f"{branch}..{c['trunk']}", raw=True, cwd=c["path"])
+    if re.search(rf"\b{t['id']}\b", own):
+        return (f"a commit on nested repo {rel}'s {c['trunk']} that isn't on {branch} cites {t['id']}: the worker "
+                f"committed in the shared checkout {c['path']}, which workers never change")
+    return None
+
+
+def bump_gitlink(t, wt, branch, c, by="dispatch"):
+    """Commit, in the parent's worktree wt, the gitlink c at the nested branch's tip, if the
+    branch records another commit there. After a merge that moved the nested tip, so the gates
+    rerun on (and land) a gitlink that points at the merge. Returns the bump commit or None.
+    Raises GitError."""
+    tip = _gitops.git("rev-parse", branch, cwd=c["path"])
+    if gitlink_at(branch, c["rel"]) == tip:
+        return None
+    _gitops.git("update-index", "--cacheinfo", f"160000,{tip},{c['rel']}", cwd=wt)
+    _gitops.git("commit", "-q", "-m", f"Bump {c['rel']} to {tip[:12]} ({t['id']})", cwd=wt)
+    commit = _gitops.git("rev-parse", "HEAD", cwd=wt)
+    _history.record("gitlink_bump", t, path=c["rel"], tip=tip, branch=branch, commit=commit, by=by)
+    return commit
+
+
+def bump_gitlinks(t, wt, branch, pubs, by="dispatch"):
+    for c, _ in pubs:
+        if c["gitlink"]:
+            bump_gitlink(t, wt, branch, c, by)
+
+
+def bumpable(base, files, pubs, repo=None):
+    """Of the files a merge of base into the parent's branch conflicts in, the gitlinks a bump
+    resolves: one the task has a worktree of, whose commit on base is on that repo's trunk. Once
+    dispatch merges the trunk in there and bumps (bump_gitlink), the branch's gitlink descends from
+    base's, and git fast-forwards it in the merge."""
+    out = set()
+    for c, _ in pubs:
+        if c["gitlink"] and c["rel"] in files:
+            theirs = gitlink_at(base, c["rel"], repo)
+            if theirs and _gitops.is_ancestor(theirs, c["trunk"], c["path"]):
+                out.add(c["rel"])
+    return out
+
+
 def done_checks(t, base, wt, branch, pubs):
-    """A worker's done claim holds: no uncommitted changes in its worktrees, and a commit on the
-    branch cites the task. None, or why not. Raises GitError."""
-    for tree in [wt] + [pub for _, pub in pubs]:
+    """A worker's done claim holds: no uncommitted changes in its worktrees, each gitlink it has a
+    worktree of bumped to that worktree's tip (gitlink_problem), and a commit on the branch cites
+    the task. None, or why not. Raises GitError."""
+    for tree in [pub for _, pub in pubs]:
         if _gitops.dirty_paths(tree):
             return f"worker said done but left uncommitted changes in {tree}"
+    for c, _ in pubs:  # before the parent's own status, which shows a missing bump as a change
+        failed = gitlink_problem(t, base, branch, c) if c["gitlink"] else None
+        if failed:
+            return failed
+    if _gitops.dirty_paths(wt):
+        return f"worker said done but left uncommitted changes in {wt}"
     msgs = _gitops.git("log", "--format=%B%x1e", f"{base}..{branch}", raw=True)
     if not re.search(rf"\b{t['id']}\b", msgs):
         return f"worker said done but no commit on {branch} cites {t['id']}"
@@ -3251,8 +3449,8 @@ def find_conflicts(base, wt, branch, pubs):
     out = []
     for c, b, repo, tree in spots:
         merged, files = _gitops.merge_tree(b, branch, repo)
-        if merged is not None:
-            continue
+        if merged is not None or (not c and not set(files) - bumpable(b, files, pubs)):
+            continue  # a parent conflict only in gitlinks: the merge pass bumps them (bump_gitlink)
         fork = _gitops.git("merge-base", b, branch, cwd=repo)
         out.append({"c": c, "base": b, "repo": repo, "tree": tree, "files": files, "fork": fork,
                     "tip": _gitops.git("rev-parse", b, cwd=repo),
@@ -3507,10 +3705,12 @@ def moved_bases(base, wt, branch, pubs):
         if _gitops.is_ancestor(tip, branch, repo):
             continue
         merged, files = _gitops.merge_tree(tip, branch, repo)
+        if merged is None and not c:  # gitlinks the pass bumps before it merges this in (merge_base_in)
+            files = sorted(set(files) - bumpable(tip, files, pubs))
         fork = _gitops.git("merge-base", tip, branch, cwd=repo)
-        out.append({"c": c, "base": b, "repo": repo, "tree": tree, "tip": tip, "fork": fork,
+        out.append({"c": c, "base": b, "repo": repo, "tree": tree, "tip": tip, "fork": fork, "parent": wt,
                     "log": _gitops.git("log", "--oneline", f"{fork}..{tip}", cwd=repo),
-                    "clean": merged is not None, "files": files})
+                    "clean": merged is not None or not files, "files": files})
     return out
 
 
@@ -3522,7 +3722,8 @@ def merge_base_in(t, s, branch, n, by):
     """Merge the moved base `s` (moved_bases') at the tip it recorded into the branch, in the
     task's worktree there: `git merge --no-edit -m "Merge <base> into task/<ID> (<ID>)"`, with no
     ID in a companion with forbid_tracker_ids. Sets s["commit"] and records a `merged_base` row
-    (`round` is the pass, n). Raises GitError, the merge aborted."""
+    (`round` is the pass, n). A nested repo's merge bumps its gitlink in the parent's worktree
+    (s["parent"]) right after. Raises GitError, the merge aborted."""
     c, tree = s["c"], str(s["tree"])
     msg = f"Merge {s['base']}" if c and c["forbid_ids"] else f"Merge {s['base']} into {branch} ({t['id']})"
     r = subprocess.run(["git", "-C", tree, "merge", "--no-edit", "-m", msg, s["tip"]], capture_output=True, text=True)
@@ -3533,6 +3734,8 @@ def merge_base_in(t, s, branch, n, by):
     s["commit"] = _gitops.git("rev-parse", "HEAD", cwd=tree)
     _history.record("merged_base", t, base=s["base"], tip=s["tip"], fork=s["fork"], branch=branch,
                     companion=c["name"] if c else None, commit=s["commit"], round=n, by=by)
+    if c and c["gitlink"]:  # the nested tip moved: the parent's gitlink follows before its own merge and the gates
+        bump_gitlink(t, s["parent"], branch, c, by)
 
 
 def merged_gates(t, base, wt, branch, pubs, rnd=None, tier=None):
@@ -3616,7 +3819,7 @@ def merged_refound(t, wt, pubs):
         c, tree = comps[name] if name else (None, wt)
         repo = c["path"] if c else None
         out.append({"c": c, "base": r["base"], "repo": repo, "tree": tree, "tip": r["tip"], "fork": r["fork"],
-                    "commit": r.get("commit"), "clean": True, "files": [],
+                    "commit": r.get("commit"), "clean": True, "files": [], "parent": wt,
                     "log": _gitops.git("log", "--oneline", f"{r['fork']}..{r['tip']}", cwd=repo)})
     return out
 
@@ -3628,6 +3831,12 @@ def land(t, base, wt, branch, pubs=(), accepted=None):
     who accepted it: task files are local, so history is the only lasting record."""
     kept = kept_note(wt, branch, pubs)
     for c, pub in pubs:
+        try:
+            failed = gitlink_problem(t, base, branch, c) if c["gitlink"] else None
+        except _gitops.GitError as err:
+            failed = str(err)
+        if failed:
+            return "blocked", f"{failed}. {kept}"
         if c["forbid_ids"]:
             leak = _config.TRACKER_ID.search(_gitops.git("log", "--format=%B", f"{c['trunk']}..{branch}", raw=True, cwd=c["path"]))
             if leak:
@@ -3653,6 +3862,12 @@ def land(t, base, wt, branch, pubs=(), accepted=None):
                                + (f". Already landed: {', '.join(landed)}" if landed else ""))
         landed.append(f"{c['name']} {c['trunk']}")
         tips.append({"name": c["name"], "trunk": c["trunk"], "commit": _gitops.tip(c["trunk"], c["path"])})
+        link = gitlink_at(branch, c["rel"]) if c["gitlink"] else None
+        if c["gitlink"] and not (link and _gitops.is_ancestor(link, c["trunk"], c["path"])):
+            # can't happen while the gitlink is the branch's tip (checked above) and that just merged
+            return "blocked", (f"the gitlink {c['rel']} on {branch} ({(link or 'none')[:12]}) isn't on {c['name']}'s "
+                               f"{c['trunk']} after its merge, so {branch} wasn't merged into {base}. {kept}. "
+                               f"Already landed: {', '.join(landed)}")
     try:
         _gitops.merge_into(base, branch, f"Merge {t['id']}: {t['title']}"
                    + (f"\n\nAccepted by {accepted}" if accepted else ""), no_ff=bool(accepted))
@@ -3665,7 +3880,10 @@ def land(t, base, wt, branch, pubs=(), accepted=None):
     # and leave the companion a stale entry: remove those first.
     left = ""
     for c, pub in pubs:
-        left += drop_worktree(pub, branch, c["path"])
+        gone = drop_worktree(pub, branch, c["path"])
+        if c["gitlink"] and not gone:  # an empty gitlink directory again, as a clean worktree has it
+            Path(pub).mkdir(parents=True, exist_ok=True)
+        left += gone
     left += drop_worktree(wt, branch) if not left else f"; left {wt} too"
     return "done", f"merged into {base}" + "".join(f" and {c['name']} {c['trunk']}" for c, _ in pubs) + left
 
@@ -3889,7 +4107,8 @@ BREAKDOWN_MAX = 30  # TASK blocks filed per run; past that every block is refuse
 BREAKDOWN_SOURCE = "breakdown {eid}"
 BLOCK_START = re.compile(r"^\W*TASK:[ \t]*(.*?)[ \t*`]*$")
 BLOCK_END = re.compile(r"^\W*END TASK\W*$")
-BLOCK_FIELDS = ("tier", "tier_why", "category", "touches", "depends")  # category may be left out (a feature)
+BLOCK_FIELDS = ("tier", "tier_why", "category", "single", "touches", "depends")
+BLOCK_OPTIONAL = ("category", "single")  # category left out reads as a feature; single only on a one-variant feature
 BLOCK_SECTIONS = ("what", "done when", "options", "notes")
 BLOCK_OPTIONS = (2, 4)  # a feature block's number of options, at least and at most
 BLOCK_TITLE_MAX = 120  # a TASK block's title, in characters; agents/task-breakdown.md states it (T-308)
@@ -3899,13 +4118,14 @@ BLOCK_FORMAT = """TASK: <title: what changes, one line>
 tier: <haiku | sonnet | opus | human>
 tier_why: <one line: why that tier>
 category: <feature | bugfix | refactor | chore; empty reads as feature>
+single: <a feature with one variant only (see below): why no second variant meets the rule; else leave the line out>
 touches: <comma-separated paths or names it changes; may be empty; a function the concept map lists can be named as <path>/::<fn>>
 depends: <comma-separated numbers of earlier blocks in this reply, or existing T-NNN IDs; may be empty>
 ## What
 <the change, citing file:line>
 ## Done when
 <outcomes a reviewer can check>
-## Options
+## Options   (a feature only, and only when two or more variants meet the rule; else leave it out)
 Crux: <one line: what the choice turns on; it names no option>
 - minimal: <the smallest change that meets the goal, one line>
   Optimizes for: <what it makes best>
@@ -3945,17 +4165,39 @@ it stands, write no blocks and end with `RESULT: blocked — <what a human must 
 OPTIONS: lines before it, as above, when a human's answer would settle it). Each block is exactly this:
 
 {block}
+
+Under an option's three fields you may add optional fact fields, each an indented `<Label>: <text>`
+line, in this order: `Size:` (its estimated size, a count like `~120 lines`), `Complexity:`,
+`Uncertainty:` and `Reuse:` (each `n/5`: how intricate it is, how much could go wrong or how sure
+the estimates are, how much of it already exists), `Example strength:` (a concrete situation where its strength pays off),
+`Example weakness:` (one where its weakness bites), `Touches:`, `Tier fit:`, `Leaves behind:`,
+`Undo cost:`, `Upgrade path:`, `Assumes:`, `Checked:`, `Precedent:` (a `path:line` that must exist),
+`You'll notice:`, `Done when changes:` and `Combines with:` (`<lens>[, <lens>] — <what the pair gives>`,
+naming only lenses the block has). The `Crux:` line may carry an indented `Settled by:` line under it
+(the fact whose answer picks the option). Every one is optional: leave out what you don't know, and
+never write a label with no text. Write facts you can point at, not opinions. For each `Assumes:`, run
+a check of your own (a grep, reading the code, `git log`) and write under `Checked:` what you ran and
+what it showed. Fact fields don't count toward an option's length.
+
+Judge every feature block by the smallest-thing rule: "{rule}" If one variant meets
+it, write that one in `## What`, give the block a `single:` line saying why no second variant meets the
+rule, and leave `## Options` out: a human approves it as usual. Only when two or more variants meet it and
+the pick is a genuine human decision, write those variants as `## Options` (and no `single:` line); most
+real choices are minimal vs durable. A bugfix, refactor or chore block needs neither.
+
 `## Options` is a `Crux:` line and 2 to 4 lens options (`- <lens>: <approach>`, each with `Optimizes for:`,
 `Gives up:` and `Regret if:` lines), at most one per lens, written in the order minimal, durable, operator,
 risk, defer. The lenses are peers: the crux names no option, no option is marked or ranked, and a block
-that favours one option in its wording is refused. No option may be under half the median option's length. Every
-option stays within the epic's Goal and Constraints. A feature block needs it; a bugfix, refactor or
-chore block may leave it out. An old numbered list is refused. Blocks are numbered 1, 2, 3, … in the order you write them, and `depends` may name only an earlier
+that favours one option in its wording (fact fields included) is refused. No option may be under half the median option's length. Every
+option stays within the epic's Goal and Constraints. An old numbered list is refused. Blocks are numbered 1, 2, 3, … in the order you write them, and `depends` may name only an earlier
 block. Each block is checked as `ergon check` would check it. A block with a title over {title_max} characters
 (or one holding ` #` or starting with `[`), an unknown, missing or repeated field, an empty tier_why (or one holding ` #`
 or wrapped in `[...]`), a tier below a `[[protect]]` minimum for a path it touches, an unknown category, a touches:
 entry holding `[`, `]` or `#`, a depends: entry that isn't an earlier block or an existing undropped T-NNN, a feature
-with no options or an `## Options` section that breaks the lens rules (or has a `Chosen:` line), an unknown or
+with neither `## Options` nor a `single:` line, one with both, a `single:` line that is empty (or holds ` #`, or is
+wrapped in `[...]`), an `## Options` section that breaks the lens rules (or has a `Chosen:` line, a fact field
+or `Settled by:` with no text, a `Combines with:` naming a lens the block has no option for, or a `Precedent:`
+`path:line` that isn't in the checkout), an unknown or
 repeated `## ` section, a single-`#` heading, an empty What or Done when, or a missing END TASK line is refused and
 never repaired. So is a block that depends on a refused one. At most
 {max} blocks are filed.
@@ -4036,7 +4278,8 @@ def breakdown_prompt(e, tasks):
         policies=REVIEW_POLICIES.format(policies=pol).replace("Do not raise a finding one of them settles",
                                                                 "Don't propose a task one of them rules out") if pol else "",
         protect=protect_text(), companions=f"\nCompanion repos:\n{comps}" if comps else "",
-        existing=existing_text(e["id"], tasks), max=BREAKDOWN_MAX, title_max=BLOCK_TITLE_MAX, block=BLOCK_FORMAT)
+        existing=existing_text(e["id"], tasks), max=BREAKDOWN_MAX, title_max=BLOCK_TITLE_MAX,
+        rule=SMALLEST_RULE, block=BLOCK_FORMAT)
 
 
 def split_list(val):
@@ -4122,7 +4365,7 @@ def check_block(n, f, tasks, ids, refused):
     if re.search(r"(?:^|\s)#", title) or title.startswith("["):
         return "title would not survive frontmatter (a ` #` starts a comment, a leading `[` a list)"
     for k in BLOCK_FIELDS:
-        if k not in f and k != "category":
+        if k not in f and k not in BLOCK_OPTIONAL:
             return f"no `{k}:` line"
     if f["tier"] not in _tasks.TIERS:
         return f"tier {f['tier']!r} not in {_tasks.TIERS}"
@@ -4151,8 +4394,17 @@ def check_block(n, f, tasks, ids, refused):
         if problems:
             return f"`## Options`: {problems[0]}"
         f["_lens"] = (crux, entries)
-    elif cat == "feature":
-        return (f"a feature block needs {BLOCK_OPTIONS[0]} to {BLOCK_OPTIONS[1]} options under `## Options`, has 0")
+    f["_single"] = None
+    if "single" in f:  # T-349: one variant meets the smallest-thing rule
+        if text:
+            return "a block with `## Options` has a `single:` line: it is one variant or a choice of several, not both"
+        why = _tasks.single_problems(f["single"])
+        if why:
+            return why[0]
+        f["_single"] = " ".join(f["single"].split())
+    elif cat == "feature" and not text:
+        return (f"a feature block needs a `single:` line (why no second variant meets the smallest-thing rule) "
+                f"or, when two or more do, {BLOCK_OPTIONS[0]} to {BLOCK_OPTIONS[1]} options under `## Options`; it has neither")
     touches = split_list(f["touches"])
     if any(re.search(r"[\[\]#]", x) for x in touches):
         return f"a touches: entry holds `[`, `]` or `#`: {f['touches']}"
@@ -4323,6 +4575,8 @@ def file_blocks(e, blocks, info):
                 "depends": f["_depends"], "touches": f["_touches"], "source": source,
                 "created": _tasks.today(), "approved": "", "tier_why": f["tier_why"],
                 "_path": e["_path"].parent / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
+        if f.get("_single"):
+            meta[_tasks.SINGLE_KEY] = f["_single"]
         _tasks.dump(meta, _tasks.TASK_KEYS)
         _history.record("created", meta, tier=meta["tier"], title=title, source=source, by="breakdown")
         tasks[tid] = meta
@@ -4569,9 +4823,9 @@ def run_dispatch(args):
             if bad:  # e.g. path::fn, which [[protect]] and the other path rules wouldn't match
                 skipped[t["id"]] = f"touches: {bad[0]}"
                 continue
-            nested = nested_touch(t, links)
+            nested = nested_problem(t, links)
             if nested:
-                skipped[t["id"]] = f"touches nested repo {nested}: work it interactively"
+                skipped[t["id"]] = nested
                 continue
             missing = [c for c in _config.COMPANIONS if companion_touch(t, c) and not has_checkout(c)]
             if missing:
@@ -5083,6 +5337,8 @@ def run_dispatch(args):
             return v, w
         try:
             failed = conflict_checks(found, branch)
+            if not failed:  # a nested merge the worker didn't bump: the gates rerun on the bump
+                bump_gitlinks(t, wt, branch, pubs)
         except _gitops.GitError as err:
             failed = str(err)
         if failed:
@@ -5288,6 +5544,8 @@ def run_dispatch(args):
         try:
             found = conflict_refound(conflict, wt, pubs)
             failed = conflict_checks(found, branch)
+            if not failed:
+                bump_gitlinks(t, wt, branch, pubs)
         except _gitops.GitError as err:
             failed = str(err)
         if failed:

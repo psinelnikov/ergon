@@ -20,7 +20,8 @@ Standard library only: a ThreadingHTTPServer that renders HTML with its CSS and 
                journal, transcript usage, links to the raw logs, `claude --resume` commands,
                and (with a concept map) the tasks it relates to, as `ergon related` lists them;
                for a task that changes something visible, its planned result (the newest
-               `ergon mock` file, drawn escaped; /review's card folds it; the file is never served)
+               `ergon mock` file, drawn escaped; /review's card folds it; the file is never served;
+               a task with lens options gets each option's mock in its option's column)
   /runs/NAME   one file directly inside <state>/runs/, as plain text
   /runs/breakdown/NAME   an epic breakdown's log (listed on the epic page)
   /runs/T-NNN-evidence/NAME   a worker's evidence file (images by type, the rest plain text)
@@ -364,30 +365,37 @@ def counts(tasks):
             "answer": len(asks(tasks))}
 
 
-def options_html(t):
-    """A task's `## Options` as a numbered list, none recommended: every chosen option marked with
-    who and when, a lens-format section showing its crux and each option's fields in LENSES order,
-    and commands to copy (one per lens, a combination, `--own`) while nothing is chosen.
-    '' without options. Read-only: the page takes no input."""
+def options_html(t, page_open=False):
+    """A task's `## Options`, none recommended, every chosen option marked with who and when, and
+    commands to copy (one per option or lens, a combination, `--own`) while nothing is chosen. A
+    numbered section is a numbered list. A lens-format one shows its crux and `Settled by:`, then
+    its options side by side in LENSES order (lens_grid), each with its mock when the newest
+    `ergon mock` file has one per option (option_mocks; open when page_open). '' without options.
+    Read-only: the page takes no input."""
     if not _tasks.has_options(t):
         return ""
     opts, chosen = _tasks.options(t)
     tid = str(t["id"])
     o = ["<h3>Options</h3>"]
+
+    def is_chosen(n, text):
+        return bool(chosen) and bool(chosen["text"]) and (
+            text.lens in chosen["lenses"] if isinstance(text, _tasks.LensOption) else chosen["option"] == n)
+
+    def mark(n, text):
+        return (f' <span class="tier chosen-mark">chosen by {esc(chosen["by"])} {esc(chosen["date"])}</span>'
+                if is_chosen(n, text) else "")
+
     if opts.crux is not None:
         o.append(f"<p class=crux>Crux: {esc(opts.crux)}</p>")
-    o.append("<ol class=options>")
-    for n, text in enumerate(opts, 1):
-        is_chosen = bool(chosen) and bool(chosen["text"]) and (
-            text.lens in chosen["lenses"] if isinstance(text, _tasks.LensOption) else chosen["option"] == n)
-        o.append(f'<li class="option{" chosen" if is_chosen else ""}">{esc(text)}'
-                 + (f' <span class="tier chosen-mark">chosen by {esc(chosen["by"])} {esc(chosen["date"])}</span>'
-                    if is_chosen else ""))
-        if isinstance(text, _tasks.LensOption):
-            o.append("<ul class=fields>" + "".join(f"<li>{label}: {esc(getattr(text, key))}</li>"
-                                                  for key, label in _tasks.LENS_FIELDS) + "</ul>")
-        o.append("</li>")
-    o.append("</ol>")
+        if opts.crux.settled_by is not None:
+            o.append(f"<p class=settled>{_tasks.SETTLED_LABEL}: {esc(opts.crux.settled_by)}</p>")
+        o.append(lens_grid(opts, is_chosen, mark, option_mocks(t, opts, page_open)))
+    else:
+        o.append("<ol class=options>")
+        for n, text in enumerate(opts, 1):
+            o.append(f'<li class="option{" chosen" if is_chosen(n, text) else ""}">{esc(text)}{mark(n, text)}</li>')
+        o.append("</ol>")
     if chosen and chosen["option"] == "own":
         o.append(f'<p class="option chosen">own: {esc(chosen["text"])} '
                  f'<span class="tier chosen-mark">chosen by {esc(chosen["by"])} {esc(chosen["date"])}</span></p>')
@@ -401,6 +409,49 @@ def options_html(t):
             cmds = [f"ergon choose {tid} {n}" for n in range(1, len(opts) + 1)]
         cmds.append(f'ergon choose {tid} --own "<your words>"')
         o += [f"<code class=cmd>{esc(c)}</code>" for c in cmds]
+    return "".join(o)
+
+
+def lens_grid(opts, is_chosen, mark, mocks=None):
+    """Lens options side by side: one <li> column per option in the order given (LENSES order), its
+    `<lens>: <approach>` on top and then a cell per field that any option has, in OPTION_FIELDS
+    order, empty where this option lacks it. serve.css lines the cells up into rows across the
+    columns (a subgrid) on a wide screen and stacks the columns into a list on a narrow one. A
+    measured field (OPTION_FIELDS' .measure) gets its measure as a .meas bar before its text: `n/m`
+    fills n/m of it, a count the option's share of the biggest count any option gives. mocks,
+    {lens: html} from option_mocks, adds a last row with each option's mock; when every field row
+    is in use (the subgrid spans one row per field and the head) it goes in the last field cell."""
+    lens = [x for x in opts if isinstance(x, _tasks.LensOption)]
+    keys = [f for f in _tasks.OPTION_FIELDS if any(getattr(x, f.key) for x in lens) or f.required]
+    own_row = len(keys) < len(_tasks.OPTION_FIELDS)
+    tops = {}
+    for f in keys:
+        if f.measure == "count":
+            vals = [m[0] for x in lens if (m := _tasks.measure(f, getattr(x, f.key, "")))]
+            if vals:
+                tops[f.key] = max(vals)
+
+    def bar(f, v):
+        """A measured field's .meas bar for v, or "" when v's measure doesn't read (lens_problems
+        names it; the text still shows)."""
+        m = _tasks.measure(f, v)
+        den = m and (m[1] or tops.get(f.key) or 0)
+        return f'<span class=meas><i style="width:{100 * m[0] / den:.0f}%"></i></span>' if den else ""
+
+    o = ["<ol class=\"options lensgrid\">"]
+    for n, text in enumerate(opts, 1):
+        o.append(f'<li class="option lensopt{" chosen" if is_chosen(n, text) else ""}">'
+                 f'<div class=lhead>{esc(text)}{mark(n, text)}</div>')
+        m = (mocks or {}).get(getattr(text, "lens", None), "")
+        for i, f in enumerate(keys):
+            v = getattr(text, f.key, "")
+            tail = m if mocks and not own_row and i == len(keys) - 1 else ""
+            o.append(f'<div class="cell f-{f.key}"><span class=fl>{esc(f.label)}:</span> {bar(f, v)}{esc(v)}{tail}</div>'
+                     if v else f'<div class="cell f-{f.key}">{tail}</div>')
+        if mocks and own_row:
+            o.append(f'<div class="cell f-mock">{m}</div>')
+        o.append("</li>")
+    o.append("</ol>")
     return "".join(o)
 
 
@@ -1022,7 +1073,7 @@ def task_page(tid, nonce):
 
     # the brief
     b.append(f'<h2>Brief</h2><div class=brief>{markdown(no_options(t["_body"]), tasks)}</div>')
-    b.append(options_html(t))
+    b.append(options_html(t, page_open=True))
     b.append(mock_block(t, page_open=True))
 
     # totals
@@ -1177,7 +1228,8 @@ def findings(t, tasks):
         out.append("not graded: no cod:, so it ranks at the neutral 50")
     if t.get("status") == "proposed" and _tasks.category(t) == "feature":
         if not _tasks.has_options(t):
-            out.append("a proposed feature with no ## Options: nothing offers the human a choice")
+            if not str(t.get(_tasks.SINGLE_KEY) or "").strip():  # T-349: `single:` files one variant, no choice
+                out.append("a proposed feature with no ## Options: nothing offers the human a choice")
         elif _tasks.choice_problem(t):
             out.append("has ## Options and no choice yet: a human runs ergon choose first")
     if blank(section(body, "Done when")):
@@ -1553,13 +1605,50 @@ def mock_nodes(nodes):
     return "".join(o)
 
 
+def option_mocks(t, opts, page_open):
+    """{lens: html} of each lens option's mock (T-324) from the newest `ergon mock` file, when that
+    file was drawn per option and t's change someone can see; {} otherwise, and lens_grid then
+    shows what it showed before. A current mock is a `<details>` (open when page_open) drawn by
+    mock_nodes; a stale one (mock.option_stale: that option or the rest of the brief changed since)
+    is not drawn, only named with the command that draws it again; an option the file has no mock
+    for says so. Serve only reads the file; it never serves it or runs anything."""
+    from . import mock as _mock  # mock imports serve, so not at the top
+    if not _mock.visible(t):
+        return {}
+    _, d = _mock.latest_mock(t["id"])
+    if not d or "options" not in d:
+        return {}
+    tid, when = esc(t["id"]), esc(d.get("generated"))
+    out = {}
+    for x in opts:
+        if not isinstance(x, _tasks.LensOption):
+            continue
+        entry = d["options"].get(x.lens)
+        if not entry:
+            out[x.lens] = (f'<p class="muted mock">no mock for this option: <code>ergon mock {tid}</code> '
+                           f'draws one</p>')
+        elif _mock.option_stale(t, x, entry):
+            out[x.lens] = (f'<p class="muted mstale-note"><span class=mstale>mock stale</span>: this option or the '
+                           f'brief changed since its mock was generated {when}; <code>ergon mock {tid}</code> '
+                           f'draws it again</p>')
+        else:
+            body = entry["body"]
+            out[x.lens] = (f'<details class=mock{" open" if page_open else ""}><summary>mock <span class=muted>'
+                           f'· in {esc(body.get("where"))} · generated {when}'
+                           + (f' by {esc(d.get("model"))}' if d.get("model") else "")
+                           + f'</span></summary><div class=mockbody>{mock_nodes(body.get("nodes"))}</div></details>')
+    return out
+
+
 def mock_block(t, page_open):
     """Task t's planned result from the newest `ergon mock` file (mock.latest_mock), for a task whose
     change someone can see (mock.visible); "" for any other. A `<details>` whose summary gives the
     mock's format, where it appears, when it was generated and whether it is stale (the brief changed
     since), open under a "Planned result" heading on the task page, closed with that label as its
     summary on a /review card. With no file, a muted line naming
-    `ergon mock T-NNN`. Serve only reads the file; it never serves it or runs anything."""
+    `ergon mock T-NNN`. A file drawn per option (T-324) is shown by option_mocks in the options'
+    columns, so here it is only pointed at (or named stale when t has no lens options now). Serve
+    only reads the file; it never serves it or runs anything."""
     from . import mock as _mock  # mock imports serve (brief_hash), so not at the top
     if not _mock.visible(t):
         return ""
@@ -1569,6 +1658,12 @@ def mock_block(t, page_open):
     if not d:
         return (head + f'<p class="muted mock">{"" if page_open else "<b>Planned result</b>: "}no mock yet: '
                 f'<code>ergon mock {tid}</code></p>')
+    if "options" in d:  # drawn per option: option_mocks shows each in its column
+        label = "" if page_open else "<b>Planned result</b>: "
+        if _mock.lens_options(t):
+            return head + f'<p class="muted mock">{label}drawn per option, in each option\'s column under Options</p>'
+        return (head + f'<p class="muted mock">{label}<span class=mstale>stale</span>: the newest mock was drawn per '
+                f'option and this task has no lens options now; <code>ergon mock {tid}</code> draws it again</p>')
     stale = _mock.mock_stale(t, d)
     when = esc(d.get("generated"))
     body = d.get("body") or {}
