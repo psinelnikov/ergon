@@ -158,6 +158,12 @@ verify_rounds = 2                   # a red verify goes back to the worker this 
 review = ["haiku", "sonnet"]       # worker tiers whose branches a reviewer one tier up must pass before landing
 policies = ".ergon/policies.md"     # settled review findings, human-written in the interactive review (p); inlined into worker and reviewer prompts
 review_rounds = 2                  # a review fail goes back to the worker, then review again, this many times; then the task blocks (0: at once)
+                                   #   a fail that claims a defect carries `REPRO: <shell command>` and `EXPECT: <what it shows when the task is
+                                   #   right>`; dispatch reruns the command in a scratch worktree at the branch tip (<worktrees>/<ID>-repro,
+                                   #   always removed) under the gate timeout, and only a non-zero exit sends the fail to a fix round. One that
+                                   #   exits 0, times out, can't run or is missing blocks the task for you, with the rerun's output in Notes
+                                   #   (no round used). `REPRO: none — <rule>` (out of scope, secrets, frontmatter...) goes to a fix round as is.
+                                   #   The `review` history row's `repro` field records it (cmd, exit, seconds, log, kept)
 conflict_rounds = 1                # a branch that conflicts with its base goes back to its worker this many times; then it blocks for a hand merge (0: at once)
                                    #   the worker merges the base in its worktree, resolves only the conflicted hunks so both sides' intent
                                    #   survives, and commits the merge; dispatch checks the tip is a merge commit with the base's tip as a
