@@ -7067,16 +7067,17 @@ class TestDiagnose(DispatchProject):
                       f"database is back up (block of {blocked['at']}, $0.05, log {row['log']})", text)
         # the retry (T-336): approved by a human, the brief as it was launched, no retry before; the
         # status is all it changed, and the human task the block filed (T-002) is still open
-        self.assertIn("diagnosis next: retry — moved to ready; it still waits on T-002", out)
+        waits = ("retry — moved to ready; it waits on T-002, the human task its block filed, and runs only once a "
+                 "human closes T-002 or drops it with `ergon reject T-002 --reason R` (`ergon review` lists it)")
+        self.assertIn(f"diagnosis next: {waits}", out)
         self.assertEqual(self.status("T-001"), "ready")
-        self.assertIn("diagnose: diagnosis next: retry — moved to ready; it still waits on T-002; a second block "
-                      "for the same reason waits for a human", text)
+        self.assertIn(f"diagnose: diagnosis next: {waits}; a second block for the same reason waits for a human", text)
         self.assertEqual(self.front("T-001", before), self.front("T-001"))
         self.assertTrue(text.replace("status: ready", "status: blocked", 1).startswith(before.rstrip("\n")), text)
         self.assertEqual(sorted(p.name[:5] for p in (self.root / "tasks").rglob("T-*.md")), ["T-001", "T-002"])
         [step] = self.rows("diagnosis_next")
-        self.assertEqual((step["step"], step["moved"], step["block"], step["reason_key"]),
-                         ("retry", True, blocked["at"], "the test db is down"))
+        self.assertEqual((step["step"], step["moved"], step["block"], step["reason_key"], step["human"]),
+                         ("retry", True, blocked["at"], "the test db is down", "T-002"))
         [moved] = self.rows("status")
         self.assertEqual((moved["from"], moved["to"], moved["by"]), ("blocked", "ready", "diagnose"))
         # it ran once, read-only, in the kept worktree, and its prompt carried the block
@@ -7298,6 +7299,77 @@ class TestDiagnose(DispatchProject):
         self.assertEqual(self.depends("T-004"), ["T-008"])
         # no step changed a blocked task's tier, touches: or any other field but status and depends
         self.assertEqual({t: self.front(t) for t in fronts}, fronts)
+
+    def retried_section(self):
+        out = self.ergon("review").stdout
+        m = re.search(r"\nRETRIED, WAITING ON ITS QUESTION \((\d+)\)(.*?)(?:\n\n[A-Z]|\Z)", out, re.S)
+        return m and (int(m[1]), m[2])
+
+    def test_a_retry_waits_on_its_question_until_a_human_rejects_it(self):
+        """T-361, the operator option: the retry leaves the dependency on the human task its block
+        filed; `ergon review` lists it, and rejecting that task releases the retry, which then runs."""
+        self.block()
+        self.ergon("diagnose", "T-001")
+        self.assertEqual((self.status("T-001"), self.depends("T-001"), self.status("T-002")),
+                         ("ready", ["T-002"], "proposed"))
+        [created] = self.rows("created", "T-002")
+        self.assertEqual((created["by"], created["source"]), ("blocked", "T-001"))
+        # it waits: dispatch doesn't run it while the question is open
+        self.ergon("dispatch", "--ids", "T-001")
+        self.assertEqual(self.status("T-001"), "ready")
+        n, got = self.retried_section()
+        self.assertEqual(n, 1)
+        self.assertIn("  T-001  haiku   Make the thing", got)
+        self.assertIn("waits on T-002", got)
+        self.assertIn("question T-002: ", got)
+        self.assertIn("act: ergon reject T-002 --reason R  (drops the question; T-001 runs at the next dispatch)", got)
+        before = self.task_file("T-001").read_text()
+        r = self.ergon("reject", "T-002", "--reason", "the db is back; no question left",
+                       env=dict(self.env, ERGON_ASK_STDIN="1"), inp="y\n")
+        self.assertIn("T-001 no longer waits on T-002: its diagnosis's retry runs at the next dispatch", r.stdout)
+        self.assertEqual((self.status("T-002"), self.status("T-001"), self.depends("T-001")),
+                         ("dropped", "ready", []))
+        text = self.task_file("T-001").read_text()
+        self.assertIn("review: T-002, the question its block filed, was rejected by Tester (the db is back; no "
+                      "question left); the diagnosis's retry no longer waits on it", text)
+        self.assertEqual(self.front("T-001", before), self.front("T-001"))  # depends: is all it changed
+        [rej] = self.rows("rejected", "T-002")
+        self.assertEqual(rej["released"], ["T-001"])
+        self.assertIsNone(self.retried_section())
+        self.ergon("dispatch", "--ids", "T-001")
+        self.assertEqual(self.status("T-001"), "done")
+
+    def test_only_a_retry_for_the_newest_block_is_listed_or_released(self):
+        """A blocked task's question, or a retry for an earlier block, isn't released by a reject."""
+        self.block()
+        r = self.ergon("reject", "T-002", "--reason", "no", env=dict(self.env, ERGON_ASK_STDIN="1"), inp="y\n")
+        self.assertNotIn("no longer waits", r.stdout)
+        self.assertEqual(self.depends("T-001"), ["T-002"])  # still blocked: no retry to release
+        self.assertNotIn("released", self.rows("rejected", "T-002")[0])
+        # a task retried for an earlier block: a newer `blocked` row (dispatched again by hand) hides it
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("depends: [T-002]", "depends: []").replace("status: blocked", "status: ready", 1))
+        env = dict(self.env, FAKE_RESULT="RESULT: blocked — the cache is cold")
+        self.ergon("dispatch", "--ids", "T-001", env=env)  # files T-003
+        self.ergon("diagnose", "T-001")
+        self.assertEqual((self.status("T-001"), self.depends("T-001")), ("ready", ["T-003"]))
+        self.assertEqual(self.retried_section()[0], 1)
+        hist = self.root / "tasks" / "runs" / "history.jsonl"
+        hist.write_text(hist.read_text() + json.dumps(dict(at="2026-11-30T10:00:00+00:00", task="T-001", epic=None,
+                                                           event="blocked", id="feedfeedfeed", reason="later")) + "\n")
+        self.assertIsNone(self.retried_section())
+        # review -i's reject takes the same path; with no retry for the newest block it releases nothing
+        r = self.ergon("review", "-i", env=dict(self.env, ERGON_ASK_STDIN="1"), inp="r\nnot now\nq\n", check=False)
+        self.assertEqual(self.status("T-003"), "dropped", r.stdout + r.stderr)
+        self.assertEqual(self.depends("T-001"), ["T-003"])
+
+    def test_review_i_reject_releases_a_retry(self):
+        self.block()
+        self.ergon("diagnose", "T-001")
+        r = self.ergon("review", "-i", env=dict(self.env, ERGON_ASK_STDIN="1"), inp="r\nnot needed\nq\n", check=False)
+        self.assertIn("T-001 no longer waits on T-002", r.stdout, r.stderr)
+        self.assertEqual((self.status("T-002"), self.depends("T-001")), ("dropped", []))
+        self.assertEqual(self.rows("rejected", "T-002")[0]["released"], ["T-001"])
 
     def test_a_retry_is_refused_once_it_blocked_again_for_the_same_reason(self):
         self.block()

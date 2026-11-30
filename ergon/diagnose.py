@@ -42,6 +42,11 @@ and a `diagnosis_next` history row for it:
   `approved` row's `digest`, or for an approval from before rows held one the first launch's
   after it); and, when the block was a red gate, that gate is green on a clean worktree of the
   base (dispatch.base_gate_log). Every other cause is the agent's word.
+  A worker's `RESULT: blocked` also filed a proposed human task for its question (file_human),
+  which the task depends on. The retry leaves that dependency (T-361, the operator option: a
+  diagnosis doesn't close a question dispatch handed to a human). It names that task on the row
+  (`human`) and in its Notes line, which say plainly it waits; `ergon review` lists it, and
+  `ergon reject <that task>` drops the question and the dependency with it, so the retry runs.
 - replan: a proposed human-tier task is filed, as dispatch.file_human does, and the blocked task
   depends on it.
 Once only: a task that blocks again for the same reason (reason_key) after a retry gets no next
@@ -544,6 +549,22 @@ def retried_for(tid, key):
                  if r.get("step") == "retry" and r.get("moved") and r.get("reason_key") == key), None)
 
 
+def filed_by_block(tid, row):
+    """The human task dispatch filed for task tid's block `row` (file_human, after a worker's
+    `RESULT: blocked`), or None: the `created` row by "blocked" with source tid that follows that
+    `blocked` row in the history and comes before tid's next one. It relies on dispatch writing
+    the `blocked` row first and the human task's `created` row after it, under the same lock."""
+    found, hid = False, None
+    for r in _history.read():
+        if r.get("event") == "blocked" and r.get("task") == tid:
+            if found:
+                break
+            found = same_block(r, row)
+        elif found and r.get("event") == "created" and r.get("by") == "blocked" and r.get("source") == tid:
+            hid = r.get("task")
+    return hid
+
+
 def gate_layer(row):
     m = re.search(r"verify \((\w+) gate\)", str(row.get("reason") or ""))
     return row.get("gate") or (m and m[1])
@@ -682,8 +703,19 @@ def next_step(t, row, info, gate, epics):
             _history.record("status", t, by="diagnose", **{"from": "blocked", "to": "ready"})
             out["moved"] = True
             open_deps = [d for d in t.get("depends") or [] if tasks.get(d, {}).get("status") != "done"]
+            # T-361: the human task this block filed stays a dependency; name it, and what clears it
+            hid = filed_by_block(tid, row)
+            h = tasks.get(hid) or {}
+            # only while nobody has acted on it: `reject` takes a proposed task, and an approved one is a person's work
+            human = hid if hid in open_deps and h.get("tier") == "human" and h.get("status") == "proposed" else None
+            if human:
+                out["human"] = human
+            rest = [d for d in open_deps if d != human]
             text = ("retry — moved to ready" + (f" (the {gate[0]} gate is green on a clean base)" if gate else "")
-                    + (f"; it still waits on {', '.join(open_deps)}" if open_deps else "")
+                    + (f"; it waits on {human}, the human task its block filed, and runs only once a human "
+                       f"closes {human} or drops it with `ergon reject {human} --reason R` (`ergon review` "
+                       f"lists it)" if human else "")
+                    + (f"; it still waits on {', '.join(rest)}" if rest else "")
                     + "; a second block for the same reason waits for a human")
     else:
         hid, _ = _dispatch.file_human(t, info["note"], epics, by="diagnose")

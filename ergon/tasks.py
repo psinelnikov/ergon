@@ -856,6 +856,30 @@ def blocked_view(t, tasks, rows):
     return out
 
 
+def retry_waits(t, tasks, rows):
+    """T-361: the human task that task t, moved back to ready by a diagnosis's retry, still waits
+    on, or None. That is the proposed human task t's block filed for its worker's question
+    (diagnose.filed_by_block, named as `human` on the retry's `diagnosis_next` row). The retry
+    leaves the dependency: `ergon review` lists t, and `ergon reject <it>` drops it and takes it
+    out of t's depends: (gates.release_retries). Holds only while t is ready, the retry is for
+    t's newest block, the task is still in t's depends: and nobody has acted on it (proposed)."""
+    if t.get("status") != "ready":
+        return None
+    mine = [r for r in rows if r.get("task") == t["id"]]
+    blocked = next((r for r in reversed(mine) if r.get("event") == "blocked"), None)
+    step = next((r for r in reversed(mine) if r.get("event") == "diagnosis_next"), None)
+    if not blocked or not step or step.get("step") != "retry" or not step.get("moved"):
+        return None
+    bid = blocked.get("id")
+    if not (step.get("block_id") == bid if bid else not step.get("block_id") and step.get("block") == blocked.get("at")):
+        return None  # the retry was for an earlier block
+    hid = step.get("human")
+    h = tasks.get(hid) or {}
+    if hid in (t.get("depends") or []) and h.get("tier") == "human" and h.get("status") == "proposed":
+        return hid
+    return None
+
+
 def hhmm(at):
     """HH:MM of a history row's `at` (local ISO), or the text as it is."""
     m = re.match(r"\d{4}-\d\d-\d\dT(\d\d:\d\d)", str(at or ""))
@@ -1177,8 +1201,11 @@ def review(args):
                 print(f"         Q{n} {q}" + (f"  [{' | '.join(opts)}]" if opts else ""))
         print('\nfrom your own terminal:  ergon answer <ID> "<text>"   or   ergon answer <ID>  (pick from the options)')
     stuck = sorted((t for t in tasks.values() if is_blocked(t)), key=lambda t: t["id"])
+    # T-361: a retried task waiting on a proposed human task (a cheap filter before the history is read)
+    maybe = [t for t in tasks.values() if t["status"] == "ready" and any(
+        tasks.get(d, {}).get("tier") == "human" and tasks[d]["status"] == "proposed" for d in t.get("depends") or [])]
+    rows = _history.read() if stuck or maybe else []
     if stuck:
-        rows = _history.read()
         print(f"\nBLOCKED ({len(stuck)}): each block's diagnosis and the step filed for it "
               f"(the full text is in its Notes: ergon show <ID>)")
         for t in stuck:
@@ -1190,6 +1217,15 @@ def review(args):
             else:
                 print(f"         {v['pending']}" + (f" (log {v['log']})" if v["log"] else ""))
             print(f"         act: {v['act']}")
+    retried = sorted(((t, h) for t in maybe if (h := retry_waits(t, tasks, rows))), key=lambda x: x[0]["id"])
+    if retried:
+        print(f"\nRETRIED, WAITING ON ITS QUESTION ({len(retried)}): a diagnosis moved each back to ready, but the "
+              f"human task its block filed (the worker's question) still holds it")
+        for t, hid in retried:
+            print(line(t, tasks))
+            print(f"         question {hid}: {tasks[hid]['title']}")
+            print(f"         act: ergon reject {hid} --reason R  (drops the question; {t['id']} runs at the next "
+                  f"dispatch)   or   ergon approve {hid}, do it, then close it")
     held =sorted((t for t in tasks.values() if t["status"] == "review"), key=lambda t: t["id"])
     if held:
         print(f"\nAWAITING ACCEPTANCE ({len(held)}): finished branches, not merged")
