@@ -188,6 +188,11 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                Refuses a task that isn't blocked, is limited or asking, or whose block
                                is already diagnosed. Nothing is written if a checkout or the worktree
                                changed during the run
+                               `diagnose = true` in .ergon.toml (the default) has dispatch run it on
+                               every undiagnosed block each scan, in a --jobs slot within the caps
+                               (not a limit park, a question or a second Ctrl-C), once per block;
+                               a worker's RESULT: blocked then files no human task (replan does).
+                               `diagnose = false` turns it off. --dry-run: `would run  diagnose T-ID`
   ergon stats [--since DATE] [--epic E] [--approver NAME | --approvers]
                                read-only: per tier, runs / done / blocked / block rate / cost /
                                timeouts from <state>/runs/*.json, epic breakdown runs and cost from

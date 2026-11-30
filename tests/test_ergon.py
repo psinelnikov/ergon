@@ -2863,9 +2863,13 @@ class DispatchProject(Project):
         trunk = "main"
         forbid_tracker_ids = true
     '''
+    diagnose = False  # dispatch diagnoses each block (claude -p, T-337); only tests of that turn it on
 
     def setUp(self):
         super().setUp()
+        if not self.diagnose:
+            cfg = self.root / ".ergon.toml"
+            cfg.write_text("diagnose = false\n" + cfg.read_text())
         git_init(self.root / "pub" / "src")
         with open(self.root / ".gitignore", "a") as f:
             f.write("pub/\n")
@@ -7441,6 +7445,90 @@ class TestDiagnose(DispatchProject):
         self.assertIn("diagnosis: the task needs the companion repo it doesn't touch", blocked)
         self.assertIn("next: re-plan T-003 (proposed)", blocked)
         self.assertIn("act: ergon approve T-003", blocked)
+
+
+class TestDispatchDiagnose(DispatchProject):
+    """T-337: with `diagnose` on (its default), dispatch diagnoses each block in a --jobs slot, once per
+    block across runs, within the caps; its next step replaces the human task a RESULT: blocked files."""
+    diagnose = True
+
+    def setUp(self):
+        super().setUp()
+        self.seen, self.workers = Path(self.tmp.name) / "diagnose.jsonl", Path(self.tmp.name) / "seen.jsonl"
+        self.env.update(FAKE_DIAGNOSE_SEEN=str(self.seen), FAKE_SEEN=str(self.workers), FAKE_DIAGNOSE=DIAGNOSE_FIX,
+                        FAKE_RESULT="RESULT: blocked — the test db is down")
+        self.ergon("new", "task", "Make the thing", "--tier", "haiku")
+        stamp(self.task_file("T-001"))
+
+    def lines(self, path):
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def rows(self, event, tid="T-001"):
+        return [r for r in history(self.root) if r["event"] == event and r["task"] == tid]
+
+    def humans(self):
+        return [r["task"] for r in history(self.root) if r["event"] == "created" and r.get("tier") == "human"]
+
+    def test_a_block_is_diagnosed_once_its_fix_filed_and_its_cost_counted(self):
+        # --ids: the fix it files is ready by inheritance, and would launch and block (and be diagnosed) too
+        out = self.ergon("dispatch", "--ids", "T-001", "--budget-total", "1").stdout
+        self.assertEqual(len(self.lines(self.seen)), 1, out)
+        self.assertIn("pending  T-001  no human task: its diagnosis decides the next step", out)
+        self.assertIn("diagnosed T-001  tests/test_db.py:12 opens a socket", out)
+        self.assertEqual(self.humans(), [])  # durable: the diagnosis's step is the block's one next step
+        self.assertEqual(self.status("T-001"), "blocked")
+        (step,) = self.rows("diagnosis_next")
+        self.assertEqual((step["step"], step["filed"]), ("fix", "T-002"))
+        self.assertRegex(self.task_file("T-001").read_text(), r"(?m)^depends: \[T-002\]$")
+        rec = dispatch_json(self.root)
+        self.assertEqual(rec["spend"]["diagnose"], 0.05)
+        self.assertGreaterEqual(rec["spent"], 0.06)  # the worker's $0.01 and the diagnosis's $0.05
+        self.assertEqual(rec["cap_left"], round(1 - rec["spent"], 4))  # counted toward --budget-total
+        # a restart never diagnoses the same block again
+        self.assertNotIn("would run  diagnose T-001", self.ergon("dispatch", "--dry-run").stdout)
+        self.ergon("dispatch", "--ids", "T-001")
+        self.assertEqual(len(self.lines(self.seen)), 1)
+        self.assertEqual(len(self.rows("diagnosed")), 1)
+
+    def test_a_retry_relaunches_in_the_run_and_the_same_block_again_gets_no_next_step(self):
+        self.env["FAKE_DIAGNOSE"] = "DIAGNOSIS: the test db was down\nNEXT: retry — it is back up"
+        out = self.ergon("dispatch").stdout
+        self.assertEqual([c["agent"] for c in self.lines(self.workers) if c["agent"] != "DIAGNOSE"], ["HAIKU", "HAIKU"], out)
+        self.assertEqual(len(self.lines(self.seen)), 2, out)  # each block once
+        first, second = self.rows("diagnosis_next")
+        self.assertEqual((first["step"], first.get("moved")), ("retry", True))
+        self.assertEqual((second["step"], second["wanted"]), ("none", "retry"))
+        self.assertEqual(self.status("T-001"), "blocked")
+        self.ergon("dispatch")
+        self.assertEqual(len(self.lines(self.seen)), 2)
+
+    def test_off_runs_no_diagnosis_and_files_the_human_task(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text("diagnose = false\n" + cfg.read_text())
+        sh("git", "commit", "-qam", "off", cwd=self.root)
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.lines(self.seen), [])
+        self.assertEqual(len(self.humans()), 1, out)
+        self.assertNotIn("would run  diagnose", self.ergon("dispatch", "--dry-run").stdout)
+
+    def test_a_spent_cap_holds_it_until_a_run_that_can(self):
+        out = self.ergon("dispatch", "--ids", "T-001", "--budget-total", "0.01").stdout  # the worker's $0.01 spends it
+        self.assertEqual(self.lines(self.seen), [], out)
+        dry = self.ergon("dispatch", "--dry-run").stdout
+        self.assertRegex(dry, r"would run  diagnose T-001  opus, read-only, the block of \S+, in a --jobs slot")
+        self.ergon("dispatch", "--ids", "T-001")  # an earlier run's block, picked up by this run's scan
+        self.assertEqual(len(self.lines(self.seen)), 1)
+
+    def test_a_block_a_second_ctrl_c_left_is_not_diagnosed(self):
+        self.ergon("set", "T-001", "status=blocked")
+        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
+            f.write(json.dumps({"at": "2026-11-30T10:00:00+00:00", "event": "blocked", "task": "T-001",
+                                "id": "abcdefabcdef", "reason": "killed by a second Ctrl-C"}) + "\n")
+        self.assertNotIn("diagnose T-001", self.ergon("dispatch", "--dry-run").stdout)
+        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
+            f.write(json.dumps({"at": "2026-11-30T10:01:00+00:00", "event": "blocked", "task": "T-001",
+                                "id": "abcdefabcde0", "reason": "the test db is down"}) + "\n")
+        self.assertIn("would run  diagnose T-001", self.ergon("dispatch", "--dry-run").stdout)
 
 
 class TestReviewBlocked(Project):
@@ -12452,7 +12540,7 @@ class TestDispatchStatus(DispatchProject):
         p = TestDispatch.watch(self, "--budget-total", "0.015")
         first = wait_dispatch_json(self.root, lambda r: r["state"] == "running" and r["last_scan"], p)
         self.assertEqual((first["pid"], first["mode"], first["interval"]), (p.pid, "watch", 0.2))
-        self.assertEqual(set(first["spend"]), {"workers", "reviews", "breakdowns", "learn", "prep"})
+        self.assertEqual(set(first["spend"]), {"workers", "reviews", "breakdowns", "learn", "prep", "diagnose"})
         later = wait_dispatch_json(self.root, lambda r: r["last_scan"] > first["last_scan"], p)  # rewritten each scan
         self.assertEqual(later["started"], first["started"])
         TestDispatch.wait_status(self, "T-001", "done", p)

@@ -1142,7 +1142,7 @@ def call_budget(args):
 # STATUS_STALE intervals as stopped (a crash, kill -9 or reboot never writes `stopped` itself).
 # One dispatch at a time writes it (a second one in the same checkout overwrites it).
 STATUS_STALE = 5  # intervals without a beat before dispatch_status() calls the file stale
-STATUS_KINDS = ("workers", "reviews", "breakdowns", "learn", "prep")
+STATUS_KINDS = ("workers", "reviews", "breakdowns", "learn", "prep", "diagnose")
 
 
 def status_path():
@@ -3866,6 +3866,7 @@ def obsidian_write_back(dry=False):
 
 def dispatch(args):
     from . import prep as _prep  # here, not at the top: prep reads config, which imports this module
+    from . import diagnose as _diagnose  # likewise: diagnose imports this module
     pcap = _config.BUDGET_CAP  # budget_cap: spend over a rolling span, from the history (T-329)
     if args.watch and not args.budget_total and not pcap:
         raise SystemExit("--watch needs --budget-total, or budget_cap in .ergon.toml (a cap on spend, so an "
@@ -3914,6 +3915,7 @@ def dispatch(args):
     breaks, broken = [], set()  # this run's breakdowns (their info), and the epics they ran on
     bheld = {}  # shared mode: epic id -> the other dispatcher's breakdown claim last reported
     learns, learn_asked = [], set()  # this run's learn runs (their info), and the incidents they sent
+    diags, diag_asked = [], set()  # this run's diagnoses (their info), and the blocks (diag_key) sent to one
     preps, prep_asked = [], set()  # this run's prep runs (their info), and the (step, id, brief digest) they saw stale
     first_ready = None  # ids ready at the run's first scan; a launch of any other says it was approved meanwhile
     cap = args.budget_total * args.budget_pct / 100 if args.budget_total else None
@@ -3925,7 +3927,8 @@ def dispatch(args):
 
     def spent():
         return (sum(r[3].get("cost", 0) for r in results) + sum(b.get("cost", 0) for b in breaks)
-                + sum(x.get("cost", 0) for x in learns) + sum(x.get("cost", 0) for x in preps))
+                + sum(x.get("cost", 0) for x in learns) + sum(x.get("cost", 0) for x in preps)
+                + sum(x.get("cost", 0) for x in diags))
     need = args.budget or 0  # what one more call may cost: a launch under budget_cap must find it left
 
     def pstate():
@@ -4080,7 +4083,8 @@ def dispatch(args):
             rev = sum(r[3].get("review_cost", 0) for r in results)
             return {"workers": sum(r[3].get("cost", 0) for r in results) - rev + sum(live.values()),
                     "reviews": rev, "breakdowns": sum(b.get("cost", 0) for b in breaks),
-                    "learn": sum(x.get("cost", 0) for x in learns), "prep": sum(x.get("cost", 0) for x in preps)}
+                    "learn": sum(x.get("cost", 0) for x in learns), "prep": sum(x.get("cost", 0) for x in preps),
+                    "diagnose": sum(x.get("cost", 0) for x in diags)}
 
     def put_state(state=None, **fields):
         """Rewrite <state>/runs/dispatch/status.json (T-330): `state` and its why/until replace the last
@@ -4134,6 +4138,64 @@ def dispatch(args):
             failed = sync_state()
             if failed:
                 say_sync(f"learn's proposals not pushed yet ({failed}); the next sync pushes them")
+        return info
+
+    def diag_key(tid, row):
+        """A block, as diag_asked holds it: the task and the blocked row's id (or `at`, for a row with none)."""
+        return tid, row.get("id") or row.get("at")
+
+    def diagnose_due(tasks):
+        """[(task, its newest blocked row)] to diagnose now, by ID (T-337): `diagnose = true`, a blocked
+        task within --ids, --tier and --epic whose newest block diagnose.refusal() accepts (not a
+        usage-limit park, not a question, not diagnosed yet: a `diagnosed` row names it, so a block is
+        diagnosed once across restarts), whose block isn't a second Ctrl-C's, and which no diagnosis of
+        this run was sent yet (one that failed is tried again by the next run, not every scan)."""
+        if not _config.DIAGNOSE:
+            return []
+        out = []
+        for t in sorted(tasks.values(), key=lambda t: _priority.sort_key(t, tasks)):
+            if (t.get("status") != "blocked" or (ids and t["id"] not in ids)
+                    or (args.tier and t["tier"] != args.tier) or (args.epic and t.get("epic") != args.epic)):
+                continue
+            why, row = _diagnose.refusal(t, t["id"])
+            if why or "killed by a second Ctrl-C" in str(row.get("reason") or "") \
+                    or diag_key(t["id"], row) in diag_asked:
+                continue
+            out.append((t, row))
+        return out
+
+    def diagnose_job(t, row):
+        """One diagnosis of task t's block `row` (diagnose.run), its call capped at --budget and at
+        what's left of the caps. Never raises. A cap spent before it starts takes the block out of
+        diag_asked, so the next scan that can run it does."""
+        left = left_usd()
+        budget = args.budget if left is None else min(args.budget, left) if args.budget else left
+        info = {"id": t["id"], "ok": False, "cost": 0}
+        st = pstate()
+        if (budget is not None and budget <= 0) or (st and not st["ok"]):
+            print(f"  diagnose {t['id']}  held: " + (f"the ${cap:.2f} cap is spent" if cap is not None
+                                                     and budget <= 0 else cap_line(st)), flush=True)
+            with live_lock:
+                diag_asked.discard(diag_key(t["id"], row))
+            return info
+        try:
+            got = _diagnose.run(t, row, argparse.Namespace(budget=budget, timeout=args.timeout))
+        except Exception as err:  # noqa: BLE001 - run() never raises; a diagnosis never takes dispatch down
+            print(f"  warning: diagnose {t['id']} crashed: {err}", file=sys.stderr, flush=True)
+            return info
+        info.update(got, id=t["id"])
+        if not got["ok"]:
+            print(f"  diagnose {t['id']}  failed: {got['reason']}  ${got['cost']:.2f}  (log {got['log']})", flush=True)
+        else:
+            print(f"  diagnosed {t['id']}  {got['diagnosis']}  ${got['cost']:.2f}", flush=True)
+            if got.get("step"):
+                print(f"           next: {got['step']['text']}", flush=True)
+            elif got["next"] == "none":
+                print(f"           next: none ({got['warning']})", flush=True)
+        if claims and got["ok"]:
+            failed = sync_state()
+            if failed:
+                say_sync(f"diagnosis of {t['id']} not pushed yet ({failed}); the next sync pushes it")
         return info
 
     def prep_text(stale):
@@ -4874,6 +4936,9 @@ def dispatch(args):
                     layer, bbase, blog = info["base_red"]
                     hid, title, new = file_gate_fix(t, layer, bbase, why, blog, epics)
                     print(f"  proposed {hid}  ({'sonnet' if new else 'already open'}, {t['id']} now depends on it)  {title}")
+                elif verdict == "blocked" and info.get("asked") and _config.DIAGNOSE:
+                    # durable (T-337): one next step per block, the diagnosis's; its replan files the human task
+                    print(f"  pending  {t['id']}  no human task: its diagnosis decides the next step", flush=True)
                 elif verdict == "blocked" and info.get("asked"):
                     hid, title = file_human(t, why + info.get("base_green", ""), epics)
                     print(f"  proposed {hid}  (human, {t['id']} now depends on it)  {title}")
@@ -5037,12 +5102,16 @@ def dispatch(args):
         if new:
             print(f"  would run  learn on {len(inc)} uncited incident(s) ({len(new)} new) after the run, "
                   "one `claude -p` with no tools, only proposing")
+        dplan = diagnose_due(tasks)
+        for d, drow in dplan:
+            print(f"  would run  diagnose {d['id']}  {_diagnose.agent()['model']}, read-only, the block of "
+                  f"{drow.get('at')}, in a --jobs slot" + (f", at most ${args.budget:g}" if args.budget else ""))
         pstale = {s: got for s, got in _prep.due().items() if got} if _config.PREP else {}
         if pstale:
             print("  would run  prep  " + prep_text(pstale)
                   + ", one prep job in a --jobs slot, each call capped at --budget and at what's left of "
                   "--budget-total")
-        if not plan and not bplan and not pstale:
+        if not plan and not bplan and not pstale and not dplan:
             print("nothing to dispatch")
         obsidian_write_back(dry=True)
         if args.drain:
@@ -5356,6 +5425,14 @@ def dispatch(args):
                                     and len(running) < args.jobs
                                     and "learn" not in running.values() and learn_due()):
                                 running[pool.submit(learn_job)] = "learn"
+                            # T-337: each undiagnosed block (this run's or an earlier one's), a diagnosis in a slot
+                            dq = [] if capped or held_by_cap or unsynced or limit_wait or len(running) >= args.jobs \
+                                else diagnose_due(_tasks.load(_config.ITEMS))
+                            while dq and len(running) < args.jobs:
+                                d, drow = dq.pop(0)
+                                diag_asked.add(diag_key(d["id"], drow))
+                                print(f"  diagnose {d['id']}  read-only, the block of {drow.get('at')}", flush=True)
+                                running[pool.submit(diagnose_job, d, drow)] = "diagnose " + d["id"]
                             # stale prep work (fill, grade, tag, quiz, mock, arch): one prep job in a slot, every scan
                             if (not capped and not held_by_cap and not unsynced and not limit_wait
                                     and len(running) < args.jobs
@@ -5402,6 +5479,14 @@ def dispatch(args):
                             with live_lock:
                                 preps.append(f.result())
                             continue
+                        if tid.startswith("diagnose "):
+                            res = f.result()
+                            with live_lock:
+                                diags.append(res)
+                            # one that ran may have put its task back to ready: a scan relaunches it. One the
+                            # cap held waits for the interval's scan, so it can't resubmit every tick
+                            scan = scan or bool(res.get("log"))
+                            continue
                         if tid.startswith("E-"):  # a breakdown
                             with live_lock:
                                 breaks.append(f.result())
@@ -5431,7 +5516,7 @@ def dispatch(args):
         finally:
             signal.signal(signal.SIGINT, old_handler)
         stopped = bool(stops)
-        if before and (results or breaks) and not KILL_ALL.is_set():
+        if before and (results or breaks or diags) and not KILL_ALL.is_set():
             window = _limits.measure(before, _limits.probe(), spent())
         if not stopped and paused <= time.time() and learn_due():  # the run's incidents, as proposed harden tasks (learn = true)
             learns.append(learn_job())
@@ -5487,6 +5572,14 @@ def dispatch(args):
         print(f"\n{len(preps)} prep run(s), ${sum(x.get('cost', 0) for x in preps):.2f}: "
               + (f"wrote {', '.join(wrote)}" if wrote else "wrote nothing")
               + (f", {warned} warning(s)" if warned else "") + ". `ergon prep --dry-run` lists what is still stale")
+    if diags:
+        ran = [x for x in diags if x.get("log")]  # a diagnosis the cap held never ran: it has no log
+        failed = [x["id"] for x in ran if not x["ok"]]
+        if ran:
+            print(f"\n{len(ran)} diagnosis(es), ${sum(x.get('cost', 0) for x in diags):.2f}: " + "; ".join(
+                [", ".join(f"{x['id']} next: {x['next']}" for x in ran if x["ok"])]
+                + ([f"failed: {', '.join(failed)} (the next dispatch tries again; `ergon diagnose T-ID` now)"]
+                   if failed else [])).lstrip("; ") + ". `ergon review` lists each block's next step")
     if stopped:
         print("\ninterrupted: stopped launching" + ("; killed running workers" if KILL_ALL.is_set() else ""))
     held_back = sorted(i for i, t in _tasks.load(_config.ITEMS).items() if _tasks.limited(t)) if paused else []
