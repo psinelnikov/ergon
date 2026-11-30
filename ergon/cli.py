@@ -109,9 +109,21 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                runs and nothing is launchable; a held or `limited` task keeps it
                                alive until it can launch. A cap (--max, follow_ups, budget) that
                                keeps a ready task back prints `capped` with which tasks.
-                               --watch (needs --budget-total) keeps rescanning for newly ready
-                               tasks every --interval seconds (default 30) until the cap is hit
-                               or Ctrl-C (stop launching, let workers finish; a second kills them).
+                               --watch (needs --budget-total, or budget_cap) keeps rescanning for
+                               newly ready tasks every --interval seconds (default 30) until the
+                               cap is hit or Ctrl-C (stop launching, let workers finish; a second
+                               kills them). Under --watch every claude -p call passes
+                               --max-budget-usd: --budget, else budget_call in .ergon.toml, never
+                               more than what's left of the cap.
+                               budget_cap in .ergon.toml caps dispatch's spend across runs, read
+                               back from the history so a restart doesn't reset it, over a
+                               rolling span: a number is USD over the last 24 hours, "20%" is 20
+                               points of the plan's 5-hour window over the last 5 hours,
+                               "20%/7d" 20 points of the weekly window over the last 7 days (a %
+                               cap is refused on an API key, which has no window). No launch or
+                               job starts once it would cross it; --watch then waits for old
+                               spend to leave the span. --dry-run prints its period, its amount
+                               in both units, what was spent and what's left.
                                A task this run already ran launches again, without a restart,
                                once you answer it (`ergon answer`) or move it back to ready
                                (`ergon set`, `ergon approve`); left untouched, it isn't rerun.
@@ -721,13 +733,15 @@ def main():
     d.add_argument("--permission-mode", default="auto",
                    choices=["auto", "acceptEdits", "dontAsk", "bypassPermissions"])
     d.add_argument("--timeout", type=int, default=60, help="minutes per worker (default 60)")
-    d.add_argument("--budget", type=float, help="max USD per worker (--max-budget-usd)")
+    d.add_argument("--budget", type=float, help="max USD per claude -p call (--max-budget-usd); under --watch "
+                                                "it defaults to budget_call in .ergon.toml")
     d.add_argument("--budget-total", type=float,
                    help="max USD for the whole run: stop launching once finished workers' cost reaches it")
     d.add_argument("--budget-pct", type=float, default=100,
                    help="use only this %% of --budget-total as the cap (default 100)")
     d.add_argument("--watch", action="store_true",
-                   help="keep running: rescan for newly ready tasks until Ctrl-C or --budget-total is reached; "
+                   help="keep running: rescan for newly ready tasks until Ctrl-C or --budget-total is reached "
+                        "(budget_cap in .ergon.toml may stand in for it: the watch then waits while it is spent); "
                         "after a usage-limit stop it waits for the reset, then resumes the parked tasks; a task you answer or "
                         "move back to ready meanwhile is relaunched without a restart")
     d.add_argument("--interval", type=float, default=30, help="seconds between rescans for newly approved tasks while workers run, and with --watch (default 30)")
@@ -777,7 +791,15 @@ def main():
     finally:  # no lock is held here: epics this command finished get their journal entry now
         if not interrupted:  # after a Ctrl-C, no new claude call; `ergon journal` writes stale entries later
             try:
-                _gitops.flush_journals()
+                # a dispatch's journal calls are capped like its others (call_budget); none past its caps
+                left = getattr(args, "left", None) if args.cmd == "dispatch" else None
+                left = left() if callable(left) else None
+                if left is not None and left <= 0 and _gitops.JOURNAL_QUEUE:
+                    _gitops.JOURNAL_QUEUE[:] = []  # stale now: `ergon journal` writes them later
+                    if _config.JOURNAL:
+                        print("journal entries not written: the spend cap is reached; `ergon journal` writes them")
+                else:
+                    _gitops.flush_journals(_dispatch.call_budget(args) if args.cmd == "dispatch" else None)
             except KeyboardInterrupt:
                 raise SystemExit(f"\nergon {args.cmd or 'board'}: interrupted while writing journal entries") from None
 

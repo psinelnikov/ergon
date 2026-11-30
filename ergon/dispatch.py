@@ -1024,6 +1024,115 @@ def parse_found(text):
     return out
 
 
+# ---------- budget_cap: dispatch's spend cap across runs (T-329) ----------
+# budget_cap in .ergon.toml caps what dispatch's claude -p calls spend over a rolling span, read
+# back from the history's cost rows (history.spend), so a dispatch restarted after a crash or a
+# reboot starts from what was already spent, not from zero. A USD cap counts the last 24 hours. A %
+# cap is in the plan's units: points of the 5-hour window over the last 5 hours ("20%"), or of the
+# weekly one over the last 7 days ("20%/7d"); a call's share is its cost times limits.rate() for that
+# window, the pooled approximation T-055 reports (an upper bound: the window counts any other use
+# of the plan too). The per-call cap stays USD: claude takes USD, and a share is only known after.
+WINDOW_NAMES = {"5h": "the 5-hour window", "7d": "the weekly window"}
+SPAN_NAMES = {"24h": "24 hours", "5h": "5 hours", "7d": "7 days"}
+
+
+def cap_state(need=0, rows=None, now=None):
+    """budget_cap as it stands now, or None when it isn't set: {"cap": config.budget_cap()'s dict,
+    "span": seconds counted, "calls": [(epoch, USD)] in that span, "spent": USD, "rate": points per
+    USD of the cap's window (the 5-hour one for a USD cap, shown only) or None before any
+    measurement, "usd": the cap in USD (None: a % cap with no rate yet), "left": USD left (None
+    likewise), "need": USD a launch must find left (one call's --budget; 0 with none), "ok": a launch
+    or job may start, "frees": epoch seconds when one may again as old spend leaves the span (None:
+    it may now, or ageing alone never frees enough)}. Invariant: ok only when what's left covers
+    `need`, so with a per-call budget no launch starts that one call could take past the cap."""
+    c = _config.BUDGET_CAP
+    if not c:
+        return None
+    rows = _history.read() if rows is None else rows
+    now = time.time() if now is None else now
+    span = _config.CAP_SPANS[c["window"]]
+    calls = _history.spend(rows, since=now - span)
+    spent = sum(x for _, x in calls)
+    rate = _limits.rate(rows, window="7d" if c["window"] == "7d" else "5h")[0]
+    if rate is not None and rate <= 0:
+        rate = None  # a window that never moved gives no conversion
+    usd = c["amount"] if c["unit"] == "usd" else c["amount"] / rate if rate else None
+    fits = lambda s: usd is not None and usd - s > 0 and usd - s >= need
+    frees, rest = None, spent
+    if usd is not None and not fits(spent):
+        for at, x in calls:  # oldest first: when enough of it has left the span
+            rest -= x
+            if fits(rest):
+                frees = at + span
+                break
+    return {"cap": c, "span": span, "calls": calls, "spent": spent, "rate": rate, "usd": usd,
+            "left": None if usd is None else usd - spent, "need": need, "ok": fits(spent), "frees": frees}
+
+
+def cap_money(st, usd):
+    """`$1.20 (≈ 5.8%)`: USD, and its share of the cap's window when there is a rate."""
+    return f"${usd:.2f}" + (f" (≈ {usd * st['rate']:.1f}%)" if st["rate"] else "")
+
+
+def cap_amount(st):
+    """budget_cap's amount in both units, as far as a measured rate allows."""
+    c, rate, win = st["cap"], st["rate"], WINDOW_NAMES.get(st["cap"]["window"], "the 5-hour window")
+    if c["unit"] == "usd":
+        return f"${c['amount']:.2f}" + (f" (≈ {c['amount'] * rate:.1f}% of {win} at {rate:.1f}% per $)" if rate
+                                        else " (no % figure: no measured rate of the 5-hour window yet)")
+    return f"{c['amount']:g}% of {win}" + (f" (≈ ${st['usd']:.2f} at {rate:.1f}% per $)" if rate
+                                           else " (no measured rate of it yet, so no USD figure)")
+
+
+def cap_line(st):
+    """One line: budget_cap's period, its amount in both units, what was spent and what's left."""
+    out = (f"budget_cap {cap_amount(st)}, counted over the last {SPAN_NAMES[st['cap']['window']]} (rolling, "
+           f"from the history): spent {cap_money(st, st['spent'])}")
+    if st["left"] is not None:
+        out += f", left {cap_money(st, max(st['left'], 0))}"
+    if not st["ok"] and st["usd"] is not None:
+        out += (f"; nothing launches until about {_limits.clock(st['frees'])}, as old spend leaves the span"
+                if st["frees"] else "; nothing launches: " + (f"one call's --budget ${st['need']:g} is above it"
+                                                              if st["need"] > st["usd"] else "it is spent"))
+    return out
+
+
+def cap_refusal(st, before, probing):
+    """Why a run can't honour budget_cap `st` (cap_state()'s), or None. A % cap needs the plan's
+    window: on an API key there is none, so it is refused rather than left silently uncapped."""
+    c = st["cap"]
+    win = WINDOW_NAMES.get(c["window"])
+    if c["unit"] == "pct":
+        what = f'budget_cap = "{c["text"]}" is a share of {win} of your plan'
+        if not probing:
+            return f"{what}, but limit_probe = false turns off the reading that measures it: turn it on, " \
+                   f"or set budget_cap to USD (a number, like 20)"
+        if before is None or (c["window"] == "7d" and not before.get("seven_day")):
+            return (f"{what}, but this login reports no such window (an API key has none, so a % cap means "
+                    f"nothing there). dispatch refuses rather than run uncapped: set budget_cap to USD "
+                    f"(a number, like 20)")
+        if st["usd"] is None:
+            return (f"{what}, and no run has measured what a dollar is in it yet. Run dispatch once with a USD "
+                    f"budget_cap (or none): each run reads the window before and after and records the rate")
+    if st["usd"] is not None and st["need"] > st["usd"]:
+        return f"one call's --budget ${st['need']:g} is above budget_cap's ${st['usd']:.2f}: nothing could launch"
+    return None
+
+
+def call_budget(args):
+    """The --max-budget-usd a claude -p call gets, or None: --budget (under --watch, budget_call when
+    --budget isn't given), capped at what's left of the run's caps when dispatch has set args.left.
+    --watch always has a cap, so there every call gets one (T-329). Never below a cent: a call the
+    caps' checks let start still passes a figure."""
+    b = getattr(args, "budget", None) or None
+    left = getattr(args, "left", None)
+    left = left() if callable(left) else None
+    if isinstance(left, (int, float)) and not isinstance(left, bool):  # dispatch's left_usd(): USD, or None
+        left = max(int(left * 100) / 100, 0.01)
+        b = left if b is None or left < b else b
+    return b
+
+
 def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, logs=None):
     # A resumed session gets the same agent, permission mode and guard hook as a fresh one.
     cmd = ["claude", "-p", "--agents", json.dumps(agents), "--agent", f"task-{t['tier']}",
@@ -1031,8 +1140,9 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
            "--output-format", "json"]
     if resume:
         cmd += ["--resume", resume]
-    if args.budget:
-        cmd += ["--max-budget-usd", str(args.budget)]
+    budget = call_budget(args)
+    if budget:
+        cmd += ["--max-budget-usd", str(budget)]
     # A fix round's log is <ID>-<time>-fix<N>.json: `stats` counts its cost, not another run.
     suffix = f"-fix{rnd}" if rnd and rnd > 1 else ("-" + t["tier"] if t.get("escalated") else "")
     stem = f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}{suffix}"
@@ -2112,8 +2222,9 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
     cmd = ["claude", "-p", "--agents", json.dumps({"task-review": dict(agent, model=who)}),
            "--agent", "task-review", "--permission-mode", args.permission_mode, "--settings", settings,
            "--output-format", "json"]
-    if args.budget:
-        cmd += ["--max-budget-usd", str(args.budget)]
+    budget = call_budget(args)
+    if budget:
+        cmd += ["--max-budget-usd", str(budget)]
     out, err = run_proc(cmd + [prompt], wt, args.timeout * 60)
     log.write_text(out)
     if err.strip():
@@ -3514,8 +3625,9 @@ def _run_breakdown(e, args, log, info, gate, sync):
            "--permission-mode", "dontAsk", "--allowedTools", ",".join(BREAKDOWN_ALLOW),
            "--disallowedTools", ",".join(BREAKDOWN_DENY), "--settings", worker_settings(read_only=True),
            "--output-format", "json"]
-    if args.budget:
-        cmd += ["--max-budget-usd", str(args.budget)]
+    budget = call_budget(args)
+    if budget:
+        cmd += ["--max-budget-usd", str(budget)]
     before = checkout_state()
     out, err = run_proc(cmd + [breakdown_prompt(e, tasks)], _config.HOME, args.timeout * 60)
     log.write_text(out)
@@ -3688,8 +3800,12 @@ def obsidian_write_back(dry=False):
 
 def dispatch(args):
     from . import prep as _prep  # here, not at the top: prep reads config, which imports this module
-    if args.watch and not args.budget_total:
-        raise SystemExit("--watch needs --budget-total (a cap on spend, so an unattended watch can't run away)")
+    pcap = _config.BUDGET_CAP  # budget_cap: spend over a rolling span, from the history (T-329)
+    if args.watch and not args.budget_total and not pcap:
+        raise SystemExit("--watch needs --budget-total, or budget_cap in .ergon.toml (a cap on spend, so an "
+                         "unattended watch can't run away)")
+    if args.watch and not args.budget:  # every call under --watch gets a per-call budget (call_budget)
+        args.budget = _config.BUDGET_CALL
     if args.watch and args.dry_run:
         raise SystemExit("--watch and --dry-run don't combine")
     args.until_done = max(0, getattr(args, "until_done", 0) or 0)
@@ -3744,6 +3860,23 @@ def dispatch(args):
     def spent():
         return (sum(r[3].get("cost", 0) for r in results) + sum(b.get("cost", 0) for b in breaks)
                 + sum(x.get("cost", 0) for x in learns) + sum(x.get("cost", 0) for x in preps))
+    need = args.budget or 0  # what one more call may cost: a launch under budget_cap must find it left
+
+    def pstate():
+        """budget_cap now (cap_state()), or None when it isn't set."""
+        return cap_state(need) if pcap else None
+
+    def left_usd():
+        """What's left of this run's caps in USD, or None with neither: --budget-total's less this
+        run's spend so far, and budget_cap's from the history. Takes live_lock: never call it holding it."""
+        out = None
+        if cap is not None:
+            with live_lock:
+                out = cap - spent() - sum(live.values())
+        st = pstate()
+        if st and st["left"] is not None:
+            out = st["left"] if out is None else min(out, st["left"])
+        return out
     NO_TOUCHES = "(none declared)"
     every_touch = {k for c in _config.COMPANIONS for k in c["touches"]}
 
@@ -3867,6 +4000,9 @@ def dispatch(args):
         return info
 
     live, live_lock = {}, threading.Lock()  # running task id -> what its calls have cost so far
+    # Under --watch, call_budget caps each claude -p call at what's left of the caps too, so with no
+    # --budget or budget_call a call still gets --max-budget-usd: --watch always has a cap (T-329).
+    args.left = left_usd if args.watch else None
     line = LandingLine()  # the order finished tasks merge a moved base in and land (T-209)
 
     def learn_due():
@@ -3879,14 +4015,15 @@ def dispatch(args):
     def learn_job():
         """One `ergon learn` run (learn.run), its cost within --budget-total: the call is capped
         at what's left (and at --budget). Never raises; prints what it filed."""
-        with live_lock:
-            left = None if cap is None else cap - spent() - sum(live.values())
+        left = left_usd()
         budget = args.budget if left is None else min(args.budget, left) if args.budget else left
         learn_asked.update(_learn.pending()[1])
         info = {"asked": [], "filed": [], "joined": {}, "skipped": [], "refused": [], "dropped": [],
                 "cost": 0, "ok": False, "warning": None, "record": None}
-        if budget is not None and budget <= 0:
-            print(f"  learn    skipped: the ${cap:.2f} cap is spent", flush=True)
+        st = pstate()
+        if (budget is not None and budget <= 0) or (st and not st["ok"]):
+            print("  learn    skipped: " + (f"the ${cap:.2f} cap is spent" if cap is not None and budget <= 0
+                                            else cap_line(st)), flush=True)
             return info
         try:
             info = _learn.run(budget=budget, by="dispatch")
@@ -3928,8 +4065,7 @@ def dispatch(args):
     def prep_job():
         """One `ergon prep` run (prep.run), its cost within --budget-total: each call is capped at
         --budget and at what's left of the cap. Never raises; prints what each step wrote."""
-        with live_lock:
-            left = None if cap is None else cap - spent() - sum(live.values())
+        left = left_usd()
         info = {"steps": {}, "skipped": {}, "cost": 0, "warnings": []}
         try:
             stale = _prep.due()
@@ -3938,8 +4074,10 @@ def dispatch(args):
             info["warnings"].append(f"prep crashed: {err}")
             print(f"  warning: prep crashed: {err}", file=sys.stderr, flush=True)
             return info
-        if left is not None and left <= 0:
-            print(f"  prep     skipped: the ${cap:.2f} cap is spent", flush=True)
+        st = pstate()
+        if (left is not None and left <= 0) or (st and not st["ok"]):
+            print("  prep     skipped: " + (f"the ${cap:.2f} cap is spent" if cap is not None and left <= 0
+                                            else cap_line(st)), flush=True)
             return info
         print("  prep     " + prep_text(stale)
               + (f"  (capped at ${left:.2f} left of the cap)" if left is not None else ""), flush=True)
@@ -3971,14 +4109,19 @@ def dispatch(args):
         --budget-total cap."""
         if stops:
             return f"; no {kind} round: dispatch was interrupted"
-        if cap is None:
+        if cap is None and not pcap:
             return ""
         with live_lock:
             now = spent() + sum(live.values())
         est = min(round_cost, 2 * args.budget) if args.budget else round_cost
-        if now + est > cap:
+        if cap is not None and now + est > cap:
             return (f"; no {kind} round {rnd - 1}: ${now:.2f} spent and a round costs about ${est:.2f}, "
                     f"past the ${cap:.2f} cap")
+        st = pstate()
+        if st and st["usd"] is not None and st["spent"] + est > st["usd"]:
+            return (f"; no {kind} round {rnd - 1}: ${st['spent']:.2f} spent over the last "
+                    f"{SPAN_NAMES[st['cap']['window']]} and a round costs about ${est:.2f}, past budget_cap "
+                    f"{cap_amount(st)}")
         return ""
 
     def fix_loop(t, tier, base, wt, branch, pubs, info, first=None, merged=None):
@@ -4414,6 +4557,11 @@ def dispatch(args):
         (resolve_epic), outside the state lock, its cost counted in the task's `info` (so in
         --budget-total), then finish_epic under the lock."""
         eid = e["id"]
+        st = pstate()
+        if st and not st["ok"]:  # the resolver is a call too: none starts past budget_cap
+            print(f"  {eid} is complete but not merged: no resolver, {cap_line(st)}. Merge it by hand, or run "
+                  f"`ergon finish {eid} --resolve`")
+            return
         try:
             ok, why = resolve_epic(e, args, info)
         except Exception as err:  # noqa: BLE001 - the task has landed: an epic that won't finish never takes it down
@@ -4808,7 +4956,11 @@ def dispatch(args):
             print("  mode       drain: no --max, so every eligible task launches, auto-approved follow-ups too "
                   f"(follow_ups is ignored), until nothing runs and nothing is launchable; depth "
                   f"{_config.FOLLOW_UP_DEPTH} (follow_up_depth)"
-                  + ("" if cap is not None else "; spend is uncapped (no --budget-total)"))
+                  + ("" if cap is not None or pcap else "; spend is uncapped (no --budget-total)"))
+        st = pstate()
+        if st:
+            why = cap_refusal(st, {"seven_day": True}, _limits.enabled())  # a dry run reads no window
+            print(f"  {cap_line(st)}" + (f"\n  refused    a run would refuse: {why}" if why else ""))
         if fu_cap and _config.FOLLOW_UP_DEPTH and not _config.signed() and not args.drain:
             print(f"  follow-ups  auto-approved follow-ups (bugfix, refactor, chore) a worker files may run in this "
                   f"same run, up to {_config.FOLLOW_UPS} (follow_ups), depth {_config.FOLLOW_UP_DEPTH} "
@@ -4921,9 +5073,11 @@ def dispatch(args):
         limit_wait = False
         probe_limited_said = False  # a scan's probe already reported the limit still holding
         capped_said = set()  # (cap, task id) pairs already reported as held back by a cap
+        held_by_cap = held_said = False  # budget_cap holds launches this scan; said so since it began to
         if args.drain:
             print("draining the queue: no --max or follow_ups cap; stops when nothing is left to launch"
                   + (f" or the budget cap ${cap:.2f} is reached" if cap is not None
+                     else " or budget_cap is reached" if pcap
                      else "; spend is uncapped (no --budget-total)"), flush=True)
         held_on = {}  # task id -> the running task it was last recorded held behind
         stops, tick = [], 0.25
@@ -4939,6 +5093,13 @@ def dispatch(args):
                 kill_workers()
             stop_evt.set()
         before = _limits.probe() if probing else None
+        st = pstate()
+        if st:  # budget_cap: refused here if this run can't honour it, else said once at the start
+            why = cap_refusal(st, before, probing)
+            if why:
+                raise SystemExit(f"refused: {why}")
+            if st["ok"]:  # else the first scan says it, as `capped`
+                print(cap_line(st), flush=True)
         old_handler = signal.signal(signal.SIGINT, on_sigint)
         next_scan, scan = 0.0, True
         try:
@@ -4977,10 +5138,17 @@ def dispatch(args):
                         with _gitops.state_lock():
                             if cap is not None and spent() >= cap:
                                 capped = True
+                            # budget_cap: spend read back from the history, so a restart doesn't reset it;
+                            # it frees up as old spend leaves its span, so --watch waits rather than ends
+                            st = pstate()
+                            held_by_cap = bool(st and not st["ok"])
+                            if held_by_cap and not held_said:
+                                print(f"  capped   {cap_line(st)}", flush=True)
+                            held_said = held_by_cap
                             limited_until.clear()
-                            if not (capped or unsynced or limit_wait):
+                            if not (capped or held_by_cap or unsynced or limit_wait):
                                 readied(_tasks.load(_config.ITEMS))
-                            queue = [] if capped or unsynced or limit_wait else \
+                            queue = [] if capped or held_by_cap or unsynced or limit_wait else \
                                 list(eligible(_tasks.load(_config.ITEMS), limit_free))
                             if first_ready is None and not unsynced and not limit_wait:
                                 first_ready = {t["id"] for t in queue}
@@ -5074,7 +5242,7 @@ def dispatch(args):
                                           + ("" if not args.watch else " (--watch has nothing else to launch)"
                                              if not running and len(new) == len(held_ids) else ""), flush=True)
                             # an approved epic with no tasks: break it down (a slot, not a launch)
-                            bq = [] if capped or unsynced or limit_wait or len(running) >= args.jobs else \
+                            bq = [] if capped or held_by_cap or unsynced or limit_wait or len(running) >= args.jobs else \
                                 to_break(_tasks.load(_config.ITEMS))
                             while bq and len(running) < args.jobs:
                                 e = bq.pop(0)
@@ -5089,11 +5257,13 @@ def dispatch(args):
                                 print(f"  breakdown {e['id']}  read-only in {_config.HOME}  {e['title']}", flush=True)
                                 running[pool.submit(break_down, e, mine)] = e["id"]
                             # --watch: new incidents become proposed harden tasks each scan (learn = true)
-                            if (args.watch and not capped and not unsynced and not limit_wait and len(running) < args.jobs
+                            if (args.watch and not capped and not held_by_cap and not unsynced and not limit_wait
+                                    and len(running) < args.jobs
                                     and "learn" not in running.values() and learn_due()):
                                 running[pool.submit(learn_job)] = "learn"
                             # stale prep work (fill, grade, tag, quiz, mock, arch): one prep job in a slot, every scan
-                            if (not capped and not unsynced and not limit_wait and len(running) < args.jobs
+                            if (not capped and not held_by_cap and not unsynced and not limit_wait
+                                    and len(running) < args.jobs
                                     and "prep" not in running.values() and prep_due()):
                                 running[pool.submit(prep_job)] = "prep"
                         # while the usage limit holds, the next scan is at its reset — but a probe can
@@ -5102,9 +5272,11 @@ def dispatch(args):
                                                         else max(args.interval, paused - time.time()))
                     scan = False
                     # nothing running means no worker can file a follow-up now, and the scan above has launched any ready
-                    over = stopping or capped or launched >= args.max
+                    # budget_cap ends a run that isn't --watch; --watch waits for its spend to free up
+                    over = stopping or capped or launched >= args.max or (held_by_cap and not args.watch)
                     # drain: a task held by the usage limit keeps the run alive until its reset
-                    waiting = args.drain and not stopping and not capped and (limit_wait or bool(limited_until))
+                    waiting = (args.drain and not stopping and not capped and not held_by_cap
+                               and (limit_wait or bool(limited_until)))
                     if not running and (not args.watch or over) and not waiting:
                         break
                     if running:
@@ -5206,6 +5378,10 @@ def dispatch(args):
     if held_back:
         print(f"\npaused by the 5-hour limit until {_limits.clock(paused)}: {', '.join(held_back)}. "
               "The next `ergon dispatch` at or after then resumes them")
+    st = pstate() if not args.dry_run else None
+    if st and not st["ok"]:
+        print(f"\n{cap_line(st)}. Not launched: "
+              + (", ".join(t["id"] for t in eligible(_tasks.load(_config.ITEMS))) or "none"))
     if capped:
         left = [t["id"] for t in eligible(_tasks.load(_config.ITEMS))]
         mean = sum(r[3].get("cost", 0) for r in results) / len(results) if results else 0
