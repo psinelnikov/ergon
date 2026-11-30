@@ -1,6 +1,6 @@
 ---
 name: ergon
-description: The ergon task-tracker workflow (humans approve, agents execute). Use in any repo with an .ergon.toml when asked to add, pick up, work, break down or dispatch tasks or epics, to "break down E-NNN", "what's next", "file a task for this", or before touching a task file. Covers the approval rule, tiers, task file schema, epic branches and headless dispatch.
+description: The ergon task-tracker workflow (humans approve, agents execute). Use in any repo with an .ergon.toml for any request for work — it is filed as an ergon task by default, not done directly, unless the human says otherwise — and when asked to add, pick up, work, break down or dispatch tasks or epics, to "break down E-NNN", "what's next", "file a task for this", or before touching a task file. Covers the approval rule, tiers, task file schema, epic branches and headless dispatch.
 ---
 
 # ergon: open work, sized by which model can do it
@@ -21,6 +21,8 @@ The `epic:` field decides the folder. `ergon set T-NNN epic=E-NNN` moves the fil
 **Signed approvals in local mode (`[signing]`).** A project can opt in to shared mode's signed approvals without sharing anything. With `[signing]` in `.ergon.toml`, a human's `ergon approve` (and `a` in `review -i`) signs `<ID> sha256:<digest>` for each task or epic brief it approves with `ssh-keygen -Y sign` and their `user.signingkey`, into `<state>/approvals/`. A task or an open epic counts as approved only if a signature from a key in the approvers file (`[signing] approvers`, default `.ergon/approvers`, an `allowed_signers` file read from the trunk as committed, never the working tree) covers its current brief digest. So, as in shared mode: writing `status: ready` or an `approved:` stamp yourself does nothing, editing an approved brief un-approves it, and a signature by an unlisted key doesn't count. `next` leaves such a task out, dispatch skips it, the commit-msg hook refuses a commit citing it, and `check` says why. Follow-ups stay `proposed` (no approval by inheritance). It fails closed: no `ssh-keygen`, no approvers file, or a bad signature means nothing is approved. The approvers file is a gate file: never change it, never write in `<state>/approvals/`, and never touch `[signing]` in `.ergon.toml` (once committed to the trunk, the trunk's copy is the one read anyway). The human's key must need a touch or a confirmation (a hardware key, `ssh-add -c`), so that an agent in their shell can't sign; a key unlocked in an agent with no prompt makes the signature prove nothing.
 
 The project's own rules (tier signals that are specific to it, hosts that need a human, what workers must never touch) live in its `CLAUDE.md`/`AGENTS.md` and in `worker_rules` (`ergon rules` prints them). Read them before working a task.
+
+**A request for work is filed, not done.** In a repo with `.ergon.toml`, assume any request for work is to be filed in ergon — `ergon new task`, a breakdown block, a worker's FOUND line, `ergon learn` — where it waits for a human to approve it, not done directly. Unless the human says otherwise: "just do it", a direct instruction to change files now, or a question to answer rather than work to do.
 
 ## The one rule: humans approve, agents execute
 
