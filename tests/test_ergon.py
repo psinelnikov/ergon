@@ -2,6 +2,7 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import datetime
 import json
 import os
 import re
@@ -31,7 +32,8 @@ holds $FAKE_CONTEXT tokens (default 1000). With $FAKE_ASK set, a worker whose pr
 answer yet commits, then ends with $FAKE_ASK (QUESTION lines) and RESULT: asking. Called
 without --agent it is dispatch's 5-hour-window probe: it counts itself in $FAKE_PROBES and, with
 $FAKE_FIVE_HOUR set (|-separated utilizations, the nth probe the nth, the last repeating), streams
-a rate_limit_event; without it, no window, as on an API key. With $FAKE_PROBE_LIMIT the probe
+a rate_limit_event (with the weekly window at $FAKE_SEVEN_DAY too, when set); without it,
+no window, as on an API key. With $FAKE_PROBE_LIMIT the probe
 itself ends the way a still-limited login does ($FAKE_LIMIT_TEXT), until the epoch reset that text
 ends with (if any) has passed. A worker writes its task ID over
 $FAKE_SHARED (and $FAKE_PUB_SHARED in the companion) too, so two tasks conflict, and sleeps
@@ -73,8 +75,10 @@ if "--agent" not in sys.argv:
     if seq:
         u, resets = float(seq[min(n, len(seq) - 1)]), int(os.environ.get("FAKE_RESETS_" + str(n), "1794935400"))
         print(json.dumps({"type": "system", "subtype": "init"}))
-        print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
-            "five_hour": {"utilization": u, "resetsAt": resets, "status": "allowed"}}}}))
+        wins = {"five_hour": {"utilization": u, "resetsAt": resets, "status": "allowed"}}
+        if os.environ.get("FAKE_SEVEN_DAY"):  # the weekly window too (T-329)
+            wins["seven_day"] = {"utilization": float(os.environ["FAKE_SEVEN_DAY"]), "resetsAt": 1795000000}
+        print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": wins}}))
     print(json.dumps({"type": "result", "result": "ok", "total_cost_usd": 0}))
     sys.exit()
 time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
@@ -2860,9 +2864,13 @@ class DispatchProject(Project):
         trunk = "main"
         forbid_tracker_ids = true
     '''
+    diagnose = False  # dispatch diagnoses each block (claude -p, T-337); only tests of that turn it on
 
     def setUp(self):
         super().setUp()
+        if not self.diagnose:
+            cfg = self.root / ".ergon.toml"
+            cfg.write_text("diagnose = false\n" + cfg.read_text())
         git_init(self.root / "pub" / "src")
         with open(self.root / ".gitignore", "a") as f:
             f.write("pub/\n")
@@ -7071,7 +7079,8 @@ class TestDiagnose(DispatchProject):
                  "human closes T-002 or drops it with `ergon reject T-002 --reason R` (`ergon review` lists it)")
         self.assertIn(f"diagnosis next: {waits}", out)
         self.assertEqual(self.status("T-001"), "ready")
-        self.assertIn(f"diagnose: diagnosis next: {waits}; a second block for the same reason waits for a human", text)
+        self.assertIn(f"diagnose: diagnosis next: {waits}; a second block for the same reason, or a second retry, "
+                      "waits for a human", text)
         self.assertEqual(self.front("T-001", before), self.front("T-001"))
         self.assertTrue(text.replace("status: ready", "status: blocked", 1).startswith(before.rstrip("\n")), text)
         self.assertEqual(sorted(p.name[:5] for p in (self.root / "tasks").rglob("T-*.md")), ["T-001", "T-002"])
@@ -7400,6 +7409,40 @@ class TestDiagnose(DispatchProject):
         self.assertEqual(self.depends("T-001"), ["T-004"])  # the new block's human task, and no fix
         self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 4)
 
+    def test_a_second_retry_is_refused_for_a_reworded_reason_until_a_new_approval(self):
+        # T-362: one retry per approval, whatever the reason, so a worker's rewording can't earn a second
+        self.block()
+        self.ergon("diagnose", "T-001")
+        self.assertEqual(self.status("T-001"), "ready")
+        first = self.rows("diagnosis_next")[0]
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("depends: [T-002]", "depends: []"))
+        reworded = "RESULT: blocked — the database server could not be reached while the suite ran"
+        self.ergon("dispatch", "--ids", "T-001", env=dict(self.env, FAKE_RESULT=reworded))
+        self.assertEqual(self.status("T-001"), "blocked")
+        out = self.ergon("diagnose", "T-001").stdout
+        second = self.rows("diagnosis_next")[-1]
+        self.assertNotEqual(second["reason_key"], first["reason_key"])  # the same-reason rule alone misses it
+        self.assertIn(f"diagnosis next: retry refused — it was already retried once since its approval (the retry "
+                      f"of {first['at']}), and a second retry needs a new approval; it waits for a human", out)
+        self.assertEqual(self.status("T-001"), "blocked")
+        self.assertEqual((second["step"], second.get("moved")), ("retry", None))
+        self.assertIn("retried once since its approval", second["refused"])
+        self.assertEqual(len(self.rows("status")), 1)  # the first retry's, no second
+        # a human's new approval (an `approved` row, after the retry) earns one more retry
+        digest = self.rows("dispatched")[-1]["digest"]
+        path = self.root / "tasks" / "runs" / "history.jsonl"
+        with path.open("a") as h:
+            h.write(json.dumps(dict(at=second["at"], task="T-001", epic=None, event="approved", by="Tester",
+                                    digest=digest)) + "\n")
+        f.write_text(f.read_text().replace("status: blocked", "status: ready", 1).replace("depends: [T-003]",
+                                                                                          "depends: []"))
+        self.ergon("dispatch", "--ids", "T-001", env=dict(self.env, FAKE_RESULT=reworded + " again"))
+        self.assertEqual(self.status("T-001"), "blocked")
+        out = self.ergon("diagnose", "T-001").stdout
+        self.assertIn("diagnosis next: retry — moved to ready", out)
+        self.assertEqual(self.status("T-001"), "ready")
+
     def test_a_retry_is_refused_for_an_edited_brief(self):
         self.block()
         f = self.task_file("T-001")
@@ -7476,6 +7519,124 @@ class TestDiagnose(DispatchProject):
         self.assertIn("diagnosis: the task needs the companion repo it doesn't touch", blocked)
         self.assertIn("next: re-plan T-003 (proposed)", blocked)
         self.assertIn("act: ergon approve T-003", blocked)
+
+
+class TestDispatchDiagnose(DispatchProject):
+    """T-337: with `diagnose` on (its default), dispatch diagnoses each block in a --jobs slot, once per
+    block across runs, within the caps; its next step replaces the human task a RESULT: blocked files."""
+    diagnose = True
+
+    def setUp(self):
+        super().setUp()
+        self.seen, self.workers = Path(self.tmp.name) / "diagnose.jsonl", Path(self.tmp.name) / "seen.jsonl"
+        self.env.update(FAKE_DIAGNOSE_SEEN=str(self.seen), FAKE_SEEN=str(self.workers), FAKE_DIAGNOSE=DIAGNOSE_FIX,
+                        FAKE_RESULT="RESULT: blocked — the test db is down")
+        self.ergon("new", "task", "Make the thing", "--tier", "haiku")
+        stamp(self.task_file("T-001"))
+
+    def lines(self, path):
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def rows(self, event, tid="T-001"):
+        return [r for r in history(self.root) if r["event"] == event and r["task"] == tid]
+
+    def humans(self):
+        return [r["task"] for r in history(self.root) if r["event"] == "created" and r.get("tier") == "human"]
+
+    def test_a_block_is_diagnosed_once_its_fix_filed_and_its_cost_counted(self):
+        # --ids: the fix it files is ready by inheritance, and would launch and block (and be diagnosed) too
+        out = self.ergon("dispatch", "--ids", "T-001", "--budget-total", "1").stdout
+        self.assertEqual(len(self.lines(self.seen)), 1, out)
+        self.assertIn("pending  T-001  no human task: its diagnosis decides the next step", out)
+        self.assertIn("diagnosed T-001  tests/test_db.py:12 opens a socket", out)
+        self.assertEqual(self.humans(), [])  # durable: the diagnosis's step is the block's one next step
+        self.assertEqual(self.status("T-001"), "blocked")
+        (step,) = self.rows("diagnosis_next")
+        self.assertEqual((step["step"], step["filed"]), ("fix", "T-002"))
+        self.assertRegex(self.task_file("T-001").read_text(), r"(?m)^depends: \[T-002\]$")
+        rec = dispatch_json(self.root)
+        self.assertEqual(rec["spend"]["diagnose"], 0.05)
+        self.assertGreaterEqual(rec["spent"], 0.06)  # the worker's $0.01 and the diagnosis's $0.05
+        self.assertEqual(rec["cap_left"], round(1 - rec["spent"], 4))  # counted toward --budget-total
+        # a restart never diagnoses the same block again
+        self.assertNotIn("would run  diagnose T-001", self.ergon("dispatch", "--dry-run").stdout)
+        self.ergon("dispatch", "--ids", "T-001")
+        self.assertEqual(len(self.lines(self.seen)), 1)
+        self.assertEqual(len(self.rows("diagnosed")), 1)
+
+    def test_a_retry_relaunches_in_the_run_and_the_same_block_again_gets_no_next_step(self):
+        self.env["FAKE_DIAGNOSE"] = "DIAGNOSIS: the test db was down\nNEXT: retry — it is back up"
+        out = self.ergon("dispatch").stdout
+        self.assertEqual([c["agent"] for c in self.lines(self.workers) if c["agent"] != "DIAGNOSE"], ["HAIKU", "HAIKU"], out)
+        self.assertEqual(len(self.lines(self.seen)), 2, out)  # each block once
+        first, second = self.rows("diagnosis_next")
+        self.assertEqual((first["step"], first.get("moved")), ("retry", True))
+        self.assertEqual((second["step"], second["wanted"]), ("none", "retry"))
+        self.assertEqual(self.status("T-001"), "blocked")
+        self.ergon("dispatch")
+        self.assertEqual(len(self.lines(self.seen)), 2)
+
+    def test_off_runs_no_diagnosis_and_files_the_human_task(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text("diagnose = false\n" + cfg.read_text())
+        sh("git", "commit", "-qam", "off", cwd=self.root)
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.lines(self.seen), [])
+        self.assertEqual(len(self.humans()), 1, out)
+        self.assertNotIn("would run  diagnose", self.ergon("dispatch", "--dry-run").stdout)
+
+    def test_a_spent_cap_holds_it_until_a_run_that_can(self):
+        out = self.ergon("dispatch", "--ids", "T-001", "--budget-total", "0.01").stdout  # the worker's $0.01 spends it
+        self.assertEqual(self.lines(self.seen), [], out)
+        dry = self.ergon("dispatch", "--dry-run").stdout
+        self.assertRegex(dry, r"would run  diagnose T-001  opus, read-only, the block of \S+, in a --jobs slot")
+        self.ergon("dispatch", "--ids", "T-001")  # an earlier run's block, picked up by this run's scan
+        self.assertEqual(len(self.lines(self.seen)), 1)
+
+    def test_a_block_a_second_ctrl_c_left_is_not_diagnosed(self):
+        self.ergon("set", "T-001", "status=blocked")
+        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
+            f.write(json.dumps({"at": "2026-11-30T10:00:00+00:00", "event": "blocked", "task": "T-001",
+                                "id": "abcdefabcdef", "reason": "killed by a second Ctrl-C"}) + "\n")
+        self.assertNotIn("diagnose T-001", self.ergon("dispatch", "--dry-run").stdout)
+        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
+            f.write(json.dumps({"at": "2026-11-30T10:01:00+00:00", "event": "blocked", "task": "T-001",
+                                "id": "abcdefabcde0", "reason": "the test db is down"}) + "\n")
+        self.assertIn("would run  diagnose T-001", self.ergon("dispatch", "--dry-run").stdout)
+
+    def test_two_dispatch_processes_in_one_checkout_diagnose_one_block_once(self):
+        # T-377: in local mode the diagnosis claim (`diagnosing:` on the task file, under the state lock)
+        # is taken too, so a second dispatch process in this checkout leaves the block alone while it runs
+        self.env["FAKE_DIAGNOSE"] = "DIAGNOSIS: the test db was down\nNEXT: replan — a human picks a db"
+        self.ergon("dispatch", "--ids", "T-001", "--budget-total", "0.01")  # the worker's $0.01 holds the diagnosis
+        self.assertEqual(self.status("T-001"), "blocked")
+        self.assertEqual(self.lines(self.seen), [])
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--ids", "T-001"], cwd=self.root,
+                             env=dict(self.env, FAKE_SLEEP="4"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True)
+        try:
+            for _ in range(200):  # until the first's claim is on the task file (its diagnosis is running then)
+                if "\ndiagnosing: " in self.task_file("T-001").read_text():
+                    break
+                time.sleep(0.05)
+            self.assertRegex(self.task_file("T-001").read_text(), r"(?m)^diagnosing: \S+ until "
+                                                                  r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \([0-9a-f]{8}\)$")
+            r = self.ergon("dispatch", "--ids", "T-001")
+            self.assertIn("claimed  diagnose T-001  another dispatcher holds it (", r.stdout)
+            self.assertNotIn("read-only, the block of", r.stdout)
+            dry = self.ergon("dispatch", "--dry-run").stdout
+            self.assertIn("claimed  diagnose T-001  another dispatcher holds it", dry)
+            self.assertNotIn("would run  diagnose", dry)
+            out, err = p.communicate(timeout=120)
+        finally:
+            if p.poll() is None:
+                p.kill()
+        self.assertEqual(p.returncode, 0, out + err)
+        self.assertIn("diagnosed T-001  the test db was down", out)
+        self.assertEqual(len(self.lines(self.seen)), 1)  # one opus call for the one block
+        self.assertNotIn("\ndiagnosing:", self.task_file("T-001").read_text())  # released as it ended
+        self.ergon("dispatch", "--ids", "T-001")  # diagnosed now: no dispatch runs it again
+        self.assertEqual(len(self.lines(self.seen)), 1)
 
 
 class TestReviewBlocked(Project):
@@ -9021,7 +9182,9 @@ class TestStats(Project):
         (runs / "T-002-20261104-100000.json").write_text("")  # timed out
         (runs / "T-002-20261104-100000.err").write_text("timed out after 60 min\n")
         (runs / "T-001-20261105-100000.json").write_text("not json")
-        (runs / "junk.json").write_text("{}")
+        (runs / "junk.json").write_text(json.dumps({"result": "RESULT: done"}))  # misnamed log: skipped
+        (runs / "dispatch.json").write_text(json.dumps({"pid": 1, "beat": "x"}))  # not a log: ignored
+        (runs / "notes.json").write_text("not json")  # neither a log's name nor its shape: ignored
         out = self.ergon("stats", "--since", "2026-11-01").stdout
         rows = {l.split()[0]: l.split() for l in out.splitlines() if l.split()[:1] in (["sonnet"], ["haiku"])}
         self.assertEqual(rows["sonnet"], ["sonnet", "3", "1", "2", "67%", "$2.00", "$0.67", "0"])
@@ -9202,7 +9365,8 @@ class TestLimits(DispatchProject):
             {"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {
                 "five_hour": {"utilization": 0.16, "resetsAt": 5}, "seven_day": {"utilization": 0.5, "resetsAt": 9}}}},
             {"type": "result", "total_cost_usd": 0.003}))
-        self.assertEqual(limits.parse(out), {"utilization": 0.16, "resets_at": 5, "cost": 0.003})
+        self.assertEqual(limits.parse(out), {"utilization": 0.16, "resets_at": 5, "cost": 0.003,
+                                             "seven_day": {"utilization": 0.5, "resets_at": 9}})  # T-329
         self.assertIsNone(limits.parse('{"type": "result", "total_cost_usd": 0.003}'))  # an API key: no window
         self.assertIsNone(limits.parse("not json"))
 
@@ -9256,6 +9420,279 @@ class TestLimits(DispatchProject):
         self.assertEqual(self.status("T-002"), "done", out)
         self.assertNotIn("5-hour", out)
         self.assertEqual(probes.read_text(), "p")
+
+
+ARGV_LOG_CLAUDE = r"""#!PYTHON
+'''Logs every `claude` call (argv and the start of stdin) to $ARGV_LOG, then runs the fake claude
+next to it with the same arguments and input, and relays what it prints.'''
+import json, os, subprocess, sys
+data = sys.stdin.read()  # the test gives dispatch /dev/null, so a call with no input reads ""
+with open(os.environ["ARGV_LOG"], "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "stdin": data[:400]}) + "\n")
+r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude-fake")]
+                   + sys.argv[1:], input=data, capture_output=True, text=True)
+sys.stdout.write(r.stdout)
+sys.stderr.write(r.stderr)
+sys.exit(r.returncode)
+"""
+
+
+class TestBudgetCap(DispatchProject):
+    """T-329: budget_cap in .ergon.toml caps what dispatch spends over a rolling span, read back
+    from the history's cost rows so a restart can't reset it; --watch gives every call a budget."""
+
+    def setUp(self):
+        super().setUp()
+        self.hist = self.root / "tasks" / "runs" / "history.jsonl"
+
+    def cfg(self, *lines):
+        cfg = self.root / ".ergon.toml"  # top level: appended, it would land in [[companion]]
+        cfg.write_text("".join(l + "\n" for l in lines) + cfg.read_text())
+
+    def tasks(self, n):
+        for i in range(1, n + 1):
+            self.ergon("new", "task", f"Job {i}", "--tier", "sonnet", "--touches", f"j{i}.txt")
+            stamp(self.task_file(f"T-{i:03d}"))
+
+    def rows(self, *rows):
+        """Append history rows: (hours ago, event, fields)."""
+        import datetime
+        self.hist.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.hist, "a") as f:
+            for ago, event, fields in rows:
+                at = (datetime.datetime.now().astimezone() - datetime.timedelta(hours=ago)).isoformat(timespec="seconds")
+                f.write(json.dumps(dict({"at": at, "task": None, "epic": None, "event": event}, **fields)) + "\n")
+
+    def statuses(self, n):
+        return [self.status(f"T-{i:03d}") for i in range(1, n + 1)]
+
+    def test_budget_cap_reads(self):
+        from ergon import config as C
+        self.assertEqual(C.budget_cap(20), {"amount": 20.0, "unit": "usd", "window": "24h", "text": "$20.00"})
+        self.assertEqual(C.budget_cap("20%")["window"], "5h")
+        self.assertEqual(C.budget_cap("12.5% / 5h")["amount"], 12.5)
+        self.assertEqual((C.budget_cap("20%/7d")["unit"], C.budget_cap("20%/7d")["window"]), ("pct", "7d"))
+        self.assertIsNone(C.budget_cap(None))
+        for bad in (0, -1, True, "20", "$20", "120%", "0%", "20%/1d", "abc"):
+            with self.assertRaises(C.NotConfigured, msg=bad):
+                C.budget_cap(bad)
+        self.cfg('budget_cap = "lots"')
+        r = self.ergon("dispatch", "--dry-run", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("budget_cap is USD", r.stdout + r.stderr)
+
+    def test_spend_counts_dispatchs_calls_once(self):
+        from ergon import history as H
+        rows = [{"at": "2026-11-30T10:00:00+00:00", "event": e, "cost": 1.0, **extra} for e, extra in (
+            ("worker_end", {}), ("review", {}), ("breakdown", {"by": "dispatch"}), ("learned", {"by": "dispatch"}),
+            ("prepped", {}), ("diagnosed", {}), ("diagnose_failed", {}),
+            ("breakdown", {"by": "breakdown"}), ("learned", {"by": "learn"}),  # hand-run: not dispatch's
+            ("window", {}), ("graded", {}), ("filled", {}), ("tagged", {}))]  # sums, or prep's steps again
+        rows.append({"at": "2026-11-30T09:59:59+00:00", "event": "worker_end", "cost": 5.0})  # before `since`
+        rows.append({"at": "garbled", "event": "worker_end", "cost": 5.0})
+        since = H.epoch("2026-11-30T10:00:00+00:00")
+        self.assertEqual(sum(c for _, c in H.spend(rows, since)), 7.0)
+
+    def test_a_restarted_dispatch_launches_nothing_past_the_cap(self):
+        self.cfg("budget_cap = 1")
+        self.tasks(3)
+        # what an earlier dispatch spent, an hour or two ago, before it crashed
+        self.rows((1, "worker_end", {"cost": 0.6}), (1.5, "review", {"cost": 0.35}),
+                  (2, "learned", {"by": "learn", "cost": 5.0}),  # `ergon learn` by hand: not dispatch's
+                  (30, "worker_end", {"cost": 9.0}))  # out of the 24 hours
+        dry = self.ergon("dispatch", "--dry-run", "--budget", "0.1").stdout
+        self.assertIn("budget_cap $1.00 (no % figure: no measured rate of the 5-hour window yet), counted over "
+                      "the last 24 hours (rolling, from the history): spent $0.95, left $0.05; nothing launches "
+                      "until about ", dry)
+        out = self.ergon("dispatch", "--budget", "0.1").stdout  # $0.05 left: one call's $0.10 could cross it
+        self.assertEqual(self.statuses(3), ["ready"] * 3, out)
+        self.assertIn("capped   budget_cap $1.00", out)
+        self.assertIn("Not launched: T-001, T-002, T-003", out)
+        self.assertNotIn("dispatched", [r["event"] for r in history(self.root)])
+        # no --budget: it launches while anything is left; each worker costs $0.01
+        self.rows((1, "worker_end", {"cost": 0.035}))  # $0.985 spent
+        out = self.ergon("dispatch", "--jobs", "1").stdout
+        self.assertEqual(self.statuses(3), ["done", "done", "ready"], out)  # $0.995, then $1.005: stop
+        self.assertIn("spent $1.00, left $0.00", out)
+
+    def test_reaching_the_cap_is_in_the_status_file(self):  # T-330
+        self.cfg("budget_cap = 1")
+        self.tasks(1)
+        self.rows((23.99, "worker_end", {"cost": 0.99}))  # frees in about 36 seconds
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2",
+                              "--budget", "0.1"], cwd=self.root, env=self.env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            rec = wait_dispatch_json(self.root, lambda r: r["state"] == "paused", p)
+        finally:
+            p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=30)[0]
+        self.assertEqual(rec["why"], "cap", out)
+        self.assertAlmostEqual(rec["until"], time.time() + 36, delta=15)
+        self.assertAlmostEqual(rec["cap_left"], 0.01)
+        self.ergon("dispatch", "--budget", "0.1")
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"]), ("stopped", "cap"))
+
+    def test_old_spend_leaves_the_span(self):
+        self.cfg("budget_cap = 1")
+        self.rows((23.99, "worker_end", {"cost": 0.99}))
+        from ergon import config as C, dispatch as D
+        C.configure(self.root)
+        st = D.cap_state(need=0.1)
+        self.assertFalse(st["ok"])
+        self.assertAlmostEqual(st["frees"], time.time() + 36, delta=10)  # when that row is 24 hours old
+        self.assertTrue(D.cap_state(need=0.1, now=time.time() + 60)["ok"])
+
+    def window(self, before, after, cost, week=None):
+        fields = {"before": before, "after": after, "resets_at": 1, "cost": cost, "same": True}
+        if week:
+            fields.update(week_before=week[0], week_after=week[1], week_resets_at=2, week_same=True)
+        return (10, "window", fields)
+
+    def test_a_percent_cap_stops_at_its_share_of_the_window(self):
+        self.cfg('budget_cap = "10%"')
+        self.tasks(3)
+        # measured: 20 points of the 5-hour window per $, so 10% is $0.50
+        self.rows(self.window(0.10, 0.30, 1.0), (4, "worker_end", {"cost": 0.484}),
+                  (6, "worker_end", {"cost": 3.0}))  # out of the 5 hours
+        dry = self.ergon("dispatch", "--dry-run").stdout
+        self.assertIn("budget_cap 10% of the 5-hour window (≈ $0.50 at 20.0% per $), counted over the last 5 hours "
+                      "(rolling, from the history): spent $0.48 (≈ 9.7%), left $0.02 (≈ 0.3%)", dry)
+        self.env.update(FAKE_FIVE_HOUR="0.5")
+        out = self.ergon("dispatch", "--jobs", "1").stdout
+        self.assertEqual(self.statuses(3), ["done", "done", "ready"], out)  # $0.494 < $0.50, then $0.504: stop
+
+    def test_a_weekly_percent_cap(self):
+        self.cfg('budget_cap = "2%/7d"')
+        self.tasks(2)
+        # the weekly window: 5 points per $, so 2% is $0.40
+        self.rows(self.window(0.10, 0.30, 1.0, week=(0.10, 0.15)), (72, "worker_end", {"cost": 0.34}),
+                  (24 * 8, "worker_end", {"cost": 3.0}))  # out of the 7 days
+        dry = self.ergon("dispatch", "--dry-run", "--budget", "0.1").stdout
+        self.assertIn("budget_cap 2% of the weekly window (≈ $0.40 at 5.0% per $), counted over the last 7 days", dry)
+        self.assertIn("spent $0.34 (≈ 1.7%), left $0.06 (≈ 0.3%); nothing launches", dry)
+        self.env.update(FAKE_FIVE_HOUR="0.5")
+        r = self.ergon("dispatch", "--budget", "0.1", check=False)  # the login reports no weekly window
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('budget_cap = "2%/7d" is a share of the weekly window of your plan, but this login reports '
+                      'no such window', r.stdout + r.stderr)
+        self.env.update(FAKE_SEVEN_DAY="0.2")
+        out = self.ergon("dispatch", "--budget", "0.1").stdout
+        self.assertEqual(self.statuses(2), ["ready", "ready"], out)
+        self.assertIn("capped   budget_cap 2% of the weekly window", out)
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text().replace('"2%/7d"', '"3%/7d"'))  # $0.60: room for both
+        out = self.ergon("dispatch", "--budget", "0.1", "--jobs", "1").stdout
+        self.assertEqual(self.statuses(2), ["done", "done"], out)
+        row = [r for r in history(self.root) if r["event"] == "window"][-1]  # this run's, the weekly window too
+        self.assertEqual((row["week_before"], row["week_after"], row["week_same"]), (0.2, 0.2, True))
+
+    def test_a_percent_cap_on_an_api_key_is_refused(self):
+        self.cfg('budget_cap = "20%"')
+        self.tasks(1)
+        r = self.ergon("dispatch", check=False)  # no FAKE_FIVE_HOUR: no window, as on an API key
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("this login reports no such window (an API key has none, so a % cap means nothing there)",
+                      r.stdout + r.stderr)
+        self.assertEqual(self.status("T-001"), "ready")
+        self.env.update(FAKE_FIVE_HOUR="0.5")  # a window, but no run has measured a rate yet
+        r = self.ergon("dispatch", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no run has measured what a dollar is in it yet", r.stdout + r.stderr)
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text("limit_probe = false\n" + cfg.read_text())
+        r = self.ergon("dispatch", check=False)
+        self.assertIn("limit_probe = false turns off the reading that measures it", r.stdout + r.stderr)
+        self.assertEqual(self.status("T-001"), "ready")
+
+    def test_watch_runs_on_budget_cap_alone_and_waits_when_it_is_spent(self):
+        import signal
+        r = self.ergon("dispatch", "--watch", check=False)  # no cap at all: refused as before
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--budget-total", r.stdout + r.stderr)
+        self.cfg("budget_cap = 0.025")
+        self.tasks(4)
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2", "--jobs", "1"],
+                             cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        TestDispatch.wait_status(self, "T-003", "done", p)
+        time.sleep(1.5)  # several scans: $0.03 is spent, so T-004 waits, and the watch doesn't end
+        self.assertIsNone(p.poll())
+        self.assertEqual(self.status("T-004"), "ready")
+        p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=30)[0]
+        self.assertIn("capped   budget_cap $0.03", out)
+        self.assertIn("left $0.00; nothing launches until about ", out)
+
+    def test_every_call_under_watch_passes_a_budget(self):
+        import signal
+        self.cfg("budget_call = 0.5", 'review = ["sonnet"]', "learn = true", "journal = true", 'prep = ["fill"]')
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text().replace("journal = false\n", "").replace("prep = []\n", ""))
+        bindir = Path(self.tmp.name) / "bin"
+        (bindir / "claude").rename(bindir / "claude-fake")
+        (bindir / "claude").write_text(ARGV_LOG_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+        (bindir / "claude").chmod(0o755)
+        log = Path(self.tmp.name) / "argv.jsonl"
+        self.env.update(ARGV_LOG=str(log), FAKE_FIVE_HOUR="0.1|0.2")
+        sh("git", "commit", "-qam", "config", cwd=self.root)
+        self.ergon("new", "epic", "Ship")  # E-001: its last task lands, so it finishes and gets a journal entry
+        approve_epic(self)
+        self.ergon("new", "task", "Thing", "--tier", "sonnet", "--epic", "E-001", "--touches", "a.txt")
+        stamp(self.task_file("T-001"))
+        self.ergon("new", "epic", "Later")  # E-002: approved, no tasks: a breakdown
+        approve_epic(self, "E-002")
+        self.ergon("new", "task", "Vague", "--tier", "sonnet")  # T-002: proposed with blank parts: prep's fill
+        d = self.root / "tasks" / "runs" / "incidents"  # an uncited incident: learn
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "T-009-20261101-120000.json").write_text(json.dumps(
+            {"task": "T-009", "layer": "review", "reason": "bare except", "log": None, "base": "x", "tip": "y",
+             "tier": "sonnet"}))
+        calls = lambda: [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+
+        def kind(c):
+            a = c["argv"]
+            if "--agent" in a:
+                return a[a.index("--agent") + 1]
+            if "--max-turns" in a:
+                return "probe"
+            if "--strict-mcp-config" in a:
+                return "fill"
+            return "journal" if "journal entry" in c["stdin"] else "learn" if "incident" in c["stdin"] else "other"
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2",
+                              "--budget-total", "5", "--jobs", "4"], stdin=subprocess.DEVNULL,
+                             cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        want = {"task-sonnet", "task-review", "task-breakdown", "probe", "fill", "learn"}
+        end = time.time() + 60
+        while not want <= {kind(c) for c in calls()} or self.status("T-001") != "done":
+            if time.time() > end or p.poll() is not None:
+                p.kill()
+                self.fail(f"saw {sorted({kind(c) for c in calls()})}: {p.communicate()[0]}")
+            time.sleep(0.1)
+        time.sleep(0.5)
+        p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=60)[0]
+        self.assertEqual(p.returncode, 0, out)
+        seen = {}
+        for c in calls():
+            a = c["argv"]
+            self.assertIn("--max-budget-usd", a, (kind(c), a))
+            seen.setdefault(kind(c), set()).add(a[a.index("--max-budget-usd") + 1])
+        self.assertTrue(want | {"journal"} <= set(seen), (sorted(seen), out))
+        self.assertEqual(seen["probe"], {"0.25"})
+        for k in want | {"journal"}:
+            if k != "probe":
+                self.assertEqual(seen[k], {"0.5"}, k)  # budget_call, as no --budget was given
+
+    def test_docs_and_help_name_budget_cap(self):
+        flat = lambda t: " ".join(t.split())
+        for doc in (ERGON.parent / "README.md", ERGON.parent / "skills" / "ergon" / "SKILL.md"):
+            text = flat(doc.read_text())
+            for word in ("budget_cap", "budget_call", '"20%/7d"', "rolling"):
+                self.assertIn(word, text, (doc, word))
+        helptext = flat(self.ergon("-h").stdout)
+        self.assertIn("budget_cap", helptext)
+        self.assertIn("budget_call", helptext)
 
 
 class TestUsageLimitShapes(unittest.TestCase):
@@ -9490,6 +9927,23 @@ class TestUsageLimit(DispatchProject):
         self.assertEqual(len(self.calls()), 1)
         self.assertIn(f"nothing launches before {self.clock(at)}", out)
         self.assertIn(f"paused by the 5-hour limit until {self.clock(at)}: {hit}.", out)
+
+    def test_a_limit_pause_is_in_the_status_file(self):  # T-330
+        at = self.limit_at(3600)
+        self.env["FAKE_STOPS"] = "limit|ok"
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2",
+                              "--budget-total", "5"], cwd=self.root, env=self.env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            rec = wait_dispatch_json(self.root, lambda r: r["state"] == "paused", p)
+        finally:
+            p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=30)[0]
+        self.assertEqual((rec["why"], rec["until"]), ("usage limit", at), out)
+        self.assertEqual((dispatch_json(self.root)["state"], dispatch_json(self.root)["why"]), ("stopped", "Ctrl-C"))
+        self.ergon("dispatch", "--max", "6")  # a plain run the limit still holds ends on it
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"], rec["until"]), ("stopped", "usage limit", at))
 
     def test_watch_waits_for_the_reset_then_goes_on(self):
         import signal
@@ -12163,6 +12617,464 @@ class TestDispatchPrep(PrepProject):
             self.assertIn("`would run prep`", text, doc)  # flattened: the line itself has two spaces
             self.assertIn("each dispatch scan", text, doc)
 
+
+def dispatch_json(root):
+    """<state>/runs/dispatch/status.json as dispatch last wrote it, or None (T-330)."""
+    f = Path(root) / "tasks" / "runs" / "dispatch" / "status.json"
+    try:
+        return json.loads(f.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def wait_dispatch_json(root, ok, proc, secs=30):
+    """Poll dispatch/status.json until ok(record) holds; returns that record."""
+    end = time.time() + secs
+    while time.time() < end:
+        rec = dispatch_json(root)
+        if rec and ok(rec):
+            return rec
+        time.sleep(0.05)
+    proc.kill()
+    raise AssertionError(f"dispatch/status.json never matched (last {dispatch_json(root)}): {proc.communicate()[0]}")
+
+
+class TestDispatchStatus(DispatchProject):
+    """T-330: dispatch keeps <state>/runs/dispatch/status.json: its state, why and until when paused, and
+    this run's spend by kind; dispatch_status() reads a dead or silent one as stopped."""
+
+    def test_watch_writes_each_scan_and_ends_stopped_with_why(self):
+        for n in "AB":
+            self.ergon("new", "task", f"Job {n}", "--tier", "sonnet")
+        stamp(self.task_file("T-001"))
+        p = TestDispatch.watch(self, "--budget-total", "0.015")
+        first = wait_dispatch_json(self.root, lambda r: r["state"] == "running" and r["last_scan"], p)
+        self.assertEqual((first["pid"], first["mode"], first["interval"]), (p.pid, "watch", 0.2))
+        self.assertEqual(set(first["spend"]), {"workers", "reviews", "breakdowns", "learn", "prep", "diagnose"})
+        later = wait_dispatch_json(self.root, lambda r: r["last_scan"] > first["last_scan"], p)  # rewritten each scan
+        self.assertEqual(later["started"], first["started"])
+        TestDispatch.wait_status(self, "T-001", "done", p)
+        stamp(self.task_file("T-002"))
+        out = p.communicate(timeout=30)[0]  # 2 x $0.01 passes the $0.015 cap: the watch ends
+        self.assertEqual(p.returncode, 0, out)
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"]), ("stopped", "cap"), out)
+        self.assertEqual(rec["spend"]["workers"], 0.02)
+        self.assertEqual(rec["spent"], 0.02)
+        self.assertEqual(rec["cap_left"], 0)
+
+    def test_a_plain_run_ends_drained_and_ctrl_c_says_so(self):
+        self.ergon("new", "task", "Job A", "--tier", "sonnet")
+        stamp(self.task_file("T-001"))
+        self.ergon("dispatch")
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"], rec["mode"]), ("stopped", "drained", "plain"))
+        self.assertEqual(rec["spend"]["workers"], 0.01)
+        self.assertIsNone(rec["cap_left"])
+        p = TestDispatch.watch(self, "--budget-total", "5")
+        wait_dispatch_json(self.root, lambda r: r["state"] == "running" and r["pid"] == p.pid, p)
+        p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=30)[0]
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"]), ("stopped", "Ctrl-C"), out)
+        self.assertEqual(rec["cap_left"], 5)
+
+    def test_dispatch_status_reads_a_dead_or_stale_file_as_stopped(self):
+        from ergon import config as C, dispatch as D
+        C.configure(self.root)
+        self.assertEqual(D.dispatch_status(), {"state": "stopped", "why": "never ran"})
+        now = time.time()
+        rec = {"pid": os.getpid(), "started": now, "mode": "watch", "interval": 10, "beat": now,
+               "last_scan": now, "state": "running", "spend": {}, "spent": 0, "cap_left": None}
+        D.write_status(rec)
+        self.assertEqual(D.dispatch_status(now=now + 1)["state"], "running")
+        stale = D.dispatch_status(now=now + 10 * D.STATUS_STALE + 1)  # alive, but silent too long
+        self.assertEqual((stale["state"], stale["was"]), ("stopped", "running"))
+        self.assertIn("no heartbeat", stale["why"])
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()  # reaped: its pid is gone
+        D.write_status(dict(rec, pid=dead.pid, state="paused", why="usage limit", until=now + 99))
+        gone = D.dispatch_status(now=now + 1)
+        self.assertEqual((gone["state"], gone["was"]), ("stopped", "paused"))
+        self.assertIn(f"({dead.pid}) is gone", gone["why"])
+        D.write_status(dict(rec, state="stopped", why="drained"))
+        self.assertEqual(D.dispatch_status(now=now + 10 ** 6)["why"], "drained")  # stopped stays as written
+        self.assertEqual([f.name for f in (self.root / "tasks" / "runs" / "dispatch").iterdir()],
+                         ["status.json"])  # no temp file left behind
+
+
+
+class TestDispatchOnBoard(Project):
+    """T-331: `ergon board` and `ergon review` print dispatch's state line (dispatch_status()) and what
+    the automatic steps spent in budget_cap's period, read from the history, and what's left."""
+
+    def put_status(self, **fields):
+        now = time.time()
+        rec = dict({"pid": os.getpid(), "started": now - 60, "mode": "watch", "interval": 30, "beat": now,
+                    "last_scan": now, "state": "running", "spend": {}, "spent": 0, "cap_left": None}, **fields)
+        d = self.root / "tasks" / "runs" / "dispatch"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "status.json").write_text(json.dumps(rec))
+        return rec
+
+    def with_cap(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text("budget_cap = 20\n" + cfg.read_text())
+        at = lambda ago: datetime.datetime.fromtimestamp(time.time() - ago).astimezone().isoformat()
+        rows = [{"at": at(60), "event": "worker_end", "task": "T-001", "cost": 1.0},
+                {"at": at(50), "event": "review", "task": "T-001", "cost": 0.5},
+                {"at": at(40), "event": "prepped", "cost": 0.25},
+                {"at": at(30), "event": "diagnosed", "task": "T-001", "cost": 0.125},
+                {"at": at(20), "event": "breakdown", "by": "ergon breakdown", "cost": 9},  # by hand: not dispatch's
+                {"at": at(2 * 86400), "event": "prepped", "cost": 7}]  # before the cap's 24 hours
+        runs = self.root / "tasks" / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        (runs / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def both(self):
+        return [self.ergon(cmd).stdout for cmd in ("board", "review")]
+
+    def test_no_status_file_says_not_running_and_how_to_start(self):
+        for out in self.both():
+            self.assertIn("dispatch: not running", out)
+            self.assertIn("start it: ergon dispatch --watch --budget-total <USD>", out)
+        self.with_cap()  # with budget_cap, --standing is the start, and the spend still shows
+        for out in self.both():
+            self.assertIn("dispatch: not running", out)
+            self.assertIn("start it: ergon dispatch --standing", out)
+            self.assertIn("spent $1.88 in the last 24 hours: automatic steps $0.38 (prep $0.25, diagnose $0.12), "
+                          "workers and reviews $1.50; $18.12 left of budget_cap $20.00", out)
+
+    def test_running(self):
+        from ergon import limits
+        rec = self.put_status()
+        for out in self.both():
+            self.assertIn(f"dispatch  running since {limits.clock(rec['started'])} (watch)", out)
+            self.assertNotIn("start it:", out)
+            self.assertIn("spent $0.00 in this run: automatic steps $0.00, workers and reviews $0.00", out)
+
+    def test_paused(self):
+        from ergon import limits
+        self.with_cap()
+        until = time.time() + 3600
+        self.put_status(state="paused", why="usage limit", until=until, mode="standing")
+        for out in self.both():
+            self.assertIn(f"dispatch  paused until {limits.clock(until)}: usage limit", out)
+            self.assertIn("automatic steps $0.38", out)
+            self.assertNotIn("start it:", out)
+
+    def test_stopped(self):
+        self.put_status(state="stopped", why="cap", spend={"workers": 2, "prep": 0.5, "learn": 0.25},
+                        cap_left=0)
+        for out in self.both():
+            self.assertIn("dispatch  stopped: cap reached", out)
+            self.assertIn("spent $2.75 in this run: automatic steps $0.75 (learn $0.25, prep $0.50), "
+                          "workers and reviews $2.00; $0.00 left of its --budget-total", out)
+            self.assertIn("start it: ergon dispatch --watch --budget-total <USD>", out)
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.put_status(pid=dead.pid)  # a crash writes nothing: its pid is gone, so it is stopped
+        out = self.ergon("board").stdout
+        self.assertIn(f"dispatch  stopped: its process ({dead.pid}) is gone", out)
+        self.assertIn("start it:", out)
+
+    def test_kinds_partition_the_caps_spend(self):
+        from ergon import config as C, dispatch as D, history as H, tasks as T
+        self.assertEqual(set(T.SPEND_KINDS), set(H.SPEND_EVENTS))
+        self.assertLessEqual(set(T.SPEND_KINDS.values()) | set(T.AUTO_KINDS), set(D.STATUS_KINDS))
+        self.with_cap()
+        C.configure(self.root)
+        v = T.dispatch_view()
+        self.assertAlmostEqual(v["spent"], D.cap_state()["spent"])
+        self.assertEqual(v["kinds"], {"workers": 1.0, "reviews": 0.5, "breakdowns": 0.0, "learn": 0.0,
+                                      "prep": 0.25, "diagnose": 0.125})
+        self.assertEqual((v["state"], v["auto"], v["left"]), ("not running", 0.375, 18.125))
+
+
+class TestStanding(DispatchProject):
+    """T-332: `dispatch --standing` runs --watch detached from the terminal, one per checkout, under
+    budget_cap and [standing]; --stop lets running workers finish; a crashed loop restarts, up to
+    [standing] restarts in a row."""
+
+    def setUp(self):
+        super().setUp()
+        cfg = self.root / ".ergon.toml"  # budget_cap at the top (appended it would land in [[companion]])
+        cfg.write_text("budget_cap = 5\n" + cfg.read_text()
+                       + "\n[standing]\njobs = 2\ninterval = 0.2\nbackoff = 0.2\nrestarts = 1\n")
+        self.addCleanup(self.kill_standing)
+
+    def holder(self):
+        try:
+            return json.loads((self.root / "tasks" / "runs" / "dispatch" / "standing.lock").read_text() or "{}")
+        except (OSError, ValueError):
+            return {}
+
+    def kill_standing(self):
+        pid = self.holder().get("pid")
+        if pid:
+            try:
+                os.killpg(pid, signal.SIGKILL)  # the supervisor leads its own session; the loop is in its group
+            except OSError:
+                pass
+
+    def alive(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def wait_until(self, ok, what, secs=30):
+        end = time.time() + secs
+        while time.time() < end:
+            if ok():
+                return
+            time.sleep(0.05)
+        log = self.holder().get("log")
+        self.fail(f"{what} never happened; status {dispatch_json(self.root)}; log:\n"
+                  + ((self.root / log).read_text() if log and (self.root / log).exists() else "(none)"))
+
+    def test_standing_outlives_its_shell_is_single_and_stops_on_stop(self):
+        for n in "AB":
+            self.ergon("new", "task", f"Job {n}", "--tier", "sonnet", "--touches", f"{n}.txt")
+        env = dict(self.env, FAKE_SLEEP="1.5")  # a worker runs long enough to be running at --stop
+        out = Path(self.tmp.name) / "shell.out"
+        began = time.time()
+        with open(out, "w") as f:  # a terminal's shell: it lives on after the command, as a person's does
+            shell = subprocess.Popen(["sh", "-c", '"$0" "$1" dispatch --standing; sleep 60', sys.executable,
+                                      str(ERGON)], cwd=self.root, env=env, stdout=f, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+        self.wait_until(lambda: "standing dispatch started" in out.read_text(), "the launcher returning", secs=15)
+        self.assertLess(time.time() - began, 15)
+        said = out.read_text()
+        m = re.search(r"started: pid (\d+), log (tasks/runs/dispatch-\d{8}-\d{6}\.log)", said)
+        self.assertTrue(m, said)
+        sup, log = int(m[1]), m[2]
+        self.wait_until(lambda: self.holder().get("pid") == sup, "the lock file naming the supervisor")
+        self.assertEqual(self.holder()["log"], log)
+        self.assertEqual(os.getsid(sup), sup)  # setsid: a session of its own, not the shell's
+        os.killpg(shell.pid, signal.SIGHUP)  # the terminal closes: its shell's group gets SIGHUP
+        shell.wait(timeout=10)
+        self.assertTrue(self.alive(sup))
+        stamp(self.task_file("T-001"))  # approved after the shell is gone: the standing dispatch takes it
+        self.wait_until(lambda: self.status("T-001") == "done", "T-001 landing")
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["mode"], rec["supervisor"], rec["restarts"], rec["interval"]), ("standing", sup, 0, 0.2))
+        self.assertIn("standing dispatch: supervisor pid", (self.root / log).read_text())
+        st = self.ergon("dispatch", "--status").stdout
+        self.assertIn("dispatch: running", st)
+        self.assertIn(f"standing: pid {sup}, log {log}", st)
+        # one per checkout: a second start names the running one
+        r = self.ergon("dispatch", "--standing", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"already runs in this checkout: pid {sup}, log {log}", r.stdout + r.stderr)
+        # --stop while a worker runs: it finishes and lands, then the dispatch exits
+        stamp(self.task_file("T-002"))
+        self.wait_until(lambda: self.status("T-002") == "doing", "T-002 starting")
+        r = self.ergon("dispatch", "--stop")
+        self.assertIn(f"stopping the standing dispatch (pid {sup})", r.stdout)
+        self.wait_until(lambda: not self.alive(sup), "the supervisor exiting")
+        self.assertEqual(self.status("T-002"), "done")
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"]), ("stopped", "--stop"), rec)
+        self.assertIn("dispatch: stopped (--stop)", self.ergon("dispatch", "--status").stdout)
+        self.assertIn("no standing dispatch runs", self.ergon("dispatch", "--stop").stdout)
+
+    def test_a_crashed_loop_restarts_until_restarts_in_a_row(self):
+        r = self.ergon("dispatch", "--standing")
+        sup = int(re.search(r"pid (\d+)", r.stdout)[1])
+        first = wait_dispatch_json(self.root, lambda x: x.get("mode") == "standing" and x.get("pid") != sup
+                                   and x["state"] == "running" and x.get("last_scan"), standing_proc(sup))
+        os.kill(first["pid"], signal.SIGKILL)  # the loop dies, as an OOM kill would
+        again = wait_dispatch_json(self.root, lambda x: x.get("restarts") == 1 and x["state"] == "running"
+                                   and x.get("pid") not in (sup, first["pid"]), standing_proc(sup))
+        self.assertEqual(again["supervisor"], sup)
+        log = (self.root / self.holder()["log"]).read_text()
+        self.assertIn("the loop crashed: killed by SIGKILL; restart 1 of 1 in 0.2s", log)
+        os.kill(again["pid"], signal.SIGKILL)  # a second crash in a row: past restarts = 1
+        self.wait_until(lambda: not self.alive(sup), "the supervisor giving up")
+        rec = dispatch_json(self.root)
+        self.assertEqual(rec["state"], "stopped")
+        self.assertIn("killed by SIGKILL; 2 crash(es) in a row, past restarts = 1: not restarted", rec["why"])
+        r = self.ergon("dispatch", "--standing")  # the lock went with the supervisor: a new one starts
+        self.assertIn("standing dispatch started", r.stdout)
+
+    def test_a_plain_or_watch_dispatch_refuses_beside_a_standing_one(self):
+        """T-374: one dispatcher per checkout, so status.json stays the standing loop's."""
+        r = self.ergon("dispatch", "--standing")
+        sup = int(re.search(r"pid (\d+)", r.stdout)[1])
+        loop = wait_dispatch_json(self.root, lambda x: x.get("mode") == "standing" and x.get("pid") != sup
+                                  and x["state"] == "running" and x.get("last_scan"), standing_proc(sup))
+        log = self.holder()["log"]
+        for extra in ([], ["--watch", "--budget-total", "1"]):
+            r = self.ergon("dispatch", *extra, check=False)
+            self.assertNotEqual(r.returncode, 0, extra)
+            self.assertIn(f"refused: a standing dispatch runs in this checkout: pid {sup}, log {log}", r.stderr)
+            rec = dispatch_json(self.root)
+            self.assertEqual((rec["mode"], rec["pid"], rec["supervisor"]), ("standing", loop["pid"], sup), rec)
+        r = self.ergon("dispatch", "--dry-run")  # a dry run only reads: it still runs
+        self.assertNotIn("refused", r.stdout + r.stderr)
+        self.assertEqual(dispatch_json(self.root)["pid"], loop["pid"])
+
+    def test_standing_refuses_without_budget_cap_in_an_agent_shell_or_with_run_flags(self):
+        agent = clean_env(PATH=self.env["PATH"], AI_AGENT="1")
+        r = self.ergon("dispatch", "--standing", check=False, env=agent)
+        self.assertIn("refused: running inside an agent shell", r.stderr)
+        r = self.ergon("dispatch", "--stop", check=False, env=agent)
+        self.assertIn("refused: running inside an agent shell", r.stderr)
+        r = self.ergon("dispatch", "--standing", "--jobs", "4", check=False)
+        self.assertIn("--standing doesn't take --jobs", r.stderr)
+        r = self.ergon("dispatch", "--standing", "--budget-total", "4", check=False)
+        self.assertIn("--standing doesn't take --budget-total", r.stderr)
+        r = self.ergon("dispatch", "--standing-role", "supervisor", "--standing-lock-fd", "0", check=False,
+                       env=agent)  # the hidden role, run by hand: no way round the checks
+        self.assertIn("refused: running inside an agent shell", r.stderr)
+        r = self.ergon("dispatch", "--standing-role", "supervisor", "--standing-lock-fd", "0", check=False)
+        self.assertIn("refused: --standing-role supervisor runs only as --standing starts it", r.stderr)
+        self.assertFalse((self.root / "tasks" / "runs" / "dispatch" / "standing.lock").exists())
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text().replace("budget_cap = 5\n", ""))
+        r = self.ergon("dispatch", "--standing", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refused: --standing needs budget_cap", r.stderr)
+        cfg.write_text(cfg.read_text() + "jobs_typo = 1\n")  # inside [standing]: an unknown key
+        r = self.ergon("dispatch", "--status", check=False)
+        self.assertIn("[standing] takes jobs", r.stderr)
+
+
+
+    def test_foreground_keeps_the_lock_log_status_and_stop(self):
+        """T-333: `--standing --foreground` is what a login unit runs: no detaching, but the same lock,
+        log, status file and --stop, and it exits 0 after a stop (so "restart on failure" leaves it be)."""
+        unit_out = Path(self.tmp.name) / "unit.out"
+        for sig in ("--stop", signal.SIGTERM):  # --stop, then the service manager's own stop (launchd)
+            with open(unit_out, "w") as f:
+                fg = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--standing", "--foreground"],
+                                      cwd=self.root, env=self.env, stdout=f, stderr=subprocess.STDOUT)
+            self.addCleanup(fg.kill)
+            rec = wait_dispatch_json(self.root, lambda x: x.get("mode") == "standing" and x.get("supervisor") == fg.pid
+                                     and x["state"] == "running" and x.get("last_scan"), fg)
+            self.assertNotEqual(rec["pid"], fg.pid)  # the loop is its child, as under --standing
+            info = self.holder()
+            self.assertEqual(info["pid"], fg.pid)
+            self.assertRegex(info["log"], r"^tasks/runs/dispatch-\d{8}-\d{6}\.log$")
+            self.assertIn(f"standing dispatch (foreground, pid {fg.pid}): log {info['log']}", unit_out.read_text())
+            self.assertIn("standing dispatch: supervisor pid", (self.root / info["log"]).read_text())
+            self.assertIn(f"standing: pid {fg.pid}, log {info['log']}", self.ergon("dispatch", "--status").stdout)
+            r = self.ergon("dispatch", "--standing", check=False)  # one per checkout, foreground or not
+            self.assertIn(f"already runs in this checkout: pid {fg.pid}", r.stdout + r.stderr)
+            if sig == "--stop":
+                self.assertIn(f"stopping the standing dispatch (pid {fg.pid})", self.ergon("dispatch", "--stop").stdout)
+            else:
+                fg.send_signal(sig)
+            self.assertEqual(fg.wait(timeout=30), 0)
+            rec = dispatch_json(self.root)
+            self.assertEqual((rec["state"], rec["why"]), ("stopped", "--stop"), rec)
+            self.assertIn("no standing dispatch runs", self.ergon("dispatch", "--stop").stdout)  # the lock went with it
+
+    def test_foreground_and_write_go_with_standing_and_unit(self):
+        r = self.ergon("dispatch", "--foreground", check=False)
+        self.assertIn("--foreground goes with --standing", r.stderr)
+        r = self.ergon("dispatch", "--write", check=False)
+        self.assertIn("--write goes with --unit", r.stderr)
+        agent = clean_env(PATH=self.env["PATH"], AI_AGENT="1")
+        r = self.ergon("dispatch", "--standing", "--foreground", check=False, env=agent)
+        self.assertIn("refused: running inside an agent shell", r.stderr)
+
+
+class TestUnit(DispatchProject):
+    """T-333: `dispatch --unit launchd|systemd` prints a login unit running this checkout's
+    `--standing --foreground`; --write saves it to the service folder, never loading it."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        self.env = dict(self.env, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / "xdg"))
+
+    def test_launchd_plist(self):
+        import plistlib
+        r = self.ergon("dispatch", "--unit", "launchd")
+        pl = plistlib.loads(r.stdout.encode())
+        args = pl["ProgramArguments"]
+        self.assertEqual(args[-3:], ["dispatch", "--standing", "--foreground"])
+        self.assertTrue(all(Path(a).is_absolute() for a in args[:-3]), args)
+        self.assertEqual(args[:-3], [sys.executable, str(ERGON.resolve())])  # run as `python path/to/ergon`
+        self.assertEqual(Path(pl["WorkingDirectory"]).resolve(), self.root.resolve())
+        self.assertRegex(pl["Label"], r"^dev\.ergon\.dispatch\.[a-z0-9-]+-[0-9a-f]{8}$")
+        self.assertEqual(pl["EnvironmentVariables"]["PATH"], self.env["PATH"])  # finds claude and git
+        self.assertEqual((pl["RunAtLoad"], pl["KeepAlive"]), (True, {"SuccessfulExit": False}))
+        self.assertEqual(Path(pl["StandardOutPath"]).resolve(),
+                         (self.root / "tasks" / "runs" / "dispatch" / "service.log").resolve())
+        self.assertTrue((self.root / "tasks" / "runs" / "dispatch").is_dir())
+        self.assertIn("launchctl bootstrap gui/$(id -u)", r.stderr)
+        self.assertIn(f"Library/LaunchAgents/{pl['Label']}.plist", r.stderr)
+        self.assertFalse((self.home / "Library").exists())  # printing writes nothing in the home folder
+
+    def test_systemd_service(self):
+        import configparser
+        r = self.ergon("dispatch", "--unit", "systemd")
+        cp = configparser.ConfigParser(interpolation=None, strict=True)
+        cp.optionxform = str
+        cp.read_string(r.stdout)
+        sv = cp["Service"]
+        self.assertEqual(sv["ExecStart"].split(), [sys.executable, str(ERGON.resolve()),
+                                                   "dispatch", "--standing", "--foreground"])
+        self.assertEqual(Path(sv["WorkingDirectory"]).resolve(), self.root.resolve())
+        self.assertEqual(sv["Environment"], f'"PATH={self.env["PATH"]}"')
+        self.assertEqual((sv["Restart"], sv["KillSignal"], sv["KillMode"]), ("on-failure", "SIGINT", "mixed"))
+        log = self.root / "tasks" / "runs" / "dispatch" / "service.log"
+        self.assertEqual(Path(sv["StandardOutput"].removeprefix("append:")).resolve(), log.resolve())
+        self.assertEqual(cp["Install"]["WantedBy"], "default.target")
+        self.assertIn("systemctl --user enable --now ergon-dispatch-", r.stderr)
+        self.assertFalse((self.home / "xdg").exists())
+
+    def test_ergon_script_path_and_systemd_quoting(self):
+        from ergon import dispatch as D
+        script = Path(self.tmp.name) / "my bin" / "ergon"
+        script.parent.mkdir()
+        script.write_text("#!/bin/sh\n")
+        script.chmod(0o755)
+        self.assertEqual(D.unit_ergon_argv(str(script)), [str(script.resolve())])  # the installed `ergon`
+        self.assertEqual(D.unit_ergon_argv(str(ERGON / "__main__.py"))[0], sys.executable)
+        self.assertEqual(D._systemd_quote("/a/my bin/ergon"), '"/a/my bin/ergon"')
+        self.assertEqual(D._systemd_quote("50%$x"), '"50%%$$x"')
+        self.assertEqual(D._systemd_quote("/a/b"), "/a/b")
+
+    def test_write_saves_it_unloaded_and_refuses_an_agent_shell(self):
+        import plistlib
+        agent = dict(self.env, AI_AGENT="1")
+        r = self.ergon("dispatch", "--unit", "launchd", "--write", check=False, env=agent)
+        self.assertIn("refused: running inside an agent shell", r.stderr)
+        self.assertFalse((self.home / "Library").exists())
+        r = self.ergon("dispatch", "--unit", "launchd", "--write")
+        saved = list((self.home / "Library" / "LaunchAgents").glob("dev.ergon.dispatch.*.plist"))
+        self.assertEqual(len(saved), 1, saved)
+        self.assertIn(f"wrote {saved[0]} (not loaded", r.stdout)
+        self.assertIn("launchctl bootstrap", r.stdout)
+        self.assertEqual(Path(plistlib.loads(saved[0].read_bytes())["WorkingDirectory"]).resolve(),
+                         self.root.resolve())
+        self.assertIn(f"unchanged {saved[0]}", self.ergon("dispatch", "--unit", "launchd", "--write").stdout)
+        r = self.ergon("dispatch", "--unit", "systemd", "--write")
+        saved = list((self.home / "xdg" / "systemd" / "user").glob("ergon-dispatch-*.service"))
+        self.assertEqual(len(saved), 1, saved)
+        self.assertIn(f"wrote {saved[0]}", r.stdout)
+        self.assertIn("systemctl --user daemon-reload", r.stdout)
+        self.assertIn("dispatch: stopped (never ran)", self.ergon("dispatch", "--status").stdout)  # nothing started
+
+def standing_proc(pid):
+    """What wait_dispatch_json kills and reads on a timeout, for the standing supervisor `pid` (not
+    this test's child)."""
+    class P:
+        def kill(self):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+        def communicate(self):
+            return (f"(standing dispatch, pid {pid})", None)
+    return P()
 
 if __name__ == "__main__":
     unittest.main()

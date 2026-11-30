@@ -23,6 +23,7 @@ from . import config as _config
 from . import history as _history
 
 PROBE_TIMEOUT = 90  # seconds
+PROBE_BUDGET = 0.25  # USD: the probe's --max-budget-usd (it costs about $0.003), so no call goes uncapped
 POOL = 10  # the last this many same-window measurements make the rate
 
 
@@ -35,7 +36,9 @@ def enabled():
 
 def parse(out):
     """The 5-hour window in `claude -p --output-format stream-json` output, as
-    {"utilization": 0..1, "resets_at": epoch seconds, "cost": the call's USD}, or None."""
+    {"utilization": 0..1, "resets_at": epoch seconds, "cost": the call's USD}, or None. When the
+    event also carries the weekly window, it comes as "seven_day": {"utilization", "resets_at"}
+    (budget_cap's "N%/7d" measures against it)."""
     win, cost = None, 0.0
     for line in (out or "").splitlines():
         try:
@@ -54,6 +57,9 @@ def parse(out):
             w = {"utilization": info["utilization"], "resetsAt": info.get("resetsAt")}
         if isinstance(w, dict) and isinstance(w.get("utilization"), (int, float)):
             win = {"utilization": float(w["utilization"]), "resets_at": w.get("resetsAt")}
+            wk = (info.get("unifiedWindows") or {}).get("seven_day")
+            if isinstance(wk, dict) and isinstance(wk.get("utilization"), (int, float)):
+                win["seven_day"] = {"utilization": float(wk["utilization"]), "resets_at": wk.get("resetsAt")}
     return dict(win, cost=cost) if win else None
 
 
@@ -66,6 +72,7 @@ def _probe_out():
             return None
         with tempfile.TemporaryDirectory() as cwd:  # no project hooks or CLAUDE.md to load
             return _dispatch.run_proc(["claude", "-p", "--model", "haiku", "--max-turns", "1",
+                                       "--max-budget-usd", str(PROBE_BUDGET),
                                        "--output-format", "stream-json", "--verbose", "Reply: ok"],
                                       cwd, PROBE_TIMEOUT)[0]
     except _config.NotConfigured:
@@ -112,20 +119,27 @@ def measure(before, after, cost):
     same = before.get("resets_at") == after.get("resets_at") and after["utilization"] >= before["utilization"]
     row = {"before": before["utilization"], "after": after["utilization"], "resets_at": after.get("resets_at"),
            "cost": round(cost + before.get("cost", 0) + after.get("cost", 0), 6), "same": same}
+    wb, wa = before.get("seven_day"), after.get("seven_day")
+    if wb and wa:  # the weekly window too, the same way: rate(window="7d") pools these
+        row.update(week_before=wb["utilization"], week_after=wa["utilization"], week_resets_at=wa.get("resets_at"),
+                   week_same=wb.get("resets_at") == wa.get("resets_at") and wa["utilization"] >= wb["utilization"])
     _history.record("window", **row)
     return row
 
 
-def rate(rows=None):
+def rate(rows=None, window="5h"):
     """(percentage points of the 5-hour window per USD, how many runs measured it), pooled over
-    the last POOL same-window `window` rows; (None, 0) before any."""
+    the last POOL same-window `window` rows; (None, 0) before any. window="7d": the same for the
+    weekly window, from the rows that read it too."""
     rows = _history.read() if rows is None else rows
-    got = [r for r in rows if r.get("event") == "window" and r.get("same")
+    b, a, same = ("week_before", "week_after", "week_same") if window == "7d" else ("before", "after", "same")
+    got = [r for r in rows if r.get("event") == "window" and r.get(same)
+           and isinstance(r.get(b), (int, float)) and isinstance(r.get(a), (int, float))
            and isinstance(r.get("cost"), (int, float)) and r["cost"] > 0][-POOL:]
     dollars = sum(r["cost"] for r in got)
     if not got or dollars <= 0:
         return None, 0
-    points = sum(100 * (r["after"] - r["before"]) for r in got)
+    points = sum(100 * (r[a] - r[b]) for r in got)
     return points / dollars, len(got)
 
 

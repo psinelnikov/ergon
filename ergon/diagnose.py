@@ -50,9 +50,12 @@ and a `diagnosis_next` history row for it:
 - replan: a proposed human-tier task is filed, as dispatch.file_human does, and the blocked task
   depends on it.
 Once only: a task that blocks again for the same reason (reason_key) after a retry gets no next
-step at all, whatever NEXT says, and its Notes say it waits for a human. Nothing here changes a
-task's tier, touches: or accept:; the blocked task's status (retry) and depends: (fix, replan)
-are all it changes.
+step at all, whatever NEXT says, and its Notes say it waits for a human. And retries are capped at
+one per approval (T-362), whatever the reason: a free-text reason a worker rewords gets past
+reason_key, so a NEXT: retry is refused once a retry has moved the task to ready since its last
+`approved` row (retried_since_approval); a human's new approval is what earns another. Nothing
+here changes a task's tier, touches: or accept:; the blocked task's status (retry) and depends:
+(fix, replan) are all it changes.
 """
 import datetime
 import hashlib
@@ -85,7 +88,7 @@ PROMPT = """Diagnose why task {id} blocked.
 
 You run in {where}, and you are read-only. The dispatcher writes your DIAGNOSIS and NEXT lines to the
 task's Notes and acts on NEXT: it files a fix's TASK block as a task {id} depends on, moves {id} back to
-ready for a retry (once per cause, and only if its approval still holds), or files a human task for a
+ready for a retry (once per approval, and only if that approval still holds), or files a human task for a
 replan. It checks that every checkout and the task's worktree are as they were when you started, and
 writes nothing if one isn't.
 
@@ -500,7 +503,7 @@ def _run(t, row, args, log, info):
     if not got["diagnosis"]:
         return "the reply has no DIAGNOSIS line; nothing written"
     info.update(got)
-    once = retried_for(t["id"], reason_key(row.get("reason")))
+    once = retried_for(t["id"], reason_key(row.get("reason"))) or retried_since_approval(t["id"])
     # a gate run, outside the lock; not for a retry the once-only rule refuses anyway
     gate = gate_check(t, row, base) if info["next"] == "retry" and not once else None
     with _gitops.state_lock("diagnose"):
@@ -563,6 +566,22 @@ def filed_by_block(tid, row):
         elif found and r.get("event") == "created" and r.get("by") == "blocked" and r.get("source") == tid:
             hid = r.get("task")
     return hid
+
+
+def retried_since_approval(tid):
+    """The newest `diagnosis_next` row of a retry that moved task tid to ready since tid's last
+    `approved` history row (since its first row if it has none), or None. The once-only cap
+    (T-362): one retry per approval, whatever the block's reason, so rewording can't earn a second.
+    Invariant: history rows are in the order they were written, so `since` is file order."""
+    found = None
+    for r in _history.read():
+        if r.get("task") != tid:
+            continue
+        if r.get("event") == "approved":
+            found = None
+        elif r.get("event") == "diagnosis_next" and r.get("step") == "retry" and r.get("moved"):
+            found = r
+    return found
 
 
 def gate_layer(row):
@@ -692,7 +711,9 @@ def next_step(t, row, info, gate, epics):
             text = (f"fix — filed {fid} ({st}" + (", approved by inheritance" if st == "ready" else f": {why}")
                     + f"); {tid} now depends on it")
     elif kind == "retry":
-        why = retry_problem(t, tasks, gate)
+        prior = retried_since_approval(tid)
+        why = (prior and f"it was already retried once since its approval (the retry of {prior.get('at')}), "
+               "and a second retry needs a new approval") or retry_problem(t, tasks, gate)
         if gate:
             out["gate"] = {"layer": gate[0], "green": not gate[1]}
         if why:
@@ -716,7 +737,7 @@ def next_step(t, row, info, gate, epics):
                        f"closes {human} or drops it with `ergon reject {human} --reason R` (`ergon review` "
                        f"lists it)" if human else "")
                     + (f"; it still waits on {', '.join(rest)}" if rest else "")
-                    + "; a second block for the same reason waits for a human")
+                    + "; a second block for the same reason, or a second retry, waits for a human")
     else:
         hid, _ = _dispatch.file_human(t, info["note"], epics, by="diagnose")
         out.update(filed=hid, status="proposed")

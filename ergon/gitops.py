@@ -479,15 +479,16 @@ def journal_entry(eid, model="sonnet", budget=None):
     return path
 
 
-def flush_journals():
-    """Write the entries of epics finished by this command, unless `journal = false`. Call it
-    with no lock held. A failure prints one warning and never fails the command."""
+def flush_journals(budget=None):
+    """Write the entries of epics finished by this command, unless `journal = false`, each call
+    capped at `budget` USD when given. Call it with no lock held. A failure prints one warning and
+    never fails the command."""
     queue, JOURNAL_QUEUE[:] = list(dict.fromkeys(JOURNAL_QUEUE)), []
     if not _config.JOURNAL:
         return
     for eid in queue:
         try:
-            path = journal_entry(eid)
+            path = journal_entry(eid, budget=budget)
             print(f"{eid} journal entry: {path.relative_to(_config.HOME)}")
         except GitError as err:
             print(f"warning: no journal entry for {eid}: {err}", file=sys.stderr)

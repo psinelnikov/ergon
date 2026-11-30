@@ -248,6 +248,33 @@ class TestMerge(Shared):
         self.assertIn("status: doing", text)
         self.assertNotIn("limited:", text)
 
+    def test_a_lost_diagnosis_claim_is_reported_as_one(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from ergon import dispatch, shared
+        self.assertEqual(shared.DIAGNOSE_CLAIM, dispatch.DIAGNOSE_CLAIM)
+        def doc(claim=None):
+            mark = f"diagnosing: {claim}\n" if claim else ""
+            return f"---\nid: T-001\ntitle: One\ntier: haiku\nstatus: blocked\n{mark}---\n\n## What\nx\n"
+        base = doc()
+        ours = doc("tester@here until 2026-01-01T01:00Z (aaaa)")
+        from unittest import mock
+        with mock.patch.object(shared, "remote", lambda: "origin"), \
+                mock.patch.object(shared, "local_name", lambda: "Tester"):
+            for theirs, says in ((doc("ann@there until 2026-01-01T01:00Z (bbbb)"),
+                                  "has it claimed by ann@there until 2026-01-01T01:00Z (bbbb) first"),
+                                 (base, None)):
+                text, said = shared.merge_item("T-001", base, ours, theirs)[:2]
+                if says:
+                    self.assertEqual(said, [f"T-001: dropped this clone's diagnosis claim: origin {says}"])
+                    self.assertIn("diagnosing: ann@there", text)
+                else:  # only this clone claimed: no clash, the claim stands
+                    self.assertEqual(said, [])
+                    self.assertIn("diagnosing: tester@here", text)
+            # claimed and released on the remote since the base: still this clone's claim lost
+            claimed = doc("ann@there until 2026-01-01T00:30Z (cccc)")
+            said = shared.merge_item("T-001", claimed, ours, doc())[1]
+            self.assertEqual(said, ["T-001: dropped this clone's diagnosis claim: origin had it claimed and released first"])
+
     def test_a_status_move_the_remote_didnt_race_applies(self):
         self.approved_start()
         self.ergon(self.a, "set", "T-001", "tier_why=Edited on A")
@@ -745,6 +772,48 @@ class TestDispatchClaims(Shared):
         self.assertEqual(self.workers(), [])
         self.assertEqual(self.status(self.a, "T-001"), "ready")
         self.assertIn("would run  T-001", self.ergon(self.a, "dispatch", "--dry-run", env=agent).stdout)
+
+    def test_two_dispatchers_diagnose_one_block_once(self):
+        # T-373: a diagnosis is claimed (`diagnosing:` on the task, pushed) before its opus call, so a
+        # second dispatcher sharing the state leaves the block alone while it runs
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        seen = Path(self.tmp.name) / "diagnose.jsonl"
+        env = dict(self.env_a, FAKE_RESULT="RESULT: blocked — the test db is down", FAKE_DIAGNOSE_SEEN=str(seen),
+                   FAKE_DIAGNOSE="DIAGNOSIS: the test db was down\nNEXT: replan — a human picks a db")
+        self.ergon(self.a, "dispatch", "--budget-total", "0.01", env=env)  # the worker's $0.01 holds the diagnosis
+        self.assertEqual(self.status(self.a, "T-001"), "blocked")
+        self.assertFalse(seen.exists())
+        path = self.task(self.a, "T-001").relative_to(self.a / "tasks").as_posix()
+        remote = lambda: sh("git", "show", f"ergon-state:{path}", cwd=self.remote).stdout
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch"], cwd=self.a, env=dict(env, FAKE_SLEEP="4"),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            for _ in range(200):  # until the first's claim is on the remote (its diagnosis is running then)
+                if "\ndiagnosing: ann@" in remote():
+                    break
+                time.sleep(0.05)
+            self.assertRegex(remote(), rf"(?m)^diagnosing: ann@{re.escape(self.host)} until "
+                                       r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \([0-9a-f]{8}\)$")
+            r = self.ergon(self.a, "dispatch", env=env)
+            self.assertIn(f"claimed  diagnose T-001  another dispatcher holds it (ann@{self.host} until ", r.stdout)
+            self.assertNotIn("read-only, the block of", r.stdout)
+            dry = self.ergon(self.a, "dispatch", "--dry-run", env=env).stdout
+            self.assertIn("claimed  diagnose T-001  another dispatcher holds it", dry)
+            self.assertNotIn("would run  diagnose", dry)
+            out, err = p.communicate(timeout=120)
+        finally:
+            if p.poll() is None:
+                p.kill()
+        self.assertEqual(p.returncode, 0, out + err)
+        self.assertIn("diagnosed T-001  the test db was down", out)
+        self.assertEqual(len(seen.read_text().splitlines()), 1)  # one opus call for the one block
+        self.assertNotIn("\ndiagnosing:", remote())  # released as it ended, and pushed
+        self.assertNotIn("\ndiagnosing:", self.task(self.a, "T-001").read_text())
+        log = sh("git", "log", "--format=%B", "ergon-state", cwd=self.remote).stdout
+        self.assertIn(f"Diagnosis of T-001 claimed by ann@{self.host} in {self.a}", log)
+        self.ergon(self.a, "dispatch", env=env)  # diagnosed now: no dispatcher runs it again
+        self.assertEqual(len(seen.read_text().splitlines()), 1)
 
     # --- accept / reject / close sync before and after (T-064)
     def remote_status(self, tid):

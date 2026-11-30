@@ -605,6 +605,24 @@ def blocked_parts(t, tasks, rows):
     return out + [f"act: <code>{esc(v['act'])}</code>"]
 
 
+def dispatch_block(v):
+    """The board's Dispatch section from tasks.dispatch_view() `v` (T-331): the state line, the spend
+    and what's left, the start command when it isn't running, and the spend by kind in the period.
+    The ids are what serve.js refreshes from /live.json; every value is escaped (a crash's `why` is
+    an exception's text)."""
+    auto = set(_tasks.AUTO_KINDS)
+    kinds = "".join(f'<tr><td>{esc(k)}</td><td>{"automatic" if k in auto else "worker"}</td>'
+                    f'<td class=num>{money(x)}</td></tr>' for k, x in v["kinds"].items())
+    start = v["start"] or ""
+    return (f'<h2 id=dispatch>Dispatch</h2><p><b id=dispatch-line>{esc(v["line"])}</b></p>'
+            f'<p id=dispatch-spend class=muted{"" if v["spend_line"] else " hidden"}>{esc(v["spend_line"] or "")}</p>'
+            f'<p id=dispatch-start{"" if start else " hidden"}>start it from your own terminal: '
+            f'<code id=dispatch-cmd>{esc(start)}</code></p>'
+            f'<div class=table><table><thead><tr><th>kind</th><th>step</th><th>spent in '
+            f'<span id=dispatch-period>{esc(v["period"])}</span></th></tr></thead>'
+            f'<tbody id=dispatch-kinds>{kinds}</tbody></table></div>')
+
+
 def board_page(nonce):
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
     rows = _history.read()
@@ -626,6 +644,7 @@ def board_page(nonce):
              '<th>elapsed</th><th>round</th><th>spent</th><th class=hide-narrow>tokens</th>'
              '<th class=hide-narrow>last</th><th>title</th></tr></thead>'
              f'<tbody id=live-body>{live_rows(lv, now)}</tbody></table></div>')
+    b.append(dispatch_block(_tasks.dispatch_view(now, rows)))
     open_ = [t for t in tasks.values() if t["status"] not in ("done", "dropped")]
     waiting = sorted((t for t in open_ if t["status"] in ("proposed", "ready", "blocked")
                       and prio_score(t, tasks) is not None), key=lambda t: prio_key(t, tasks))
@@ -1878,8 +1897,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/metrics":
                 return self._send(200, metrics_page(query, nonce).encode(), "text/html; charset=utf-8", head, nonce)
             if path == "/live.json":
-                tasks = _tasks.load(_config.ITEMS)
-                data = {"now_ts": time.time(), "counts": counts(tasks), "doing": live(tasks, _history.read())}
+                tasks, rows = _tasks.load(_config.ITEMS), _history.read()
+                data = {"now_ts": time.time(), "counts": counts(tasks), "doing": live(tasks, rows),
+                        "dispatch": _tasks.dispatch_view(rows=rows)}
                 return self._send(200, json.dumps(data).encode(), "application/json", head)
             m = re.fullmatch(r"/e/(E-\d{3,})", path)
             if m:
