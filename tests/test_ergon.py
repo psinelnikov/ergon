@@ -633,8 +633,9 @@ class TestBasics(Project):
                           ("WebFetch", {"url": "https://example.com"}), ("Task", {"prompt": "x"})):
             self.assertIn("read-only", self.guard(tool, inp, ro) or "", tool)
         # without the flag none of this changes: a worker's guard still lets a plain write through
-        self.assertIsNone(self.guard("Bash", {"command": "echo x > README.md"}))
-        self.assertIsNone(self.guard("Write", {"file_path": p, "content": "x"}))
+        # (to a file the trunk's checkout doesn't track: a tracked one is refused there, T-346)
+        self.assertIsNone(self.guard("Bash", {"command": "echo x > notes.txt"}))
+        self.assertIsNone(self.guard("Write", {"file_path": str(self.root / "notes.txt"), "content": "x"}))
         self.assertIn("is a human's", self.guard("Bash", {"command": "ergon review --interactive"}, ro))
         # it fails closed: outside an ergon project it refuses, where the plain guard stays silent
         bare = Path(self.tmp.name) / "bare"
@@ -648,7 +649,60 @@ class TestBasics(Project):
                 f"config.configure({str(self.root)!r}); print(dispatch.worker_settings())")
         worker = json.loads(sh(sys.executable, "-c", code, cwd=self.root, env=self.env).stdout)["hooks"]["PreToolUse"][0]
         self.assertNotIn("--read-only", worker["hooks"][0]["command"])
-        self.assertEqual(worker["matcher"], "Edit|Write|MultiEdit|Bash")
+        self.assertEqual(worker["matcher"], "Edit|Write|MultiEdit|NotebookEdit|Bash")
+
+    def test_guard_refuses_agent_code_edits_in_the_trunk_checkout(self):
+        """T-346: code changes only inside a task's worktree. In the trunk's checkout an agent's Edit,
+        Write, MultiEdit or NotebookEdit of a tracked file, and a shell write naming one, are refused and
+        sent to `ergon new task`; a dispatched worker in its own worktree edits freely. Task bodies,
+        .claude/ scratch, untracked files and reads stay allowed."""
+        (self.root / "ergon").mkdir()
+        (self.root / "ergon" / "cli.py").write_text("x = 1\n")
+        (self.root / ".claude").mkdir(exist_ok=True)
+        (self.root / ".claude" / "settings.json").write_text("{}\n")
+        sh("git", "add", "-A", "-f", cwd=self.root)
+        sh("git", "commit", "-qm", "code", cwd=self.root)
+        readme, cli = str(self.root / "README.md"), str(self.root / "ergon" / "cli.py")
+        why = "tracked in the trunk's checkout"
+        for tool, inp in (("Edit", {"file_path": cli, "old_string": "x = 1", "new_string": "x = 2"}),
+                          ("Write", {"file_path": readme, "content": "ho\n"}),
+                          ("MultiEdit", {"file_path": readme, "edits": [{"old_string": "hi", "new_string": "ho"}]}),
+                          ("NotebookEdit", {"notebook_path": readme, "new_source": "x"}),
+                          ("Write", {"file_path": str(self.root / "ERGON" / "CLI.PY"), "content": "x"})):
+            got = self.guard(tool, inp) or ""
+            self.assertIn(why, got, (tool, inp))
+            self.assertIn("ergon new task", got)
+            self.assertIn(why, self.guard(tool, inp, "--worker") or "", (tool, inp))
+        for cmd in ("echo x > README.md", "echo x >> 'README.md'", "sed -i '' s/x/y/ ergon/cli.py",
+                    "cd ergon && sed -i.bak s/x/y/ cli.py", "rm -rf ergon", "git rm -q README.md",
+                    "mv README.md R.md", "cp /tmp/x README.md", "ls | tee -a README.md",
+                    "bash -c 'echo 1 > README.md'", "sh <<'EOF'\ncd ergon\necho 1 > cli.py\nEOF",
+                    "sudo truncate -s 0 README.md", f"echo x > {readme}"):
+            self.assertIn(why, self.guard("Bash", {"command": cmd}) or "", cmd)
+        self.assertIn(why, self.guard("Bash", {"command": "echo x > cli.py"}, cwd=self.root / "ergon") or "")
+        # Allowed in the trunk's checkout: reads (a redirect elsewhere), new untracked files, .claude/
+        # scratch even where tracked, heredoc data naming a file, and task files and their bodies.
+        for cmd in ("grep x README.md > /tmp/out 2>&1", "cp README.md /tmp/r.md", "cat ergon/cli.py | tee /tmp/l",
+                    "echo x > notes.txt", "echo '{}' > .claude/settings.json", "git status",
+                    "cat > /tmp/t.py <<'EOF'\nopen('README.md', 'w')\nprint(1) > README.md\nEOF",
+                    'git commit -qm "x > README.md"'):
+            self.assertIsNone(self.guard("Bash", {"command": cmd}), cmd)
+        for path in (self.root / "notes.txt", self.root / ".claude" / "settings.json", self.root / ".claude" / "x.md"):
+            self.assertIsNone(self.guard("Write", {"file_path": str(path), "content": "x"}), path)
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        f = str(self.task_file("T-001"))
+        self.assertIsNone(self.guard("Edit", {"file_path": f, "old_string": "## What", "new_string": "## What\nmore"}))
+        # A dispatched worker in its task worktree edits and writes its own copy of the same files.
+        wt = self.root / ".claude" / "worktrees" / "T-001"
+        sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), cwd=self.root)
+        for tool, inp in (("Edit", {"file_path": str(wt / "ergon" / "cli.py"), "old_string": "x = 1", "new_string": "x = 2"}),
+                          ("Write", {"file_path": str(wt / "README.md"), "content": "ho\n"}),
+                          ("Bash", {"command": "echo x > README.md && cd ergon && sed -i.bak s/x/y/ cli.py"}),
+                          ("Bash", {"command": "git rm -q README.md && git commit -qm 'Drop it (T-001)'"})):
+            self.assertIsNone(self.guard(tool, inp, "--worker", cwd=wt), (tool, inp))
+        # but not the trunk's copy, named from there
+        self.assertIn(why, self.guard("Bash", {"command": f"echo x > {readme}"}, "--worker", cwd=wt) or "")
+        self.assertIn(why, self.guard("Bash", {"command": "echo x > ../../../README.md"}, "--worker", cwd=wt) or "")
 
     def test_guard_logs_refusal_to_history(self):
         from ergon import history
@@ -886,7 +940,7 @@ class TestBasics(Project):
         self.assertIn("alias.st", config_edit_reason(str(p), "Edit", {"old_string": "st = status",
                                                                        "new_string": "st = !ergon approve T-1"}))
         # Text git won't read as config isn't config: a Python file, Markdown showing an alias.
-        for name, content in [("t.py", f"ALIAS = {alias!r}\n"), ("README.md", f"# Aliases\n\n```\n{alias}```\n")]:
+        for name, content in [("t.py", f"ALIAS = {alias!r}\n"), ("NOTES.md", f"# Aliases\n\n```\n{alias}```\n")]:
             self.assertIsNone(self.guard("Write", {"file_path": str(self.root / name), "content": content}))
         self.assertEqual(git_config_entries('[alias] x = "a ; b" ; c\n[Diff "My Tool"]\ntextconv = f\\\n g\nflag\n'),
                          [("alias.x", "a ; b"), ("diff.My Tool.textconv", "f g"), ("diff.My Tool.flag", None)])
@@ -7349,9 +7403,12 @@ class TestBreakdown(DispatchProject):
         self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=self.root).stdout, head)
         self.assertFalse((Path(self.tmp.name) / "out").exists())
         self.assertIn("proposed T-001  (breakdown E-001)", out)  # the checkout stayed clean, so it filed
-        # A worker's guard lets the same shell writes through (they're its job): read-only mode stopped them.
+        # A worker's guard lets the same shell writes through in its worktree (they're its job): read-only
+        # mode stopped them. In the trunk's checkout the guard refuses the two to a tracked file (T-346).
+        wt = self.root / ".claude" / "worktrees" / "T-009"
+        sh("git", "worktree", "add", "-q", "-b", "task/T-009", str(wt), cwd=self.root)
         for call in calls[:3]:
-            self.assertIsNone(self.guard("Bash", call["tool_input"], "--worker"))
+            self.assertIsNone(self.guard("Bash", call["tool_input"], "--worker", cwd=wt))
         argv = self.calls()[0]["argv"]
         hooks = json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"]
         self.assertEqual(hooks[0]["matcher"], "*")
@@ -9866,9 +9923,9 @@ class TestPolicies(TestReview):
         # Relative writes elsewhere, and heredoc data that only mentions the dirs, still pass.
         for cmd, cwd in (("cd tasks && echo x > notes.md", None),
                          ("cd docs && echo x > items/T-001.md", None),
-                         ("cd tasks && cd .. && echo x > README.md", None),
+                         ("cd tasks && cd .. && echo x > notes.txt", None),
                          ("cd tasks && cat > ../tests/test_x.py <<'EOF'\nf = 'items/T-001.md'\nEOF", None),
-                         ("echo x > ../README.md", tasks)):
+                         ("echo x > ../notes.txt", tasks)):
             self.assertIsNone(self.guard("Bash", {"command": cmd}, "--worker", cwd=cwd), cmd)
 
     def test_guard_task_dir_rule_follows_other_chdirs(self):
