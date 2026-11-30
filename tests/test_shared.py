@@ -248,6 +248,33 @@ class TestMerge(Shared):
         self.assertIn("status: doing", text)
         self.assertNotIn("limited:", text)
 
+    def test_a_lost_diagnosis_claim_is_reported_as_one(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from ergon import dispatch, shared
+        self.assertEqual(shared.DIAGNOSE_CLAIM, dispatch.DIAGNOSE_CLAIM)
+        def doc(claim=None):
+            mark = f"diagnosing: {claim}\n" if claim else ""
+            return f"---\nid: T-001\ntitle: One\ntier: haiku\nstatus: blocked\n{mark}---\n\n## What\nx\n"
+        base = doc()
+        ours = doc("tester@here until 2026-01-01T01:00Z (aaaa)")
+        from unittest import mock
+        with mock.patch.object(shared, "remote", lambda: "origin"), \
+                mock.patch.object(shared, "local_name", lambda: "Tester"):
+            for theirs, says in ((doc("ann@there until 2026-01-01T01:00Z (bbbb)"),
+                                  "has it claimed by ann@there until 2026-01-01T01:00Z (bbbb) first"),
+                                 (base, None)):
+                text, said = shared.merge_item("T-001", base, ours, theirs)[:2]
+                if says:
+                    self.assertEqual(said, [f"T-001: dropped this clone's diagnosis claim: origin {says}"])
+                    self.assertIn("diagnosing: ann@there", text)
+                else:  # only this clone claimed: no clash, the claim stands
+                    self.assertEqual(said, [])
+                    self.assertIn("diagnosing: tester@here", text)
+            # claimed and released on the remote since the base: still this clone's claim lost
+            claimed = doc("ann@there until 2026-01-01T00:30Z (cccc)")
+            said = shared.merge_item("T-001", claimed, ours, doc())[1]
+            self.assertEqual(said, ["T-001: dropped this clone's diagnosis claim: origin had it claimed and released first"])
+
     def test_a_status_move_the_remote_didnt_race_applies(self):
         self.approved_start()
         self.ergon(self.a, "set", "T-001", "tier_why=Edited on A")
