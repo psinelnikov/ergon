@@ -52,19 +52,32 @@ def _breakdown_totals(runs_dir, since, until, epic, sub="breakdown"):
     return out
 
 
+def _looks_like_run_log(path):
+    """Whether a runs/*.json whose name isn't RUN_LOG's still reads as a worker's log (a JSON object with
+    `claude -p`'s "result" or "total_cost_usd" key), so a misnamed log is still reported as skipped while any
+    other record kept there isn't. Invariant: every worker log `claude -p --output-format json` writes has
+    at least one of those keys. Never raises."""
+    try:
+        d = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(d, dict) and ("result" in d or "total_cost_usd" in d)
+
+
 def aggregate_stats(runs_dir, tasks, since=None, epic=None, until=None):
     """Per-tier numbers from the dispatch logs in runs_dir, joined with tasks (id -> meta).
     since / until: 'YYYY-MM-DD' (runs started that day or later / that day or earlier); epic: only that epic's tasks.
     Returns {"breakdown": {runs, cost} of the epic breakdown logs in runs_dir/breakdown/, "tiers": {tier: {runs, done, blocked, timeouts, cost}}, "repeat": {id: blocked
     count} for tasks blocked more than once, "skipped": logs that were unreadable, not JSON
-    (and not a timeout) or whose task is gone}. A reviewer's log (<ID>-<time>-review[N].json) and
+    (and not a timeout), whose task is gone, or misnamed but shaped like a worker log}. Any other JSON in
+    runs_dir whose name isn't a run log's (e.g. dispatch.json) isn't a log and is ignored. A reviewer's log (<ID>-<time>-review[N].json) and
     a fix round's worker log (<ID>-<time>-fix<N>.json) add their cost to the task's tier but
     aren't runs, and neither is a usage-limit stop (limits.stop). A run that ended `RESULT: asking` is a run, neither done nor blocked. Never raises on a bad log."""
     tiers, per_task, skipped = {}, {}, 0
     for log in sorted(Path(runs_dir).glob("*.json")):
         m = RUN_LOG.match(log.name)
         if not m:
-            skipped += 1
+            skipped += _looks_like_run_log(log)  # some other record (e.g. dispatch.json) isn't a log: not skipped
             continue
         t = tasks.get(m["id"])
         if t is None:

@@ -9075,7 +9075,9 @@ class TestStats(Project):
         (runs / "T-002-20261104-100000.json").write_text("")  # timed out
         (runs / "T-002-20261104-100000.err").write_text("timed out after 60 min\n")
         (runs / "T-001-20261105-100000.json").write_text("not json")
-        (runs / "junk.json").write_text("{}")
+        (runs / "junk.json").write_text(json.dumps({"result": "RESULT: done"}))  # misnamed log: skipped
+        (runs / "dispatch.json").write_text(json.dumps({"pid": 1, "beat": "x"}))  # not a log: ignored
+        (runs / "notes.json").write_text("not json")  # neither a log's name nor its shape: ignored
         out = self.ergon("stats", "--since", "2026-11-01").stdout
         rows = {l.split()[0]: l.split() for l in out.splitlines() if l.split()[:1] in (["sonnet"], ["haiku"])}
         self.assertEqual(rows["sonnet"], ["sonnet", "3", "1", "2", "67%", "$2.00", "$0.67", "0"])
