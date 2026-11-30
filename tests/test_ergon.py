@@ -2,6 +2,7 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import datetime
 import json
 import os
 import re
@@ -12592,6 +12593,93 @@ class TestDispatchStatus(DispatchProject):
         self.assertEqual([f.name for f in (self.root / "tasks" / "runs" / "dispatch").iterdir()],
                          ["status.json"])  # no temp file left behind
 
+
+
+class TestDispatchOnBoard(Project):
+    """T-331: `ergon board` and `ergon review` print dispatch's state line (dispatch_status()) and what
+    the automatic steps spent in budget_cap's period, read from the history, and what's left."""
+
+    def put_status(self, **fields):
+        now = time.time()
+        rec = dict({"pid": os.getpid(), "started": now - 60, "mode": "watch", "interval": 30, "beat": now,
+                    "last_scan": now, "state": "running", "spend": {}, "spent": 0, "cap_left": None}, **fields)
+        d = self.root / "tasks" / "runs" / "dispatch"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "status.json").write_text(json.dumps(rec))
+        return rec
+
+    def with_cap(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text("budget_cap = 20\n" + cfg.read_text())
+        at = lambda ago: datetime.datetime.fromtimestamp(time.time() - ago).astimezone().isoformat()
+        rows = [{"at": at(60), "event": "worker_end", "task": "T-001", "cost": 1.0},
+                {"at": at(50), "event": "review", "task": "T-001", "cost": 0.5},
+                {"at": at(40), "event": "prepped", "cost": 0.25},
+                {"at": at(30), "event": "diagnosed", "task": "T-001", "cost": 0.125},
+                {"at": at(20), "event": "breakdown", "by": "ergon breakdown", "cost": 9},  # by hand: not dispatch's
+                {"at": at(2 * 86400), "event": "prepped", "cost": 7}]  # before the cap's 24 hours
+        runs = self.root / "tasks" / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        (runs / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def both(self):
+        return [self.ergon(cmd).stdout for cmd in ("board", "review")]
+
+    def test_no_status_file_says_not_running_and_how_to_start(self):
+        for out in self.both():
+            self.assertIn("dispatch: not running", out)
+            self.assertIn("start it: ergon dispatch --watch --budget-total <USD>", out)
+        self.with_cap()  # with budget_cap, --standing is the start, and the spend still shows
+        for out in self.both():
+            self.assertIn("dispatch: not running", out)
+            self.assertIn("start it: ergon dispatch --standing", out)
+            self.assertIn("spent $1.88 in the last 24 hours: automatic steps $0.38 (prep $0.25, diagnose $0.12), "
+                          "workers and reviews $1.50; $18.12 left of budget_cap $20.00", out)
+
+    def test_running(self):
+        from ergon import limits
+        rec = self.put_status()
+        for out in self.both():
+            self.assertIn(f"dispatch  running since {limits.clock(rec['started'])} (watch)", out)
+            self.assertNotIn("start it:", out)
+            self.assertIn("spent $0.00 in this run: automatic steps $0.00, workers and reviews $0.00", out)
+
+    def test_paused(self):
+        from ergon import limits
+        self.with_cap()
+        until = time.time() + 3600
+        self.put_status(state="paused", why="usage limit", until=until, mode="standing")
+        for out in self.both():
+            self.assertIn(f"dispatch  paused until {limits.clock(until)}: usage limit", out)
+            self.assertIn("automatic steps $0.38", out)
+            self.assertNotIn("start it:", out)
+
+    def test_stopped(self):
+        self.put_status(state="stopped", why="cap", spend={"workers": 2, "prep": 0.5, "learn": 0.25},
+                        cap_left=0)
+        for out in self.both():
+            self.assertIn("dispatch  stopped: cap reached", out)
+            self.assertIn("spent $2.75 in this run: automatic steps $0.75 (learn $0.25, prep $0.50), "
+                          "workers and reviews $2.00; $0.00 left of its --budget-total", out)
+            self.assertIn("start it: ergon dispatch --watch --budget-total <USD>", out)
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.put_status(pid=dead.pid)  # a crash writes nothing: its pid is gone, so it is stopped
+        out = self.ergon("board").stdout
+        self.assertIn(f"dispatch  stopped: its process ({dead.pid}) is gone", out)
+        self.assertIn("start it:", out)
+
+    def test_kinds_partition_the_caps_spend(self):
+        from ergon import config as C, dispatch as D, history as H, tasks as T
+        self.assertEqual(set(T.SPEND_KINDS), set(H.SPEND_EVENTS))
+        self.assertLessEqual(set(T.SPEND_KINDS.values()) | set(T.AUTO_KINDS), set(D.STATUS_KINDS))
+        self.with_cap()
+        C.configure(self.root)
+        v = T.dispatch_view()
+        self.assertAlmostEqual(v["spent"], D.cap_state()["spent"])
+        self.assertEqual(v["kinds"], {"workers": 1.0, "reviews": 0.5, "breakdowns": 0.0, "learn": 0.0,
+                                      "prep": 0.25, "diagnose": 0.125})
+        self.assertEqual((v["state"], v["auto"], v["left"]), ("not running", 0.375, 18.125))
 
 
 class TestStanding(DispatchProject):
