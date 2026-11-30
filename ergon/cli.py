@@ -98,6 +98,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
   ergon dispatch [--tier T] [--epic E] [--ids T-1,T-2] [--max N] [--jobs J]
                       [--budget-total USD [--budget-pct P]] [--watch [--interval SEC]]
                       [--until-done N] [--dry-run]
+  ergon dispatch --standing | --stop | --status
                                run ready tasks headless, one worktree + task/<ID> branch each,
                                merge each finished branch into its epic branch (and, for a task
                                touching a companion repo, that repo's local trunk).
@@ -138,6 +139,15 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                remerge_rounds (default 3); then it blocks, and accept does the same.
                                A run's finished tasks on a common branch land one at a time, those
                                with more passes first; waiting uses up no pass.
+                               --standing (HUMAN ONLY, needs budget_cap) runs --watch detached
+                               from the terminal and returns: it outlives the shell, logs to
+                               <state>/runs/dispatch-<time>.log, and takes jobs, interval and
+                               budget (per call) from [standing] in .ergon.toml. One per
+                               checkout: a second start is refused, naming the running one's
+                               pid and log. A loop that crashes restarts after [standing]
+                               backoff seconds (default 10, doubling), up to restarts (default
+                               5) crashes in a row. --stop: no new launches, running workers
+                               finish, it exits (`stopped: --stop`). --status prints its state.
 
                                `overlap` in .ergon.toml (default 1): how many running tasks may
                                share a touches: path. Above 1, tasks sharing one run side by side,
@@ -734,7 +744,7 @@ def main():
                         "every eligible task and auto-approved follow-up launches (follow_ups is ignored) until "
                         "nothing runs and nothing is launchable; --budget-total, if given, still caps it, "
                         "and with no cap the run says spend is uncapped. With --max N follow_ups applies")
-    d.add_argument("--jobs", type=int, default=3, help="workers at once (default 3)")
+    d.add_argument("--jobs", type=int, help="workers at once (default 3)")
     d.add_argument("--permission-mode", default="auto",
                    choices=["auto", "acceptEdits", "dontAsk", "bypassPermissions"])
     d.add_argument("--timeout", type=int, default=60, help="minutes per worker (default 60)")
@@ -749,7 +759,7 @@ def main():
                         "(budget_cap in .ergon.toml may stand in for it: the watch then waits while it is spent); "
                         "after a usage-limit stop it waits for the reset, then resumes the parked tasks; a task you answer or "
                         "move back to ready meanwhile is relaunched without a restart")
-    d.add_argument("--interval", type=float, default=30, help="seconds between rescans for newly approved tasks while workers run, and with --watch (default 30)")
+    d.add_argument("--interval", type=float, help="seconds between rescans for newly approved tasks while workers run, and with --watch (default 30)")
     d.add_argument("--escalate", action="store_true",
                    help="when a worker reports blocked, retry once one tier up (haiku→sonnet→opus)")
     d.add_argument("--until-done", type=int, default=0, metavar="N",
@@ -757,6 +767,22 @@ def main():
                         "run up to N more rounds on the same branch, resuming its session or starting a fresh "
                         "worker, also for a fix-round or conflict-round worker (default 0: it blocks)")
     d.add_argument("--dry-run", action="store_true")
+    sd = d.add_mutually_exclusive_group()
+    sd.add_argument("--standing", action="store_true",
+                    help="HUMAN ONLY: start --watch detached from this terminal (its own session), output to "
+                         "<state>/runs/dispatch-<time>.log, and return. jobs, interval and budget (per call) come "
+                         "from [standing] in .ergon.toml; needs budget_cap. One per checkout: a second start is "
+                         "refused with the running one's pid and log. A loop that crashes is restarted after "
+                         "[standing] backoff seconds (doubling), up to [standing] restarts times in a row")
+    sd.add_argument("--stop", action="store_true",
+                    help="HUMAN ONLY: stop the standing dispatch: no new launches, running workers finish, then it "
+                         "exits (status.json says `stopped: --stop`); a second --stop kills them")
+    sd.add_argument("--status", action="store_true",
+                    help="print what dispatch is doing now (<state>/runs/dispatch/status.json, a dead or silent "
+                         "one read as stopped) and the standing dispatch's pid and log")
+    d.add_argument("--standing-role", choices=["supervisor", "loop"], help=argparse.SUPPRESS)  # --standing's own processes
+    d.add_argument("--standing-lock-fd", type=int, help=argparse.SUPPRESS)  # the supervisor's inherited lock
+    d.add_argument("--standing-restarts", type=int, default=0, help=argparse.SUPPRESS)  # restarts so far, for status.json
     bd = sub.add_parser("breakdown", help="break an approved epic down into proposed tasks (runs claude -p, read-only)")
     bd.add_argument("id", help="the epic, E-NNN")
     bd.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")

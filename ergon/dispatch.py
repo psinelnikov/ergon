@@ -1199,6 +1199,301 @@ def dispatch_status(now=None):
     return rec
 
 
+# ---------- `ergon dispatch --standing`: a detached, single-instance --watch (T-332) ----------
+# Three processes. The launcher (`--standing`, in the person's terminal) takes the checkout's lock,
+# starts the supervisor in a session of its own (setsid, so closing the terminal sends it no SIGHUP)
+# with its output going to <state>/runs/dispatch-<time>.log, and returns. The supervisor holds the
+# lock for its whole life and runs the loop, `dispatch --watch` with [standing]'s jobs, interval and
+# budget, as a child; it restarts a loop that crashed, after a backoff that doubles each time, until
+# `restarts` crashes in a row, and writes each restart to dispatch/status.json. `--stop` sends the
+# supervisor SIGINT, which it hands on to the loop, whose own handler stops launching and lets
+# running workers finish (a second --stop kills them, as a second Ctrl-C does).
+# Invariants:
+# - One per checkout: the lock is an flock on <state>/runs/dispatch/standing.lock. The launcher takes
+#   it and hands the same open file to the supervisor (pass_fds), so there is no window in which it is
+#   free; it is released only when the supervisor exits (the kernel drops it with the last descriptor,
+#   whatever the exit). The loop and its workers never inherit it (close_fds), so a worker outliving
+#   the supervisor can't keep a new start out. The lock file's content ({"pid", "log", "started"}) only
+#   tells a refused start, --stop and --status whom to name; holding the lock is what counts.
+# - A crash is a loop that dies by a signal or ends with STANDING_CRASH (an uncaught Exception in the
+#   loop). A loop that exits otherwise (a refusal, a cap that ends a --watch, --max) is not restarted:
+#   it would only refuse again. A loop that ran STANDING_STABLE seconds before crashing starts the count
+#   of crashes in a row afresh, so a one-off crash a week later is restarted too.
+# - It never starts without budget_cap (the cap read back from the history, so a restart doesn't reset
+#   it), never with --budget-total (which a restart would reset), and never from an agent shell.
+STANDING_CRASH = 70  # the loop's exit code for an uncaught exception (EX_SOFTWARE)
+STANDING_STABLE = 600  # seconds a loop runs before its crash no longer counts as one in a row
+STANDING_BACKOFF_MAX = 3600  # seconds: the longest wait before a restart
+
+
+def standing_lock_path():
+    return _config.RUNS / "dispatch" / "standing.lock"
+
+
+def _ergon_argv():
+    """How to run this ergon again: the package's folder as a script, as the plugin hooks do."""
+    return [sys.executable, str(Path(__file__).resolve().parent)]
+
+
+def _write_lock_info(fd, info):
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, (json.dumps(info) + "\n").encode(), 0)
+
+
+def standing_holder():
+    """The standing dispatch running in this checkout, as its lock file names it ({"pid", "log",
+    "started"}, or {} while one is starting), or None when nothing holds the lock."""
+    path = standing_lock_path()
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                info = json.loads(path.read_text() or "{}")
+            except (OSError, ValueError):
+                info = {}
+            return info if isinstance(info, dict) else {}
+        fcntl.flock(fd, fcntl.LOCK_UN)  # free: nothing runs (we only looked)
+        return None
+    finally:
+        os.close(fd)
+
+
+def _standing_passthrough(args):
+    """The run options a standing dispatch hands on to its loop: what to run and how. jobs, interval
+    and budget come from [standing]."""
+    out = []
+    for flag, v in (("--tier", args.tier), ("--epic", args.epic), ("--ids", args.ids), ("--max", args.max)):
+        if v is not None:
+            out += [flag, str(v)]
+    out += ["--permission-mode", args.permission_mode, "--timeout", str(args.timeout),
+            "--until-done", str(args.until_done or 0)]
+    return out + (["--escalate"] if args.escalate else [])
+
+
+def standing_start(args):
+    """`ergon dispatch --standing`: take the lock, start the supervisor detached, return."""
+    if _gates.in_agent_shell():
+        raise SystemExit("refused: running inside an agent shell. A standing dispatch runs unattended and "
+                         "spends on its own, so a person starts it from their own terminal.")
+    if not _config.BUDGET_CAP:
+        raise SystemExit(f"refused: --standing needs budget_cap in {_config.CONFIG_FILE}: a cap on spend read "
+                         f"back from the history, so a restart doesn't reset it (like budget_cap = 20)")
+    given = [f for f, v in (("--jobs", args.jobs), ("--interval", args.interval), ("--budget", args.budget),
+                            ("--budget-total", args.budget_total)) if v is not None]
+    if given:
+        raise SystemExit(f"--standing doesn't take {', '.join(given)}: jobs, interval and budget come from "
+                         f"[standing] in {_config.CONFIG_FILE}, and budget_cap caps its spend (--budget-total "
+                         f"would start from zero at each restart)")
+    if args.dry_run:
+        raise SystemExit("--standing and --dry-run don't combine")
+    if _config.REPO != _config.HOME:
+        raise SystemExit(f"run dispatch from the main checkout ({_config.HOME})")
+    if not shutil.which("claude"):
+        raise SystemExit("no `claude` on PATH")
+    path = standing_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        info = standing_holder() or {}
+        if not info.get("pid"):
+            raise SystemExit("refused: another standing dispatch is starting or stopping in this checkout; "
+                             "try again in a moment")
+        raise SystemExit(f"refused: a standing dispatch already runs in this checkout: pid {info['pid']}, "
+                         f"log {info.get('log')}. `ergon dispatch --stop` stops it, `--status` says what it does")
+    try:
+        log = _config.RUNS / f"dispatch-{datetime.datetime.now():%Y%m%d-%H%M%S}.log"
+        rel = str(log.relative_to(_config.HOME))
+        _write_lock_info(fd, {"pid": None, "log": rel, "started": time.time()})
+        with open(log, "ab") as out:
+            p = subprocess.Popen(_ergon_argv() + ["dispatch", "--standing-role", "supervisor",
+                                                  "--standing-lock-fd", str(fd)] + _standing_passthrough(args),
+                                 cwd=_config.HOME, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                 start_new_session=True, pass_fds=(fd,),
+                                 env=dict(os.environ, PYTHONUNBUFFERED="1"))
+        _write_lock_info(fd, {"pid": p.pid, "log": rel, "started": time.time()})
+    finally:
+        os.close(fd)  # the supervisor holds the lock through its own descriptor of the same open file
+    sc = _config.STANDING
+    print(f"standing dispatch started: pid {p.pid}, log {rel}\n"
+          f"  jobs {sc['jobs']}, every {sc['interval']:g}s, "
+          + (f"${sc['budget']:g} per call" if sc["budget"] else
+             f"${_config.BUDGET_CALL:g} per call (budget_call)" if _config.BUDGET_CALL else "per call: what's left of the cap")
+          + f", budget_cap {_config.BUDGET_CAP['text']}; a crashed loop restarts up to {sc['restarts']} "
+          f"time{'' if sc['restarts'] == 1 else 's'} in a row\n"
+          f"  `ergon dispatch --status` says what it does, `ergon dispatch --stop` stops it", flush=True)
+
+
+def standing_stop(args):
+    """`ergon dispatch --stop`: SIGINT to the standing dispatch, which finishes running workers, then exits."""
+    if _gates.in_agent_shell():
+        raise SystemExit("refused: running inside an agent shell. A person stops a standing dispatch.")
+    info = standing_holder()
+    if info is None:
+        print("no standing dispatch runs in this checkout")
+        return
+    pid = info.get("pid")
+    if not pid_alive(pid):
+        raise SystemExit("a standing dispatch holds the lock but its lock file names no live pid yet; "
+                         "try again in a moment")
+    os.kill(pid, signal.SIGINT)
+    print(f"stopping the standing dispatch (pid {pid}): it launches nothing more, lets running workers finish, "
+          f"then exits; a second --stop kills them and marks them blocked. Log {info.get('log')}; "
+          f"`ergon dispatch --status` says when it has stopped")
+
+
+def standing_status(args):
+    """`ergon dispatch --status`: dispatch_status() (status.json as a reader takes it), in lines."""
+    rec, info = dispatch_status(), standing_holder()
+    when = lambda t: _limits.clock(t) if isinstance(t, (int, float)) else "-"
+    head = f"dispatch: {rec.get('state')}"
+    if rec.get("why"):
+        head += f" ({rec['why']}" + (f", was {rec['was']}" if rec.get("was") else "") + ")"
+    if rec.get("until"):
+        head += f" until {when(rec['until'])}"
+    print(head)
+    if rec.get("mode"):
+        print(f"  {rec['mode']}, pid {rec.get('pid')}, started {when(rec.get('started'))}, last scan "
+              f"{when(rec.get('last_scan'))}, beat {when(rec.get('beat'))}, every {rec.get('interval')}s")
+    spend = rec.get("spend") or {}
+    if spend:
+        parts = ", ".join(f"{k} ${v:.2f}" for k, v in spend.items() if v)
+        print(f"  spent ${rec.get('spent', 0):.2f} this run" + (f" ({parts})" if parts else "")
+              + ("" if rec.get("cap_left") is None else f"; cap left ${rec['cap_left']:.2f}"))
+    if rec.get("restarts"):
+        print(f"  restarted {rec['restarts']} time(s) after a crash")
+    if info is not None:
+        print(f"  standing: pid {info.get('pid')}, log {info.get('log')}")
+
+
+def standing_supervise(args):
+    """The detached supervisor: hold the lock (inherited from the launcher) and run the loop, restarting
+    it after a crash with a doubling backoff, at most [standing] restarts times in a row."""
+    # The role flag is hidden, not secret: run by hand it must not skip what --standing checks, and it
+    # must hold this checkout's lock, so it can't become a second standing dispatch either.
+    if _gates.in_agent_shell():
+        raise SystemExit("refused: running inside an agent shell. A person starts a standing dispatch.")
+    if not _config.BUDGET_CAP:
+        raise SystemExit(f"refused: a standing dispatch needs budget_cap in {_config.CONFIG_FILE}")
+    fd = args.standing_lock_fd  # kept open for this process's life: it is the lock
+    try:
+        st, want = os.fstat(fd), os.stat(standing_lock_path())
+        if (st.st_dev, st.st_ino) != (want.st_dev, want.st_ino):
+            raise OSError("not the lock file")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # already ours (the launcher's open file): a no-op
+    except (OSError, TypeError) as err:
+        raise SystemExit(f"refused: --standing-role supervisor runs only as --standing starts it ({err})")
+    sc, me = _config.STANDING, os.getpid()
+    info = {}
+    try:
+        info = json.loads(os.pread(fd, 4096, 0) or b"{}")
+        _write_lock_info(fd, dict(info, pid=me))
+    except (OSError, ValueError):
+        pass
+    stop, child = threading.Event(), [None]
+
+    def on_sigint(signum, frame):  # --stop: hand it on; the loop's own handler lets workers finish
+        stop.set()
+        c = child[0]
+        if c is not None and c.poll() is None:
+            c.send_signal(signal.SIGINT)
+    signal.signal(signal.SIGINT, on_sigint)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)  # no terminal to lose, but never die of one
+
+    def put(rec, **fields):
+        """Rewrite status.json as this supervisor's: the loop's last record (its spend, its start) with
+        this pid and beat, and `fields` for its state."""
+        keep = {k: v for k, v in rec.items() if k not in ("state", "why", "until", "was")}
+        write_status({"mode": "standing", "interval": sc["interval"], **keep, "pid": me, "beat": time.time(),
+                      "restarts": restarts, **fields})
+
+    def last(pid):
+        """The loop's last record, if `pid` wrote it."""
+        try:
+            rec = json.loads(status_path().read_text())
+        except (OSError, ValueError):
+            return {}
+        return rec if isinstance(rec, dict) and rec.get("pid") == pid else {}
+    print(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} standing dispatch: supervisor pid {me}, jobs {sc['jobs']}, "
+          f"interval {sc['interval']:g}s, up to {sc['restarts']} restart(s) in a row after a crash", flush=True)
+    restarts, in_row, rc = 0, 0, 0
+    while not stop.is_set():
+        argv = (_ergon_argv() + ["dispatch", "--watch", "--standing-role", "loop", "--standing-restarts", str(restarts),
+                                 "--jobs", str(sc["jobs"]), "--interval", str(sc["interval"])]
+                + (["--budget", str(sc["budget"])] if sc["budget"] else []) + _standing_passthrough(args))
+        began = time.monotonic()
+        child[0] = subprocess.Popen(argv, cwd=_config.HOME, stdin=subprocess.DEVNULL)  # output: this log
+        if stop.is_set():  # a --stop that came while it started
+            child[0].send_signal(signal.SIGINT)
+        rc = child[0].wait()
+        rec = last(child[0].pid)
+        if stop.is_set():
+            if rec.get("state") != "stopped" or rec.get("why") != "--stop":
+                put(rec, state="stopped", why="--stop")
+            rc = 0
+            break
+        if not (rc == STANDING_CRASH or rc < 0):  # it ended on its own: a refusal or a cap would only repeat
+            if rec.get("state") != "stopped":
+                put(rec, state="stopped", why=f"the loop exited ({rc}) before it ran: see {info.get('log', 'the log')}")
+            break
+        why = rec.get("why") if str(rec.get("why", "")).startswith("crashed") else (
+            f"crashed: killed by {signal.Signals(-rc).name}" if rc < 0 else f"crashed: exit {rc}")
+        in_row = 1 if time.monotonic() - began >= STANDING_STABLE else in_row + 1
+        if in_row > sc["restarts"]:
+            put(rec, state="stopped", why=f"{why}; {in_row} crash(es) in a row, past restarts = {sc['restarts']}: "
+                                         f"not restarted")
+            print(f"{datetime.datetime.now():%H:%M:%S} standing dispatch: the loop {why}; {in_row} in a row, "
+                  f"not restarted (restarts = {sc['restarts']})", flush=True)
+            rc = 1
+            break
+        delay = min(sc["backoff"] * 2 ** (in_row - 1), STANDING_BACKOFF_MAX)
+        print(f"{datetime.datetime.now():%H:%M:%S} standing dispatch: the loop {why}; restart {in_row} of "
+              f"{sc['restarts']} in {delay:g}s", flush=True)
+        until = time.time() + delay
+        while not stop.is_set() and time.time() < until:  # beat while it waits, so readers don't call it stale
+            put(rec, state="paused", why=f"restarting after a crash ({in_row}/{sc['restarts']}): {why}", until=until)
+            stop.wait(min(sc["interval"], max(until - time.time(), 0)))
+        if stop.is_set():
+            put(rec, state="stopped", why="--stop")
+            rc = 0
+            break
+        restarts += 1
+    if child[0] is None:  # a --stop before the first loop started
+        put({}, state="stopped", why="--stop")
+    print(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} standing dispatch: supervisor exits", flush=True)
+    if rc:
+        raise SystemExit(rc if rc > 0 else 1)
+
+
+def dispatch(args):
+    """`ergon dispatch`: --status, --stop and --standing (T-332) here; a run in run_dispatch."""
+    if getattr(args, "status", False):
+        return standing_status(args)
+    if getattr(args, "stop", False):
+        return standing_stop(args)
+    if getattr(args, "standing", False):
+        return standing_start(args)
+    role = getattr(args, "standing_role", None)
+    if role == "supervisor":
+        return standing_supervise(args)
+    if role == "loop":
+        try:
+            return run_dispatch(args)
+        except Exception:  # noqa: BLE001 - the supervisor restarts a crashed loop; it needs to know it crashed
+            import traceback
+            traceback.print_exc()
+            sys.stdout.flush()
+            raise SystemExit(STANDING_CRASH)
+    return run_dispatch(args)
+
+
 def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, logs=None):
     # A resumed session gets the same agent, permission mode and guard hook as a fresh one.
     cmd = ["claude", "-p", "--agents", json.dumps(agents), "--agent", f"task-{t['tier']}",
@@ -3864,10 +4159,14 @@ def obsidian_write_back(dry=False):
             print(f"Obsidian: {r['id']}: {r['note']} changed since it was read; skipped, run again")
 
 
-def dispatch(args):
+def run_dispatch(args):
     from . import prep as _prep  # here, not at the top: prep reads config, which imports this module
     from . import diagnose as _diagnose  # likewise: diagnose imports this module
     pcap = _config.BUDGET_CAP  # budget_cap: spend over a rolling span, from the history (T-329)
+    if args.jobs is None:  # None in argparse, so --standing can tell a flag given from its default
+        args.jobs = 3
+    if args.interval is None:
+        args.interval = 30
     if args.watch and not args.budget_total and not pcap:
         raise SystemExit("--watch needs --budget-total, or budget_cap in .ergon.toml (a cap on spend, so an "
                          "unattended watch can't run away)")
@@ -4072,7 +4371,8 @@ def dispatch(args):
     # Under --watch, call_budget caps each claude -p call at what's left of the caps too, so with no
     # --budget or budget_call a call still gets --max-budget-usd: --watch always has a cap (T-329).
     args.left = left_usd if args.watch else None
-    mode = "standing" if getattr(args, "standing", False) else "watch" if args.watch else "plain"
+    standing = getattr(args, "standing_role", None) == "loop"  # the loop a standing dispatch runs (T-332)
+    mode = "standing" if standing else "watch" if args.watch else "plain"
     status_now = {"state": "running"}  # what dispatch/status.json says: state, and why/until when not running
     started_at, last_scan = time.time(), None
 
@@ -4099,7 +4399,8 @@ def dispatch(args):
         write_status({"pid": os.getpid(), "started": started_at, "mode": mode, "interval": args.interval,
                       "beat": time.time(), "last_scan": last_scan, **status_now, "spend": spend,
                       "spent": round(sum(spend.values()), 4),
-                      "cap_left": None if left is None else round(max(left, 0), 4)})
+                      "cap_left": None if left is None else round(max(left, 0), 4),
+                      **({"supervisor": os.getppid(), "restarts": args.standing_restarts} if standing else {})})
     line = LandingLine()  # the order finished tasks merge a moved base in and land (T-209)
 
     def learn_due():
@@ -5249,7 +5550,7 @@ def dispatch(args):
             stops.append(1)
             if len(stops) == 1:
                 print("\n  interrupt: no new launches; waiting for running workers "
-                      "(Ctrl-C again kills them and marks them blocked)", flush=True)
+                      f"({'--stop' if standing else 'Ctrl-C'} again kills them and marks them blocked)", flush=True)
             else:
                 print("\n  interrupt: killing running workers", flush=True)
                 kill_workers()
@@ -5521,7 +5822,7 @@ def dispatch(args):
         if not stopped and paused <= time.time() and learn_due():  # the run's incidents, as proposed harden tasks (learn = true)
             learns.append(learn_job())
         put_state("stopped", **(
-            {"why": "Ctrl-C"} if stopped else {"why": "cap"} if capped or held_by_cap
+            {"why": "--stop" if standing else "Ctrl-C"} if stopped else {"why": "cap"} if capped or held_by_cap
             else {"why": "usage limit", "until": paused} if paused > time.time()
             else {"why": "--max reached"} if launched >= args.max else {"why": "drained"}))
     for tid, why in sorted(skipped.items()):

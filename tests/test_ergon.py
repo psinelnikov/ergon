@@ -12593,5 +12593,154 @@ class TestDispatchStatus(DispatchProject):
                          ["status.json"])  # no temp file left behind
 
 
+
+class TestStanding(DispatchProject):
+    """T-332: `dispatch --standing` runs --watch detached from the terminal, one per checkout, under
+    budget_cap and [standing]; --stop lets running workers finish; a crashed loop restarts, up to
+    [standing] restarts in a row."""
+
+    def setUp(self):
+        super().setUp()
+        cfg = self.root / ".ergon.toml"  # budget_cap at the top (appended it would land in [[companion]])
+        cfg.write_text("budget_cap = 5\n" + cfg.read_text()
+                       + "\n[standing]\njobs = 2\ninterval = 0.2\nbackoff = 0.2\nrestarts = 1\n")
+        self.addCleanup(self.kill_standing)
+
+    def holder(self):
+        try:
+            return json.loads((self.root / "tasks" / "runs" / "dispatch" / "standing.lock").read_text() or "{}")
+        except (OSError, ValueError):
+            return {}
+
+    def kill_standing(self):
+        pid = self.holder().get("pid")
+        if pid:
+            try:
+                os.killpg(pid, signal.SIGKILL)  # the supervisor leads its own session; the loop is in its group
+            except OSError:
+                pass
+
+    def alive(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def wait_until(self, ok, what, secs=30):
+        end = time.time() + secs
+        while time.time() < end:
+            if ok():
+                return
+            time.sleep(0.05)
+        log = self.holder().get("log")
+        self.fail(f"{what} never happened; status {dispatch_json(self.root)}; log:\n"
+                  + ((self.root / log).read_text() if log and (self.root / log).exists() else "(none)"))
+
+    def test_standing_outlives_its_shell_is_single_and_stops_on_stop(self):
+        for n in "AB":
+            self.ergon("new", "task", f"Job {n}", "--tier", "sonnet", "--touches", f"{n}.txt")
+        env = dict(self.env, FAKE_SLEEP="1.5")  # a worker runs long enough to be running at --stop
+        out = Path(self.tmp.name) / "shell.out"
+        began = time.time()
+        with open(out, "w") as f:  # a terminal's shell: it lives on after the command, as a person's does
+            shell = subprocess.Popen(["sh", "-c", '"$0" "$1" dispatch --standing; sleep 60', sys.executable,
+                                      str(ERGON)], cwd=self.root, env=env, stdout=f, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+        self.wait_until(lambda: "standing dispatch started" in out.read_text(), "the launcher returning", secs=15)
+        self.assertLess(time.time() - began, 15)
+        said = out.read_text()
+        m = re.search(r"started: pid (\d+), log (tasks/runs/dispatch-\d{8}-\d{6}\.log)", said)
+        self.assertTrue(m, said)
+        sup, log = int(m[1]), m[2]
+        self.wait_until(lambda: self.holder().get("pid") == sup, "the lock file naming the supervisor")
+        self.assertEqual(self.holder()["log"], log)
+        self.assertEqual(os.getsid(sup), sup)  # setsid: a session of its own, not the shell's
+        os.killpg(shell.pid, signal.SIGHUP)  # the terminal closes: its shell's group gets SIGHUP
+        shell.wait(timeout=10)
+        self.assertTrue(self.alive(sup))
+        stamp(self.task_file("T-001"))  # approved after the shell is gone: the standing dispatch takes it
+        self.wait_until(lambda: self.status("T-001") == "done", "T-001 landing")
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["mode"], rec["supervisor"], rec["restarts"], rec["interval"]), ("standing", sup, 0, 0.2))
+        self.assertIn("standing dispatch: supervisor pid", (self.root / log).read_text())
+        st = self.ergon("dispatch", "--status").stdout
+        self.assertIn("dispatch: running", st)
+        self.assertIn(f"standing: pid {sup}, log {log}", st)
+        # one per checkout: a second start names the running one
+        r = self.ergon("dispatch", "--standing", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"already runs in this checkout: pid {sup}, log {log}", r.stdout + r.stderr)
+        # --stop while a worker runs: it finishes and lands, then the dispatch exits
+        stamp(self.task_file("T-002"))
+        self.wait_until(lambda: self.status("T-002") == "doing", "T-002 starting")
+        r = self.ergon("dispatch", "--stop")
+        self.assertIn(f"stopping the standing dispatch (pid {sup})", r.stdout)
+        self.wait_until(lambda: not self.alive(sup), "the supervisor exiting")
+        self.assertEqual(self.status("T-002"), "done")
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"]), ("stopped", "--stop"), rec)
+        self.assertIn("dispatch: stopped (--stop)", self.ergon("dispatch", "--status").stdout)
+        self.assertIn("no standing dispatch runs", self.ergon("dispatch", "--stop").stdout)
+
+    def test_a_crashed_loop_restarts_until_restarts_in_a_row(self):
+        r = self.ergon("dispatch", "--standing")
+        sup = int(re.search(r"pid (\d+)", r.stdout)[1])
+        first = wait_dispatch_json(self.root, lambda x: x.get("mode") == "standing" and x.get("pid") != sup
+                                   and x["state"] == "running" and x.get("last_scan"), standing_proc(sup))
+        os.kill(first["pid"], signal.SIGKILL)  # the loop dies, as an OOM kill would
+        again = wait_dispatch_json(self.root, lambda x: x.get("restarts") == 1 and x["state"] == "running"
+                                   and x.get("pid") not in (sup, first["pid"]), standing_proc(sup))
+        self.assertEqual(again["supervisor"], sup)
+        log = (self.root / self.holder()["log"]).read_text()
+        self.assertIn("the loop crashed: killed by SIGKILL; restart 1 of 1 in 0.2s", log)
+        os.kill(again["pid"], signal.SIGKILL)  # a second crash in a row: past restarts = 1
+        self.wait_until(lambda: not self.alive(sup), "the supervisor giving up")
+        rec = dispatch_json(self.root)
+        self.assertEqual(rec["state"], "stopped")
+        self.assertIn("killed by SIGKILL; 2 crash(es) in a row, past restarts = 1: not restarted", rec["why"])
+        r = self.ergon("dispatch", "--standing")  # the lock went with the supervisor: a new one starts
+        self.assertIn("standing dispatch started", r.stdout)
+
+    def test_standing_refuses_without_budget_cap_in_an_agent_shell_or_with_run_flags(self):
+        agent = clean_env(PATH=self.env["PATH"], AI_AGENT="1")
+        r = self.ergon("dispatch", "--standing", check=False, env=agent)
+        self.assertIn("refused: running inside an agent shell", r.stderr)
+        r = self.ergon("dispatch", "--stop", check=False, env=agent)
+        self.assertIn("refused: running inside an agent shell", r.stderr)
+        r = self.ergon("dispatch", "--standing", "--jobs", "4", check=False)
+        self.assertIn("--standing doesn't take --jobs", r.stderr)
+        r = self.ergon("dispatch", "--standing", "--budget-total", "4", check=False)
+        self.assertIn("--standing doesn't take --budget-total", r.stderr)
+        r = self.ergon("dispatch", "--standing-role", "supervisor", "--standing-lock-fd", "0", check=False,
+                       env=agent)  # the hidden role, run by hand: no way round the checks
+        self.assertIn("refused: running inside an agent shell", r.stderr)
+        r = self.ergon("dispatch", "--standing-role", "supervisor", "--standing-lock-fd", "0", check=False)
+        self.assertIn("refused: --standing-role supervisor runs only as --standing starts it", r.stderr)
+        self.assertFalse((self.root / "tasks" / "runs" / "dispatch" / "standing.lock").exists())
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text().replace("budget_cap = 5\n", ""))
+        r = self.ergon("dispatch", "--standing", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refused: --standing needs budget_cap", r.stderr)
+        cfg.write_text(cfg.read_text() + "jobs_typo = 1\n")  # inside [standing]: an unknown key
+        r = self.ergon("dispatch", "--status", check=False)
+        self.assertIn("[standing] takes jobs", r.stderr)
+
+
+def standing_proc(pid):
+    """What wait_dispatch_json kills and reads on a timeout, for the standing supervisor `pid` (not
+    this test's child)."""
+    class P:
+        def kill(self):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+        def communicate(self):
+            return (f"(standing dispatch, pid {pid})", None)
+    return P()
+
 if __name__ == "__main__":
     unittest.main()

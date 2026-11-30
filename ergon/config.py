@@ -191,6 +191,7 @@ FOLLOW_UP_DEPTH = 3  # follow_up_depth: see tasks.auto_approval
 FOLLOW_UPS = 10  # follow_ups: auto-approved follow-ups one dispatch run works
 BUDGET_CAP = None  # budget_cap, as budget_cap() reads it: dispatch's spend cap across runs (T-329)
 BUDGET_CALL = None  # budget_call: USD per claude -p call under --watch when --budget isn't given
+STANDING = None  # [standing], as standing() reads it: what `ergon dispatch --standing` runs with (T-332)
 # The span of history a budget_cap counts, by its window: a USD cap counts the last 24 hours, a %
 # cap the span of the plan window it is a share of. Rolling, so no edge refills it all at once.
 CAP_SPANS = {"24h": 24 * 3600, "5h": 5 * 3600, "7d": 7 * 24 * 3600}
@@ -255,6 +256,29 @@ def budget_cap(v):
         raise bad
     return {"amount": float(m[1]), "unit": "pct", "window": m[2] or "5h", "text": f"{float(m[1]):g}%"
             + ("/7d" if m[2] == "7d" else "")}
+
+
+def standing(v):
+    """[standing] read, defaults filled in: {"jobs", "interval", "budget", "restarts", "backoff"}.
+    jobs and interval are what `dispatch --jobs/--interval` take; budget is USD per claude -p call
+    (None: budget_call, as under --watch). restarts is how many crashes in a row the standing
+    dispatch restarts its loop after (0: none), backoff the seconds before the first restart (each
+    next one waits twice as long). Anything else raises NotConfigured."""
+    v = {} if v is None else v
+    num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+    bad = NotConfigured(f"{CONFIG_FILE}: [standing] takes jobs (a whole number, 1 or more), interval and backoff "
+                        f"(seconds above 0), budget (USD per call, above 0) and restarts (a whole number, 0 or more)")
+    if not isinstance(v, dict) or any(k not in ("jobs", "interval", "budget", "restarts", "backoff") for k in v):
+        raise bad
+    out = {"jobs": v.get("jobs", 3), "interval": v.get("interval", 30), "budget": v.get("budget"),
+           "restarts": v.get("restarts", 5), "backoff": v.get("backoff", 10)}
+    if (not num(out["jobs"]) or out["jobs"] != int(out["jobs"]) or out["jobs"] < 1
+            or not num(out["restarts"]) or out["restarts"] != int(out["restarts"]) or out["restarts"] < 0
+            or not num(out["interval"]) or out["interval"] <= 0 or not num(out["backoff"]) or out["backoff"] <= 0
+            or (out["budget"] is not None and (not num(out["budget"]) or out["budget"] <= 0))):
+        raise bad
+    out["jobs"], out["restarts"] = int(out["jobs"]), int(out["restarts"])
+    return out
 
 
 def mini_toml(text, name=CONFIG_FILE):
@@ -333,7 +357,7 @@ def configure(start=None, need_config=True):
     global REPO, HOME, CFG, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, TASK_FILE, TASK_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
-        FOLLOW_UP_DEPTH, FOLLOW_UPS, BUDGET_CAP, BUDGET_CALL, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
+        FOLLOW_UP_DEPTH, FOLLOW_UPS, BUDGET_CAP, BUDGET_CALL, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
     REPO, HOME = git_toplevels(Path(start or os.getcwd()).resolve())
     # This checkout's config wins: it's tracked, so an epic branch that adds or changes it
     # (adopting ergon, say) works before it merges. A worktree cut from a base that predates
@@ -445,6 +469,7 @@ def configure(start=None, need_config=True):
     if BUDGET_CALL is not None and (isinstance(BUDGET_CALL, bool) or not isinstance(BUDGET_CALL, (int, float))
                                     or BUDGET_CALL <= 0):
         raise NotConfigured(f"{CONFIG_FILE}: budget_call is USD per call, a number above 0")
+    STANDING = standing(CFG.get("standing"))  # `ergon dispatch --standing`'s jobs, interval, budget (T-332)
     COMPANIONS = []
     for c in CFG.get("companion") or []:
         if not c.get("path"):
