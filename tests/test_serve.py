@@ -559,6 +559,30 @@ class TestServe(ServeFixture):
         narrow = css.split("@media (max-width: 560px)")[-1]
         self.assertIn(".lensgrid { display: flex; flex-direction: column", narrow)
 
+    def test_measured_fields_draw_a_fraction_bar(self):
+        """A measured field's text shows as a .meas bar: `n/m` fills n/m of it, a `Size:` count
+        the option's share of the biggest size any option gives; a text that doesn't start with
+        a measure shows with no bar (lens_problems names it)."""
+        f = self.task_file("T-004")
+        f.write_text(f.read_text().rstrip("\n") + "\n\n## Options\nCrux: how much cache\n"
+                     "- minimal: an in-memory LRU\n  Optimizes for: the least code\n"
+                     "  Gives up: a shared cache\n  Regret if: workers multiply\n"
+                     "  Size: ~120 lines\n  Complexity: 2/5\n  Reuse: a lot\n"
+                     "- durable: a redis cache\n  Optimizes for: one warm cache\n"
+                     "  Gives up: a service to run\n  Regret if: it sits idle\n"
+                     "  Size: ~240 lines\n  Complexity: 4/5\n")
+        _, _, page = self.req("GET", "/t/T-004")
+        sec = page.split('<ol class="options lensgrid">')[1].split("</ol>")[0]
+        self.assertIn('<div class="cell f-size"><span class=fl>Size:</span> '
+                      '<span class=meas><i style="width:50%"></i></span>~120 lines</div>', sec)
+        self.assertIn('<div class="cell f-size"><span class=fl>Size:</span> '
+                      '<span class=meas><i style="width:100%"></i></span>~240 lines</div>', sec)
+        self.assertIn('<div class="cell f-complexity"><span class=fl>Complexity:</span> '
+                      '<span class=meas><i style="width:40%"></i></span>2/5</div>', sec)
+        self.assertIn('<div class="cell f-complexity"><span class=fl>Complexity:</span> '
+                      '<span class=meas><i style="width:80%"></i></span>4/5</div>', sec)
+        self.assertIn('<div class="cell f-reuse"><span class=fl>Reuse:</span> a lot</div>', sec)
+
     def test_numbered_options_render_as_before(self):
         """T-323: a numbered ## Options keeps its plain numbered list, byte for byte."""
         self.add_options("T-004", "first <i>way</i>", "second way")

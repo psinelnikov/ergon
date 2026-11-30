@@ -355,22 +355,30 @@ CHOSEN = re.compile(r"^Chosen:\s+(\d+|own|[A-Za-z][\w-]*(?:\s*\+\s*[A-Za-z][\w-]
                     r"(\d{4}-\d\d-\d\d)(?:\s+—\s+(.*?))?\s*$")
 RECOMMENDED = re.compile(r"\s*\((?:recommended)\)\s*$", re.I)
 LENSES = ("minimal", "durable", "operator", "risk", "defer")
-OptionField = collections.namedtuple("OptionField", "key label required counted")  # a row of OPTION_FIELDS
+OptionField = collections.namedtuple("OptionField", "key label required counted measure")  # a row of OPTION_FIELDS
 
 
-def _field(key, label, required=False, counted=False):
-    return OptionField(key, label, required, counted)
+def _field(key, label, required=False, counted=False, measure=""):
+    return OptionField(key, label, required, counted, measure)
 
 
 # Every field a lens option carries under its bullet, in the one order they are written, shown and
 # checked in: key (the LensOption attribute), label (the `<Label>:` line), required (lens_problems
-# names one missing or empty; an optional one may be left out, but not written with no text) and
+# names one missing or empty; an optional one may be left out, but not written with no text),
 # counted (its text counts toward the option's length for the "half the median" rule; the optional
-# facts don't, so nobody pads an option to keep up with one that has them).
+# facts don't, so nobody pads an option to keep up with one that has them) and measure ("" or the
+# measure its text starts with: "count" for a number like `Size: ~120 lines`, "fraction" for `n/m`
+# like `Complexity: 2/5`; lens_problems names a measured field whose text has none, and serve draws
+# it as a fraction bar). The labels' names stay clear of the LENSES words: a `<lens>:` bullet also
+# reads as a `<Label>:` line, so a field named after a lens would swallow that lens's bullet.
 OPTION_FIELDS = (
     _field("optimizes", "Optimizes for", True, True),
     _field("gives_up", "Gives up", True, True),
     _field("regret", "Regret if", True, True),
+    _field("size", "Size", measure="count"),
+    _field("complexity", "Complexity", measure="fraction"),
+    _field("uncertainty", "Uncertainty", measure="fraction"),
+    _field("reuse", "Reuse", measure="fraction"),
     _field("example_strength", "Example strength"),
     _field("example_weakness", "Example weakness"),
     _field("touches", "Touches"),
@@ -411,6 +419,23 @@ COUNTED_KEYS = ("lens", "approach") + tuple(f.key for f in OPTION_FIELDS if f.co
 RECOMMEND_WORDS = re.compile(r"\b(recommend(?:ed)?|preferred|best)\b", re.I)  # `(recommended)` too
 COMBINES_HEAD = re.compile(r"\s*[—–]\s*|\s+-\s+|[:;(]")  # ends the lens list of `Combines with:`
 COMBINES_SEP = re.compile(r"\s*(?:[,+&/]|\band\b|\bor\b)\s*", re.I)
+_MEASURE = re.compile(r"^~?\s*(\d[\d,]*)\s*(?:/\s*(\d+))?\s*(.*?)\s*$")  # the number(s) a measure starts with
+
+
+def measure(f, text):
+    """The measure a measured field's text starts with, as (num, den): den the denominator of an
+    `n/m` measure (a "fraction" field, `Complexity: 2/5 — two parsers`) or None for a bare count
+    (a "count" field, `Size: ~120 lines`). None when f measures nothing or text doesn't start with
+    its kind of measure (an `n/m` field needs the `/m`, 0 <= n <= m; a count a bare number)."""
+    if not f.measure:
+        return None
+    m = _MEASURE.match(text or "")
+    if not m or bool(m[2]) != (f.measure == "fraction"):
+        return None
+    num, den = int(m[1].replace(",", "")), int(m[2] or 0)
+    if f.measure == "fraction" and (den == 0 or num > den):
+        return None
+    return num, den or None
 
 
 def _one(x):
@@ -586,7 +611,8 @@ def lens_problems(crux, entries, root=_FILING_TREE):
     wording (recommend, recommended, preferred, best, as whole words in any case; the line names the
     option field it is in) in the crux, its
     `Settled by:` or any option's text and fields; an unknown or repeated lens; a missing or empty
-    approach or required field; an optional field or `Settled by:` written with no text; a
+    approach or required field; an optional field or `Settled by:` written with no text; a measured
+    field (OPTION_FIELDS' .measure) whose text doesn't start with its measure; a
     `Combines with:` naming a lens the section has no option for (or none); an option under half the
     median option's length, counting only the COUNTED_KEYS; a missing or empty crux; fewer than 2
     or more than 4 options; and (T-320) a `Precedent:` whose
@@ -619,6 +645,12 @@ def lens_problems(crux, entries, root=_FILING_TREE):
         if blank:
             out.append(f"the {e.lens or '(no lens)'} option has {', '.join(blank)} with no text: fill "
                        f"{'it' if len(blank) == 1 else 'each'} in or leave {'it' if len(blank) == 1 else 'them'} out")
+        for f in OPTION_FIELDS:
+            if f.measure and f.key in e.given and getattr(e, f.key) and measure(f, getattr(e, f.key)) is None:
+                hint = f"`n/m`, like `{f.label}: 2/5`" if f.measure == "fraction" \
+                    else f"a count, like `{f.label}: ~120 lines`"
+                out.append(f"the {e.lens or '(no lens)'} option's `{f.label}:` doesn't start with a "
+                           f"measure ({hint}), so it can't be compared")
         if e.combines_with:
             named = combined_lenses(e.combines_with)
             if not named:
