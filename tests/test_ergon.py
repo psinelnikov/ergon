@@ -486,6 +486,21 @@ class TestBasics(Project):
         self.assertIn("warning: T-001: pin: last", r.stdout)
         self.assertEqual(r.returncode, 0)
 
+    def test_check_names_a_dropped_dependency(self):
+        # T-390: a task waiting on a dropped one waits forever; check names it and how to clear it
+        for title in ("Base", "Other", "Waits"):
+            self.ergon("new", "task", title, "--tier", "sonnet")
+        self.ergon("set", "T-003", "depends=T-001,T-002")
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("status: proposed", "status: dropped"))
+        r = self.ergon("check", check=False)
+        self.assertIn("warning: T-003", r.stdout)
+        self.assertIn("depends on dropped T-001", r.stdout)
+        self.assertIn("`ergon set T-003 depends=T-002`", r.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.ergon("set", "T-003", "depends=T-002")
+        self.assertNotIn("dropped T-001", self.ergon("check", check=False).stdout)
+
     def test_block_lists_and_quotes(self):
         self.ergon("new", "task", "Fix it", "--tier", "haiku")
         f = self.task_file("T-001")
