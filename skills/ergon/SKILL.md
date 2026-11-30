@@ -299,6 +299,7 @@ ergon dispatch --ids T-202,T-188
 ergon dispatch --watch --budget-total 20 --interval 30   # keep running; pick up tasks you approve meanwhile
 ergon dispatch --standing                # HUMAN ONLY: --watch detached from the terminal, under budget_cap and [standing]
 ergon dispatch --status                  # what dispatch is doing now;  --stop (HUMAN ONLY) stops a standing one
+ergon board / ergon review               # both start with dispatch's state line (running since HH:MM / paused until HH:MM: why / stopped: why / not running), its spend and the automatic steps' share, what's left of the cap, and the start command when stopped
 ```
 
 - **Approved meanwhile:** any run, `--watch` or not, rescans every `--interval` seconds while a worker is running. A task you approve mid-run that shares no `touches:` path with a running task launches at once, beside the others (its launch line says `(approved during this run)`); one that overlaps is held and launches when its blocker lands (or at once beside it, within `overlap`; see **Overlap**). It counts toward `--max` and `--budget-total`. Without `--watch` the run still ends when nothing is running.
