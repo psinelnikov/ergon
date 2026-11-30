@@ -278,7 +278,12 @@ CLAIM_UNTIL = "%Y-%m-%dT%H:%M:%SZ"
 def breakdown_claim(e, now=None):
     """The live breakdown claim on epic e (its `breakdown:` value), or None: no claim, one past
     its deadline, or one that doesn't say until when (so a garbled value never holds an epic)."""
-    v = str((e or {}).get(BREAKDOWN_CLAIM) or "").strip()
+    return live_claim(e, BREAKDOWN_CLAIM, now)
+
+
+def live_claim(item, field, now=None):
+    """The live claim in field `field` of a task or epic (see breakdown_claim), or None."""
+    v = str((item or {}).get(field) or "").strip()
     m = re.search(r"\buntil (\S+)", v)
     if not m:
         return None
@@ -347,6 +352,81 @@ def release_breakdown(eid, mine, push=False):
             _shared.push_rounds(say_sync, quiet=True)
         except SystemExit as err:
             say_sync(f"breakdown claim on {eid} released, not pushed yet: {err}")
+
+
+# A diagnosis (T-337) is claimed the same way (T-373): `diagnosing: <user>@<host> until <UTC deadline>
+# (<nonce>)` on the blocked task, pushed before the opus call and taken off when it ends, however it
+# ends. Task files merge every field three-way (shared.merge_item), so this one is compare-and-set as
+# the breakdown claim is: two claims from one tip both change it, and the remote's stands. While the
+# claim is held, no other dispatcher (another clone, or another dispatch in this checkout) starts a
+# diagnosis of the task. Once it ends, the `diagnosed` history row keeps this checkout from doing that
+# block again; another clone's history has its own blocks. Invariant: only dispatch in shared mode
+# takes or checks it; `ergon diagnose T-ID` by hand neither takes nor checks one.
+
+DIAGNOSE_CLAIM = "diagnosing"
+
+
+def diagnose_claim(t, now=None):
+    """The live diagnosis claim on task t (its `diagnosing:` value), or None."""
+    return live_claim(t, DIAGNOSE_CLAIM, now)
+
+
+def claim_diagnosis(tid, row, minutes):
+    """Shared mode, under the state lock, after the scan's sync: write a diagnosis claim on task tid
+    (whose newest block is history row `row`) in a commit naming this clone, and push it. Returns
+    (the claim's value, None) if this dispatcher holds it now, else (None, why not): then no claim of
+    this clone's is left."""
+    from . import diagnose as _diagnose  # here: diagnose imports this module
+    t = _tasks.load(_config.ITEMS).get(tid)
+    held = diagnose_claim(t)
+    if held:
+        return None, f"another dispatcher holds it ({claim_holder(held)}); not started"
+    if not t:
+        return None, f"{tid} is gone since the scan; not started"
+    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes + CLAIM_SLACK)
+    mine = f"{_tasks.clone_id()} until {until:{CLAIM_UNTIL}} ({os.urandom(4).hex()})"
+    t[DIAGNOSE_CLAIM] = mine
+    _tasks.dump(t, _tasks.TASK_KEYS)
+    _shared.commit_pending("dispatch", body=f"Diagnosis of {tid} claimed by {_tasks.clone_id()} in "
+                                            f"{_config.HOME} ({os.getpid()})")
+    try:
+        _shared.push_rounds(say_sync, quiet=True)
+    except SystemExit as err:
+        release_diagnosis(tid, mine)
+        return None, f"couldn't push the claim, so it's dropped and the diagnosis not started: {err}"
+    cur = _tasks.load(_config.ITEMS).get(tid)
+    if not cur:
+        return None, f"{tid} is gone since the sync; not started"
+    now = cur.get(DIAGNOSE_CLAIM)
+    if now != mine:
+        return None, ("another dispatcher claimed it first (" + _shared.remote()
+                      + (f" has it held by {claim_holder(now)}" if now else " had it claimed and released")
+                      + "); not started")
+    # what the claim's merge brought in: a teammate's answer or retry that moved the task, a new block
+    why, now_row = _diagnose.refusal(cur, tid)
+    if not why and not _diagnose.same_block(now_row, row):
+        why = f"{tid} blocked again since the scan"
+    if why:
+        release_diagnosis(tid, mine, push=True)
+        return None, f"{why}; claim released, not started"
+    return mine, None
+
+
+def release_diagnosis(tid, mine, push=False):
+    """Take this dispatcher's diagnosis claim (value `mine`) off task tid, in a commit; pushed if
+    `push` (best effort). A claim that isn't `mine` any more is left alone. Caller holds the state
+    lock."""
+    t = _tasks.load(_config.ITEMS).get(tid)
+    if not t or t.get(DIAGNOSE_CLAIM) != mine:
+        return
+    t.pop(DIAGNOSE_CLAIM)
+    _tasks.dump(t, _tasks.TASK_KEYS)
+    _shared.commit_pending("dispatch")
+    if push:
+        try:
+            _shared.push_rounds(say_sync, quiet=True)
+        except SystemExit as err:
+            say_sync(f"diagnosis claim on {tid} released, not pushed yet: {err}")
 
 
 # ---------- questions ----------
@@ -4213,6 +4293,7 @@ def run_dispatch(args):
     ended = {}
     breaks, broken = [], set()  # this run's breakdowns (their info), and the epics they ran on
     bheld = {}  # shared mode: epic id -> the other dispatcher's breakdown claim last reported
+    dheld = {}  # shared mode: task id -> the other dispatcher's diagnosis claim last reported (T-373)
     learns, learn_asked = [], set()  # this run's learn runs (their info), and the incidents they sent
     diags, diag_asked = [], set()  # this run's diagnoses (their info), and the blocks (diag_key) sent to one
     preps, prep_asked = [], set()  # this run's prep runs (their info), and the (step, id, brief digest) they saw stale
@@ -4462,10 +4543,35 @@ def run_dispatch(args):
             if why or "killed by a second Ctrl-C" in str(row.get("reason") or "") \
                     or diag_key(t["id"], row) in diag_asked:
                 continue
+            held = diagnose_claim(t) if _config.SHARED else None
+            if held:  # shared mode: another dispatcher is diagnosing it now (T-373)
+                if dheld.get(t["id"]) != held:  # once per claim, not per scan
+                    dheld[t["id"]] = held
+                    print(f"  claimed  diagnose {t['id']}  another dispatcher holds it ({claim_holder(held)}); "
+                          "not started", flush=True)
+                continue
             out.append((t, row))
         return out
 
-    def diagnose_job(t, row):
+    def diagnose_job(t, row, mine=None):
+        """One diagnosis of task t's block `row`, holding this dispatcher's claim `mine` on it in shared
+        mode, which goes when it ends, however it ends (T-373). Never raises."""
+        try:
+            info = diagnose_call(t, row)
+        finally:
+            if mine:
+                try:
+                    with _gitops.state_lock("dispatch"):
+                        release_diagnosis(t["id"], mine)
+                except Exception as err:  # noqa: BLE001 - it lapses at its deadline anyway
+                    say_sync(f"couldn't release the diagnosis claim on {t['id']} ({err}); it lapses at its deadline")
+        if claims and (info["ok"] or mine):
+            failed = sync_state()
+            if failed:
+                say_sync(f"diagnosis of {t['id']} not pushed yet ({failed}); the next sync pushes it")
+        return info
+
+    def diagnose_call(t, row):
         """One diagnosis of task t's block `row` (diagnose.run), its call capped at --budget and at
         what's left of the caps. Never raises. A cap spent before it starts takes the block out of
         diag_asked, so the next scan that can run it does."""
@@ -4493,10 +4599,6 @@ def run_dispatch(args):
                 print(f"           next: {got['step']['text']}", flush=True)
             elif got["next"] == "none":
                 print(f"           next: none ({got['warning']})", flush=True)
-        if claims and got["ok"]:
-            failed = sync_state()
-            if failed:
-                say_sync(f"diagnosis of {t['id']} not pushed yet ({failed}); the next sync pushes it")
         return info
 
     def prep_text(stale):
@@ -5732,8 +5834,15 @@ def run_dispatch(args):
                             while dq and len(running) < args.jobs:
                                 d, drow = dq.pop(0)
                                 diag_asked.add(diag_key(d["id"], drow))
+                                dmine = None
+                                if claims:  # pushed before the opus call, as a breakdown's claim is (T-373)
+                                    dmine, lost = claim_diagnosis(d["id"], drow, args.timeout)
+                                    if lost:
+                                        print(f"  claimed  diagnose {d['id']}  {lost}", flush=True)
+                                        continue
+                                    d = _tasks.load(_config.ITEMS)[d["id"]]  # as the claim's merge left it
                                 print(f"  diagnose {d['id']}  read-only, the block of {drow.get('at')}", flush=True)
-                                running[pool.submit(diagnose_job, d, drow)] = "diagnose " + d["id"]
+                                running[pool.submit(diagnose_job, d, drow, dmine)] = "diagnose " + d["id"]
                             # stale prep work (fill, grade, tag, quiz, mock, arch): one prep job in a slot, every scan
                             if (not capped and not held_by_cap and not unsynced and not limit_wait
                                     and len(running) < args.jobs
