@@ -605,6 +605,25 @@ def blocked_parts(t, tasks, rows):
     return out + [f"act: <code>{esc(v['act'])}</code>"]
 
 
+def retried(tasks, rows):
+    """T-389: (task, question id) for each task tasks.retry_waits says a diagnosis's retry left
+    waiting on the human task its block filed, by id. The board and `ergon review` must agree, so
+    this is only a cheap pre-filter (ready, with a proposed human dependency) before that rule."""
+    maybe = [t for t in tasks.values() if t["status"] == "ready" and any(
+        tasks.get(d, {}).get("tier") == "human" and tasks[d]["status"] == "proposed" for d in t.get("depends") or [])]
+    return sorted(((t, h) for t in maybe if (h := _tasks.retry_waits(t, tasks, rows))), key=lambda x: x[0]["id"])
+
+
+def retry_parts(t, hid, tasks):
+    """The question a retried task waits on and the act that releases it, as escaped HTML lines
+    (the question's title is task text), the question linked."""
+    q = tasks.get(hid) or {}
+    return [f'question <a href="/t/{esc(hid)}">{esc(hid)}</a>: {esc(q.get("title"))}',
+            f"act: <code>{esc(f'ergon reject {hid} --reason R')}</code> (drops the question; "
+            f"{esc(t['id'])} runs at the next dispatch) or <code>{esc(f'ergon approve {hid}')}</code>, "
+            "do it, then close it"]
+
+
 def dispatch_block(v):
     """The board's Dispatch section from tasks.dispatch_view() `v` (T-331): the state line, the spend
     and what's left, the start command when it isn't running, and the spend by kind in the period.
@@ -663,6 +682,12 @@ def board_page(nonce):
                              if _tasks.is_blocked(t) else "")
                      for t in group)
             b.append("</ul>")
+    waits = retried(tasks, rows)
+    if waits:
+        b.append(f'<h2 id=retried>Retried, waiting on its question ({len(waits)})</h2><ul class=tasks>')
+        b.extend(task_li(t, tasks, f'<span class=flags><br>{"<br>".join(retry_parts(t, hid, tasks))}</span>')
+                 for t, hid in waits)
+        b.append("</ul>")
     parents = [(t, _tasks.follow_ups(t, tasks)) for t in sorted(tasks.values(), key=lambda t: t["id"])
                if t["status"] == "done"]
     parents = [(t, f) for t, f in parents if f]
@@ -951,6 +976,10 @@ def task_page(tid, nonce):
 
     if _tasks.is_blocked(t):
         b.append("<h2>Blocked</h2>" + "".join(f"<p>{p}</p>" for p in blocked_parts(t, tasks, rows)))
+    hid = _tasks.retry_waits(t, tasks, rows)
+    if hid:
+        b.append("<h2>Retried, waiting on its question</h2>"
+                 + "".join(f"<p>{p}</p>" for p in retry_parts(t, hid, tasks)))
 
     fus = _tasks.follow_ups(t, tasks, open_only=False)
     if fus:

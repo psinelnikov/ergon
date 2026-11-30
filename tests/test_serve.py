@@ -1567,6 +1567,43 @@ class TestBlocked(ServeFixture):
         self.assertNotIn("<h2>Blocked</h2>", self.req("GET", "/t/T-001")[2])
 
 
+class TestRetried(ServeFixture):
+    """T-389: a task a diagnosis's retry moved back to ready, still waiting on the human task its
+    block filed (tasks.retry_waits), on the board and /t/T-NNN with its question (escaped, linked)
+    and the reject act, as `ergon review` lists it."""
+
+    def retry(self, block_id="b1"):
+        f = self.task_file("T-004")
+        f.write_text(re.sub(r"^depends:.*$", "depends: [T-005]",
+                            re.sub(r"^status: \w+$", "status: ready", f.read_text(), flags=re.M), flags=re.M))
+        f = self.task_file("T-005")  # the question: a hostile title
+        f.write_text(re.sub(r"^title:.*$", "title: Why? <script>alert(1)</script> & co", f.read_text(), flags=re.M))
+        rows = [row("2026-11-30T10:00:00+00:00", "T-004", "blocked", id="b1", reason="asked"),
+                row("2026-11-30T10:05:00+00:00", "T-004", "diagnosis_next", step="retry", moved=True,
+                    block_id=block_id, human="T-005")]
+        with open(self.runs / "history.jsonl", "a") as h:
+            h.write("".join(json.dumps(r) + "\n" for r in rows))
+
+    def test_board_and_task_page_list_the_question_and_its_act(self):
+        self.retry()
+        board = self.req("GET", "/")[2]
+        group = re.search(r"<h2 id=retried>Retried, waiting on its question \(1\)</h2>.*?</ul>", board, re.S)[0]
+        task = self.req("GET", "/t/T-004")[2]
+        self.assertIn("<h2>Retried, waiting on its question</h2>", task)
+        for page in (group, task):
+            self.assertNotIn("<script>alert", page)
+            self.assertNotIn("<img src=x", page)
+            self.assertIn('question <a href="/t/T-005">T-005</a>: Why? &lt;script&gt;alert(1)&lt;/script&gt; &amp; co', page)
+            self.assertIn("act: <code>ergon reject T-005 --reason R</code> (drops the question; T-004 runs at "
+                          "the next dispatch)", page)
+        self.assertIn('href="/t/T-004"', group)
+
+    def test_a_retry_for_an_earlier_block_is_not_listed(self):
+        self.retry(block_id="older")
+        self.assertNotIn("id=retried", self.req("GET", "/")[2])
+        self.assertNotIn("Retried, waiting", self.req("GET", "/t/T-004")[2])
+
+
 MOCK_BODY = {"where": "/review", "nodes": [
     {"type": "heading", "level": 2, "text": 'Planned "card" <b>bold</b>'},
     {"type": "text", "text": "T-042 ready <img src=x>", "mono": True},
