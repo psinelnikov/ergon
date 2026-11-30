@@ -416,12 +416,28 @@ def lens_grid(opts, is_chosen, mark, mocks=None):
     """Lens options side by side: one <li> column per option in the order given (LENSES order), its
     `<lens>: <approach>` on top and then a cell per field that any option has, in OPTION_FIELDS
     order, empty where this option lacks it. serve.css lines the cells up into rows across the
-    columns (a subgrid) on a wide screen and stacks the columns into a list on a narrow one. mocks,
+    columns (a subgrid) on a wide screen and stacks the columns into a list on a narrow one. A
+    measured field (OPTION_FIELDS' .measure) gets its measure as a .meas bar before its text: `n/m`
+    fills n/m of it, a count the option's share of the biggest count any option gives. mocks,
     {lens: html} from option_mocks, adds a last row with each option's mock; when every field row
     is in use (the subgrid spans one row per field and the head) it goes in the last field cell."""
     lens = [x for x in opts if isinstance(x, _tasks.LensOption)]
     keys = [f for f in _tasks.OPTION_FIELDS if any(getattr(x, f.key) for x in lens) or f.required]
     own_row = len(keys) < len(_tasks.OPTION_FIELDS)
+    tops = {}
+    for f in keys:
+        if f.measure == "count":
+            vals = [m[0] for x in lens if (m := _tasks.measure(f, getattr(x, f.key, "")))]
+            if vals:
+                tops[f.key] = max(vals)
+
+    def bar(f, v):
+        """A measured field's .meas bar for v, or "" when v's measure doesn't read (lens_problems
+        names it; the text still shows)."""
+        m = _tasks.measure(f, v)
+        den = m and (m[1] or tops.get(f.key) or 0)
+        return f'<span class=meas><i style="width:{100 * m[0] / den:.0f}%"></i></span>' if den else ""
+
     o = ["<ol class=\"options lensgrid\">"]
     for n, text in enumerate(opts, 1):
         o.append(f'<li class="option lensopt{" chosen" if is_chosen(n, text) else ""}">'
@@ -430,7 +446,7 @@ def lens_grid(opts, is_chosen, mark, mocks=None):
         for i, f in enumerate(keys):
             v = getattr(text, f.key, "")
             tail = m if mocks and not own_row and i == len(keys) - 1 else ""
-            o.append(f'<div class="cell f-{f.key}"><span class=fl>{esc(f.label)}:</span> {esc(v)}{tail}</div>'
+            o.append(f'<div class="cell f-{f.key}"><span class=fl>{esc(f.label)}:</span> {bar(f, v)}{esc(v)}{tail}</div>'
                      if v else f'<div class="cell f-{f.key}">{tail}</div>')
         if mocks and own_row:
             o.append(f'<div class="cell f-mock">{m}</div>')

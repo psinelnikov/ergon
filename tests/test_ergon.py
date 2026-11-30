@@ -6971,6 +6971,7 @@ class TestBreakdown(DispatchProject):
             "the {} option has {} with no text": "a fact field or `Settled by:` label is never written with no text",
             "the {} option's `Combines with:`": "a `Combines with:` names only lenses the block has an option for",
             "the {} option's `Precedent:`": "a `Precedent:` `path:line` is a file and line in the checkout",
+            "the {} option's `{}:` doesn't start with a measure": "a `Size:` starts with a count",
         }
 
         def lead(node):
@@ -11276,6 +11277,10 @@ class TestLensOptions(Project):
           You’ll notice: the second page load is instant
           Tier fit: sonnet
           Leaves behind: a `cache_size` config key
+          Size: ~80 lines
+          Complexity: 2/5
+          Uncertainty: 1/5 — the LRU shape is well trodden
+          Reuse: 4/5
           Undo cost: delete one module
           Upgrade path: swap the LRU for redis behind the same call
           Assumes: one worker per host
@@ -11292,7 +11297,8 @@ class TestLensOptions(Project):
           Gives up: faster lookups for the people using it now
           Regret if: the slow page drives users away before we look again
         """)
-    FACT_ORDER = ["Optimizes for", "Gives up", "Regret if", "Example strength", "Example weakness", "Touches", "Tier fit", "Leaves behind", "Undo cost",
+    FACT_ORDER = ["Optimizes for", "Gives up", "Regret if", "Size", "Complexity", "Uncertainty", "Reuse",
+                  "Example strength", "Example weakness", "Touches", "Tier fit", "Leaves behind", "Undo cost",
                   "Upgrade path", "Assumes", "Checked", "Precedent", "You'll notice", "Done when changes",
                   "Combines with"]
 
@@ -11304,6 +11310,8 @@ class TestLensOptions(Project):
         m = opts[0]
         self.assertEqual((m.touches, m.tier_fit, m.notice, m.precedent), (
             "ergon/cache.py, config.toml", "sonnet", "the second page load is instant", "ergon/tasks.py:412"))
+        self.assertEqual((m.size, m.complexity, m.uncertainty, m.reuse), (
+            "~80 lines", "2/5", "1/5 — the LRU shape is well trodden", "4/5"))
         self.assertEqual(m.done_when_changes, "adds a hit-rate line to the stats")  # a bullet, and its continuation
         self.assertEqual(m.combines_with, "defer — an LRU now, and a look again at a million rows")
         self.assertEqual(m.regret, "we scale out to many workers and the hit rate collapses")
@@ -11423,6 +11431,18 @@ class TestLensOptions(Project):
             "the minimal option uses recommendation wording (preferred)":
                 facts.replace("so a hot page is fetched four times", "so a hot page is fetched four times, "
                                                                      "the preferred trade"),
+            "the minimal option's `Size:` doesn't start with a measure (a count, like "
+            "`Size: ~120 lines`), so it can't be compared":
+                facts.replace("Size: ~80 lines", "Size: medium-ish"),
+            "the minimal option's `Size:` doesn't start with a measure":
+                facts.replace("Size: ~80 lines", "Size: 80/120 lines"),
+            "the minimal option's `Complexity:` doesn't start with a measure (`n/m`, like "
+            "`Complexity: 2/5`), so it can't be compared":
+                facts.replace("Complexity: 2/5", "Complexity: high"),
+            "the minimal option's `Uncertainty:` doesn't start with a measure":
+                facts.replace("Uncertainty: 1/5 —", "Uncertainty: 6/5 —"),  # n over m doesn't read
+            "the minimal option's `Reuse:` doesn't start with a measure":
+                facts.replace("Reuse: 4/5", "Reuse: almost all of it"),
             "the minimal option's `Combines with:` names 'operator', which the section has no option for "
             "(its lenses: minimal, durable, defer)":
                 facts.replace("Combines with: defer —", "Combines with: defer, operator —"),

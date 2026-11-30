@@ -62,10 +62,12 @@ FOUND_CLAUSE = (
     "the rest; a human chooses from them before approving it. "
     "Under an OPTION line, optional `OPTION-FIELD: <label>: <text>` lines, one fact each, add facts to that option "
     "(and an `OPTION-FIELD: Settled by: …` line right under the CRUX line names the fact whose answer picks the "
-    "option); the labels: `Example strength`, `Example weakness`, `Touches`, `Tier fit`, `Leaves behind`, "
+    "option); the labels: `Size`, `Complexity`, `Uncertainty`, `Reuse`, `Example strength`, `Example weakness`, `Touches`, `Tier fit`, `Leaves behind`, "
     "`Undo cost`, `Upgrade path`, `Assumes`, `Checked`, `Precedent`, `You'll notice`, `Done when changes`, "
     "`Combines with`. Every one is "
-    "optional; write facts you can point at, not opinions, and for each `Assumes:` run a check of your own (a grep, "
+    "optional; write facts you can point at, not opinions — `Size` starts with a count (`Size: ~120 lines`), "
+    "`Complexity`, `Uncertainty` and `Reuse` with an `n/5` measure (`Complexity: 2/5`) — and for each `Assumes:` "
+    "run a check of your own (a grep, "
     "a test, reading the code) and write under `Checked:` what you ran and what it showed. "
     "If you find nothing to file, write no `FOUND:` line at all (never `FOUND: none`)")
 
@@ -2082,7 +2084,8 @@ approved by inheritance from this task. A missing category reads as feature, whi
 human. Fail the branch (`REVIEW: fail`) if one of those non-feature follow-ups is really new \
 behaviour a user would notice (a feature), or hides security-sensitive work (auth, signing, \
 secrets, permissions, audit logging, safety settings) behind `bugfix`, and say which line and why.
-The indented `<Label>: <text>` lines under an option are its optional fact fields (Example strength, \
+The indented `<Label>: <text>` lines under an option are its optional fact fields (Size, Complexity, \
+Uncertainty, Reuse, Example strength, \
 Example weakness, Touches, Tier fit, Leaves behind, Undo cost, Upgrade path, Assumes, Checked, Precedent, \
 You'll notice, Done when changes, Combines with), filed with it for the human who chooses. Each is \
 meant as a fact, not an opinion, and `Checked:` as a check the worker ran on that option's `Assumes:`; \
@@ -3401,7 +3404,9 @@ Crux: <one line: what the choice turns on; it names no option>
 END TASK
 
 Under an option's three fields you may add optional fact fields, each an indented `<Label>: <text>`
-line, in this order: `Example strength:` (a concrete situation where its strength pays off),
+line, in this order: `Size:` (its estimated size, a count like `~120 lines`), `Complexity:`,
+`Uncertainty:` and `Reuse:` (each `n/5`: how intricate it is, how much could go wrong or how sure
+the estimates are, how much of it already exists), `Example strength:` (a concrete situation where its strength pays off),
 `Example weakness:` (one where its weakness bites), `Touches:`, `Tier fit:`, `Leaves behind:`,
 `Undo cost:`, `Upgrade path:`, `Assumes:`, `Checked:`, `Precedent:` (a `path:line` that must exist),
 `You'll notice:`, `Done when changes:` and `Combines with:` (`<lens>[, <lens>] — <what the pair gives>`,
