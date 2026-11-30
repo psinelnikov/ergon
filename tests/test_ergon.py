@@ -11969,5 +11969,17 @@ class TestEpicAnswersSigned(unittest.TestCase):
             self.counts(self.a, "T-002")
 
 
+class TestPluginGuardMatcher(unittest.TestCase):
+    """The plugin's PreToolUse guard must see every tool the worker guard sees (T-381): an interactive
+    NotebookEdit used to slip past hooks/hooks.json, so no file rule reached it."""
+
+    def test_hooks_json_guard_matcher_matches_gate_tools(self):
+        from ergon.gates import GUARD_TOOLS
+        hooks = json.loads((ERGON.parent / "hooks" / "hooks.json").read_text())["hooks"]["PreToolUse"]
+        guard = [m for m in hooks if "hook guard" in m["hooks"][0]["command"]]
+        self.assertEqual(len(guard), 1)
+        self.assertEqual(guard[0]["matcher"], GUARD_TOOLS)
+
+
 if __name__ == "__main__":
     unittest.main()
