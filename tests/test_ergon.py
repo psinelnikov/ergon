@@ -9317,6 +9317,25 @@ class TestBudgetCap(DispatchProject):
         self.assertEqual(self.statuses(3), ["done", "done", "ready"], out)  # $0.995, then $1.005: stop
         self.assertIn("spent $1.00, left $0.00", out)
 
+    def test_reaching_the_cap_is_in_the_status_file(self):  # T-330
+        self.cfg("budget_cap = 1")
+        self.tasks(1)
+        self.rows((23.99, "worker_end", {"cost": 0.99}))  # frees in about 36 seconds
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2",
+                              "--budget", "0.1"], cwd=self.root, env=self.env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            rec = wait_dispatch_json(self.root, lambda r: r["state"] == "paused", p)
+        finally:
+            p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=30)[0]
+        self.assertEqual(rec["why"], "cap", out)
+        self.assertAlmostEqual(rec["until"], time.time() + 36, delta=15)
+        self.assertAlmostEqual(rec["cap_left"], 0.01)
+        self.ergon("dispatch", "--budget", "0.1")
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"]), ("stopped", "cap"))
+
     def test_old_spend_leaves_the_span(self):
         self.cfg("budget_cap = 1")
         self.rows((23.99, "worker_end", {"cost": 0.99}))
@@ -9710,6 +9729,23 @@ class TestUsageLimit(DispatchProject):
         self.assertEqual(len(self.calls()), 1)
         self.assertIn(f"nothing launches before {self.clock(at)}", out)
         self.assertIn(f"paused by the 5-hour limit until {self.clock(at)}: {hit}.", out)
+
+    def test_a_limit_pause_is_in_the_status_file(self):  # T-330
+        at = self.limit_at(3600)
+        self.env["FAKE_STOPS"] = "limit|ok"
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2",
+                              "--budget-total", "5"], cwd=self.root, env=self.env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            rec = wait_dispatch_json(self.root, lambda r: r["state"] == "paused", p)
+        finally:
+            p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=30)[0]
+        self.assertEqual((rec["why"], rec["until"]), ("usage limit", at), out)
+        self.assertEqual((dispatch_json(self.root)["state"], dispatch_json(self.root)["why"]), ("stopped", "Ctrl-C"))
+        self.ergon("dispatch", "--max", "6")  # a plain run the limit still holds ends on it
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"], rec["until"]), ("stopped", "usage limit", at))
 
     def test_watch_waits_for_the_reset_then_goes_on(self):
         import signal
@@ -12382,6 +12418,91 @@ class TestDispatchPrep(PrepProject):
             text = flat(doc.read_text())
             self.assertIn("`would run prep`", text, doc)  # flattened: the line itself has two spaces
             self.assertIn("each dispatch scan", text, doc)
+
+
+def dispatch_json(root):
+    """<state>/runs/dispatch/status.json as dispatch last wrote it, or None (T-330)."""
+    f = Path(root) / "tasks" / "runs" / "dispatch" / "status.json"
+    try:
+        return json.loads(f.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def wait_dispatch_json(root, ok, proc, secs=30):
+    """Poll dispatch/status.json until ok(record) holds; returns that record."""
+    end = time.time() + secs
+    while time.time() < end:
+        rec = dispatch_json(root)
+        if rec and ok(rec):
+            return rec
+        time.sleep(0.05)
+    proc.kill()
+    raise AssertionError(f"dispatch/status.json never matched (last {dispatch_json(root)}): {proc.communicate()[0]}")
+
+
+class TestDispatchStatus(DispatchProject):
+    """T-330: dispatch keeps <state>/runs/dispatch/status.json: its state, why and until when paused, and
+    this run's spend by kind; dispatch_status() reads a dead or silent one as stopped."""
+
+    def test_watch_writes_each_scan_and_ends_stopped_with_why(self):
+        for n in "AB":
+            self.ergon("new", "task", f"Job {n}", "--tier", "sonnet")
+        stamp(self.task_file("T-001"))
+        p = TestDispatch.watch(self, "--budget-total", "0.015")
+        first = wait_dispatch_json(self.root, lambda r: r["state"] == "running" and r["last_scan"], p)
+        self.assertEqual((first["pid"], first["mode"], first["interval"]), (p.pid, "watch", 0.2))
+        self.assertEqual(set(first["spend"]), {"workers", "reviews", "breakdowns", "learn", "prep"})
+        later = wait_dispatch_json(self.root, lambda r: r["last_scan"] > first["last_scan"], p)  # rewritten each scan
+        self.assertEqual(later["started"], first["started"])
+        TestDispatch.wait_status(self, "T-001", "done", p)
+        stamp(self.task_file("T-002"))
+        out = p.communicate(timeout=30)[0]  # 2 x $0.01 passes the $0.015 cap: the watch ends
+        self.assertEqual(p.returncode, 0, out)
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"]), ("stopped", "cap"), out)
+        self.assertEqual(rec["spend"]["workers"], 0.02)
+        self.assertEqual(rec["spent"], 0.02)
+        self.assertEqual(rec["cap_left"], 0)
+
+    def test_a_plain_run_ends_drained_and_ctrl_c_says_so(self):
+        self.ergon("new", "task", "Job A", "--tier", "sonnet")
+        stamp(self.task_file("T-001"))
+        self.ergon("dispatch")
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"], rec["mode"]), ("stopped", "drained", "plain"))
+        self.assertEqual(rec["spend"]["workers"], 0.01)
+        self.assertIsNone(rec["cap_left"])
+        p = TestDispatch.watch(self, "--budget-total", "5")
+        wait_dispatch_json(self.root, lambda r: r["state"] == "running" and r["pid"] == p.pid, p)
+        p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=30)[0]
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"]), ("stopped", "Ctrl-C"), out)
+        self.assertEqual(rec["cap_left"], 5)
+
+    def test_dispatch_status_reads_a_dead_or_stale_file_as_stopped(self):
+        from ergon import config as C, dispatch as D
+        C.configure(self.root)
+        self.assertEqual(D.dispatch_status(), {"state": "stopped", "why": "never ran"})
+        now = time.time()
+        rec = {"pid": os.getpid(), "started": now, "mode": "watch", "interval": 10, "beat": now,
+               "last_scan": now, "state": "running", "spend": {}, "spent": 0, "cap_left": None}
+        D.write_status(rec)
+        self.assertEqual(D.dispatch_status(now=now + 1)["state"], "running")
+        stale = D.dispatch_status(now=now + 10 * D.STATUS_STALE + 1)  # alive, but silent too long
+        self.assertEqual((stale["state"], stale["was"]), ("stopped", "running"))
+        self.assertIn("no heartbeat", stale["why"])
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()  # reaped: its pid is gone
+        D.write_status(dict(rec, pid=dead.pid, state="paused", why="usage limit", until=now + 99))
+        gone = D.dispatch_status(now=now + 1)
+        self.assertEqual((gone["state"], gone["was"]), ("stopped", "paused"))
+        self.assertIn(f"({dead.pid}) is gone", gone["why"])
+        D.write_status(dict(rec, state="stopped", why="drained"))
+        self.assertEqual(D.dispatch_status(now=now + 10 ** 6)["why"], "drained")  # stopped stays as written
+        self.assertEqual([f.name for f in (self.root / "tasks" / "runs" / "dispatch").iterdir()],
+                         ["status.json"])  # no temp file left behind
 
 
 if __name__ == "__main__":

@@ -1133,6 +1133,72 @@ def call_budget(args):
     return b
 
 
+# ---------- <state>/runs/dispatch/status.json: what dispatch is doing now (T-330) ----------
+# In a folder of its own, as grade.write_record's records are: `ergon stats` (report.aggregate_stats)
+# reads every runs/*.json as a worker's log and would count it as an unmatched one. One JSON heartbeat, rewritten atomically (a temp file, then a rename, as grade.write_record does)
+# at each scan and every --interval between them, and once more on exit. It holds only the latest
+# state: no history of past pauses. Invariants: a live dispatch rewrites `beat` at least every
+# `interval` seconds, so a reader treats a file whose pid is gone or whose `beat` is older than
+# STATUS_STALE intervals as stopped (a crash, kill -9 or reboot never writes `stopped` itself).
+# One dispatch at a time writes it (a second one in the same checkout overwrites it).
+STATUS_STALE = 5  # intervals without a beat before dispatch_status() calls the file stale
+STATUS_KINDS = ("workers", "reviews", "breakdowns", "learn", "prep")
+
+
+def status_path():
+    return _config.RUNS / "dispatch" / "status.json"
+
+
+def write_status(rec):
+    """Write `rec` to <state>/runs/dispatch/status.json atomically. A failure only warns: the status file
+    must never stop a dispatch."""
+    path = status_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(rec, indent=1, ensure_ascii=False) + "\n")
+        tmp.replace(path)
+    except OSError as err:
+        print(f"  warning: couldn't write {path.name} ({err})", flush=True)
+
+
+def pid_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # it exists, as another user's
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def dispatch_status(now=None):
+    """dispatch/status.json as a reader should take it: the file's dict, with `state` "stopped" and `why`
+    set when no dispatch is behind it any more (its pid is gone, or its beat is older than
+    STATUS_STALE x its interval); {"state": "stopped", "why": "never ran"} with no file."""
+    now = time.time() if now is None else now
+    try:
+        rec = json.loads(status_path().read_text())
+    except (OSError, ValueError):
+        rec = None
+    if not isinstance(rec, dict):
+        return {"state": "stopped", "why": "never ran"}
+    if rec.get("state") == "stopped":
+        return rec
+    beat = rec.get("beat")
+    interval = rec.get("interval") if isinstance(rec.get("interval"), (int, float)) else 30
+    if not pid_alive(rec.get("pid")):
+        return dict(rec, state="stopped", why=f"its process ({rec.get('pid')}) is gone", was=rec.get("state"))
+    if not isinstance(beat, (int, float)) or now - beat > STATUS_STALE * max(interval, 1):
+        return dict(rec, state="stopped", why="no heartbeat for over "
+                    f"{STATUS_STALE} intervals ({STATUS_STALE * max(interval, 1):g}s)", was=rec.get("state"))
+    return rec
+
+
 def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, logs=None):
     # A resumed session gets the same agent, permission mode and guard hook as a fresh one.
     cmd = ["claude", "-p", "--agents", json.dumps(agents), "--agent", f"task-{t['tier']}",
@@ -4003,6 +4069,33 @@ def dispatch(args):
     # Under --watch, call_budget caps each claude -p call at what's left of the caps too, so with no
     # --budget or budget_call a call still gets --max-budget-usd: --watch always has a cap (T-329).
     args.left = left_usd if args.watch else None
+    mode = "standing" if getattr(args, "standing", False) else "watch" if args.watch else "plain"
+    status_now = {"state": "running"}  # what dispatch/status.json says: state, and why/until when not running
+    started_at, last_scan = time.time(), None
+
+    def spend_by_kind():
+        """This run's spend by kind, USD. A running task's calls so far count as workers until it
+        ends; then its reviews move to `reviews`."""
+        with live_lock:
+            rev = sum(r[3].get("review_cost", 0) for r in results)
+            return {"workers": sum(r[3].get("cost", 0) for r in results) - rev + sum(live.values()),
+                    "reviews": rev, "breakdowns": sum(b.get("cost", 0) for b in breaks),
+                    "learn": sum(x.get("cost", 0) for x in learns), "prep": sum(x.get("cost", 0) for x in preps)}
+
+    def put_state(state=None, **fields):
+        """Rewrite <state>/runs/dispatch/status.json (T-330): `state` and its why/until replace the last
+        ones; with no state it is a heartbeat that keeps them. Never call it holding live_lock."""
+        if args.dry_run:
+            return
+        if state:
+            status_now.clear()
+            status_now.update(state=state, **fields)
+        spend = {k: round(v, 4) for k, v in spend_by_kind().items()}
+        left = left_usd()
+        write_status({"pid": os.getpid(), "started": started_at, "mode": mode, "interval": args.interval,
+                      "beat": time.time(), "last_scan": last_scan, **status_now, "spend": spend,
+                      "spent": round(sum(spend.values()), 4),
+                      "cap_left": None if left is None else round(max(left, 0), 4)})
     line = LandingLine()  # the order finished tasks merge a moved base in and land (T-209)
 
     def learn_due():
@@ -5102,6 +5195,8 @@ def dispatch(args):
                 print(cap_line(st), flush=True)
         old_handler = signal.signal(signal.SIGINT, on_sigint)
         next_scan, scan = 0.0, True
+        put_state("running")
+        next_beat = time.monotonic() + args.interval
         try:
             with ThreadPoolExecutor(max_workers=args.jobs) as pool:
                 while True:
@@ -5270,6 +5365,19 @@ def dispatch(args):
                         # clear it sooner (T-266), so with probes on it re-checks each interval
                         next_scan = time.monotonic() + (args.interval if probing
                                                         else max(args.interval, paused - time.time()))
+                        last_scan = time.time()
+                        if unsynced:
+                            put_state("paused", why=f"sync failed: {unsynced}", until=last_scan + args.interval)
+                        elif limit_wait:
+                            put_state("paused", why="usage limit", until=paused)
+                        elif capped or held_by_cap:  # --budget-total's ends the run once work finishes
+                            put_state("paused", why="cap", until=None if capped else st["frees"])
+                        else:
+                            put_state("running")
+                        next_beat = time.monotonic() + args.interval
+                    elif time.monotonic() >= next_beat:  # a heartbeat between scans (a long limit wait)
+                        put_state()
+                        next_beat = time.monotonic() + args.interval
                     scan = False
                     # nothing running means no worker can file a follow-up now, and the scan above has launched any ready
                     # budget_cap ends a run that isn't --watch; --watch waits for its spend to free up
@@ -5317,6 +5425,9 @@ def dispatch(args):
                             obsidian_write_back()
                     if (args.watch or running or waiting) and time.monotonic() >= next_scan:
                         scan = True
+        except BaseException as err:
+            put_state("stopped", why=f"crashed: {type(err).__name__}: {err}"[:300])
+            raise
         finally:
             signal.signal(signal.SIGINT, old_handler)
         stopped = bool(stops)
@@ -5324,6 +5435,10 @@ def dispatch(args):
             window = _limits.measure(before, _limits.probe(), spent())
         if not stopped and paused <= time.time() and learn_due():  # the run's incidents, as proposed harden tasks (learn = true)
             learns.append(learn_job())
+        put_state("stopped", **(
+            {"why": "Ctrl-C"} if stopped else {"why": "cap"} if capped or held_by_cap
+            else {"why": "usage limit", "until": paused} if paused > time.time()
+            else {"why": "--max reached"} if launched >= args.max else {"why": "drained"}))
     for tid, why in sorted(skipped.items()):
         print(f"  skipped  {tid}  {why}")
     if results:
