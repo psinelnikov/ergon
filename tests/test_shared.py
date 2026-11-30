@@ -746,6 +746,48 @@ class TestDispatchClaims(Shared):
         self.assertEqual(self.status(self.a, "T-001"), "ready")
         self.assertIn("would run  T-001", self.ergon(self.a, "dispatch", "--dry-run", env=agent).stdout)
 
+    def test_two_dispatchers_diagnose_one_block_once(self):
+        # T-373: a diagnosis is claimed (`diagnosing:` on the task, pushed) before its opus call, so a
+        # second dispatcher sharing the state leaves the block alone while it runs
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        seen = Path(self.tmp.name) / "diagnose.jsonl"
+        env = dict(self.env_a, FAKE_RESULT="RESULT: blocked — the test db is down", FAKE_DIAGNOSE_SEEN=str(seen),
+                   FAKE_DIAGNOSE="DIAGNOSIS: the test db was down\nNEXT: replan — a human picks a db")
+        self.ergon(self.a, "dispatch", "--budget-total", "0.01", env=env)  # the worker's $0.01 holds the diagnosis
+        self.assertEqual(self.status(self.a, "T-001"), "blocked")
+        self.assertFalse(seen.exists())
+        path = self.task(self.a, "T-001").relative_to(self.a / "tasks").as_posix()
+        remote = lambda: sh("git", "show", f"ergon-state:{path}", cwd=self.remote).stdout
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch"], cwd=self.a, env=dict(env, FAKE_SLEEP="4"),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            for _ in range(200):  # until the first's claim is on the remote (its diagnosis is running then)
+                if "\ndiagnosing: ann@" in remote():
+                    break
+                time.sleep(0.05)
+            self.assertRegex(remote(), rf"(?m)^diagnosing: ann@{re.escape(self.host)} until "
+                                       r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \([0-9a-f]{8}\)$")
+            r = self.ergon(self.a, "dispatch", env=env)
+            self.assertIn(f"claimed  diagnose T-001  another dispatcher holds it (ann@{self.host} until ", r.stdout)
+            self.assertNotIn("read-only, the block of", r.stdout)
+            dry = self.ergon(self.a, "dispatch", "--dry-run", env=env).stdout
+            self.assertIn("claimed  diagnose T-001  another dispatcher holds it", dry)
+            self.assertNotIn("would run  diagnose", dry)
+            out, err = p.communicate(timeout=120)
+        finally:
+            if p.poll() is None:
+                p.kill()
+        self.assertEqual(p.returncode, 0, out + err)
+        self.assertIn("diagnosed T-001  the test db was down", out)
+        self.assertEqual(len(seen.read_text().splitlines()), 1)  # one opus call for the one block
+        self.assertNotIn("\ndiagnosing:", remote())  # released as it ended, and pushed
+        self.assertNotIn("\ndiagnosing:", self.task(self.a, "T-001").read_text())
+        log = sh("git", "log", "--format=%B", "ergon-state", cwd=self.remote).stdout
+        self.assertIn(f"Diagnosis of T-001 claimed by ann@{self.host} in {self.a}", log)
+        self.ergon(self.a, "dispatch", env=env)  # diagnosed now: no dispatcher runs it again
+        self.assertEqual(len(seen.read_text().splitlines()), 1)
+
     # --- accept / reject / close sync before and after (T-064)
     def remote_status(self, tid):
         names = sh("git", "ls-tree", "-r", "--name-only", "ergon-state", cwd=self.remote).stdout.split()
