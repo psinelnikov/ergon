@@ -26,6 +26,7 @@ from . import dispatch as _dispatch
 from . import gates as _gates
 from . import gitops as _gitops
 from . import history as _history
+from . import limits as _limits
 from . import shared as _shared
 
 
@@ -1061,12 +1062,101 @@ def _epic_checkout(e):
     return f"on {branch} (branch only: ergon start {e['id']} for a worktree)"
 
 
+# ---------- dispatch's state and spend, for `ergon board`, `ergon review` and serve (T-331) ----------
+# Read-only: dispatch_status() (dispatch/status.json) for the state, the history (as budget_cap
+# counts it) for the spend. Invariants, checked in tests: SPEND_KINDS maps every history.SPEND_EVENTS
+# event to one of dispatch.STATUS_KINDS, so the kinds partition the cap's spend and sum to
+# cap_state()'s `spent`; AUTO_KINDS are the steps dispatch takes on its own, beside the workers it
+# runs and their reviews. A new kind of automatic call needs a row here, or its spend isn't shown.
+SPEND_KINDS = {"worker_end": "workers", "review": "reviews", "breakdown": "breakdowns", "learned": "learn",
+               "prepped": "prep", "diagnosed": "diagnose", "diagnose_failed": "diagnose"}
+AUTO_KINDS = ("breakdowns", "learn", "prep", "diagnose")
+
+
+def dispatch_start_cmd():
+    """The command that starts dispatch: --standing needs budget_cap, --watch a --budget-total without one."""
+    return "ergon dispatch --standing" if _config.BUDGET_CAP else "ergon dispatch --watch --budget-total <USD>"
+
+
+def _usd(x):
+    return f"${float(x or 0):.2f}"
+
+
+def dispatch_view(now=None, rows=None):
+    """Dispatch's state and spend as board, review and serve show them (JSON-safe): {"state":
+    running | paused | stopped | not running, "line": the state line, "spend_line": spend and what's
+    left (None when nothing tells), "start": the command that starts it (None while it runs),
+    "period": what the spend covers, "kinds": {kind: USD}, "auto_kinds", "auto": AUTO_KINDS' sum, "spent", "left":
+    USD (None: no cap, or a % cap with no rate yet)}. With budget_cap the spend is the cap's period,
+    from the history, whichever runs made it; without it, the status file's run."""
+    now = time.time() if now is None else now
+    rec = _dispatch.dispatch_status(now=now)
+    clock = lambda t: _limits.clock(t, now) if isinstance(t, (int, float)) and not isinstance(t, bool) else None
+    state, why = rec.get("state"), str(rec.get("why") or "")
+    if state == "stopped" and why == "never ran":
+        state, line = "not running", "dispatch: not running"
+    elif state == "running":
+        line = f"dispatch  running since {clock(rec.get('started')) or '?'} ({rec.get('mode') or '?'})"
+    elif state == "paused":
+        until = clock(rec.get("until"))
+        line = f"dispatch  paused until {until}: {why}" if until else f"dispatch  paused: {why}"
+    else:
+        state = "stopped"
+        line = f"dispatch  stopped: {'cap reached' if why == 'cap' else why or 'unknown'}"
+    cap = _dispatch.cap_state(rows=rows, now=now)
+    kinds = {k: 0.0 for k in _dispatch.STATUS_KINDS}
+    if cap:
+        rows = _history.read() if rows is None else rows
+        groups = {}
+        for r in rows:
+            if r.get("event") in SPEND_KINDS:
+                groups.setdefault(SPEND_KINDS[r["event"]], []).append(r)
+        for k, g in groups.items():  # history.spend's own filter, so this sums to cap["spent"]
+            kinds[k] = round(sum(x for _, x in _history.spend(g, since=now - cap["span"])), 4)
+        period = f"the last {_dispatch.SPAN_NAMES[cap['cap']['window']]}"
+        left = cap["left"]
+        of = f"budget_cap {_dispatch.cap_amount(cap)}" if cap["cap"]["unit"] == "pct" else f"budget_cap {cap['cap']['text']}"
+        money = lambda x: _dispatch.cap_money(cap, x)
+    else:
+        for k, v in (rec.get("spend") or {}).items():
+            if k in kinds and isinstance(v, (int, float)) and not isinstance(v, bool):
+                kinds[k] = round(float(v), 4)
+        period, left, of, money = "this run", rec.get("cap_left"), "its --budget-total", _usd
+        if not isinstance(left, (int, float)) or isinstance(left, bool):
+            left = None
+    spent, auto = round(sum(kinds.values()), 4), round(sum(kinds[k] for k in AUTO_KINDS), 4)
+    spend_line = None
+    if cap or isinstance(rec.get("spend"), dict):  # a run that wrote its spend, even none yet
+        parts = ", ".join(f"{k} {_usd(kinds[k])}" for k in AUTO_KINDS if kinds[k])
+        spend_line = (f"spent {money(spent)} in {period}: automatic steps {money(auto)}"
+                      + (f" ({parts})" if parts else "") + f", workers and reviews {money(spent - auto)}")
+        if left is not None:
+            spend_line += f"; {money(max(left, 0))} left of {of}"
+        elif cap:
+            spend_line += f"; left unknown ({of})"
+    return {"state": state, "line": line, "spend_line": spend_line,
+            "start": None if state in ("running", "paused") else dispatch_start_cmd(),
+            "period": period, "kinds": kinds, "auto_kinds": list(AUTO_KINDS), "auto": auto, "spent": spent,
+            "left": None if left is None else round(max(left, 0), 4)}
+
+
+def print_dispatch(now=None):
+    """dispatch_view()'s lines, for `ergon board` and `ergon review`."""
+    v = dispatch_view(now)
+    print(v["line"])
+    if v["spend_line"]:
+        print(f"  {v['spend_line']}")
+    if v["start"]:
+        print(f"  start it: {v['start']}  (from your own terminal)")
+
+
 def board(args):
     tasks, epics = load(_config.ITEMS), load(_config.EPICS)
     shown = [t for t in tasks.values()
              if (not args.tier or t["tier"] == args.tier)
              and (not args.epic or t.get("epic") == args.epic)
              and (args.all or t["status"] not in ("done", "dropped"))]
+    print_dispatch()
     for status in TASK_STATUSES:
         group = sorted((t for t in shown if t["status"] == status),
                        key=lambda t: (TIERS.index(t["tier"]), t["id"]))
@@ -1130,6 +1220,7 @@ def review(args):
     if args.interactive:
         return _gates.review_interactive(args)
     tasks, epics = load(_config.ITEMS), load(_config.EPICS)
+    print_dispatch()
     proposed = [t for t in tasks.values() if t["status"] == "proposed"]
     # a task with options and no choice can't be approved yet: it waits on `ergon choose` first
     choosing = sorted((t for t in proposed if choice_problem(t)), key=lambda t: t["id"])

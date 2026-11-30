@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -188,6 +189,33 @@ class TestServe(ServeFixture):
         self.assertEqual(doing["spent"], 1.5)  # its worker and reviewer so far
         self.assertEqual(doing["last"], "dispatched")
         self.assertAlmostEqual(doing["since_ts"], S.parse_at("2026-11-16T13:12:00+00:00"))
+
+    def test_dispatch_state_and_spend_on_board_and_live_json(self):
+        # T-331: the Dispatch section, escaped, and the same view in /live.json for serve.js to redraw.
+        page = self.req("GET", "/")[2]
+        self.assertIn("<b id=dispatch-line>dispatch: not running</b>", page)
+        self.assertIn("<code id=dispatch-cmd>ergon dispatch --watch --budget-total &lt;USD&gt;</code>", page)
+        d = self.runs / "dispatch"
+        d.mkdir()
+        now = time.time()
+        (d / "status.json").write_text(json.dumps(
+            {"pid": os.getpid(), "started": now, "mode": "watch", "interval": 30, "beat": now, "last_scan": now,
+             "state": "paused", "why": "sync failed: " + HOSTILE, "until": None,
+             "spend": {"workers": 1.5, "prep": 0.25, "diagnose": 0.5}, "spent": 2.25, "cap_left": 3}))
+        page = self.req("GET", "/")[2]
+        sec = page[page.index("id=dispatch>"):page.index("</table>", page.index("id=dispatch>"))]
+        self.assertNotIn("<script>", sec)
+        self.assertNotIn("<img", sec)
+        self.assertIn("dispatch  paused: sync failed: &lt;script&gt;", sec)
+        self.assertIn("automatic steps $0.75 (prep $0.25, diagnose $0.50)", sec)
+        self.assertIn("$3.00 left of its --budget-total", sec)
+        self.assertIn("<tr><td>prep</td><td>automatic</td><td class=num>$0.25</td></tr>", sec)
+        self.assertIn("<tr><td>workers</td><td>worker</td><td class=num>$1.50</td></tr>", sec)
+        self.assertIn("<p id=dispatch-start hidden>", sec)  # paused: no start command
+        v = json.loads(self.req("GET", "/live.json")[2])["dispatch"]
+        self.assertEqual((v["state"], v["start"], v["auto"], v["left"]), ("paused", None, 0.75, 3))
+        self.assertEqual(v["kinds"]["diagnose"], 0.5)
+        self.assertIn("prep", v["auto_kinds"])
 
     def test_questions_in_lens_order_on_review_and_task_page(self):
         # T-258: the open questions list lens options in lens order, none recommended, on /review and /t/T-NNN.

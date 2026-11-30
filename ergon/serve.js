@@ -86,6 +86,32 @@
     if (empty) empty.hidden = rows.length !== 0;
   }
 
+  // The Dispatch section (T-331): state line, spend, start command and spend by kind.
+  function drawDispatch(v) {
+    function set(id, text) {
+      var e = document.getElementById(id);
+      if (e) { e.textContent = text || ""; return e; }
+    }
+    set("dispatch-line", v.line);
+    var sp = set("dispatch-spend", v.spend_line);
+    if (sp) sp.hidden = !v.spend_line;
+    set("dispatch-cmd", v.start);
+    var st = document.getElementById("dispatch-start");
+    if (st) st.hidden = !v.start;
+    set("dispatch-period", v.period);
+    var body = document.getElementById("dispatch-kinds");
+    if (!body || !v.kinds) return;
+    var auto = Array.isArray(v.auto_kinds) ? v.auto_kinds : [];
+    while (body.firstChild) body.removeChild(body.firstChild);
+    Object.keys(v.kinds).forEach(function (k) {
+      var tr = document.createElement("tr");
+      tr.appendChild(el("td", k));
+      tr.appendChild(el("td", auto.indexOf(k) >= 0 ? "automatic" : "worker"));
+      tr.appendChild(el("td", money(v.kinds[k]), "num"));
+      body.appendChild(tr);
+    });
+  }
+
   function poll() {
     var x = new XMLHttpRequest();
     x.open("GET", "/live.json");
@@ -100,6 +126,7 @@
         var c = document.getElementById("count-" + k);
         if (c) c.textContent = String(d.counts[k]);
       });
+      if (d.dispatch) drawDispatch(d.dispatch);
       var st = document.getElementById("live-at");
       if (st) st.textContent = "updated " + new Date().toLocaleTimeString();
       draw();
