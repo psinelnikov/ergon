@@ -12835,6 +12835,126 @@ class TestStanding(DispatchProject):
         self.assertIn("[standing] takes jobs", r.stderr)
 
 
+
+    def test_foreground_keeps_the_lock_log_status_and_stop(self):
+        """T-333: `--standing --foreground` is what a login unit runs: no detaching, but the same lock,
+        log, status file and --stop, and it exits 0 after a stop (so "restart on failure" leaves it be)."""
+        unit_out = Path(self.tmp.name) / "unit.out"
+        for sig in ("--stop", signal.SIGTERM):  # --stop, then the service manager's own stop (launchd)
+            with open(unit_out, "w") as f:
+                fg = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--standing", "--foreground"],
+                                      cwd=self.root, env=self.env, stdout=f, stderr=subprocess.STDOUT)
+            self.addCleanup(fg.kill)
+            rec = wait_dispatch_json(self.root, lambda x: x.get("mode") == "standing" and x.get("supervisor") == fg.pid
+                                     and x["state"] == "running" and x.get("last_scan"), fg)
+            self.assertNotEqual(rec["pid"], fg.pid)  # the loop is its child, as under --standing
+            info = self.holder()
+            self.assertEqual(info["pid"], fg.pid)
+            self.assertRegex(info["log"], r"^tasks/runs/dispatch-\d{8}-\d{6}\.log$")
+            self.assertIn(f"standing dispatch (foreground, pid {fg.pid}): log {info['log']}", unit_out.read_text())
+            self.assertIn("standing dispatch: supervisor pid", (self.root / info["log"]).read_text())
+            self.assertIn(f"standing: pid {fg.pid}, log {info['log']}", self.ergon("dispatch", "--status").stdout)
+            r = self.ergon("dispatch", "--standing", check=False)  # one per checkout, foreground or not
+            self.assertIn(f"already runs in this checkout: pid {fg.pid}", r.stdout + r.stderr)
+            if sig == "--stop":
+                self.assertIn(f"stopping the standing dispatch (pid {fg.pid})", self.ergon("dispatch", "--stop").stdout)
+            else:
+                fg.send_signal(sig)
+            self.assertEqual(fg.wait(timeout=30), 0)
+            rec = dispatch_json(self.root)
+            self.assertEqual((rec["state"], rec["why"]), ("stopped", "--stop"), rec)
+            self.assertIn("no standing dispatch runs", self.ergon("dispatch", "--stop").stdout)  # the lock went with it
+
+    def test_foreground_and_write_go_with_standing_and_unit(self):
+        r = self.ergon("dispatch", "--foreground", check=False)
+        self.assertIn("--foreground goes with --standing", r.stderr)
+        r = self.ergon("dispatch", "--write", check=False)
+        self.assertIn("--write goes with --unit", r.stderr)
+        agent = clean_env(PATH=self.env["PATH"], AI_AGENT="1")
+        r = self.ergon("dispatch", "--standing", "--foreground", check=False, env=agent)
+        self.assertIn("refused: running inside an agent shell", r.stderr)
+
+
+class TestUnit(DispatchProject):
+    """T-333: `dispatch --unit launchd|systemd` prints a login unit running this checkout's
+    `--standing --foreground`; --write saves it to the service folder, never loading it."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        self.env = dict(self.env, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / "xdg"))
+
+    def test_launchd_plist(self):
+        import plistlib
+        r = self.ergon("dispatch", "--unit", "launchd")
+        pl = plistlib.loads(r.stdout.encode())
+        args = pl["ProgramArguments"]
+        self.assertEqual(args[-3:], ["dispatch", "--standing", "--foreground"])
+        self.assertTrue(all(Path(a).is_absolute() for a in args[:-3]), args)
+        self.assertEqual(args[:-3], [sys.executable, str(ERGON.resolve())])  # run as `python path/to/ergon`
+        self.assertEqual(Path(pl["WorkingDirectory"]).resolve(), self.root.resolve())
+        self.assertRegex(pl["Label"], r"^dev\.ergon\.dispatch\.[a-z0-9-]+-[0-9a-f]{8}$")
+        self.assertEqual(pl["EnvironmentVariables"]["PATH"], self.env["PATH"])  # finds claude and git
+        self.assertEqual((pl["RunAtLoad"], pl["KeepAlive"]), (True, {"SuccessfulExit": False}))
+        self.assertEqual(Path(pl["StandardOutPath"]).resolve(),
+                         (self.root / "tasks" / "runs" / "dispatch" / "service.log").resolve())
+        self.assertTrue((self.root / "tasks" / "runs" / "dispatch").is_dir())
+        self.assertIn("launchctl bootstrap gui/$(id -u)", r.stderr)
+        self.assertIn(f"Library/LaunchAgents/{pl['Label']}.plist", r.stderr)
+        self.assertFalse((self.home / "Library").exists())  # printing writes nothing in the home folder
+
+    def test_systemd_service(self):
+        import configparser
+        r = self.ergon("dispatch", "--unit", "systemd")
+        cp = configparser.ConfigParser(interpolation=None, strict=True)
+        cp.optionxform = str
+        cp.read_string(r.stdout)
+        sv = cp["Service"]
+        self.assertEqual(sv["ExecStart"].split(), [sys.executable, str(ERGON.resolve()),
+                                                   "dispatch", "--standing", "--foreground"])
+        self.assertEqual(Path(sv["WorkingDirectory"]).resolve(), self.root.resolve())
+        self.assertEqual(sv["Environment"], f'"PATH={self.env["PATH"]}"')
+        self.assertEqual((sv["Restart"], sv["KillSignal"], sv["KillMode"]), ("on-failure", "SIGINT", "mixed"))
+        log = self.root / "tasks" / "runs" / "dispatch" / "service.log"
+        self.assertEqual(Path(sv["StandardOutput"].removeprefix("append:")).resolve(), log.resolve())
+        self.assertEqual(cp["Install"]["WantedBy"], "default.target")
+        self.assertIn("systemctl --user enable --now ergon-dispatch-", r.stderr)
+        self.assertFalse((self.home / "xdg").exists())
+
+    def test_ergon_script_path_and_systemd_quoting(self):
+        from ergon import dispatch as D
+        script = Path(self.tmp.name) / "my bin" / "ergon"
+        script.parent.mkdir()
+        script.write_text("#!/bin/sh\n")
+        script.chmod(0o755)
+        self.assertEqual(D.unit_ergon_argv(str(script)), [str(script.resolve())])  # the installed `ergon`
+        self.assertEqual(D.unit_ergon_argv(str(ERGON / "__main__.py"))[0], sys.executable)
+        self.assertEqual(D._systemd_quote("/a/my bin/ergon"), '"/a/my bin/ergon"')
+        self.assertEqual(D._systemd_quote("50%$x"), '"50%%$$x"')
+        self.assertEqual(D._systemd_quote("/a/b"), "/a/b")
+
+    def test_write_saves_it_unloaded_and_refuses_an_agent_shell(self):
+        import plistlib
+        agent = dict(self.env, AI_AGENT="1")
+        r = self.ergon("dispatch", "--unit", "launchd", "--write", check=False, env=agent)
+        self.assertIn("refused: running inside an agent shell", r.stderr)
+        self.assertFalse((self.home / "Library").exists())
+        r = self.ergon("dispatch", "--unit", "launchd", "--write")
+        saved = list((self.home / "Library" / "LaunchAgents").glob("dev.ergon.dispatch.*.plist"))
+        self.assertEqual(len(saved), 1, saved)
+        self.assertIn(f"wrote {saved[0]} (not loaded", r.stdout)
+        self.assertIn("launchctl bootstrap", r.stdout)
+        self.assertEqual(Path(plistlib.loads(saved[0].read_bytes())["WorkingDirectory"]).resolve(),
+                         self.root.resolve())
+        self.assertIn(f"unchanged {saved[0]}", self.ergon("dispatch", "--unit", "launchd", "--write").stdout)
+        r = self.ergon("dispatch", "--unit", "systemd", "--write")
+        saved = list((self.home / "xdg" / "systemd" / "user").glob("ergon-dispatch-*.service"))
+        self.assertEqual(len(saved), 1, saved)
+        self.assertIn(f"wrote {saved[0]}", r.stdout)
+        self.assertIn("systemctl --user daemon-reload", r.stdout)
+        self.assertIn("dispatch: stopped (never ran)", self.ergon("dispatch", "--status").stdout)  # nothing started
+
 def standing_proc(pid):
     """What wait_dispatch_json kills and reads on a timeout, for the standing supervisor `pid` (not
     this test's child)."""

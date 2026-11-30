@@ -98,7 +98,8 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
   ergon dispatch [--tier T] [--epic E] [--ids T-1,T-2] [--max N] [--jobs J]
                       [--budget-total USD [--budget-pct P]] [--watch [--interval SEC]]
                       [--until-done N] [--dry-run]
-  ergon dispatch --standing | --stop | --status
+  ergon dispatch --standing [--foreground] | --stop | --status
+  ergon dispatch --unit launchd|systemd [--write]
                                run ready tasks headless, one worktree + task/<ID> branch each,
                                merge each finished branch into its epic branch (and, for a task
                                touching a companion repo, that repo's local trunk).
@@ -148,6 +149,13 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                backoff seconds (default 10, doubling), up to restarts (default
                                5) crashes in a row. --stop: no new launches, running workers
                                finish, it exits (`stopped: --stop`). --status prints its state.
+                               --standing --foreground runs the same standing dispatch without
+                               detaching (lock, log, status and --stop as above): what a login
+                               unit runs. --unit launchd|systemd prints that unit for this
+                               checkout (absolute ergon path, this checkout, this PATH, restart
+                               on failure but not after --stop); --write (HUMAN ONLY) also saves
+                               it to ~/Library/LaunchAgents or ~/.config/systemd/user. ergon never
+                               loads or starts it: README shows the launchctl/systemctl steps.
 
                                `overlap` in .ergon.toml (default 1): how many running tasks may
                                share a touches: path. Above 1, tasks sharing one run side by side,
@@ -777,6 +785,17 @@ def main():
     sd.add_argument("--stop", action="store_true",
                     help="HUMAN ONLY: stop the standing dispatch: no new launches, running workers finish, then it "
                          "exits (status.json says `stopped: --stop`); a second --stop kills them")
+    sd.add_argument("--unit", choices=["launchd", "systemd"],
+                    help="print a user unit (launchd plist or systemd .service) that runs this checkout's "
+                         "`dispatch --standing --foreground` at login, with the absolute ergon path, this checkout "
+                         "as its working directory, this shell's PATH and a restart-on-failure policy; it never "
+                         "loads or starts it. The install steps go to stderr")
+    d.add_argument("--write", action="store_true",
+                   help="HUMAN ONLY, with --unit: also save the unit to ~/Library/LaunchAgents or "
+                        "~/.config/systemd/user (one per checkout), never loading it")
+    d.add_argument("--foreground", action="store_true",
+                   help="HUMAN ONLY, with --standing: run the standing dispatch in this process (what a "
+                        "--unit runs): the same lock, log, status and --stop, no detaching")
     sd.add_argument("--status", action="store_true",
                     help="print what dispatch is doing now (<state>/runs/dispatch/status.json, a dead or silent "
                          "one read as stopped) and the standing dispatch's pid and log")
