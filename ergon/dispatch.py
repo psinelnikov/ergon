@@ -4263,6 +4263,18 @@ def run_dispatch(args):
     fu_cap = float("inf") if args.drain else _config.FOLLOW_UPS  # follow_ups is ignored when draining
     if _config.REPO != _config.HOME and not args.dry_run:  # a dry run only reads, so any checkout will do
         raise SystemExit(f"run dispatch from the main checkout ({_config.HOME})")
+    # T-374: one dispatcher per checkout. While a standing dispatch holds the lock, a plain or --watch
+    # run would be a second dispatcher writing the same dispatch/status.json. Only the standing loop
+    # itself (its supervisor holds the lock) and a --dry-run (it only reads) run beside it.
+    if not args.dry_run and getattr(args, "standing_role", None) != "loop":
+        held = standing_holder()
+        if held is not None:
+            if not held.get("pid"):
+                raise SystemExit("refused: a standing dispatch is starting or stopping in this checkout; "
+                                 "try again in a moment")
+            raise SystemExit(f"refused: a standing dispatch runs in this checkout: pid {held['pid']}, log "
+                             f"{held.get('log')}. `ergon dispatch --status` says what it does, "
+                             f"`ergon dispatch --stop` stops it")
     claims = bool(_config.SHARED) and not args.dry_run  # a dry run reads local state and pushes nothing
     if claims and _gates.in_agent_shell():
         raise SystemExit("refused: running inside an agent shell. In shared mode dispatch claims tasks by "

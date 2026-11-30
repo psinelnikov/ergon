@@ -12792,6 +12792,23 @@ class TestStanding(DispatchProject):
         r = self.ergon("dispatch", "--standing")  # the lock went with the supervisor: a new one starts
         self.assertIn("standing dispatch started", r.stdout)
 
+    def test_a_plain_or_watch_dispatch_refuses_beside_a_standing_one(self):
+        """T-374: one dispatcher per checkout, so status.json stays the standing loop's."""
+        r = self.ergon("dispatch", "--standing")
+        sup = int(re.search(r"pid (\d+)", r.stdout)[1])
+        loop = wait_dispatch_json(self.root, lambda x: x.get("mode") == "standing" and x.get("pid") != sup
+                                  and x["state"] == "running" and x.get("last_scan"), standing_proc(sup))
+        log = self.holder()["log"]
+        for extra in ([], ["--watch", "--budget-total", "1"]):
+            r = self.ergon("dispatch", *extra, check=False)
+            self.assertNotEqual(r.returncode, 0, extra)
+            self.assertIn(f"refused: a standing dispatch runs in this checkout: pid {sup}, log {log}", r.stderr)
+            rec = dispatch_json(self.root)
+            self.assertEqual((rec["mode"], rec["pid"], rec["supervisor"]), ("standing", loop["pid"], sup), rec)
+        r = self.ergon("dispatch", "--dry-run")  # a dry run only reads: it still runs
+        self.assertNotIn("refused", r.stdout + r.stderr)
+        self.assertEqual(dispatch_json(self.root)["pid"], loop["pid"])
+
     def test_standing_refuses_without_budget_cap_in_an_agent_shell_or_with_run_flags(self):
         agent = clean_env(PATH=self.env["PATH"], AI_AGENT="1")
         r = self.ergon("dispatch", "--standing", check=False, env=agent)
