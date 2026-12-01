@@ -6425,7 +6425,7 @@ def run_dispatch(args):
                                     d = _tasks.load(_config.ITEMS)[d["id"]]  # as the claim's merge left it
                                 print(f"  diagnose {d['id']}  read-only, the block of {drow.get('at')}", flush=True)
                                 running[pool.submit(diagnose_job, d, drow, dmine)] = "diagnose " + d["id"]
-                            # stale prep work (fill, grade, tag, quiz, mock, arch): one prep job in a slot, every scan
+                            # stale prep work (fill, grade, tag, quiz, restate, mock, arch): one prep job in a slot, every scan
                             if (not capped and not held_by_cap and not unsynced and not limit_wait
                                     and len(running) < args.jobs
                                     and "prep" not in running.values() and prep_due()):
