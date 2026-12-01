@@ -15,10 +15,18 @@ Each test runs on its own, so setUpClass and setUpModule run once per test, not 
 or module. A test's stdout and stderr are captured and shown only with its failure, as
 unittest's --buffer does. The serial run, `python3 -m unittest discover -s tests`, still works
 and gives the same results.
+
+Tests start longest first (T-408): each run keeps every test's time in a file in the temp folder
+(DURATIONS), and the next run hands out the tests it hasn't timed yet first, then the rest by their
+last time, longest first, so no slow test starts near the end while the other workers sit idle.
+Without the file the order is discovery order. The order changes only when a test starts, never
+what it checks or its result.
 """
 import argparse
+import json
 import os
 import sys
+import tempfile
 import time
 import unittest
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -26,6 +34,37 @@ from concurrent.futures.process import BrokenProcessPool
 import multiprocessing
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
+
+
+DURATIONS = os.path.join(tempfile.gettempdir(), "ergon-test-durations.json")  # test id -> seconds, last run
+
+
+def read_durations():
+    try:
+        with open(DURATIONS) as f:
+            got = json.load(f)
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_durations(times):
+    """Merge this run's times into DURATIONS (written whole and renamed into place, so a run beside
+    this one reads either file, never half of one). Never raises: the file only orders the next run."""
+    try:
+        merged = {**read_durations(), **times}
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(DURATIONS), prefix=".ergon-test-durations-")
+        with os.fdopen(fd, "w") as f:
+            json.dump(merged, f)
+        os.replace(tmp, DURATIONS)
+    except OSError:
+        pass
+
+
+def longest_first(ids, known):
+    """`ids` with the ones `known` has no time for first, in discovery order, then the rest, longest
+    first (a stable sort, so ties keep discovery order)."""
+    return sorted(ids, key=lambda tid: -known.get(tid, float("inf")))
 
 
 def loader():
@@ -91,7 +130,8 @@ def main(argv=None):
     init_worker()
     tests = collect(args.names)
     here = [t for t in tests if isinstance(t, unittest.loader._FailedTest)]
-    ids = [t.id() for t in tests if not isinstance(t, unittest.loader._FailedTest)]
+    ids = longest_first([t.id() for t in tests if not isinstance(t, unittest.loader._FailedTest)], read_durations())
+    times = {}
     problems = [p for t in here for p in run_here(t)]
     run = len(here)
     skipped = expected = 0
@@ -110,6 +150,7 @@ def main(argv=None):
                     broken = f"a worker process died while running {futures[f]} (or another test): {e}"
                     break
                 problems += found
+                times[tid] = round(secs, 2)
                 run += counts["run"]
                 skipped += counts["skipped"]
                 expected += counts["expected"]
@@ -125,6 +166,7 @@ def main(argv=None):
             pool.shutdown(wait=False, cancel_futures=True)
             raise
     took = time.time() - start
+    write_durations(times)
     if not args.verbose:
         sys.stderr.write("\n")
 
