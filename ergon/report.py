@@ -167,6 +167,7 @@ def stats(args):
         b = r["resolve"]
         print(f"\nepic resolvers: {b['runs']} run{'s' if b['runs'] != 1 else ''}, ${b['cost']:.2f}"
               + " (not in the tier rows above)")
+    main_checkout_section(args)
     if per is not None and r["tiers"]:
         print(f"\n5h%: share of the 5-hour limit at {per:.1f}% per $, measured by dispatch over its last "
               f"{measured} run{'s' if measured != 1 else ''} (an upper bound: other use of the plan counts too)")
@@ -182,6 +183,21 @@ def stats(args):
     prove_section(args)
     pyramid_section(args)
     approver_section(tasks, args)
+
+
+def main_checkout_section(args):
+    """One line: interactive sessions in the main checkout. Report only: budget_cap never sees them."""
+    from . import transcripts
+    m = transcripts.main_sessions(os.path.expanduser("~"), since=args.since,
+                                  cache_path=str(_config.RUNS / "transcripts.json"))
+    if not m["sessions"]:
+        return
+    t = m["tokens"]
+    line = (f"\nmain checkout sessions: {m['sessions']}, ${m['cost']:.2f}, cache-read {_tokens(t.get('cache_read', 0))}, "
+            f"output {_tokens(t.get('output', 0))}")
+    if len(m["models"]) > 1:
+        line += " (" + ", ".join(f"{k} ${v:.2f}" for k, v in sorted(m["models"].items())) + ")"
+    print(line + " (not counted in budget_cap)")
 
 
 def layer_order(totals):

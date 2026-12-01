@@ -10212,6 +10212,22 @@ class TestStats(Project):
         self.assertIn("skipped 2", out)
 
 
+    def test_stats_main_checkout_sessions(self):  # T-407
+        cfg, home = self.root / "cfg", self.root / "home"
+        home.mkdir()
+        self.env.update(CLAUDE_CONFIG_DIR=str(cfg), HOME=str(home))
+        name = re.sub(r"[^A-Za-z0-9]", "-", str(home))
+        line = lambda mid, ts, out: json.dumps({"type": "assistant", "timestamp": ts, "message": {
+            "id": mid, "model": "m", "usage": {"input_tokens": 1, "output_tokens": out, "cache_read_input_tokens": 500}}}, separators=(",", ":"))
+        for folder, sid, ts, out in ((name, "a", "2026-11-20T10:00:00Z", 100), (name, "b", "2026-10-01T10:00:00Z", 50),
+                                     (name + "--claude-worktrees-T-1", "w", "2026-11-20T10:00:00Z", 999)):
+            (cfg / "projects" / folder).mkdir(parents=True, exist_ok=True)
+            (cfg / "projects" / folder / f"{sid}.jsonl").write_text(line("m" + sid, ts, out) + "\n")
+        pick = lambda *a: [l for l in self.ergon("stats", *a).stdout.splitlines() if l.startswith("main checkout sessions:")]
+        self.assertEqual(pick(), ["main checkout sessions: 2, $0.00, cache-read 1K, output 150 (not counted in budget_cap)"])
+        self.assertEqual(pick("--since", "2026-11-01"),
+                         ["main checkout sessions: 1, $0.00, cache-read 500, output 100 (not counted in budget_cap)"])
+
     def test_stats_mean_cache_read_per_tier(self):  # T-406
         self.ergon("new", "task", "A", "--tier", "opus")
         runs = self.root / "tasks" / "runs"

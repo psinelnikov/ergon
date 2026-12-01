@@ -50,6 +50,19 @@ class TestTranscripts(unittest.TestCase):
             else:
                 os.environ["CLAUDE_CONFIG_DIR"] = saved
 
+    def test_main_sessions(self):  # T-407
+        cwd = "/home/u"
+        d = os.path.join(self.tmp, T.project_name(cwd))
+        w(f"{d}/a.jsonl", [asst("a", "2026-11-20T10:00:00Z", {"input_tokens": 1, "output_tokens": 5})])
+        w(f"{d}/b.jsonl", [asst("b", "2026-10-01T10:00:00Z", {"input_tokens": 1, "output_tokens": 7})])
+        w(f"{d}/a/subagents/s.jsonl", [asst("s", "2026-11-20T10:00:00Z", {"input_tokens": 1, "output_tokens": 1})])
+        w(os.path.join(self.tmp, T.project_name(cwd + "/wt"), "c.jsonl"), [asst("c", "2026-11-20T10:00:00Z", {"input_tokens": 1, "output_tokens": 99})])
+        m = T.main_sessions(cwd, base=self.tmp)
+        self.assertEqual((m["sessions"], m["tokens"]["output"]), (2, 13))
+        m = T.main_sessions(cwd, since="2026-11-01", base=self.tmp)
+        self.assertEqual((m["sessions"], m["tokens"]["output"]), (1, 6))
+        self.assertEqual(T.main_sessions("/none", base=self.tmp)["sessions"], 0)
+
     def test_project_name(self):
         self.assertEqual(T.project_name("/a/b.c_d"), "-a-b-c-d")
 
