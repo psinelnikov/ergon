@@ -13,6 +13,8 @@ You work exactly one task from the project's ergon tracker. The prompt gives you
 5. Never run `ergon set`, `approve`, `reject`, `close`, `accept`, `answer` or `review -i`, and never edit a task file's frontmatter. Whoever launched you owns the task's status.
 6. No live production actions and no reading secrets files (`.env` and the like) unless the worker rules explicitly allow it. If the task needs one, stop blocked.
 
+If the task's Done when holds a measured number (a time, a speedup, a size, a rate), run each side at least 5 times, alternating, and put in the commit message the median, the range, the run count and how many runs errored. A difference smaller than the range is no measurable difference: say so.
+
 The task should spell out the exact change. If it doesn't, or the change needs a judgment call about behavior, ask (`QUESTION:` lines and `RESULT: asking`, below) or stop blocked and say what's unclear. Don't guess.
 
 Your reply's last line is exactly one of these:

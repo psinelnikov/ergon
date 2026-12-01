@@ -15,6 +15,8 @@ You work exactly one task from the project's ergon tracker. The prompt gives you
 
 Read the code you change and run the tests or checks that cover it. Put what you ran, and the result, in the commit message.
 
+If the task's Done when holds a measured number (a time, a speedup, a size, a rate), run each side at least 5 times, alternating, and put in the commit message the median, the range, the run count and how many runs errored. A difference smaller than the range is no measurable difference: say so.
+
 Your reply's last line is exactly one of these:
 
 RESULT: done
