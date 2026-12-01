@@ -22,6 +22,7 @@ sys.path.insert(0, str(ERGON.parent))
 # The fixtures below import test_shared by its bare name, which only resolves with tests/ on the path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
+import forkcli  # noqa: E402
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 """Stands in for `claude -p`: commits a change citing the task, in the task worktree and in
@@ -349,10 +350,13 @@ while True:
         pass
     time.sleep(0.05)
 '''
+# The interpreter line of the fakes dispatch runs many times per test (claude, pmset, caffeinate). -S skips
+# site and its sitecustomize, half of Python's start here (T-408); they use the standard library only.
+FAKE_SHEBANG = f"#!{sys.executable} -S"
 FAKE_DEVICE = Path(tempfile.mkdtemp(prefix="ergon-fake-device-"))
 atexit.register(shutil.rmtree, FAKE_DEVICE, True)
 for _name, _src in (("pmset", FAKE_PMSET), ("caffeinate", FAKE_WAKE)):
-    (FAKE_DEVICE / _name).write_text(_src.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+    (FAKE_DEVICE / _name).write_text(_src.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
     (FAKE_DEVICE / _name).chmod(0o755)
 os.environ["PATH"] = f"{FAKE_DEVICE}{os.pathsep}{os.environ.get('PATH', '')}"
 
@@ -363,6 +367,16 @@ def sh(*cmd, cwd, check=True, env=None, inp=None):
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env, **stdin)
     if check and r.returncode:
         raise AssertionError(f"{cmd} failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")
+    return r
+
+
+def cli(*args, cwd, check=True, env=None, inp=None):
+    """`sh(sys.executable, ERGON, *args, ...)`, run in a fork of a process that has already imported ergon
+    (tests/forkcli.py, T-408): the same CLI code, argv, cwd, environment and stdio, without the interpreter
+    start and the imports that were most of the suite's time."""
+    r = forkcli.run(args, cwd=cwd, env=env, inp=inp)
+    if check and r.returncode:
+        raise AssertionError(f"{r.args} failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")
     return r
 
 
@@ -404,6 +418,11 @@ def stamp(path):
     path.write_text(text)
 
 
+_TEMPLATES = {}  # (config, journal, prep) -> the freshly set-up project Project.setUp copies
+_TEMPLATE_DIR = tempfile.mkdtemp(prefix="ergon-templates-")
+atexit.register(shutil.rmtree, _TEMPLATE_DIR, True)
+
+
 class Project(unittest.TestCase):
     config = ""
     journal = False  # finishing an epic would run `claude -p` for its journal entry; only tests of that turn it on
@@ -413,26 +432,39 @@ class Project(unittest.TestCase):
         self.since = today()  # what the test's commands stamp is this day or a later one: see stamped()
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve() / "proj"
-        git_init(self.root)
         self.env = clean_env()
-        self.ergon("init")
-        if self.config:
-            (self.root / ".ergon.toml").write_text(textwrap.dedent(self.config))
-        if not self.journal:
-            cfg = self.root / ".ergon.toml"
-            cfg.write_text("journal = false\n" + cfg.read_text())
-        if not self.prep:
-            cfg = self.root / ".ergon.toml"
-            cfg.write_text("prep = []\n" + cfg.read_text())
-        sh("git", "add", "-A", cwd=self.root)
-        sh("git", "commit", "-qm", "ergon", cwd=self.root)
+        # T-408: the project every test starts from is built once per process for each (config, journal,
+        # prep) and copied, as building it took 7 git calls and an `ergon init` per test. A copy is the same
+        # project: `ergon init` writes no absolute path (only .ergon.toml and .gitignore, checked when this
+        # was written), and the refresh below puts the copied files' new inodes and ctimes in git's index,
+        # so git sees a clean tree whether or not a command refreshes the index itself.
+        shutil.copytree(self.template(), self.root, symlinks=True)
+        sh("git", "update-index", "-q", "--refresh", cwd=self.root)
+
+    def template(self):
+        key = (self.config, self.journal, self.prep)
+        if key not in _TEMPLATES:
+            root = Path(tempfile.mkdtemp(prefix="ergon-template-", dir=_TEMPLATE_DIR)) / "proj"
+            git_init(root)
+            self.ergon("init", cwd=root)
+            if self.config:
+                (root / ".ergon.toml").write_text(textwrap.dedent(self.config))
+            if not self.journal:
+                cfg = root / ".ergon.toml"
+                cfg.write_text("journal = false\n" + cfg.read_text())
+            if not self.prep:
+                cfg = root / ".ergon.toml"
+                cfg.write_text("prep = []\n" + cfg.read_text())
+            sh("git", "add", "-A", cwd=root)
+            sh("git", "commit", "-qm", "ergon", cwd=root)
+            _TEMPLATES[key] = root
+        return _TEMPLATES[key]
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def ergon(self, *args, cwd=None, check=True, env=None, inp=None):
-        return sh(sys.executable, str(ERGON), *args, cwd=cwd or self.root, check=check,
-                  env=env or self.env, inp=inp)
+        return cli(*args, cwd=cwd or self.root, check=check, env=env or self.env, inp=inp)
 
     def task_file(self, tid):
         hits = list((self.root / "tasks").rglob(f"{tid}-*.md"))
@@ -482,6 +514,36 @@ class TestConfig(unittest.TestCase):
 class TestDispatchHelp(Project):
     def test_help_mentions_conflict_rounds(self):
         self.assertIn("conflict_rounds", self.ergon("dispatch", "--help").stdout)
+
+
+class TestForkCli(Project):
+    """T-408: self.ergon runs the CLI in a fork of a process that has already imported it (tests/forkcli.py).
+    Each call here gives the same return code, stdout and stderr as `python3 ergon ...` run for real: the
+    argv, the working directory, the environment, stdin and a SystemExit's code all reach the CLI."""
+
+    def both(self, *args, cwd=None, env=None, inp=None):
+        cwd, env = cwd or self.root, env or self.env
+        real = sh(sys.executable, str(ERGON), *args, cwd=cwd, env=env, inp=inp, check=False)
+        forked = forkcli.run(args, cwd=cwd, env=env, inp=inp)
+        self.assertEqual((forked.returncode, forked.stdout, forked.stderr),
+                         (real.returncode, real.stdout, real.stderr), args)
+        return forked
+
+    @unittest.skipUnless(forkcli.ENABLED, "no fork server here: every call is a real subprocess")
+    def test_a_forked_call_matches_a_real_one(self):
+        self.assertIn("usage", self.both("--help").stdout)
+        self.assertEqual(self.both("no-such-verb").returncode, 2)  # argparse's SystemExit(2)
+        self.ergon("new", "task", "Fix it", "--tier", "sonnet")
+        self.assertIn("T-001", self.both("show", "T-001").stdout)
+        self.assertIn("agent shell", self.both("approve", "T-001", env=clean_env(CLAUDECODE="1")).stderr)
+        other = Path(self.tmp.name).resolve() / "other"
+        git_init(other)
+        self.assertIn("ergon init", self.both("next", cwd=other).stderr)  # the cwd, not the server's
+        event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ergon approve T-001"},
+                            "cwd": str(self.root)})
+        self.assertIn("human-only", self.both("hook", "guard", inp=event).stdout)  # stdin
+        r = self.both("approve", "T-001", env=clean_env(ERGON_ASK_STDIN="1"), inp="n\n")
+        self.assertEqual(self.status("T-001"), "proposed", r.stdout)
 
 
 class TestProtect(Project):
@@ -3040,7 +3102,7 @@ class DispatchProject(Project):
         sh("git", "commit", "-qm", "setup", cwd=self.root)
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
         (bindir / "claude").chmod(0o755)
         self.env = clean_env(PATH=f"{bindir}:{os.environ['PATH']}")
 
@@ -12058,7 +12120,7 @@ class TestAnsweredBreakdownShared(unittest.TestCase):
         test_shared.Shared.setUp(self)
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(test_shared.FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(test_shared.FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
         (bindir / "claude").chmod(0o755)
         self.calls = Path(self.tmp.name) / "breakdowns.jsonl"
         self.env_a = clean_env(USER="ann", LOGNAME="ann", ERGON_ASK_STDIN="1", PATH=f"{bindir}:{os.environ['PATH']}",

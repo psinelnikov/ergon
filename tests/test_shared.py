@@ -2,6 +2,7 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import atexit
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import time
 import unittest
 from pathlib import Path
 
-from test_ergon import ERGON, FAKE_CLAUDE, clean_env, git_init, sh, stamp
+from test_ergon import ERGON, FAKE_CLAUDE, FAKE_SHEBANG, clean_env, cli, git_init, sh, stamp
 
 SHARED_CONFIG = """\
 trunk = "main"
@@ -26,6 +27,25 @@ worktrees = ".claude/worktrees"
 remote = "{remote}"
 branch = "ergon-state"
 """
+
+
+_KEYS = []  # the throwaway keys' folder, once made in this process
+
+
+def throwaway_keys():
+    """A folder of throwaway SSH keys a, b and x (and their .pub), made once per process and copied into
+    each test (T-408): ssh-keygen ran three times per test. Each test still has its own copy, and which
+    keys are listed as approvers is up to the test, so sharing the key material between tests changes
+    nothing they check."""
+    if not _KEYS:
+        keys = Path(tempfile.mkdtemp(prefix="ergon-keys-")) / "keys"
+        atexit.register(shutil.rmtree, keys.parent, True)
+        keys.mkdir()
+        for name in ("a", "b", "x"):
+            sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{name}@example.com",
+               "-f", str(keys / name), cwd=keys)
+        _KEYS.append(keys)
+    return _KEYS[0]
 
 
 class Shared(unittest.TestCase):
@@ -42,10 +62,7 @@ class Shared(unittest.TestCase):
         # Approvals are SSH-signed (T-020): a throwaway key per clone, both listed in the approvers
         # file on the remote's trunk, and one more key nobody listed.
         self.keys = base / "keys"
-        self.keys.mkdir()
-        for name in ("a", "b", "x"):
-            sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{name}@example.com",
-               "-f", str(self.keys / name), cwd=base)
+        shutil.copytree(throwaway_keys(), self.keys)
         (self.a / ".ergon").mkdir()
         (self.a / ".ergon" / "approvers").write_text("".join(
             f'{n}@example.com namespaces="git" {(self.keys / (n + ".pub")).read_text().strip()}\n' for n in ("a", "b")))
@@ -65,7 +82,7 @@ class Shared(unittest.TestCase):
         self.tmp.cleanup()
 
     def ergon(self, where, *args, check=True, env=None, inp=None):
-        return sh(sys.executable, str(ERGON), *args, cwd=where, check=check, env=env or self.env, inp=inp)
+        return cli(*args, cwd=where, check=check, env=env or self.env, inp=inp)
 
     def task(self, where, tid):
         hits = list((where / "tasks").rglob(f"{tid}-*.md"))
@@ -615,7 +632,7 @@ class TestDispatchClaims(Shared):
         base = Path(self.tmp.name)
         bindir = base / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
         (bindir / "claude").chmod(0o755)
         self.seen = base / "seen.jsonl"
         common = dict(ERGON_ASK_STDIN="1", PATH=f"{bindir}:{os.environ['PATH']}", FAKE_SEEN=str(self.seen))
@@ -939,7 +956,7 @@ class TestBreakdownClaims(Shared):
         base = Path(self.tmp.name)
         bindir = base / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
         (bindir / "claude").chmod(0o755)
         self.calls = base / "breakdowns.jsonl"
         common = dict(ERGON_ASK_STDIN="1", PATH=f"{bindir}:{os.environ['PATH']}",
