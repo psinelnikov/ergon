@@ -273,6 +273,27 @@ class TestServe(ServeFixture):
         self.assertEqual(self.req("GET", "/runs/T-001-evidence/..%2fsecret.txt")[0], 404)
         self.assertEqual(self.req("GET", "/runs/T-001-evidence/missing.png")[0], 404)
 
+    def test_task_page_decisions(self):  # T-385
+        code, _, page = self.req("GET", "/t/T-001")
+        self.assertNotIn("<h2>Decisions</h2>", page)  # no decided row: nothing new
+        decisions = [{"what": HOSTILE, "why": "the brief left it open", "evidence": "a.py:3"},
+                     {"what": "second", "why": "", "evidence": ""}]
+        with (self.runs / ("history" + ".jsonl")).open("a") as f:
+            f.write(json.dumps(row("2026-11-16T12:08:00+00:00", "T-001", "decided", decisions=decisions)) + "\n")
+            f.write(json.dumps(row("2026-11-16T12:09:00+00:00", "T-001", "decided", round=2,
+                                   decisions=[{"what": "third", "why": "w", "evidence": "e"}])) + "\n")
+        code, _, page = self.req("GET", "/t/T-001")
+        self.assertEqual(code, 200)
+        section = page.split("<h2>Decisions</h2>")[1].split("<h2>")[0]
+        self.assertNotIn("<script>", section)
+        self.assertNotIn("<img src=x", section)
+        self.assertIn("&lt;script&gt;alert", section)
+        self.assertIn("the brief left it open", section)
+        self.assertIn("(a.py:3)", section)
+        self.assertIn("<li>second</li>", section)
+        self.assertIn("round 2", section)
+        self.assertIn("third — w", section)
+
     def test_epic_page_dep_map(self):
         # T-305: the open tasks' map sits above the journal and timeline; an epic with none, a muted line
         self.ergon("new", "epic", "Empty")

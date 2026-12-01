@@ -56,7 +56,7 @@ first run overwrite that file with that line. With $FAKE_REPRO = "<dest>|<src>" 
 harden proof asked for copies the file src to dest and commits it. $FAKE_EVIDENCE =
 "<path>|<caption>[|file|symlink|none];..." has a worker write each file (a symlink to /etc/hosts, or
 nothing), commit it and end with an EVIDENCE: line each, on every run, or with $FAKE_EVIDENCE_FIX only
-when asked again for its evidence. $FAKE_WRITES = "<path>|<line>;..." has its first run write each
+when asked again for its evidence. $FAKE_DECIDED = "<line>;..." ends every worker run with a DECIDED: line each. $FAKE_WRITES = "<path>|<line>;..." has its first run write each
 file as that one line (a line of "-" deletes the file), and $FAKE_PROVE_FIX, in the same form, has a
 fix round the red-on-base proof asked for write those files, commit them and end RESULT: done.
 A $FAKE_STOPS kind `limit`, or a $FAKE_REVIEWS verdict `LIMIT`, ends the call the way the plan's
@@ -290,6 +290,7 @@ if os.environ.get("FAKE_EVIDENCE") and (not os.environ.get("FAKE_EVIDENCE_FIX") 
         elif kind == "symlink":
             os.symlink("/etc/hosts", path)
         evidence += f"EVIDENCE: {path} \u2014 {caption}\n"
+evidence += "".join(f"DECIDED: {d}\n" for d in os.environ.get("FAKE_DECIDED", "").split(";") if d)  # T-385
 nest = os.environ.get("FAKE_NESTED")  # a nested repo's worktree (gitlink) in the task's: commit there too
 nest = nest if nest and os.path.exists(os.path.join(nest, ".git")) else None
 bump = os.environ.get("FAKE_BUMP", "yes")  # yes: commit the bump; no: none; stale: commit there again after it
@@ -4960,6 +4961,42 @@ class TestEvidence(DispatchProject):
         self.assertEqual(self.status("T-001"), "blocked", out)
         self.assertIn("requires evidence", self.task_file("T-001").read_text())
         self.assertEqual(self.rows(), [])
+
+    # DECIDED: lines (T-385): one `decided` history row per worker run that has any, listed in the
+    # reviewer's prompt; a run with none records no row. Here for this class's reviewer and fake setup.
+    def decided(self):
+        return [r for r in history(self.root) if r["task"] == "T-001" and r["event"] == "decided"]
+
+    def test_parse_decided(self):
+        from ergon import dispatch as d
+        self.assertEqual(d.parse_decided("x\n**DECIDED: a — b — c — d**\nDECIDED: only\nDECIDED: \n- DECIDED: p – q\n"),
+                         [("a", "b", "c — d"), ("only", "", ""), ("p", "q", "")])
+
+    def test_two_lines_one_row_and_the_reviewer_sees_both(self):
+        self.task()
+        one = "named it parse_x — matches parse_found — ergon/dispatch.py:1155"
+        two = "kept <script>alert(1)</script> — no reason — none"
+        self.env["FAKE_DECIDED"] = f"{one};{two}"
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        rows = self.decided()
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["decisions"], [
+            {"what": "named it parse_x", "why": "matches parse_found", "evidence": "ergon/dispatch.py:1155"},
+            {"what": "kept <script>alert(1)</script>", "why": "no reason", "evidence": "none"}])
+        self.assertNotIn("round", rows[0])
+        review = [c for c in self.calls() if c["agent"] == "REVIEW"][0]["prompt"]
+        self.assertIn(f"- DECIDED: {one}\n", review)
+        self.assertIn(f"- DECIDED: {two}\n", review)
+        self.assertIn("settles behaviour a user would notice", review)
+
+    def test_no_lines_no_row(self):
+        self.task()
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual(self.decided(), [])
+        review = [c for c in self.calls() if c["agent"] == "REVIEW"][0]["prompt"]
+        self.assertNotIn("DECIDED lines", review)
 
 
 class TestHarden(DispatchProject):
@@ -10821,6 +10858,21 @@ class TestUsageLimit(DispatchProject):
         self.assertEqual(self.status("T-001"), "done", out)
         self.assertEqual([c["agent"] for c in self.calls()], ["SONNET", "REVIEW", "REVIEW"])
         self.assertEqual([r["verdict"] for r in self.rows("review")], ["limited", "pass"])
+
+    def test_reviewer_hit_carries_decided_lines(self):  # T-385
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('review = ["sonnet"]\nverify = "true"\n' + cfg.read_text())
+        self.limit_at(3600)
+        self.env.update(FAKE_REVIEWS="LIMIT|REVIEW: pass", FAKE_DECIDED="kept the name — it was there — a.py:1")
+        out = self.ergon("dispatch", "--max", "6").stdout
+        self.assertEqual(self.rows("limited")[0]["decided"], [["kept the name", "it was there", "a.py:1"]], out)
+        self.reset_passes()
+        time.sleep(1.1)
+        out = self.ergon("dispatch", "--max", "6").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        review = [c for c in self.calls() if c["agent"] == "REVIEW"][-1]["prompt"]
+        self.assertIn("- DECIDED: kept the name — it was there — a.py:1\n", review)
+        self.assertEqual(len(self.rows("decided")), 1)  # the review rerun runs no worker
 
     def test_fix_round_hit_parks_at_that_round(self):
         cfg = self.root / ".ergon.toml"

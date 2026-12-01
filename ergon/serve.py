@@ -17,7 +17,8 @@ Standard library only: a ThreadingHTTPServer that renders HTML with its CSS and 
                its planned architecture before and after (the newest `ergon arch` file, drawn
                inline; the file itself is never served), as /review's per-epic sections show it too
   /t/T-NNN     one task: its brief, frontmatter, every run and review from the history
-               journal, transcript usage, links to the raw logs, `claude --resume` commands,
+               journal, the decisions its workers made without asking (DECIDED lines), transcript
+               usage, links to the raw logs, `claude --resume` commands,
                and (with a concept map) the tasks it relates to, as `ergon related` lists them;
                for a task that changes something visible, its planned result (the newest
                `ergon mock` file, drawn escaped; /review's card folds it; the file is never served;
@@ -968,6 +969,23 @@ def evidence_section(tid, trail):
     return "<h2>Evidence</h2>" + "".join(out) if out else ""
 
 
+def decisions_section(trail):
+    """Each worker run's DECIDED lines, from its `decided` history rows (one per run that made
+    choices, `round` absent on round 1): what, why and evidence, all escaped. '' when there are none."""
+    out = []
+    for r in trail:
+        if r.get("event") != "decided":
+            continue
+        items = [d for d in r.get("decisions") or [] if isinstance(d, dict) and d.get("what")]
+        if not items:
+            continue
+        out.append(f'<p class=muted>round {esc(r.get("round") or 1)}</p><ul>' + "".join(
+            f'<li>{esc(d["what"])}' + (f' — {esc(d.get("why"))}' if d.get("why") else "")
+            + (f' <span class=muted>({esc(d.get("evidence"))})</span>' if d.get("evidence") else "") + "</li>"
+            for d in items) + "</ul>")
+    return "<h2>Decisions</h2>" + "".join(out) if out else ""
+
+
 def related_block(t, tasks):
     """The task page's Related section (concepts.links), as HTML parts: nothing without a
     `concepts` key, a note when the map doesn't load or the task has no tags."""
@@ -1125,6 +1143,7 @@ def task_page(tid, nonce):
                      f'<td class=num>{esc(r.get("round") or "")}</td><td class=why>{link_ids(esc(detail), tasks)}{log}</td></tr>')
         b.append("</tbody></table></div>")
 
+    b.append(decisions_section(trail))
     b.append(evidence_section(tid, trail))
     logs = sorted(p.name for p in _config.RUNS.glob(f"{tid}-*") if p.is_file() and LOG_NAME.fullmatch(p.name))
     if logs:

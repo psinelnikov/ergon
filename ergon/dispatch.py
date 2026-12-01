@@ -713,7 +713,8 @@ def park_limited(t, info, wt, branch, pubs, tier, at, escalated=None):
     _history.record(LIMITED, t, resets_at=int(at), step=step, session=session, log=info.get("log"), tier=tier,
                     text=lim.get("text"), kind=info.get("kind"), fixing=info.get("fixing"),
                     found=[[a, b, c] for a, b, c in info.get("found") or []],
-                    evidence=[list(e) for e in info.get("evidence") or []], escalated=escalated,
+                    evidence=[list(e) for e in info.get("evidence") or []],
+                    decided=[list(d) for d in info.get("decided") or []], escalated=escalated,
                     # a conflict round's context, so the restart's merge gets that round's checks (T-185)
                     **({"conflict": info["conflict"]} if info.get("conflict") and str(step).startswith("conflict ")
                        else {}))
@@ -933,6 +934,9 @@ def run_worker(t, base, wt, branch, pubs, args, agents, settings, rnd=None, prom
                     session=info.get("session"), cost=info.get("cost", 0), seconds=info["seconds"],
                     log=info.get("log"), **_round(rnd), **({"after": after} if after else {}),
                     **({"premise": True} if premise else {}))
+    if info.get("decided"):  # one row per run that made choices; a run with none records nothing
+        _history.record("decided", t, decisions=[{"what": w, "why": y, "evidence": e} for w, y, e in info["decided"]],
+                        log=info.get("log"), **_round(rnd))
     return verdict, why, info
 
 
@@ -1891,6 +1895,7 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
                       re.findall(r"^\W*POLICY:\s*(.*?)(?:\s+[—–]\s+(.*))?$", text, re.M) if md_trim(m[0])]
     info["evidence"] = [(md_trim(m[0]), md_trim(m[1])) for m in
                         re.findall(r"^\W*EVIDENCE:\s*(.*?)(?:\s+[—–]\s+(.*))?$", text, re.M) if md_trim(m[0])]
+    info["decided"] = parse_decided(text)
     found = re.findall(r"^\W*RESULT:\s*(done|blocked|asking)\b[\s—:–-]*(.*)$", text, re.M)
     if not found:
         info["stopped"] = True
@@ -1903,6 +1908,31 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
         return "asking", f"{len(info['questions'])} question(s)", info
     info["asked"] = verdict == "blocked"  # the worker itself says what a human must do
     return verdict, why.strip(" *`") or "(no reason given)", info
+
+
+def parse_decided(text):
+    """[(what, why, evidence)] from a worker's `DECIDED: <what> — <why> — <evidence>` lines: one
+    per choice the brief left open that the worker made without asking. Invariants: split on the
+    first two em or en dashes set off by spaces (the evidence part keeps any later ones); a line
+    with no `what` is dropped; a missing why or evidence is ''."""
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"^\W*DECIDED:\s*(.*?)\s*$", line)
+        if not m:
+            continue
+        parts = [md_trim(x) for x in re.split(r"\s+[—–]\s+", m[1], maxsplit=2)]
+        parts += [""] * (3 - len(parts))
+        if parts[0]:
+            out.append(tuple(parts))
+    return out
+
+
+def decided_text(decided):
+    """The reviewer prompt's section on a worker's DECIDED lines, or '' for none."""
+    if not decided:
+        return ""
+    return REVIEW_DECIDED.format(lines="".join(
+        f"- DECIDED: {w}" + (f" — {y}" if y else "") + (f" — {e}" if e else "") + "\n" for w, y, e in decided))
 
 
 def file_found(t, found, epics, vouch=True):
@@ -2865,6 +2895,14 @@ contradicts what you see in the code. A `single:` line under a feature is the wo
 variant meets the smallest-thing rule, so it is filed as one approach with no options; say so if the code \
 shows a second variant that meets it.
 """
+REVIEW_DECIDED = """
+The worker's DECIDED lines, the choices it made on its own where the brief left them open \
+(`DECIDED: <what> — <why> — <evidence>`):
+
+{lines}
+Fail the branch (`REVIEW: fail`) if a DECIDED line settles behaviour a user would notice that the \
+brief left open (that was a `QUESTION:` for a human), and name the line.
+"""
 REVIEW_DIFF_MAX = 100_000  # characters inlined per diff; past that the reviewer runs git diff itself
 REVIEW_LINE = re.compile(r"^\W*REVIEW:\s*(pass|fail)\b[\s—:–-]*(.*)$")
 
@@ -2927,7 +2965,7 @@ def found_lines(found):
 
 
 def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None, found=(), evidence=None,
-               waived=None, others=""):
+               waived=None, others="", decided=()):
     """Run the reviewer on a finished task branch and record its review event. Returns (failure
     reason or None, cost, reviewer tier, fixable). Only a last line of `REVIEW: pass` passes: no
     such line, a fail, output that isn't JSON, an error, a kill, a timeout, or a reviewer that
@@ -2939,7 +2977,7 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None,
     log = _config.RUNS / (f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}-review"
                           + (str(rnd) if rnd and rnd > 1 else "") + ".json")
     failed, cost, who, fixable, spec = _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log,
-                                                   found, evidence, waived, others)
+                                                   found, evidence, waived, others, decided)
     seconds = round(time.monotonic() - start, 1)  # the reviewer's own time; the rerun's is the repro's
     repro = {}
     if failed and fixable is True:  # a fail that claims a defect: rerun its proof before a fix round
@@ -2954,7 +2992,7 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None,
 
 
 def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, found=(), evidence=None,
-                waived=None, others=""):
+                waived=None, others="", decided=()):
     who = reviewer_tier(tier)
     trees, repos = [wt] + [pub for _, pub in pubs], [None] + [c["path"] for c, _ in pubs]
     before = tree_state(trees, branch, repos)
@@ -2969,7 +3007,7 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
     prompt = REVIEW_PROMPT.format(id=t["id"], wt=wt, branch=branch, base=base, tier=tier, companions=companions,
                                   rules=(f"\nThe worker followed these project rules:\n\n{rules}\n" if rules else "")
                                   + (REVIEW_POLICIES.format(policies=pol) if pol else ""),
-                                  text=t["_path"].read_text(), diff=diff, size=size, found=found_lines(found),
+                                  text=t["_path"].read_text(), diff=diff, size=size, found=found_lines(found) + decided_text(decided),
                                   waived=REVIEW_WAIVED.format(reason=waived) if waived else "",
                                   others=REVIEW_OTHERS.format(tasks=others) if others else "",
                                   evidence=evidence_text(t["id"], *evidence) if evidence else "")
@@ -3314,7 +3352,7 @@ def done_checks(t, base, wt, branch, pubs):
 
 
 def gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd=None, evidence=None, prove=True,
-         found=(), waived=None, others=""):
+         found=(), waived=None, others="", decided=()):
     """After a worker says done, before the merge lock: its done claim holds, verify passes,
     then the reviewer passes if `review` names the task's tier or `tier`, the one that finished
     (after --escalate the lower tier's commits are on the branch too). The reviewer is one tier
@@ -3351,7 +3389,7 @@ def gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd=None, ev
     if t["tier"] not in _config.REVIEW and tier not in _config.REVIEW:
         return None, 0, False
     failed, cost, who, fixable = run_review(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd,
-                                            found, evidence, waived, others)
+                                            found, evidence, waived, others, decided)
     print(f"  review   {t['id']}  {who}: " + ("pass" if not failed else "stopped by the usage limit"
                                                   if isinstance(fixable, dict) else "fail")
           + (f" (round {rnd})" if rnd and rnd > 1 else ""), flush=True)
@@ -5404,6 +5442,7 @@ def run_dispatch(args):
             info["found"] = (info.get("found") or []) + (finfo.get("found") or [])
             info["policy"] = (info.get("policy") or []) + (finfo.get("policy") or [])
             info["evidence"] = (info.get("evidence") or []) + (finfo.get("evidence") or [])
+            info["decided"] = (info.get("decided") or []) + (finfo.get("decided") or [])
             info.update(log=finfo["log"], session=finfo.get("session") or info.get("session"),
                         asked=finfo.get("asked"), questions=finfo.get("questions"),
                         stopped=finfo.get("stopped"), limited=finfo.get("limited"))
@@ -5431,6 +5470,7 @@ def run_dispatch(args):
                     failed, rcost, fixable = gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd, ev,
                                                   prove=not info.get("prove_waived"),
                                                   found=info.get("found") or [],
+                                                  decided=info.get("decided") or [],
                                                   waived=info.get("prove_waived"),
                                                   others=info.get("other_side") or "")
                 except _gitops.GitError as err:
@@ -5555,6 +5595,7 @@ def run_dispatch(args):
         info["found"] = (info.get("found") or []) + (finfo.get("found") or [])
         info["policy"] = (info.get("policy") or []) + (finfo.get("policy") or [])
         info["evidence"] = (info.get("evidence") or []) + (finfo.get("evidence") or [])
+        info["decided"] = (info.get("decided") or []) + (finfo.get("decided") or [])
         info.update(log=finfo["log"], session=finfo.get("session") or session,
                     asked=finfo.get("asked"), questions=finfo.get("questions"),
                     stopped=finfo.get("stopped"), limited=finfo.get("limited"))
@@ -5711,7 +5752,7 @@ def run_dispatch(args):
                                          lines=UNTIL_DONE_LINES.format(**fmt) + extra, after="until_done")
             info["round_cost"] = finfo.get("cost", 0)
             info["cost"] = info.get("cost", 0) + info["round_cost"]
-            for k in ("found", "policy", "evidence"):
+            for k in ("found", "policy", "evidence", "decided"):
                 info[k] = (info.get(k) or []) + (finfo.get(k) or [])
             info.update(log=finfo["log"], session=finfo.get("session") or session, asked=finfo.get("asked"),
                         questions=finfo.get("questions"), stopped=finfo.get("stopped"), limited=finfo.get("limited"))
@@ -5735,7 +5776,8 @@ def run_dispatch(args):
         tier = lim.get("tier") if lim.get("tier") in _config.WORKER_TIERS else t["tier"]
         up = tier if tier != t["tier"] else None
         carried = {"found": [tuple(x) for x in lim.get("found") or [] if isinstance(x, list) and len(x) == 3],
-                   "evidence": [tuple(x) for x in lim.get("evidence") or [] if isinstance(x, list) and len(x) == 2]}
+                   "evidence": [tuple(x) for x in lim.get("evidence") or [] if isinstance(x, list) and len(x) == 2],
+                   "decided": [tuple(x) for x in lim.get("decided") or [] if isinstance(x, list) and len(x) == 3]}
         session = lim.get("session")
         if step == "review":
             print(f"  limit    {t['id']}  the limit has reset: reviewing again (the worker's commits are on {branch})",
@@ -5757,7 +5799,7 @@ def run_dispatch(args):
             lines = LIMIT_LINES.format(what=what, text=text, round=limit_round_lines(lim)) + UNTIL_DONE_TAIL
             v, w, info = run_worker(tt, base, wt, branch, pubs, args, agents, settings, lines=lines, after="limit")
         info["resumed"], info["fresh_because"] = resume, fresh_because
-        for k in ("found", "evidence"):
+        for k in ("found", "evidence", "decided"):
             info[k] = carried[k] + (info.get(k) or [])
         info.update(step=step, kind=lim.get("kind"), fixing=lim.get("fixing"),
                     session=info.get("session") or session)
@@ -5886,6 +5928,7 @@ def run_dispatch(args):
             info2["cost"] = info.get("cost", 0) + info2.get("cost", 0)
             info2["found"] = (info.get("found") or []) + (info2.get("found") or [])
             info2["policy"] = (info.get("policy") or []) + (info2.get("policy") or [])
+            info2["decided"] = (info.get("decided") or []) + (info2.get("decided") or [])
             verdict, info = v2, info2
         if conflict:
             verdict, why = answered_conflict(t, wt, branch, pubs, info, conflict, verdict, why,
