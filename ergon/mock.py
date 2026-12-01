@@ -103,7 +103,10 @@ NODE_RULES = """Each node is one of these objects, with exactly these fields:
 - {{"type": "list", "items": ["...", ...]}}
 - {{"type": "box", "title": "...", "children": [nodes]}}   (a card or panel; title is optional)
 - {{"type": "badge", "text": "...", "tone": "neutral"|"good"|"warn"|"bad"}}   (tone is optional)
-Every string is plain text: no HTML, no markdown, no SVG. At most {max_nodes} nodes, boxes nested \
+Every string is plain text: no HTML, no markdown, no SVG. When sample content must look like \
+markup (say the brief shows a title like `<script>` that has to render escaped), draw it with a \
+safe stand-in, ‹script› or &lt;script&gt;, never a literal < before a tag name: a reply holding one \
+is refused. At most {max_nodes} nodes, boxes nested \
 at most {max_depth} deep."""
 PROMPT = INTRO + ONE + NODE_RULES  # a task without lens options, as before T-324
 OPTIONS_PROMPT = INTRO + PER_OPTION + NODE_RULES

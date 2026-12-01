@@ -194,6 +194,22 @@ class TestMock(MockProject):
             {"type": "text", "text": "writes <state>/runs/mock/T-NNN-<time>.json; one=1 a<b", "mono": True}]}
         self.assertEqual(M.check_body(body), [])
 
+    def test_markup_shaped_samples_are_drawn_with_a_stand_in(self):
+        # T-393: a brief whose acceptance shows `<script>` input must still be mockable. The prompt
+        # (NODE_RULES, in both PROMPT and OPTIONS_PROMPT) names the stand-ins; they hold, the literal doesn't.
+        for prompt in (M.PROMPT, M.OPTIONS_PROMPT):
+            self.assertIn("‹script›", prompt)
+            self.assertIn("&lt;script&gt;", prompt)
+        for stand_in in ("Decision ‹script›alert(1)‹/script› renders escaped", "&lt;script&gt;x&lt;/script&gt;"):
+            for node in ({"type": "text", "text": stand_in},
+                         {"type": "table", "columns": ["decision"], "rows": [[stand_in]]}):
+                with self.subTest(node=node):
+                    self.assertEqual(M.check_body({"where": "/t/T-042", "nodes": [node]}), [])
+        for node in ({"type": "text", "text": "Decision <script>x</script>"},
+                     {"type": "table", "columns": ["decision"], "rows": [["< script>x"]]}):
+            with self.subTest(node=node):
+                self.assertTrue(M.check_body({"where": "/t/T-042", "nodes": [node]}))
+
     def test_boxes_nested_too_deep_fail(self):
         n = {"type": "text", "text": "x"}
         for _ in range(M.MAX_DEPTH + 1):
