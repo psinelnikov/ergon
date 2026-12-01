@@ -48,6 +48,13 @@ def setf(args):
                          "and `RESULT: asking`")
     if not is_task and new_status == "done":
         raise SystemExit(f"close epics with `ergon finish {args.id}` (it merges the epic branch)")
+    setting = {kv.partition("=")[0] for kv in args.pairs}
+    for n, line in item.get("_bad", []):  # a nested list like `depends: [[T-1]]` (T-429) isn't read: name it
+        # unless this set replaces that key
+        key_of = line.partition(":")[0].strip()
+        if re.search(r"\[\s*\[", line) and key_of not in setting:
+            raise SystemExit(f"{item['_path'].name}:{n}: nested list can't be read: {line.strip()!r}; "
+                             f"fix it by hand, e.g. `{key_of}: [T-1, T-2]`")
     for kv in args.pairs:
         key, _, val = kv.partition("=")
         if key == "approved":
@@ -105,8 +112,8 @@ def setf(args):
             why = _tasks.epic_problem(epic, _gitops.approvals())
             if why:
                 raise SystemExit(f"{args.id} can't start: {why}")
-        if key in ("depends", "touches"):
-            val = [v for v in val.split(",") if v]
+        if key in ("depends", "touches"):  # `[T-1, T-2]`, `T-1,T-2` and `[]` alike: the bare items, each stripped
+            val = [v.strip() for v in val.strip().strip("[]").split(",") if v.strip()]
         if is_task and key == "touches":  # function-level entries, `path/::fn` (T-145)
             bad = _concepts.touch_problems({"touches": val})
             if bad:

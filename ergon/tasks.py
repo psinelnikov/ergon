@@ -101,7 +101,13 @@ def parse_fields(block):
             if not val:
                 listkey = key
             continue
-        meta[key] = _scalar(val)
+        value = _scalar(val)
+        if isinstance(value, list) and any(isinstance(x, list) for x in value):
+            # `depends: [[T-1]]` (written by ergon set before T-429): skipped like any unreadable line,
+            # so set and check name the file and line; render relies on list items being strings
+            bad.append((n, line))
+            continue
+        meta[key] = value
     return meta, bad
 
 
@@ -128,8 +134,8 @@ def render(meta, keys):
     lines = ["---"]
     for k in keys + [k for k in meta if k not in keys and not k.startswith("_")]:
         v = meta.get(k, "")
-        if isinstance(v, list):
-            v = "[" + ", ".join(v) + "]"
+        if isinstance(v, list):  # invariant (T-429): items are strings, never nested lists
+            v = "[" +", ".join(v) + "]"
         lines.append(f"{k}: {v}".rstrip())
     lines.append("---")
     return "\n".join(lines) + "\n" + meta["_body"]

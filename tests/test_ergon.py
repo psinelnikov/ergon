@@ -617,6 +617,42 @@ class TestBasics(Project):
         self.ergon("set", "T-003", "depends=T-002")
         self.assertNotIn("dropped T-001", self.ergon("check", check=False).stdout)
 
+    def test_set_writes_a_flat_depends_or_touches_list(self):
+        # T-429: `depends=[T-1]` wrote `depends: [[T-1]]` (and `depends=[]` wrote `[[]]`), which the next set
+        # crashed reading back; every spelling of the list writes a flat one
+        for title in ("Base", "Other", "Waits"):
+            self.ergon("new", "task", title, "--tier", "sonnet")
+        f = self.task_file("T-003")
+        for value, want in (("[T-001, T-002]", ["T-001", "T-002"]), ("T-001,T-002", ["T-001", "T-002"]),
+                            ("T-001, T-002", ["T-001", "T-002"]), ("[]", []), ("", [])):
+            self.ergon("set", "T-003", f"depends={value}")
+            self.assertEqual(ergon.tasks.parse(f)["depends"], want, value)
+            self.assertNotIn("[[", f.read_text())
+        for value, want in (("[ergon/a.py, ergon/b.py]", ["ergon/a.py", "ergon/b.py"]),
+                            ("ergon/a.py,ergon/b.py", ["ergon/a.py", "ergon/b.py"]), ("[]", [])):
+            self.ergon("set", "T-003", f"touches={value}")
+            self.assertEqual(ergon.tasks.parse(f)["touches"], want, value)
+            self.assertNotIn("[[", f.read_text())
+
+    def test_a_nested_list_is_named_not_a_traceback(self):
+        # T-429: a file already holding `depends: [[T-1]]` makes set and check name the file and line
+        self.ergon("new", "task", "Base", "--tier", "sonnet")
+        self.ergon("new", "task", "Waits", "--tier", "sonnet")
+        f = self.task_file("T-002")
+        f.write_text(re.sub(r"^depends:.*$", "depends: [[T-001]]", f.read_text(), flags=re.M))
+        line = f.read_text().splitlines().index("depends: [[T-001]]") + 1
+        r = self.ergon("set", "T-002", "tier=haiku", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"{f.name}:{line}: nested list can't be read", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        r = self.ergon("check", check=False)
+        self.assertIn(f"{f.name}:{line}: frontmatter line can't be read", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+        # setting that key replaces the broken line
+        self.ergon("set", "T-002", "depends=T-001")
+        self.assertEqual(ergon.tasks.parse(f)["depends"], ["T-001"])
+        self.assertEqual(ergon.tasks.parse(f)["_bad"], [])
+
     def test_block_lists_and_quotes(self):
         self.ergon("new", "task", "Fix it", "--tier", "haiku")
         f = self.task_file("T-001")
