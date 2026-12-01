@@ -245,7 +245,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                review` and /review show it under the brief as the agent's reading;
                                an edited brief hides it until this runs again. One that ranks or endorses
                                (the words `## Options` refuses) is refused with a warning, not stored.
-                               --all restates afresh
+                               --all restates afresh. `ergon prep` runs it as its restate step
   ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget USD] [--dry-run]
                                one `claude -p` (no tools) compares open tasks (proposed, ready,
                                blocked) in pairs by cost of delay; a Bradley-Terry fit writes
@@ -313,13 +313,13 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                ergon/cli.py whose mock is missing or stale (it says which it
                                skips as current; name a task to mock it again). Never run by serve
   ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]
-                               run every stale prep step, in order: fill, grade, tag, quiz, mock,
-                               arch (fill first: it edits briefs, making the others stale). A step
-                               with nothing stale makes no call. --budget caps each call; once
-                               --budget-total is spent no new step starts. Prints what each step
+                               run every stale prep step, in order: fill, grade, tag, quiz,
+                               restate, mock, arch (fill first: it edits briefs, making the
+                               others stale). A step with nothing stale makes no call. --budget
+                               caps each call; once --budget-total is spent no new step starts. Prints what each step
                                wrote and the total cost, and writes a `prepped` history row with
                                each step's cost. --dry-run lists, per step, what is stale. `prep`
-                               in .ergon.toml lists the steps that run (default all six): leave
+                               in .ergon.toml lists the steps that run (default all seven): leave
                                one out to turn it off, `prep = []` turns prep off. Never touches
                                an approved brief's digest. Dispatch runs it too: each scan that
                                finds something stale runs one prep job in a --jobs slot, within
@@ -862,9 +862,9 @@ def main():
     mk.add_argument("ids", nargs="*", metavar="T-ID", help="tasks to mock (default: proposed tasks that change something visible and have no current mock)")
     mk.add_argument("--model", default="sonnet", help="default sonnet")
     mk.add_argument("--budget", type=float, help="max USD per task (--max-budget-usd)")
-    pp = sub.add_parser("prep", help="run every stale prep step: fill, grade, tag, quiz, mock, arch (runs claude -p)",
-                        description="Run fill, grade, tag, quiz, mock and arch, in that order, each only on what is "
-                                    "stale and only if `prep` in .ergon.toml lists it (default: all six; [] turns prep off).")
+    pp = sub.add_parser("prep", help="run every stale prep step: fill, grade, tag, quiz, restate, mock, arch (runs claude -p)",
+                        description="Run fill, grade, tag, quiz, restate, mock and arch, in that order, each only on what is "
+                                    "stale and only if `prep` in .ergon.toml lists it (default: all seven; [] turns prep off).")
     pp.add_argument("--model", default="sonnet", help="default sonnet")
     pp.add_argument("--budget", type=float, help="max USD per call (--max-budget-usd)")
     pp.add_argument("--budget-total", type=float, help="max USD for the run: no new step starts once it is spent")

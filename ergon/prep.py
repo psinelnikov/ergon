@@ -1,18 +1,18 @@
 """`ergon prep`: run every stale prep step, in order, each one switchable off.
 
-The steps are the six functions T-326 made of the prep commands: fill, grade, tag, quiz, mock and
-arch, in that order. Fill goes first because it edits briefs, which makes the later steps' work
+The steps are the functions T-326 made of the prep commands, plus restate (T-394): fill, grade,
+tag, quiz, restate, mock and arch, in that order. Fill goes first because it edits briefs, which makes the later steps' work
 stale. Each step's due() says what is stale by the step's own check; a step with nothing stale
 makes no call. Each call gets the per-call budget; with a total cap, no new step starts once the
 cap is spent, and each step's calls are capped at what is left of it.
 
-`prep` in .ergon.toml lists the steps that run (default: all six); leaving one out turns it off,
+`prep` in .ergon.toml lists the steps that run (default: all seven); leaving one out turns it off,
 and an empty list turns prep off. Each run that runs a step writes one `prepped` history row
 holding each step's cost.
 
 Nothing here touches an approved brief's digest: fill writes only proposed briefs (and a missing
-`category:`, outside the digest), grade and tag write fields outside it, and quiz, mock and arch
-write files under <state>/runs.
+`category:`, outside the digest), grade and tag write fields outside it, and quiz, restate, mock
+and arch write files under <state>/runs.
 """
 import sys
 
@@ -33,6 +33,9 @@ def functions():
             "grade": (_grade.due, _grade.run),
             "tag": (_concepts.due, _concepts.run),
             "quiz": (_cli.quiz_due, _cli.quiz_run),
+            # restate after fill (fill edits briefs, which makes a restatement stale); restate_due
+            # is the proposed tasks with no restatement for their current brief hash
+            "restate": (_cli.restate_due, _cli.restate_run),
             "mock": (_mock.due, _mock.run),
             "arch": (_concepts.arch_due, _concepts.arch_run)}
 

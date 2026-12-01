@@ -13340,6 +13340,8 @@ class PrepProject(Project):
         elif who == "quiz":
             reply = [{"task": i, "question": "What changes?", "options": ["a", "b", "c"], "answer": 0,
                       "explanation": "the brief says a"} for i in ids]
+        elif who == "restate":
+            reply = [{"task": i, "text": "A user sees x; nothing else changes."} for i in ids]
         elif who == "mock":
             reply = {"where": "/review", "nodes": [{"type": "text", "text": "a column"}]}
         else:  # arch
@@ -13441,6 +13443,21 @@ class TestPrepFunctions(PrepProject):
             info, _ = self.quiet(cli.quiz_run)
         self.assertEqual((info["ran"], list(info["wrote"]), info["kept"]), (["T-001"], ["T-001"], 2))
 
+    def test_restate_picks_only_proposed_tasks_with_a_missing_or_stale_restatement(self):
+        from ergon import cli
+        self.assertEqual(cli.restate_due(), ["T-001", "T-002", "T-003", "T-004"])
+        with self.patched():
+            info, _ = self.quiet(cli.restate_run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((sorted(info["wrote"]), info["cost"], info["warning"]),
+                         (["T-001", "T-002", "T-003", "T-004"], 0.25, None))
+        self.assertEqual(cli.restate_due(), [])
+        self.edit("T-003")  # an edited brief's restatement is stale
+        self.assertEqual(cli.restate_due(), ["T-003"])
+        with self.patched():
+            info, _ = self.quiet(cli.restate_run)
+        self.assertEqual((self.calls[-1], list(info["wrote"])), (("restate", ["T-003"]), ["T-003"]))
+
     def test_mock_picks_only_visible_tasks_with_a_stale_mock(self):
         from ergon import mock as M
         self.assertEqual(M.due(), ["T-001", "T-003"])  # touch ergon/serve.py, in ui.serve
@@ -13491,16 +13508,17 @@ class TestPrepFunctions(PrepProject):
         from ergon import grade as G
         from ergon import mock as M
         for name, run in (("grade", G.run), ("fill", F.run), ("tag", C.run), ("quiz", cli.quiz_run),
-                          ("mock", M.run), ("arch", C.arch_run)):
+                          ("restate", cli.restate_run), ("mock", M.run), ("arch", C.arch_run)):
             with self.subTest(step=name), self.patched(self.broken):
                 info, _ = self.quiet(run, "sonnet", 1.0)
                 self.check_shape(info)
                 self.assertIn(f"ergon {name}: claude failed (rate limited); nothing written", info["warning"])
                 self.assertEqual((info["wrote"], info["cost"]), ({}, 0))
-        self.assertEqual((sorted(F.due()), G.due(), C.due(), cli.quiz_due(), M.due(), C.arch_due()),
+        self.assertEqual((sorted(F.due()), G.due(), C.due(), cli.quiz_due(), cli.restate_due(), M.due(),
+                          C.arch_due()),
                          (["T-001", "T-002", "T-003", "T-004"], ["T-001", "T-002", "T-003", "T-004"],
                           ["T-001", "T-002", "T-003", "T-004"], ["T-001", "T-002", "T-003", "T-004"],
-                          ["T-001", "T-003"], ["E-001"]))
+                          ["T-001", "T-002", "T-003", "T-004"], ["T-001", "T-003"], ["E-001"]))
 
     def test_the_commands_still_exit_non_zero_on_a_failed_call(self):
         r = self.ergon("grade", check=False, env=clean_env(PATH="/usr/bin:/bin"))
@@ -13530,32 +13548,35 @@ class TestPrep(PrepProject):
     def test_dry_run_lists_each_steps_stale_items_and_calls_nothing(self):
         out = self.prep("--dry-run")
         self.assertEqual(self.calls, [])
-        self.assertIn("fill   would run on 4: T-001 T-002 T-003 T-004", out)
-        self.assertIn("grade  would run on 4: T-001 T-002 T-003 T-004", out)
-        self.assertIn("mock   would run on 2: T-001 T-003", out)
-        self.assertIn("arch   would run on 1: E-001", out)
+        self.assertIn("fill     would run on 4: T-001 T-002 T-003 T-004", out)
+        self.assertIn("grade    would run on 4: T-001 T-002 T-003 T-004", out)
+        self.assertIn("restate  would run on 4: T-001 T-002 T-003 T-004", out)
+        self.assertIn("mock     would run on 2: T-001 T-003", out)
+        self.assertIn("arch     would run on 1: E-001", out)
         self.assertEqual(self.rows(), [])
 
     def test_runs_the_stale_steps_in_order_then_nothing_is_stale(self):
         out = self.prep()
-        self.assertEqual([who for who, _ in self.calls], ["fill", "grade", "tag", "quiz", "mock", "mock", "arch"])
-        self.assertIn("fill   wrote T-001 T-002 T-003 T-004; $0.25", out)
-        self.assertIn("mock   wrote T-001 T-003; $0.50", out)
-        self.assertIn("total  $1.75", out)
+        self.assertEqual([who for who, _ in self.calls], ["fill", "grade", "tag", "quiz", "restate", "mock", "mock", "arch"])
+        self.assertIn("fill     wrote T-001 T-002 T-003 T-004; $0.25", out)
+        self.assertIn("restate  wrote T-001 T-002 T-003 T-004; $0.25", out)
+        self.assertIn("mock     wrote T-001 T-003; $0.50", out)
+        self.assertIn("total  $2.00", out)
         rows = self.rows()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["steps"], {"fill": 0.25, "grade": 0.25, "tag": 0.25, "quiz": 0.25,
-                                            "mock": 0.5, "arch": 0.25})
-        self.assertEqual(rows[0]["cost"], 1.75)
+                                            "restate": 0.25, "mock": 0.5, "arch": 0.25})
+        self.assertEqual(rows[0]["cost"], 2.0)
         n = len(self.calls)
         out = self.prep("--dry-run")
         self.assertIn("nothing is stale; no call would be made", out)
         out = self.prep()
         self.assertIn("nothing is stale; no call made", out)
         self.assertEqual((len(self.calls), len(self.rows())), (n, 1))
-        self.edit("T-002")  # an edited brief makes its grade, tags and quiz stale, nothing else
+        self.edit("T-002")  # an edited brief makes its grade, tags, quiz and restatement stale, nothing else
         self.prep()
-        self.assertEqual(self.calls[n:], [("grade", self.calls[n][1]), ("tag", ["T-002"]), ("quiz", ["T-002"])])
+        self.assertEqual(self.calls[n:], [("grade", self.calls[n][1]), ("tag", ["T-002"]), ("quiz", ["T-002"]),
+                                          ("restate", ["T-002"])])
 
     def test_a_step_left_out_of_prep_is_skipped_and_dry_run_says_off(self):
         cfg = self.root / ".ergon.toml"
@@ -13563,12 +13584,12 @@ class TestPrep(PrepProject):
         from ergon import config as _config
         _config.configure(self.root)
         out = self.prep("--dry-run")
-        for s in ("fill", "tag", "mock", "arch"):
-            self.assertIn(f"{s:<5}  off (left out of prep in .ergon.toml)", out)
-        self.assertIn("quiz   would run on 4", out)
+        for s in ("fill", "tag", "restate", "mock", "arch"):
+            self.assertIn(f"{s:<7}  off (left out of prep in .ergon.toml)", out)
+        self.assertIn("quiz     would run on 4", out)
         out = self.prep()
         self.assertEqual([who for who, _ in self.calls], ["grade", "quiz"])
-        self.assertIn("fill   off (left out of prep in .ergon.toml)", out)
+        self.assertIn("fill     off (left out of prep in .ergon.toml)", out)
         self.assertEqual(self.rows()[0]["steps"], {"grade": 0.25, "quiz": 0.25})
         cfg.write_text(cfg.read_text().replace('prep = ["grade", "quiz"]', "prep = []"))
         _config.configure(self.root)
@@ -13601,7 +13622,7 @@ class TestPrep(PrepProject):
         with self.patched(fake):
             _, out = self.quiet(P.prep, args)
         self.assertEqual(budgets, [("fill", 0.3), ("grade", 0.3 - 0.25)])
-        self.assertIn("tag    the $0.30 cap is spent", out)
+        self.assertIn("tag      the $0.30 cap is spent", out)
         self.assertIn("total  $0.50", out)
         self.assertEqual(self.rows()[0]["steps"], {"fill": 0.25, "grade": 0.25})
 
@@ -13613,7 +13634,7 @@ class TestPrep(PrepProject):
         for doc in (ERGON.parent / "README.md", ERGON.parent / "skills" / "ergon" / "SKILL.md"):
             text = flat(doc.read_text())
             self.assertIn("ergon prep", text, doc)
-            self.assertIn('prep = ["fill", "grade", "tag", "quiz", "mock", "arch"]', text, doc)
+            self.assertIn('prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch"]', text, doc)
 
 
 
@@ -13654,8 +13675,8 @@ class TestDispatchPrep(PrepProject):
         self.assertIn("arch on E-001", out)
         self.assertEqual(self.calls, [])
         out = self.dispatch()
-        self.assertEqual([who for who, _ in self.calls], ["fill", "grade", "tag", "quiz", "mock", "mock", "arch"])
-        self.assertIn("1 prep run(s), $1.75: wrote E-001, T-001, T-002, T-003, T-004", out)
+        self.assertEqual([who for who, _ in self.calls], ["fill", "grade", "tag", "quiz", "restate", "mock", "mock", "arch"])
+        self.assertIn("1 prep run(s), $2.00: wrote E-001, T-001, T-002, T-003, T-004", out)
         self.assertEqual(len(self.prepped()), 1)
         n = len(self.calls)
         out = self.dispatch()  # nothing stale: no job, no call
