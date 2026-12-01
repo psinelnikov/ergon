@@ -3824,6 +3824,43 @@ class TestDispatch(DispatchProject):
         self.assertEqual(self.status("T-001"), "blocked")
 
 
+REPO_ROOT = ERGON.parent
+# T-410: the general rules on keeping reads, diffs, edits and test runs small live in every
+# worker agent file (they ship with the plugin); this repo's .ergon/WORKER.md adds only ergon's
+# test commands. Each phrase here stands for one rule: drop a rule and this test names it.
+SMALL_RULES = ["`grep -n`", "about 150 lines at most", "Never print a whole diff", "the Edit tool",
+               "not a python or shell heredoc", 'git commit -m "<subject>"',
+               "run only the tests that cover what you touched", "Run the full suite once, before your RESULT"]
+
+
+class TestOwnWorkerRules(DispatchProject):
+    def test_agent_files_carry_the_general_rules(self):
+        for tier in ("haiku", "sonnet", "opus"):
+            text = (REPO_ROOT / "agents" / f"task-{tier}.md").read_text()
+            for phrase in SMALL_RULES:
+                with self.subTest(tier=tier, rule=phrase):
+                    self.assertIn(phrase, text)
+
+    def test_this_repo_rules_print_and_reach_the_worker_prompt(self):
+        rules = (REPO_ROOT / ".ergon" / "WORKER.md").read_text()
+        for cmd in ("python3 tests/run_parallel.py test_ergon.", "python3 tests/run_parallel.py 2>&1"):
+            self.assertIn(cmd, rules)  # the touched-classes run, then the full suite once
+        out = subprocess.run([sys.executable, str(ERGON), "rules"], cwd=REPO_ROOT, capture_output=True,
+                             text=True, env=clean_env(), check=True).stdout
+        self.assertEqual(out.strip(), rules.strip())
+        # The same file as a project's worker_rules is inlined into a dispatched worker's prompt.
+        (self.root / "WORKER.md").write_text(rules)
+        sh("git", "commit", "-qam", "ergon's rules", cwd=self.root)
+        self.ergon("new", "task", "Private only", "--tier", "haiku")
+        stamp(self.task_file("T-001"))
+        (Path(self.tmp.name) / "bin" / "claude").write_text(
+            f"#!{sys.executable}\nimport sys, json\n"
+            f"open({str(Path(self.tmp.name) / 'prompt.txt')!r}, 'w').write(sys.argv[-1])\n"
+            "print(json.dumps({'result': 'RESULT: blocked — testing'}))\n")
+        self.ergon("dispatch")
+        self.assertIn(rules.strip(), (Path(self.tmp.name) / "prompt.txt").read_text())
+
+
 class TestReview(DispatchProject):
     """review_rounds = 0: a fail blocks at once, as before fix rounds (TestReviewRounds has those)."""
     config = DispatchProject.config.replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n        review = ["haiku", "opus"]'
