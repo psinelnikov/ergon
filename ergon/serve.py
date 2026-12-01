@@ -64,14 +64,15 @@ import time
 import urllib.parse
 from pathlib import Path
 
+from . import breakdown as _breakdown
 from . import concepts as _concepts
 from . import config as _config
-from . import dispatch as _dispatch
 from . import gitops as _gitops
 from . import history as _history
 from . import limits as _limits
 from . import metrics as _metrics
 from . import priority as _priority
+from . import questions as _questions
 from . import report as _report
 from . import tasks as _tasks
 from . import timeline as _timeline
@@ -757,7 +758,7 @@ def board_page(nonce):
         b.append(f'<h2 id=answer>Awaiting answer ({len(asked)})</h2><ul class=tasks>')
         for t in asked:
             qs = "".join(f"<br>Q{n} {esc(q)}" + (f' <span class=muted>[{esc(" | ".join(o))}]</span>' if o else "")
-                         for n, (q, o) in enumerate(_dispatch.asked(t)[0], 1))
+                         for n, (q, o) in enumerate(_questions.asked(t)[0], 1))
             b.append(task_li(t, tasks, f"<span class=flags>{qs}</span>" if qs else ""))
         b.append("</ul>")
     if epics:
@@ -822,7 +823,7 @@ def breakdown_block(eid, e=None):
         empty = _tasks.empty_answers(e)
         if empty:
             state = f"<p>waiting on {esc(' / '.join(empty))}: fill {'it' if len(empty) == 1 else 'them'} in the brief</p>"
-        elif _dispatch.breakdown_candidates(_tasks.load(_config.ITEMS), {eid: e}, _gitops.approvals()):
+        elif _breakdown.breakdown_candidates(_tasks.load(_config.ITEMS), {eid: e}, _gitops.approvals()):
             state = "<p>answered: dispatch breaks it down again on its next scan</p>"
     return f"<h2>Breakdown runs</h2><p>{len(rows)} run(s), {money(cost)}</p>{state}<ul>{items}</ul>"
 
@@ -1038,7 +1039,7 @@ def task_page(tid, nonce):
 
     if _tasks.is_asking(t):
         b.append("<h2>Open questions</h2>")
-        for n, (q, o) in enumerate(_dispatch.asked(t)[0], 1):
+        for n, (q, o) in enumerate(_questions.asked(t)[0], 1):
             b.append(f"<p>Q{n} {esc(q)}</p>")
             if o:
                 b.append("<ul class=options>" + "".join(f"<li>{esc(x)}</li>" for x in o) + "</ul>")

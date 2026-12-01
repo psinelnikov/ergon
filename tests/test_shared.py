@@ -250,8 +250,8 @@ class TestMerge(Shared):
 
     def test_a_lost_diagnosis_claim_is_reported_as_one(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-        from ergon import dispatch, shared
-        self.assertEqual(shared.DIAGNOSE_CLAIM, dispatch.DIAGNOSE_CLAIM)
+        from ergon import claims, shared
+        self.assertEqual(shared.DIAGNOSE_CLAIM, claims.DIAGNOSE_CLAIM)
         def doc(claim=None):
             mark = f"diagnosing: {claim}\n" if claim else ""
             return f"---\nid: T-001\ntitle: One\ntier: haiku\nstatus: blocked\n{mark}---\n\n## What\nx\n"

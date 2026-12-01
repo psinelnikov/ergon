@@ -18,10 +18,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config as _config
-from . import dispatch as _dispatch
 from . import gitops as _gitops
 from . import history as _history
 from . import limits as _limits
+from . import questions as _questions
 from . import shared as _shared
 from . import tasks as _tasks
 
@@ -285,7 +285,7 @@ def report(args):
     for i, t in sorted(tasks.items()):
         if _tasks.is_asking(t):  # a worker's question: show it, not the last note
             asking.append(f"  {i}  {t['title']}  (`ergon answer {i}`)")
-            qs = _dispatch.asked(t)[0]
+            qs = _questions.asked(t)[0]
             for n, (q, opts) in enumerate(qs, 1):
                 full.add(len(asking))
                 asking.append(f"      Q{n} {q}" + (f"  [{' | '.join(opts)}]" if opts else ""))

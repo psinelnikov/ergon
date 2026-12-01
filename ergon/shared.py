@@ -227,8 +227,8 @@ STATUS_BOUND = ("approved", "asking", "answered", "limited")
 # claims"). It merges three-way like any field, which makes it compare-and-set: every claim is a
 # value of its own, so a field both sides changed means two claims, and the remote's stands.
 BREAKDOWN_CLAIM = "breakdown"
-# A blocked task's `diagnosing:` is dispatch's claim on diagnosing it (dispatch.py, DIAGNOSE_CLAIM,
-# T-373), compare-and-set the same way. Invariant: equal to dispatch.DIAGNOSE_CLAIM (a test checks).
+# A blocked task's `diagnosing:` is dispatch's claim on diagnosing it (claims.py, DIAGNOSE_CLAIM,
+# T-373), compare-and-set the same way. Invariant: equal to claims.DIAGNOSE_CLAIM (a test checks).
 DIAGNOSE_CLAIM = "diagnosing"
 # (field, whether the file is an epic) -> what the claim is on, for the dropped-claim message
 CLAIMS = {(BREAKDOWN_CLAIM, True): "breakdown", (DIAGNOSE_CLAIM, False): "diagnosis"}
