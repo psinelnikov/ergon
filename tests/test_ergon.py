@@ -72,7 +72,9 @@ A $FAKE_STOPS kind `limit`, or a $FAKE_REVIEWS verdict `LIMIT`, ends the call th
 usage limit does (is_error, a 429, the message $FAKE_LIMIT_TEXT) without committing anything. With
 $FAKE_LIMIT_IN = <secs> the message's reset is that long after the first worker's stop, kept in
 $FAKE_LIMIT_AT, so a slow start can't put it in the past; before that stop the probe isn't limited.
-A probe stops reporting the limit once the reset its message names has passed, as a real login does."""
+A probe stops reporting the limit once the reset its message names has passed, as a real login does.
+$FAKE_SILENT has a fresh worker commit and exit with empty stdout; = transcript leaves its final
+message (RESULT: done, cost $0.25) in a transcript at its --session-id path first."""
 import json, os, re, subprocess, sys, time
 def limit_text(stop=False):
     if os.environ.get("FAKE_LIMIT_IN"):
@@ -119,7 +121,8 @@ if os.environ.get("FAKE_SEEN"):
     agents = json.loads(sys.argv[sys.argv.index("--agents") + 1])
     with open(os.environ["FAKE_SEEN"], "a") as f:
         f.write(json.dumps({"agent": tier, "model": agents["task-" + tier.lower()]["model"], "prompt": prompt,
-                            "resume": resume}) + "\n")
+                            "resume": resume,
+                            "session_id": sys.argv[sys.argv.index("--session-id") + 1] if "--session-id" in sys.argv else None}) + "\n")
 if tier == "REVIEW":
     if os.environ.get("FAKE_REVIEW_COMMIT"):
         subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "sneaky"], check=True)
@@ -317,6 +320,19 @@ found = "".join(f"FOUND: {x}\n" for x in os.environ.get("FAKE_FOUND", "").split(
 if os.environ.get("FAKE_ASK") and "answered" not in prompt:
     print(json.dumps({"result": "need a call\n" + found + os.environ["FAKE_ASK"] + "\nRESULT: asking",
                       "session_id": "s-1", "total_cost_usd": 0.01}))
+    sys.exit()
+if os.environ.get("FAKE_SILENT") and not resume:  # T-414: the turn ends, then claude -p exits 0 with empty stdout
+    if os.environ["FAKE_SILENT"] == "transcript":  # its transcript, at the --session-id path, holds the last message
+        sid = sys.argv[sys.argv.index("--session-id") + 1]
+        d = os.path.join(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"), "projects", re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()))
+        os.makedirs(d, exist_ok=True)
+        rows = [{"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "starting"}]}},
+                {"type": "assistant", "isSidechain": True, "message": {"id": "m2", "content": [{"type": "text", "text": "RESULT: blocked — a subagent"}]}},
+                {"type": "assistant", "message": {"id": "m3", "content": [{"type": "text", "text": "did it"}]}},
+                {"type": "assistant", "message": {"id": "m3", "content": [{"type": "text", "text": "RESULT: done"}]}},
+                {"type": "cost-state", "startTime": 1, "totalCostUSD": 0.25}]
+        with open(os.path.join(d, sid + ".jsonl"), "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
     sys.exit()
 print(json.dumps({"result": "did it\n" + found + evidence + os.environ.get("FAKE_RESULT_" + tier, os.environ.get("FAKE_RESULT", "RESULT: done")), "session_id": "s-1", "total_cost_usd": 0.01}))
 '''
@@ -5820,6 +5836,29 @@ class TestUntilDone(DispatchProject):
         self.assertEqual([(r["round"], r["fresh_because"]) for r in fresh],
                          [(2, "the worker reported no session")])
         self.assertEqual(self.rows("resumed"), [])
+
+    def test_empty_stdout_recovers_the_result_from_the_transcript(self):  # T-414
+        out = self.run_it("ok", 0, FAKE_SILENT="transcript")
+        self.assertEqual(self.status("T-001"), "done", out)
+        call = json.loads(self.seen.read_text().splitlines()[0])
+        self.assertTrue(call["session_id"])
+        end = self.rows("worker_end")[0]
+        self.assertEqual(end["session"], call["session_id"])
+        self.assertEqual(end["cost"], 0.25)
+        self.assertTrue(end["from_transcript"].endswith(call["session_id"] + ".jsonl"))
+        self.assertTrue((self.root / "T-001.txt").exists())
+
+    def test_empty_stdout_without_a_transcript_still_blocks(self):  # T-414
+        out = self.run_it("ok", 0, FAKE_SILENT="none")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertIn("worker output wasn't JSON", self.notes())
+        self.assertIsNone(self.rows("worker_end")[0]["session"])
+
+    def test_resumed_run_gets_no_new_session_id(self):  # T-414
+        self.run_it("noresult|ok", 1)
+        calls = [json.loads(l) for l in self.seen.read_text().splitlines()]
+        self.assertTrue(calls[0]["session_id"])
+        self.assertEqual((calls[1]["resume"], calls[1]["session_id"]), ("s-1", None))
 
     def test_error_then_no_result_then_done(self):
         out = self.run_it("error|noresult|ok", 2)

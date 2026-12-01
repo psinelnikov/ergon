@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
@@ -933,7 +934,8 @@ def run_worker(t, base, wt, branch, pubs, args, agents, settings, rnd=None, prom
     _history.record("worker_end", t, tier=t["tier"], verdict=verdict, reason=why,
                     session=info.get("session"), cost=info.get("cost", 0), seconds=info["seconds"],
                     log=info.get("log"), **_round(rnd), **({"after": after} if after else {}),
-                    **({"premise": True} if premise else {}))
+                    **({"premise": True} if premise else {}),
+                    **({"from_transcript": info["from_transcript"]} if info.get("from_transcript") else {}))
     if info.get("decided"):  # one row per run that made choices; a run with none records nothing
         _history.record("decided", t, decisions=[{"what": w, "why": y, "evidence": e} for w, y, e in info["decided"]],
                         log=info.get("log"), **_round(rnd))
@@ -1858,6 +1860,10 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
            "--output-format", "json"]
     if resume:
         cmd += ["--resume", resume]
+        session = resume
+    else:  # named up front, so a run that exits with empty stdout still leaves a transcript we can find (T-414)
+        session = str(uuid.uuid4())
+        cmd += ["--session-id", session]
     budget = call_budget(args)
     if budget:
         cmd += ["--max-budget-usd", str(budget)]
@@ -1877,10 +1883,17 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
     try:
         d = json.loads(out)
     except ValueError:
-        info["stopped"] = True  # --until-done may resume it
-        if err.startswith("timed out"):
-            return "blocked", err.splitlines()[0], info
-        return "blocked", "worker output wasn't JSON" + (f" ({err.strip().splitlines()[0]})" if err.strip() else ""), info
+        d = None
+        if not err.startswith("timed out"):
+            # claude -p can exit with empty stdout after the turn ended (T-413: killing a leftover
+            # background task at exit); the transcript still holds the final message.
+            d = transcript_result(session, wt)
+        if d is None:
+            info["stopped"] = True  # --until-done may resume it
+            if err.startswith("timed out"):
+                return "blocked", err.splitlines()[0], info
+            return "blocked", "worker output wasn't JSON" + (f" ({err.strip().splitlines()[0]})" if err.strip() else ""), info
+        info["from_transcript"] = d.pop("transcript")
     info.update(session=d.get("session_id"), cost=d.get("total_cost_usd") or 0)
     text = d.get("result") or ""
     lim = _limits.stop(d)
@@ -1908,6 +1921,49 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
         return "asking", f"{len(info['questions'])} question(s)", info
     info["asked"] = verdict == "blocked"  # the worker itself says what a human must do
     return verdict, why.strip(" *`") or "(no reason given)", info
+
+
+def transcript_result(session, wt):
+    """A stand-in for `claude -p`'s JSON result, read from the session's transcript under
+    transcripts.root(): {"session_id", "result", "total_cost_usd", "transcript": <path>}, or None
+    when there is no transcript or no assistant text in it. Invariants: result is the text of the
+    last main-thread (not sidechain) assistant message, its text blocks joined in order (Claude
+    Code may write one message's blocks as several rows sharing message.id); the cost is the
+    transcript's cost-state account (transcripts.read), 0 without one. Tries wt as given and its
+    realpath, as resume_choice does."""
+    from . import transcripts
+    for cwd in dict.fromkeys([str(wt), os.path.realpath(wt)]):
+        path = os.path.join(transcripts.root(), transcripts.project_name(cwd), f"{session}.jsonl")
+        try:
+            fh = open(path, "rb")
+        except OSError:
+            continue
+        last_id, parts = None, []
+        with fh:
+            for line in fh:
+                if b'"assistant"' not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict) or e.get("type") != "assistant" or e.get("isSidechain"):
+                    continue
+                msg = e.get("message") or {}
+                texts = [b.get("text") or "" for b in msg.get("content") or []
+                         if isinstance(b, dict) and b.get("type") == "text"]
+                if not any(t.strip() for t in texts):
+                    continue
+                mid = msg.get("id") or id(e)
+                if mid != last_id:
+                    last_id, parts = mid, []
+                parts += texts
+        text = "\n".join(parts).strip()
+        if not text:
+            return None
+        cost = (transcripts.read(path) or {}).get("cost") or 0
+        return {"session_id": session, "result": text, "total_cost_usd": cost, "transcript": path}
+    return None
 
 
 def parse_decided(text):
