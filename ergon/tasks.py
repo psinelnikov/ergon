@@ -324,9 +324,9 @@ def brief_digest(t):
 # A lens section is chosen by lens name (T-253): `Chosen: <lens>[ + <lens> ...] by <name> <date>`,
 # one option or a combination of several, written in LENSES order. A combination carries what it
 # builds (T-401): `Chosen: <lens> + <lens> by <name> <date> — <what the combination builds>`, the
-# human's own words asked at choose time, because the options' distinct parts can contradict (two
-# options on the crux's own axis) and "what they share plus each one's distinct part" is then no
-# definition. The invariant: a combination's `Chosen:` line without that text fails check (but on
+# human's own words asked at choose time, because the options can contradict each other on the
+# crux's own axis (two options on it), so no rule that merges what they share with each option's own
+# remainder defines the pair. The invariant: a combination's `Chosen:` line without that text fails check (but on
 # a done task, built already) and approve refuses it (choice_problem); it still renders its lenses
 # as chosen. One lens or a number never carries the text.
 

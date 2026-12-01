@@ -1194,12 +1194,12 @@ def choose_task(t, picks=None, own=None, approves=False):
         lenses = _tasks.lens_order(named)
         option, text = " + ".join(lenses), " + ".join(by_lens[x] for x in lenses)
         what = option + "".join(f"\n  {by_lens[x]}" for x in lenses)
-        if len(lenses) > 1:  # the options' distinct parts may contradict: the human says what the pair builds
+        if len(lenses) > 1:  # the options may contradict on the crux's axis: the human says what the pair builds
             builds = _dispatch.note_line(_dispatch.md_trim(ask(
                 f"\n{option}: a combination. What does it build (the worker builds exactly this)? ")))
             if not builds:
                 raise SystemExit(f"{tid}: a combination needs what it builds (the worker would otherwise guess "
-                                 f"which option's distinct part wins); nothing written")
+                                 f"what the pair means); nothing written")
             what += f"\n  combined: {builds}"
     else:
         if any(not p.isdigit() for p in picks):
