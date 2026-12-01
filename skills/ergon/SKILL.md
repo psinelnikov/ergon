@@ -214,7 +214,7 @@ An option may also carry optional fact fields, each an indented `<Label>: <text>
 - `Example strength:` a concrete situation where its strength pays off; `Example weakness:` one where its weakness bites (e.g. "on a phone over the tailnet, the four-column table scrolls sideways").
 - `Touches:` the files or subsystems it changes; `Tier fit:` whether it fits the task's tier or needs another; `Leaves behind:` the config, commands, state, migrations or dependencies it adds.
 - `Undo cost:` how hard it is to back out; `Upgrade path:` what moving to another lens later costs.
-- `Assumes:` what it rests on; `Checked:` how that was checked and what it showed; `Precedent:` a `file:line` already doing the same.
+- `Assumes:` what it rests on; `Checked:` how that was checked and what it showed, naming the check: the command in backticks or the `file:line` read (`ergon check` warns on one that names neither); `Precedent:` a `file:line` already doing the same.
 - `You'll notice:` the visible result (a command or a screen); `Done when changes:` how the acceptance criteria differ.
 - `Combines with: <lens>[, <lens>] — <what the pair gives>`: the lenses it pairs with, each one the section has.
 

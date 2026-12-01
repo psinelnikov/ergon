@@ -598,6 +598,22 @@ def precedent_problems(entries, root):
     return out
 
 
+# T-386: a `Checked:` names the check it describes, so "you said so" reads apart from "you ran it"
+# or "you pointed at the line": a backtick-quoted command (`grep -n foo x.py`) or a `path:line`
+# reference. Only `ergon check` applies it, as a warning: briefs filed before it keep passing.
+CHECKED_CITE = re.compile(r"`[^`\n]+`|\S+\.\w+:\d+")
+
+
+def checked_problems(entries):
+    """Each option's `Checked:` that names neither a backtick-quoted command nor a `path:line`
+    (CHECKED_CITE), one line each naming the lens and the text, or []. An option with no `Checked:`
+    isn't flagged: the field is optional."""
+    return [f"the {e.lens} option's `Checked:` names no command in backticks and no `file:line` "
+            f"({e.checked!r}): say what you ran, quoted, or which line you read"
+            for e in (_lens_option(x) for x in entries)
+            if e.checked and not CHECKED_CITE.search(e.checked)]
+
+
 def _worded_parts(e):
     """Where in option e recommendation wording sits: `the approach` and each field's `<Label>:`,
     in OPTION_FIELDS order (its lens is no place for it, so a lens that is one word is left out)."""
@@ -2578,6 +2594,7 @@ def lint(warns=None):
             if warns is not None and t.get("status") != "done" and has_options(t) and options(t)[0].crux is not None:
                 # T-320: refused at filing; afterwards code moves on, so a stale one only warns
                 warns += [f"{where}: ## Options: {why}" for why in precedent_problems(options(t)[0], _config.HOME)]
+                warns += [f"{where}: ## Options: {why}" for why in checked_problems(options(t)[0])]
             if t.get("status") in NEEDS_APPROVAL and has_options(t) and options(t)[1] is None:
                 errs.append(f"{where}: {t['status']}, but its ## Options has no `Chosen:` line: a human chooses "
                             f"(`{choose_hint(t)}`) before a task is approved, so edit it back to proposed "

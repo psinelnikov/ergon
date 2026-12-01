@@ -13151,6 +13151,54 @@ class TestPrecedentCheck(Project):
         self.assertIn("names ergon/fresh.py:3, which is past the file's end (it has 2 lines)", run(wt, "ergon/fresh.py:3"))
 
 
+class TestCheckedCheck(Project):
+    """T-386: an option's `Checked:` names its check, a command in backticks or a `file:line` read.
+    `ergon check` warns on one that names neither, and never fails on it."""
+    SECTION = textwrap.dedent("""\
+        Crux: how much to build now
+        - minimal: do the smallest change that works
+          Optimizes for: speed of landing
+          Gives up: reuse later
+          Regret if: a second caller shows up
+          Assumes: nothing else calls it
+          Checked: %s
+        - durable: build a shared helper for every caller
+          Optimizes for: reuse by later work
+          Gives up: a bigger diff to review
+          Regret if: nothing else ever calls it
+        """)
+
+    def test_a_command_or_a_file_line_passes_and_prose_is_named(self):
+        P = lambda text: ergon.tasks.checked_problems(ergon.tasks.parse_lens(self.SECTION % text)[1])
+        for fine in ("ran `grep -n foo ergon/x.py`, 2 hits", "read ergon/tasks.py:390",
+                     "README.md:12 says so"):
+            with self.subTest(fine):
+                self.assertEqual(P(fine), [])
+        self.assertEqual(P("looked at it, fine"), [
+            "the minimal option's `Checked:` names no command in backticks and no `file:line` "
+            "('looked at it, fine'): say what you ran, quoted, or which line you read"])
+        # no Checked: at all is fine (the field is optional)
+        no_checked = (self.SECTION % "x").replace("  Checked: x\n", "")
+        self.assertEqual(ergon.tasks.checked_problems(ergon.tasks.parse_lens(no_checked)[1]), [])
+
+    def test_check_warns_naming_task_and_lens_and_still_exits_0(self):
+        self.ergon("new", "task", "Cache it", "--tier", "sonnet")
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace(
+            "\n## Notes", "\n## Options\n" + self.SECTION % "looked at it, fine" + "\n## Notes"))
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        warn = [l for l in r.stdout.splitlines() if "`Checked:`" in l]
+        self.assertEqual(len(warn), 1, r.stdout)
+        self.assertTrue(warn[0].startswith("warning: T-001"), warn[0])
+        self.assertIn("the minimal option's `Checked:`", warn[0])
+        self.assertIn("looked at it, fine", warn[0])
+        f.write_text(f.read_text().replace("looked at it, fine", "ran `grep -n foo ergon/x.py`, 2 hits"))
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("`Checked:`", r.stdout)
+
+
 class TestLensChoose(Project):
     """E-009 / T-253: `ergon choose T-NNN <lens> [<lens> ...]` records one lens option or a combination."""
     human, agent, choose, approve, options_text = (TestOptions.human, TestOptions.agent, TestOptions.choose,
