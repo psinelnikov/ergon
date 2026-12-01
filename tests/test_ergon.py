@@ -7550,7 +7550,8 @@ class TestBreakdown(DispatchProject):
                 self.assertRegex(text, r"`Checked:` (?:what you ran|as a check the worker ran)")
                 self.assertNotIn("recommend", text.lower())
         # T-398: the FOUND and breakdown prompts say how to write a Checked: (as task-sonnet.md does)
-        for name in ("FOUND_CLAUSE", "BREAKDOWN_PROMPT"):
+        # T-399: the breakdown agent file says it too, alongside the other agent files
+        for name in ("FOUND_CLAUSE", "BREAKDOWN_PROMPT", "breakdown"):
             with self.subTest(name):
                 self.assertIn("put the command in backticks or give the `file:line` you read", texts[name])
 
