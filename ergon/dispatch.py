@@ -2028,7 +2028,8 @@ def base_gate_log(t, failed, base):
         return None, None
     with scratch_tree(t, base) as tree:
         try:
-            r = subprocess.run(cmd, shell=True, cwd=tree, capture_output=True, text=True, timeout=VERIFY_TIMEOUT)
+            r = subprocess.run(cmd, shell=True, cwd=tree, capture_output=True, text=True, errors="replace",
+                               timeout=VERIFY_TIMEOUT)  # gate output may not be UTF-8
         except subprocess.TimeoutExpired:
             return m[1], f"`{cmd}` timed out after {VERIFY_TIMEOUT // 60} min"
     if r.returncode == 0:
@@ -2350,7 +2351,8 @@ def _merged(merged):
 def _run_gate(t, wt, layer, cmd, rnd, merged=False):
     start = time.monotonic()
     try:
-        r = subprocess.run(cmd, shell=True, cwd=wt, capture_output=True, text=True, timeout=VERIFY_TIMEOUT)
+        r = subprocess.run(cmd, shell=True, cwd=wt, capture_output=True, text=True, errors="replace",
+                           timeout=VERIFY_TIMEOUT)  # gate output may not be UTF-8: never let it crash the verdict
         out, code = r.stdout + r.stderr, r.returncode
     except subprocess.TimeoutExpired as e:
         text_of = lambda b: (b.decode(errors="replace") if isinstance(b, bytes) else b) or ""
@@ -2523,7 +2525,8 @@ def proof_run(tree, cmd, log, title):
     """Run a gate command in the scratch tree; append its output to `log`. Returns its exit code
     (None on a timeout, which proves nothing either way)."""
     try:
-        r = subprocess.run(cmd, shell=True, cwd=tree, capture_output=True, text=True, timeout=VERIFY_TIMEOUT)
+        r = subprocess.run(cmd, shell=True, cwd=tree, capture_output=True, text=True, errors="replace",
+                           timeout=VERIFY_TIMEOUT)  # gate output may not be UTF-8
         out, code = r.stdout + r.stderr, r.returncode
     except subprocess.TimeoutExpired:
         out, code = f"timed out after {VERIFY_TIMEOUT // 60} min\n", None

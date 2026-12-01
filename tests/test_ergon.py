@@ -3686,7 +3686,9 @@ class TestDispatch(DispatchProject):
         self.assertFalse(list(self.root.glob("tasks/**/T-002*")))
 
     def test_verify_gates_landing(self):
-        for cmd, want in (("true", "done"), ("echo boom-line; exit 3", "blocked")):
+        # T-392: a gate printing bytes that aren't UTF-8 still gives a plain green or red verdict
+        for cmd, want in (("true", "done"), ("echo boom-line; exit 3", "blocked"),
+                          (r"printf '\377\376ok\n'", "done"), (r"printf '\377boom-line\n'; exit 3", "blocked")):
             with self.subTest(cmd):
                 self.setUp()
                 (self.root / ".ergon.toml").write_text("verify_rounds = 0\n" + (self.root / ".ergon.toml").read_text())
