@@ -492,7 +492,8 @@ def quiz_run(model="sonnet", budget=None, per=QUIZ_PER, all_=False):
     info.update(cost=_grade.info_of((), cost)["cost"], raw_cost=cost)
     items = quiz_items(d.get("result"))
     if items is None:
-        info["warning"] = (f"ergon quiz: claude's reply wasn't a JSON array of questions; nothing written:\n"
+        info["warning"] = (f"ergon quiz: claude's reply wasn't a JSON array of questions "
+                           f"({_grade.reply_verdict(d.get('result'))}); nothing written:\n"
                            f"{str(d.get('result'))[:500]}")
         return info
     new, dropped = [], 0
@@ -595,7 +596,8 @@ def restate_run(model="haiku", budget=None, all_=False):
     info.update(cost=_grade.info_of((), cost)["cost"], raw_cost=cost)
     items = quiz_items(d.get("result"))
     if items is None:
-        info["warning"] = (f"ergon restate: claude's reply wasn't a JSON array; nothing written:\n"
+        info["warning"] = (f"ergon restate: claude's reply wasn't a JSON array "
+                           f"({_grade.reply_verdict(d.get('result'))}); nothing written:\n"
                            f"{str(d.get('result'))[:500]}")
         return info
     now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")

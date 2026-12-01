@@ -13846,6 +13846,24 @@ class TestPrepFunctions(PrepProject):
                           ["T-001", "T-002", "T-003", "T-004"], ["T-001", "T-002", "T-003", "T-004"],
                           ["T-001", "T-002", "T-003", "T-004"], ["T-001", "T-003"], ["E-001"]))
 
+    def test_quiz_and_restate_failures_name_the_parse_verdict(self):
+        # T-404: like grade (T-403), a reply that doesn't parse says why, so a reply cut off
+        # mid-JSON reads apart from a complete but misshapen one; the verdict is reply_verdict's
+        from ergon import cli
+        cut = '[{"task": "T-001", "question": "What'
+        def cut_off(text, model, budget, who="grade", **kw):
+            self.calls.append((who, []))
+            return {"result": cut, "total_cost_usd": 0.25}
+        with self.patched(cut_off):
+            for name, run in (("quiz", cli.quiz_run), ("restate", cli.restate_run)):
+                with self.subTest(step=name):
+                    info, _ = self.quiet(run, "sonnet", 1.0)
+                    self.check_shape(info)
+                    self.assertIn(f"ergon {name}: claude's reply wasn't a JSON array ", info["warning"])
+                    self.assertIn("(Unterminated string starting at char 31 of 36: "
+                                  "the reply stops mid-JSON (truncated)); nothing written:", info["warning"])
+                    self.assertEqual(info["wrote"], {})
+
     def test_the_commands_still_exit_non_zero_on_a_failed_call(self):
         r = self.ergon("grade", check=False, env=clean_env(PATH="/usr/bin:/bin"))
         self.assertEqual(r.returncode, 1)
