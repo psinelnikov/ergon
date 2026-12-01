@@ -680,6 +680,10 @@ def review_interactive(args):
             epic = epics.get(t.get("epic"))
             print(f"\n{'=' * 78}\n[{i}/{len(queue)}]  {epic['id'] + '  ' + epic['title'] if epic else '(no epic)'}\n")
             print(_tasks.rendered_text(t).rstrip())
+            from . import serve as _serve  # T-388: an agent's reading of the brief, from `ergon restate`
+            restated = _serve.restate_lines(t, indent="")
+            if restated:
+                print("\n" + "\n".join(restated))
             waits = [d for d in t.get("depends") or [] if tasks.get(d, {}).get("status") != "done"]
             if waits:
                 print(f"\n(waits on {', '.join(waits)})")

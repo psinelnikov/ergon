@@ -273,6 +273,27 @@ class TestServe(ServeFixture):
         self.assertEqual(self.req("GET", "/runs/T-001-evidence/..%2fsecret.txt")[0], 404)
         self.assertEqual(self.req("GET", "/runs/T-001-evidence/missing.png")[0], 404)
 
+    def test_task_page_decisions(self):  # T-385
+        code, _, page = self.req("GET", "/t/T-001")
+        self.assertNotIn("<h2>Decisions</h2>", page)  # no decided row: nothing new
+        decisions = [{"what": HOSTILE, "why": "the brief left it open", "evidence": "a.py:3"},
+                     {"what": "second", "why": "", "evidence": ""}]
+        with (self.runs / ("history" + ".jsonl")).open("a") as f:
+            f.write(json.dumps(row("2026-11-16T12:08:00+00:00", "T-001", "decided", decisions=decisions)) + "\n")
+            f.write(json.dumps(row("2026-11-16T12:09:00+00:00", "T-001", "decided", round=2,
+                                   decisions=[{"what": "third", "why": "w", "evidence": "e"}])) + "\n")
+        code, _, page = self.req("GET", "/t/T-001")
+        self.assertEqual(code, 200)
+        section = page.split("<h2>Decisions</h2>")[1].split("<h2>")[0]
+        self.assertNotIn("<script>", section)
+        self.assertNotIn("<img src=x", section)
+        self.assertIn("&lt;script&gt;alert", section)
+        self.assertIn("the brief left it open", section)
+        self.assertIn("(a.py:3)", section)
+        self.assertIn("<li>second</li>", section)
+        self.assertIn("round 2", section)
+        self.assertIn("third — w", section)
+
     def test_epic_page_dep_map(self):
         # T-305: the open tasks' map sits above the journal and timeline; an epic with none, a muted line
         self.ergon("new", "epic", "Empty")
@@ -935,6 +956,68 @@ class TestReview(ServeFixture):
         self.assertNotIn("What does T-004", page)
         self.assertIsNone(self.card(page, "T-004"))
         self.assertIn("already has current questions", self.ergon("quiz", env=env).stdout)
+
+    def fake_restate(self, reply):
+        bindir = Path(self.tmp.name) / "bin"
+        bindir.mkdir(exist_ok=True)
+        (bindir / "claude").write_text(
+            f"#!{sys.executable}\nimport json, os, sys\n"
+            f"open(os.path.join({self.tmp.name!r}, 'restate-prompt.txt'), 'w').write(sys.stdin.read())\n"
+            f"open(os.path.join({self.tmp.name!r}, 'restate-argv.json'), 'w').write(json.dumps(sys.argv[1:]))\n"
+            f"print(json.dumps({{'is_error': False, 'total_cost_usd': 0.01, 'result': {json.dumps(reply)!r}}}))\n")
+        (bindir / "claude").chmod(0o755)
+        return dict(self.env, PATH=f"{bindir}{os.pathsep}{self.env['PATH']}")
+
+    def test_restate(self):
+        # T-388: `ergon restate` stores an agent's reading per proposed brief; review and /review show it
+        self.assertNotIn("Agent's reading", self.req("GET", "/review")[2])
+        env = self.fake_restate([
+            {"task": "T-004", "text": "The board will <b>show</b> it.  Nothing else changes."},
+            {"task": "T-005", "text": "This is the best approach and I recommend it."},
+            {"task": "T-001", "text": "Not asked about."}])
+        r = self.ergon("restate", env=env)
+        self.assertIn("1 restatement(s)", r.stdout)
+        self.assertIn("T-005: refused, recommendation wording (best, recommend); not stored", r.stderr)
+        self.assertIn("no restatement stored for T-005", r.stdout)
+        argv = json.loads((Path(self.tmp.name) / "restate-argv.json").read_text())
+        self.assertEqual(argv[:5], ["-p", "--model", "haiku", "--tools", ""])  # haiku, no tools at all
+        prompt = (Path(self.tmp.name) / "restate-prompt.txt").read_text()
+        self.assertIn("=== T-004 ===", prompt)
+        self.assertNotIn("Done thing", prompt)  # T-001 isn't proposed
+        data = json.loads((self.runs / "restate" / "restate.json").read_text())
+        [(h, e)] = data["restatements"].items()
+        self.assertEqual((e["task"], h), ("T-004", S.brief_hash(S._tasks.parse(self.task_file("T-004")))))
+        self.assertNotIn("recommend", json.dumps(data))
+
+        card = self.card(self.req("GET", "/review")[2], "T-004")
+        self.assertIn("Agent's reading", card)
+        self.assertIn("The board will &lt;b&gt;show&lt;/b&gt; it. Nothing else changes.", card)
+        self.assertNotIn("Agent's reading", self.card(self.req("GET", "/review")[2], "T-005"))
+        out = self.ergon("review", env=env).stdout
+        self.assertIn("agent's reading (haiku), not the brief:", out)
+        self.assertIn("The board will <b>show</b> it. Nothing else changes.", out)
+        self.assertEqual(self.ergon("review", env=env).stdout.count("agent's reading"), 1)
+
+        # editing T-004's brief hides its restatement, on both, until restate runs again
+        f4 = self.task_file("T-004")
+        f4.write_text(f4.read_text().replace("## What\n", "## What\nNow something else.\n", 1))
+        self.assertNotIn("Agent's reading", self.req("GET", "/review")[2])
+        self.assertNotIn("agent's reading", self.ergon("review", env=env).stdout)
+        env = self.fake_restate([{"task": "T-004", "text": "Something else changes."},
+                                 {"task": "T-005", "text": "A human does it; no code changes."}])
+        self.ergon("restate", env=env)
+        page = self.req("GET", "/review")[2]
+        self.assertIn("Something else changes.", self.card(page, "T-004"))
+        self.assertIn("A human does it; no code changes.", self.card(page, "T-005"))
+        self.assertEqual(len(json.loads((self.runs / "restate" / "restate.json").read_text())["restatements"]), 2)
+        self.assertIn("already has a current restatement", self.ergon("restate", env=env).stdout)
+
+    def test_restate_all_refused_writes_nothing(self):
+        env = self.fake_restate([{"task": "T-004", "text": "The preferred fix."}])
+        r = self.ergon("restate", env=env, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("T-004: refused, recommendation wording (preferred)", r.stderr)
+        self.assertFalse((self.runs / "restate").exists())
 
     def test_quiz_failure_writes_nothing(self):
         env = self.fake_claude()

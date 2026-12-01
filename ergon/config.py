@@ -31,7 +31,7 @@ EPIC_FILE = "EPIC.md"
 TASK_BRANCH = "task/"
 WORKER_TIERS = ["haiku", "sonnet", "opus"]
 TRACKER_ID = re.compile(r"\b[TE]-\d{3,}\b")
-PREP_STEPS = ("fill", "grade", "tag", "quiz", "mock", "arch")  # `ergon prep` runs them in this order
+PREP_STEPS = ("fill", "grade", "tag", "quiz", "restate", "mock", "arch")  # `ergon prep` runs them in this order
 
 CONFIG_TEMPLATE = """\
 # ergon: https://github.com/<you>/ergon. Paths are relative to this file (the main checkout).
