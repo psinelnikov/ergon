@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -2521,12 +2522,14 @@ def apply_patch(tree, patch):
     return None  # a failed 3-way merge may leave conflicts behind: the next reset_tree clears them
 
 
-def proof_run(tree, cmd, log, title):
+def proof_run(tree, cmd, log, title, wrap=None, env=None):
     """Run a gate command in the scratch tree; append its output to `log`. Returns its exit code
-    (None on a timeout, which proves nothing either way)."""
+    (None on a timeout, which proves nothing either way). `wrap` is an argv prefix the shell runs
+    under (repro_sandbox's), `env` the environment (dispatch's own when None)."""
+    argv = [*wrap, "/bin/sh", "-c", cmd] if wrap else cmd
     try:
-        r = subprocess.run(cmd, shell=True, cwd=tree, capture_output=True, text=True, errors="replace",
-                           timeout=VERIFY_TIMEOUT)  # gate output may not be UTF-8
+        r = subprocess.run(argv, shell=not wrap, cwd=tree, capture_output=True, text=True, errors="replace",
+                           env=env, timeout=VERIFY_TIMEOUT)  # gate output may not be UTF-8
         out, code = r.stdout + r.stderr, r.returncode
     except subprocess.TimeoutExpired:
         out, code = f"timed out after {VERIFY_TIMEOUT // 60} min\n", None
@@ -3025,12 +3028,21 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
 # records it: cmd, exit, seconds, log, kept (true/false; null for `none`).
 #
 # The command is model-written text. The invariants it runs under:
-#   1. Its cwd is the scratch worktree, never the task's own worktree or the main checkout. A cwd is
-#      not a sandbox, so after the run dispatch checks the task's worktrees and branch are as they
-#      were (tree_state, as for the reviewer itself) and blocks if not. It runs without the guard
-#      hook and permission mode the reviewer's own Bash calls go through, with dispatch's reach: the
-#      same as a gate command's.
-#   2. The same environment the gates get: dispatch's own, inherited (proof_run, like _run_gate).
+#   1. Its cwd is the scratch worktree, never the task's own worktree or the main checkout, and it
+#      runs under an OS sandbox (repro_sandbox: sandbox-exec on macOS, bwrap on Linux) that lets it
+#      write only in that scratch worktree, in a temp directory of its own (repro_env points TMPDIR,
+#      TMP, TEMP and XDG_CACHE_HOME at it) and in /dev. All else is read-only to it: the task's
+#      worktrees, the main checkout and its .git (refs, objects, the scratch tree's own index), the
+#      state directory and $HOME. So the writes the guard hook refuses at a reviewer's tool call (task
+#      files, run logs and history, the refs approvals are checked against, the human-only commands,
+#      which all write there) fail inside it too. No sandbox tool, or one that won't start (a probe
+#      runs `exit 0` under it first), refuses the REPRO: it blocks like a command that can't run and
+#      never runs unconfined. A red run whose output shows a denied write (REPRO_DENIED) proves
+#      nothing either: it blocks, so a fix round never chases a sandbox's refusal. The sandbox limits
+#      writes only; reads and the network stay open, as for a gate command. After the run dispatch
+#      still checks the task's worktrees and branch are as they were (tree_state) and blocks if not.
+#   2. The environment the gates get (dispatch's own, inherited, like _run_gate), but for the temp
+#      variables in 1.
 #   3. Under the gate timeout (VERIFY_TIMEOUT); a timeout proves nothing, so it never keeps a fail.
 #   4. Its output reaches Notes and any later prompt (a fix round's, a retry's via review_retry) only
 #      as one line between random fence markers labelled as data (fence_output); the full output
@@ -3041,6 +3053,57 @@ EXPECT_LINE = re.compile(r"^\W*EXPECT:[\s*]*(.*)$")
 REPRO_NONE = re.compile(r"none\b[\s—:–-]*(.*)$", re.I)
 REPRO_CANT_RUN = (126, 127)  # the shell's "not executable" and "not found": a broken command, not a red one
 REPRO_TAIL = 600  # characters of the rerun's output quoted in Notes and prompts
+# A write the sandbox refused, as sandbox-exec (EPERM) and bwrap's read-only binds (EROFS) report it.
+REPRO_DENIED = re.compile(r"Operation not permitted|Read-only file system")
+# sandbox-exec's profile: everything a plain run may do, but writes only under the two params.
+REPRO_PROFILE = ('(version 1) (allow default) (deny file-write*) '
+                 '(allow file-write* (subpath (param "TREE")) (subpath (param "TMP")) (subpath "/dev"))')
+
+
+class NoSandbox(Exception):
+    """The REPRO can't run confined here, so it doesn't run (invariant 1)."""
+
+
+def repro_sandbox(tree, tmp):
+    """(name, argv prefix) that runs a command with writes allowed only under `tree`, `tmp` and /dev
+    (invariant 1), or None when this platform has no sandbox tool."""
+    tree, tmp = os.path.realpath(tree), os.path.realpath(tmp)  # macOS's /var is /private/var
+    if sys.platform == "darwin" and shutil.which("sandbox-exec"):
+        return "sandbox-exec", ["sandbox-exec", "-D", f"TREE={tree}", "-D", f"TMP={tmp}", "-p", REPRO_PROFILE]
+    bwrap = shutil.which("bwrap")
+    if sys.platform.startswith("linux") and bwrap:
+        return "bwrap", [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                         "--bind", tree, tree, "--bind", tmp, tmp, "--die-with-parent", "--"]
+    return None
+
+
+def repro_env(tmp):
+    """The gates' environment with the temp and cache variables pointing at the REPRO's own temp."""
+    return {**os.environ, "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp, "XDG_CACHE_HOME": tmp}
+
+
+@contextmanager
+def repro_confined(t, tree):
+    """(name, argv prefix, env) to run the REPRO under in `tree`, with a temp directory of its own,
+    removed after. Raises NoSandbox when there is no sandbox tool or it won't start."""
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix=f"{t['id']}-repro-tmp-"))
+    try:
+        box = repro_sandbox(tree, tmp)
+        if not box:
+            raise NoSandbox(f"no sandbox to run it in on {sys.platform} (it needs sandbox-exec on macOS or "
+                            "bwrap, bubblewrap, on Linux), and it never runs unconfined")
+        env = repro_env(tmp)
+        try:
+            probe = subprocess.run([*box[1], "/bin/sh", "-c", "exit 0"], cwd=tree, env=env, capture_output=True,
+                                   text=True, errors="replace", timeout=60)
+            err = None if probe.returncode == 0 else f"exit {probe.returncode}: {(probe.stdout + probe.stderr).strip()[:200]}"
+        except (OSError, subprocess.TimeoutExpired) as e:
+            err = str(e)[:200]
+        if err:
+            raise NoSandbox(f"its sandbox ({box[0]}) won't start ({err}), and it never runs unconfined")
+        yield box[0], box[1], env
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def parse_repro(text):
@@ -3090,29 +3153,32 @@ def check_repro(t, branch, wt, pubs, spec, failed, rnd=None):
     log = _config.RUNS / (f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}-repro"
                           + (str(rnd) if rnd and rnd > 1 else "") + ".log")
     trees, repos = [wt] + [pub for _, pub in pubs], [None] + [c["path"] for c, _ in pubs]
-    code, changed, out, broke = None, False, "", None
+    code, changed, out, broke, sandbox = None, False, "", None, None
     try:
         before = tree_state(trees, branch, repos)
         tip = _gitops.git("rev-parse", branch)
         log.write_text(f"the reviewer's REPRO for {t['id']} on {branch} at {tip}\nREPRO: {cmd}\n"
                        f"EXPECT: {spec.get('expect') or '-'}\n")
         with scratch_tree(t, tip, "repro") as tree:  # invariant 1: never wt, never the main checkout
-            code = proof_run(tree, cmd, log, "REPRO on the branch tip")  # invariants 2 and 3
+            with repro_confined(t, tree) as (sandbox, wrap, env):  # invariant 1: writes only in tree and its temp
+                code = proof_run(tree, cmd, log, "REPRO on the branch tip", wrap, env)  # invariants 2 and 3
         out = log.read_text().split("\n===== REPRO on the branch tip: ", 1)[-1].partition("\n")[2]
         try:
             changed = tree_state(trees, branch, repos) != before
         except _gitops.GitError:
             changed = True
-    except (_gitops.GitError, OSError, ValueError) as err:
+    except (_gitops.GitError, OSError, ValueError, NoSandbox) as err:
         # no scratch tree, or output that isn't text, say: it blocks like a command that can't run
         code, broke = None, str(err)[:300]
         out = f"couldn't run it: {broke}"
         if log.exists():
             with open(log, "a") as f:
                 f.write(out + "\n")
-    kept = code is not None and code != 0 and code not in REPRO_CANT_RUN and not changed
+    denied = bool(code) and code not in REPRO_CANT_RUN and bool(REPRO_DENIED.search(out))
+    kept = code is not None and code != 0 and code not in REPRO_CANT_RUN and not changed and not denied
     rel = log.relative_to(_config.HOME).as_posix() if log.exists() else None
-    row = {"cmd": cmd, "exit": code, "seconds": round(time.monotonic() - start, 1), "log": rel, "kept": kept}
+    row = {"cmd": cmd, "exit": code, "seconds": round(time.monotonic() - start, 1), "log": rel, "kept": kept,
+           "sandbox": sandbox}
     where = f"full output {rel}" if rel else "no log"
     shown = f"`{cmd if len(cmd) <= 200 else cmd[:200] + '…'}`"
     print(f"  repro    {t['id']}  exit {code}" + (": fail kept" if kept else ": not sent to a fix round")
@@ -3124,6 +3190,8 @@ def check_repro(t, branch, wt, pubs, spec, failed, rnd=None):
     expect = f" (EXPECT: {spec['expect'][:200]})" if spec.get("expect") else ""
     how = ("changed the task's branch or worktree, which it must leave as they were" if changed
            else f"couldn't be run: {broke}" if broke
+           else (f"exits {code} on the branch tip after its sandbox ({sandbox}) refused a write: it may write only in "
+                 "its scratch worktree and its own temp directory, so a red caused by that proves nothing") if denied
            else f"timed out after {VERIFY_TIMEOUT // 60} min on the branch tip, which proves nothing" if code is None
            else f"couldn't run on the branch tip (exit {code}: not executable or not found)" if code in REPRO_CANT_RUN
            else f"exits 0 on the branch tip{expect}, so no run proves the fail")

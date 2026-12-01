@@ -6,6 +6,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -4130,6 +4131,13 @@ class TestReviewRounds(DispatchProject):
             self.assertIn("is a whole number, 0 or more", r.stderr, line)
 
 
+def has_repro_sandbox():
+    """Does this platform have the sandbox a reviewer's REPRO runs under (T-391)?"""
+    return bool(shutil.which("sandbox-exec") if sys.platform == "darwin"
+                else sys.platform.startswith("linux") and shutil.which("bwrap"))
+
+
+@unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux): every REPRO is refused here")
 class TestReviewRepro(DispatchProject):
     """T-383: a reviewer's fail goes to a fix round only once its REPRO exits non-zero on the
     branch tip, rerun by dispatch in a scratch worktree (<worktrees>/<ID>-repro, always removed).
@@ -4212,8 +4220,8 @@ class TestReviewRepro(DispatchProject):
         cases = [("no REPRO line", "REVIEW: fail — gap", "the reviewer gave no `REPRO:` line", None),
                  ("not found", "REPRO: no-such-command-t383\nREVIEW: fail — gap",
                   "couldn't run on the branch tip (exit 127: not executable or not found)", 127),
-                 ("changes the task worktree", "REPRO: echo more >> ../T-001/T-001.txt; false\nREVIEW: fail — gap",
-                  "changed the task's branch or worktree, which it must leave as they were", 1)]
+                 ("writes to the task worktree", "REPRO: echo more >> ../T-001/T-001.txt; false\nREVIEW: fail — gap",
+                  "after its sandbox (", 1)]  # T-391: the sandbox refuses the write, and a red it caused proves nothing
         for name, review, why, code in cases:
             with self.subTest(name):
                 self.setUp()
@@ -4253,6 +4261,98 @@ class TestReviewRepro(DispatchProject):
         self.assertIn("review failed: gap; not sent to a fix round: its REPRO `sleep 5; false` timed out after 0 min "
                       "on the branch tip, which proves nothing", why)
         self.scratch_gone()
+
+
+class TestReproSandbox(DispatchProject):
+    """T-391: the REPRO runs under an OS sandbox that lets it write only in its scratch worktree, its
+    own temp directory and /dev. A write elsewhere (a file, a task file, a git ref: what the guard
+    refuses at a tool call) fails, and a red it caused proves nothing; with no sandbox, or one that
+    won't start, the REPRO doesn't run at all."""
+
+    def setUp(self):
+        super().setUp()
+        self.ergon("new", "task", "Fixable", "--tier", "haiku")
+        stamp(self.task_file("T-001"))
+        sh("git", "checkout", "-qb", "task/T-001", cwd=self.root)
+        (self.root / "T-001.txt").write_text("work\n")
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "work (T-001)", cwd=self.root)
+        self.outside = Path(self.tmp.name) / "outside"
+        self.outside.mkdir()
+        self.systmp = Path(self.tmp.name) / "systmp"  # where dispatch makes the REPRO's own temp
+        self.systmp.mkdir()
+        self.env["TMPDIR"] = str(self.systmp)
+
+    def check(self, cmd, box=None):
+        """check_repro on `cmd` in a process of its own; `box` replaces repro_sandbox's body."""
+        code = textwrap.dedent(f"""
+            import json, sys
+            sys.path.insert(0, {str(ERGON.parent)!r})
+            from ergon import config, dispatch
+            config.configure({str(self.root)!r})
+            if {box!r} is not None:
+                dispatch.repro_sandbox = lambda tree, tmp: {box}
+            row, why, fixable = dispatch.check_repro({{"id": "T-001"}}, "task/T-001", config.HOME, [],
+                                                     {{"cmd": {cmd!r}, "expect": None}}, "review failed: gap")
+            print(json.dumps([row, why, fixable]))
+        """)
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.root, env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.root / ".claude" / "worktrees" / "T-001-repro").exists())
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    @unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux)")
+    def test_writes_outside_the_scratch_tree_fail_and_prove_nothing(self):
+        task = self.task_file("T-001")
+        was = task.read_text()
+        cases = [("a file outside", f"echo escaped > {self.outside}/escaped.txt; exit 1",
+                  lambda: self.assertFalse((self.outside / "escaped.txt").exists())),
+                 ("a task file, as `ergon set` writes it", f"echo 'status: done' >> {task}; exit 1",
+                  lambda: self.assertEqual(task.read_text(), was)),
+                 ("a git ref, a write the guard refuses", "git branch t391-escape",
+                  lambda: self.assertEqual(sh("git", "branch", "--list", "t391-escape", cwd=self.root).stdout, ""))]
+        for name, cmd, unchanged in cases:
+            with self.subTest(name):
+                row, why, fixable = self.check(cmd)
+                unchanged()
+                self.assertIs(fixable, False)
+                self.assertFalse(row["kept"])
+                self.assertNotIn(row["exit"], (0, None))
+                self.assertIn(row["sandbox"], ("sandbox-exec", "bwrap"))
+                self.assertIn(f"after its sandbox ({row['sandbox']}) refused a write: it may write only in its "
+                              "scratch worktree and its own temp directory, so a red caused by that proves nothing", why)
+
+    @unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux)")
+    def test_writes_in_the_scratch_tree_and_its_temp_run(self):
+        row, why, fixable = self.check('echo a > in.txt && echo b > "$TMPDIR/t" && test "$TMP" = "$TMPDIR" '
+                                       '&& test "$XDG_CACHE_HOME" = "$TMPDIR" && echo b > /dev/null && cat T-001.txt '
+                                       '&& exit 3')
+        self.assertIs(fixable, True, why)
+        self.assertEqual((row["exit"], row["kept"]), (3, True))
+        self.assertIn("exits 3 on the branch tip", why)
+        self.assertIn("work", why)
+        self.assertEqual(list(self.systmp.iterdir()), [])  # its temp is removed
+
+    def test_no_sandbox_refuses_to_run_it(self):
+        cases = [("no sandbox tool", "None", "no sandbox to run it in on "),
+                 ("a sandbox that won't start", "('broken', ['false'])",
+                  "its sandbox (broken) won't start (exit 1: ), and it never runs unconfined")]
+        for name, box, why_part in cases:
+            with self.subTest(name):
+                row, why, fixable = self.check(f"touch {self.outside}/ran.txt; false", box=box)
+                self.assertFalse((self.outside / "ran.txt").exists())  # never run unconfined
+                self.assertIs(fixable, False)
+                self.assertEqual((row["exit"], row["kept"]), (None, False))
+                self.assertIn(f"not sent to a fix round: its REPRO `touch {self.outside}/ran.txt; false` "
+                              "couldn't be run: ", why)
+                self.assertIn(why_part, why)
+
+    def test_unconfined_change_to_the_task_tree_still_blocks(self):
+        """The tree_state check stays behind the sandbox: a REPRO that got a write through anyway blocks."""
+        row, why, fixable = self.check("echo more >> ../../../T-001.txt; false", box="('none', ['env'])")
+        self.assertIs(fixable, False)
+        self.assertEqual((row["exit"], row["kept"]), (1, False))
+        self.assertIn("changed the task's branch or worktree, which it must leave as they were", why)
 
 
 class TestReproUnits(unittest.TestCase):
