@@ -470,7 +470,8 @@ def run(model="sonnet", budget=None, since=None, by="learn"):
     got = reply_object(d.get("result"))
     metas = dict(inc)
     if got is None:
-        info["warning"] = ("claude's reply wasn't a JSON object with a classes list; nothing filed: "
+        info["warning"] = ("claude's reply wasn't a JSON object with a classes list "
+                           f"({_grade.reply_verdict(d.get('result'))}); nothing filed: "
                            + " ".join(str(d.get("result") or "").split())[:300])
     else:
         info["ok"] = True

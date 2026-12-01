@@ -218,6 +218,19 @@ class TestFill(Project):
         self.assertIn("wasn't a JSON object with a tasks map", r.stderr)
         self.assertEqual(self.snapshot(), before)
 
+    def test_bad_reply_names_truncated_or_malformed(self):
+        # T-403: the failure says why the reply didn't parse; still refused, nothing written
+        before = self.snapshot()
+        for raw, why in (('{"tasks": {"T-001": {"tier": "son', "Unterminated string starting at char 29 of 33: "
+                                                                 "the reply stops mid-JSON (truncated)"),
+                         ('{"tasks": {"T-001": {"tier": "sonnet",}}}', "Illegal trailing comma before end of "
+                                                                       "object at char 37 of 41: 4 chars from there"),
+                         ('{"tasks": []}', "the reply is valid JSON but the wrong shape: an object with keys tasks")):
+            r = self.ergon("fill", env=dict(self.env, FILL_RAW=raw), check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(f"wasn't a JSON object with a tasks map ({why}", r.stderr)
+            self.assertEqual(self.snapshot(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

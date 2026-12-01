@@ -137,15 +137,29 @@ def prompt(ask, pairs, fence):
                          pairs="\n".join(f"{a} vs {b}" for a, b in pairs))
 
 
-def reply_json(text, ok):
-    """The first JSON value in claude's reply that `ok` accepts, or None. The reply may be bare
-    JSON, fenced in ```json, or wrapped in prose: tried in that order, the last as the span from
-    the first opening bracket to the last closing one, array or object. `ergon quiz` reads its
-    reply through here too."""
+def reply_candidates(text):
+    """[(offset, slice)]: the places in claude's (stripped) reply that reply_json tries as JSON, in
+    order: the first ```json fence's body, the whole reply, then the span from the first opening
+    bracket to the last closing one, array then object. offset is where the slice starts in the
+    stripped reply, so a parse position maps back onto it. A span whose opening bracket is missing
+    is left out: it could only be the reply's last character, which is a closing bracket."""
     text = (text or "").strip()
     m = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.S)
-    spans = [text[text.find(a):text.rfind(b) + 1] for a, b in ("[]", "{}")]
-    for cand in ([m[1]] if m else []) + [text] + spans:
+    out = [(m.start(1), m[1])] if m else []
+    out.append((0, text))
+    for a, b in ("[]", "{}"):
+        i = text.find(a)
+        if i >= 0:
+            out.append((i, text[i:text.rfind(b) + 1]))
+    return out
+
+
+def reply_json(text, ok):
+    """The first JSON value in claude's reply that `ok` accepts, or None. The reply may be bare
+    JSON, fenced in ```json, or wrapped in prose: tried in that order (reply_candidates), the last
+    as the span from the first opening bracket to the last closing one, array or object.
+    `ergon quiz` reads its reply through here too."""
+    for _, cand in reply_candidates(text):
         try:
             got = json.loads(cand)
         except ValueError:
@@ -153,6 +167,40 @@ def reply_json(text, ok):
         if ok(got):
             return got
     return None
+
+
+def reply_verdict(text):
+    """Why reply_json found nothing in claude's reply, in one line, for a caller to put in its
+    failure message: the parse's own verdict, so a reply cut off mid-JSON (a flake) reads apart
+    from one complete but malformed or of the wrong shape (a parser or prompt bug) without
+    rerunning the call. Only meaningful once reply_json(text, ok) gave None: then any candidate
+    that parses is one `ok` refused, and that is the verdict. Otherwise the candidate that parsed
+    furthest names the error, its position mapped back onto the stripped reply; it "stops
+    mid-JSON" when that error sits at the candidate's end (or is an unterminated string, which
+    runs to the end by definition)."""
+    text = (text or "").strip()
+    if not text:
+        return "the reply was empty"
+    best = None
+    for off, cand in reply_candidates(text):
+        try:
+            got = json.loads(cand)
+        except json.JSONDecodeError as err:
+            if best is None or err.pos > best[1].pos:
+                best = (off, err, cand)
+            continue
+        if isinstance(got, dict):
+            keys = ", ".join(list(map(str, got))[:8]) or "none"
+            shape = f"an object with keys {keys}"
+        else:
+            shape = f"a JSON {type(got).__name__}"
+        return f"the reply is valid JSON but the wrong shape: {shape} ({len(text)} chars)"
+    off, err, cand = best
+    at = off + err.pos
+    cut = err.pos >= len(cand.rstrip()) or err.msg.startswith("Unterminated string")
+    tail = "the reply stops mid-JSON (truncated)" if cut else f"{len(text) - at} chars from there to the end"
+    where = f"{'' if err.msg.endswith(' at') else ' at'} char {at} of {len(text)}"
+    return f"{err.msg}{where}: {tail}"
 
 
 def reply_object(text):
@@ -396,8 +444,8 @@ def run(model="sonnet", budget=None, per=PER, epic=None, p=None):
     info.update(info_of(ask, cost), scope=list(scope))
     got = reply_object(d.get("result"))
     if got is None:
-        info["warning"] = (f"ergon grade: claude's reply wasn't a JSON object with a pairs list; nothing written:\n"
-                           f"{str(d.get('result'))[:500]}")
+        info["warning"] = (f"ergon grade: claude's reply wasn't a JSON object with a pairs list "
+                           f"({reply_verdict(d.get('result'))}); nothing written:\n{str(d.get('result'))[:500]}")
         return info
     kept, dropped = results(got["pairs"], pairs)
     scores = fit(kept, fixed=fixed)

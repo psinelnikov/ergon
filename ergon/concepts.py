@@ -471,7 +471,8 @@ def run_batch(batch, cmap, model, budget=None):
     d = _grade.call(text, model, budget, "tag")
     got = reply_object(d.get("result"))
     if got is None:
-        raise SystemExit(f"ergon tag: claude's reply wasn't a JSON object with a tasks map; nothing written "
+        raise SystemExit(f"ergon tag: claude's reply wasn't a JSON object with a tasks map "
+                         f"({_grade.reply_verdict(d.get('result'))}); nothing written "
                          f"for {' '.join(batch)}:\n{str(d.get('result'))[:500]}")
     dropped = len([k for k in got["tasks"] if k not in batch])
     asked = {}
@@ -746,8 +747,8 @@ def arch_epic(e, tasks, cmap, raw, model="sonnet", budget=None):
     d = _grade.call(text, model, budget, "arch")
     got = arch_reply(d.get("result"))
     if got is None:
-        raise SystemExit(f"ergon arch: claude's reply wasn't a JSON object with a change flag; nothing written:\n"
-                         f"{str(d.get('result'))[:500]}")
+        raise SystemExit(f"ergon arch: claude's reply wasn't a JSON object with a change flag "
+                         f"({_grade.reply_verdict(d.get('result'))}); nothing written:\n{str(d.get('result'))[:500]}")
     after = got.get("map") if got["change"] else raw
     if not isinstance(after, dict):
         raise SystemExit("ergon arch: claude said the epic changes the map but gave no map; nothing written")

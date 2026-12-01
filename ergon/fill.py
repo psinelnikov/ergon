@@ -320,7 +320,8 @@ def run_batch(batch, tasks, epics, model, budget=None, where=None, folder=None):
     d = _grade.call(text, model, budget, "fill", read_only_in=str(folder or _config.HOME), timeout=TIMEOUT)
     got = reply_object(d.get("result"))
     if got is None:
-        raise SystemExit(f"ergon fill: claude's reply wasn't a JSON object with a tasks map; nothing written "
+        raise SystemExit(f"ergon fill: claude's reply wasn't a JSON object with a tasks map "
+                         f"({_grade.reply_verdict(d.get('result'))}); nothing written "
                          f"for {' '.join(batch)}:\n{str(d.get('result'))[:500]}")
     dropped = sorted(k for k in got["tasks"] if k not in batch)
     written, skipped, notes = {}, [], {}

@@ -11772,6 +11772,24 @@ class TestGradeUnits(unittest.TestCase):
         self.assertEqual(reply_json("ok: [1, 2] then {3}", lambda v: isinstance(v, list)), [1, 2])
         self.assertIsNone(reply_json("[1]", lambda v: False))
 
+    def test_reply_verdict_tells_truncated_from_malformed(self):
+        # T-403: a refused reply's failure line names the parse's verdict, so a reply cut off
+        # mid-JSON (the T-401 flake) reads apart from a complete but malformed or misshapen one
+        from ergon.grade import reply_verdict
+        cut = '{"options": {"minimal": {"where": "ergon/x.py", "nodes": [{"id": "a", "label": "unfinish'
+        self.assertEqual(reply_verdict(cut), f"Unterminated string starting at char 79 of {len(cut)}: "
+                                             "the reply stops mid-JSON (truncated)")
+        self.assertIn("the reply stops mid-JSON (truncated)", reply_verdict('{"options": [1, 2'))
+        self.assertIn("Expecting value at char 24 of 27: the reply stops mid-JSON", reply_verdict('here:\n```json\n{"a": [1,\n```\n'))
+        bad = '{"options": {"a": 1,}}'
+        self.assertEqual(reply_verdict(bad), "Illegal trailing comma before end of object at char 19 of 22: "
+                                             "3 chars from there to the end")
+        self.assertEqual(reply_verdict('{"x": 1, "y": 2}'),
+                         "the reply is valid JSON but the wrong shape: an object with keys x, y (16 chars)")
+        self.assertIn("a JSON list", reply_verdict("[1, 2]"))
+        self.assertEqual(reply_verdict("  "), "the reply was empty")
+        self.assertEqual(reply_verdict(None), "the reply was empty")
+
     def test_one_line_and_set_fields(self):
         from ergon.grade import one_line, set_fields
         self.assertEqual(one_line("a\nstatus: done\r approved: me\x00"), "a status: done approved: me")
@@ -12351,11 +12369,12 @@ class TestLearn(Project):
 
     def test_malformed_reply_files_nothing_and_warns(self):
         before = {p.name: p.read_text() for p in (self.root / "tasks").rglob("T-*.md")}
-        for raw in ("I think they are all the same mistake.", '{"classes": "one"}'):
+        for raw, why in (("I think they are all the same mistake.", "Expecting value at char 0"),
+                         ('{"classes": "one"}', "the reply is valid JSON but the wrong shape: an object with keys classes")):
             r = self.ergon("learn", env=dict(self.env, LEARN_REPLY=raw), check=False)
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("warning: learn: claude's reply wasn't a JSON object with a classes list; nothing filed",
-                          r.stderr)
+            self.assertIn(f"warning: learn: claude's reply wasn't a JSON object with a classes list ({why}", r.stderr)
+            self.assertIn("); nothing filed: ", r.stderr)
         self.assertEqual({p.name: p.read_text() for p in (self.root / "tasks").rglob("T-*.md")}, before)
         self.assertEqual(len(self.prompts()), 2)  # a failed reply doesn't count as asked: the next run asks again
         rows = self.events("learned")

@@ -357,8 +357,8 @@ def mock_task(t, model="sonnet", budget=None, with_cost=False):
     d = _grade.call(text, model, budget, "mock")
     body = mock_reply(d.get("result"))
     if body is None:
-        raise SystemExit(f"ergon mock: {t['id']}: claude's reply wasn't a JSON object with nodes; nothing written:\n"
-                         f"{str(d.get('result'))[:500]}")
+        raise SystemExit(f"ergon mock: {t['id']}: claude's reply wasn't a JSON object with nodes "
+                         f"({_grade.reply_verdict(d.get('result'))}); nothing written:\n{str(d.get('result'))[:500]}")
     errs = check_body(body)
     if errs:
         raise SystemExit(f"ergon mock: {t['id']}: the mock doesn't hold; nothing written:\n  "
@@ -420,8 +420,8 @@ def mock_options(t, opts, digest, fence, brief, model, budget):
     d = _grade.call(text, model, budget, "mock")
     reply = _grade.reply_json(d.get("result"), lambda v: isinstance(v, dict) and "options" in v)
     if reply is None:
-        raise SystemExit(f"ergon mock: {t['id']}: claude's reply wasn't a JSON object with options; nothing written:\n"
-                         f"{str(d.get('result'))[:500]}")
+        raise SystemExit(f"ergon mock: {t['id']}: claude's reply wasn't a JSON object with options "
+                         f"({_grade.reply_verdict(d.get('result'))}); nothing written:\n{str(d.get('result'))[:500]}")
     errs = check_options(reply, lenses)
     if errs:
         raise SystemExit(f"ergon mock: {t['id']}: the option mocks don't hold; nothing written:\n  "
