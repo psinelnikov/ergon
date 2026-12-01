@@ -1030,9 +1030,21 @@ class TestBreakdownClaims(Shared):
 
     def test_a_second_clone_that_sees_the_claim_leaves_the_epic_alone(self):
         self.empty_epic_in_both()
+        # T-413: as T-411 did for the diagnosis: A's breakdown runs until the test makes `release`, not for
+        # a fixed sleep that a loaded run could outlast, which would release A's claim before B's dispatch
+        # and dry run read it. The invariant the asserts rely on: A's claim is held (its breakdown
+        # unfinished) until `release` exists. The 120s bound only stops a broken test from hanging.
+        bindir = Path(self.tmp.name) / "bin"
+        release = Path(self.tmp.name) / "release"
+        (bindir / "fake.py").write_text((bindir / "claude").read_text())
+        (bindir / "claude").write_text(
+            "#!/bin/sh\n"
+            'case " $* " in *" task-breakdown "*) if [ -n "$FAKE_HOLD" ]; then n=0\n'
+            '  while [ ! -e "$FAKE_HOLD" ] && [ $n -lt 2400 ]; do sleep 0.05; n=$((n+1)); done; fi;; esac\n'
+            f'exec {sys.executable} {bindir / "fake.py"} "$@"\n')
         p = subprocess.Popen([sys.executable, str(ERGON), "dispatch"], cwd=self.a,
-                             env=dict(self.env_a, FAKE_SLEEP="4"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True)
+                             env=dict(self.env_a, FAKE_HOLD=str(release)), stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
         try:
             for _ in range(200):  # until A's claim is on the remote (its breakdown is running then)
                 if "\nbreakdown: ann@" in self.remote_epic():
@@ -1047,8 +1059,10 @@ class TestBreakdownClaims(Shared):
             dry = self.ergon(self.b, "dispatch", "--dry-run", env=self.env_b).stdout
             self.assertIn("claimed  breakdown E-001  another dispatcher holds it", dry)
             self.assertNotIn("would run  breakdown", dry)
+            release.touch()
             out, err = p.communicate(timeout=120)
         finally:
+            release.touch()  # a failed assert above leaves no fake waiting out its bound
             if p.poll() is None:
                 p.kill()
         self.assertEqual(p.returncode, 0, out + err)
