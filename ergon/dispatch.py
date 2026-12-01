@@ -69,7 +69,7 @@ FOUND_CLAUSE = (
     "optional; write facts you can point at, not opinions — `Size` starts with a count (`Size: ~120 lines`), "
     "`Complexity`, `Uncertainty` and `Reuse` with an `n/5` measure (`Complexity: 2/5`) — and for each `Assumes:` "
     "run a check of your own (a grep, "
-    "a test, reading the code) and write under `Checked:` what you ran and what it showed. "
+    "a test, reading the code) and write under `Checked:` what you ran and what it showed: put the command in backticks or give the `file:line` you read. "
     "If you find nothing to file, write no `FOUND:` line at all (never `FOUND: none`)")
 
 # What every worker is told about building a feature (agents/task-*.md say the same).
@@ -4445,7 +4445,7 @@ naming only lenses the block has). The `Crux:` line may carry an indented `Settl
 (the fact whose answer picks the option). Every one is optional: leave out what you don't know, and
 never write a label with no text. Write facts you can point at, not opinions. For each `Assumes:`, run
 a check of your own (a grep, reading the code, `git log`) and write under `Checked:` what you ran and
-what it showed. Fact fields don't count toward an option's length.
+what it showed: put the command in backticks or give the `file:line` you read. Fact fields don't count toward an option's length.
 
 Judge every feature block by the smallest-thing rule: "{rule}" If one variant meets
 it, write that one in `## What`, give the block a `single:` line saying why no second variant meets the
