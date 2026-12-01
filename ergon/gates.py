@@ -1144,8 +1144,10 @@ def choose_task(t, picks=None, own=None, approves=False):
     on a lens section, exactly one number on a numbered one, or the human's own text; with none,
     ask), print it and confirm; then write or replace the section's `Chosen:` line (lenses in LENSES
     order, joined by ` + `) and record a `chosen` row (`option` and `text`, plus `options`, the
-    lenses, for a lens choice). With `approves` (`ergon choose`) the confirmation covers the
-    approval too, and once the choice is written the task is stamped as `approve` would stamp it;
+    lenses, for a lens choice). Several lenses also ask what the combination builds, written on the
+    line after ` — ` and recorded as `builds` (T-401): no answer refuses the pick, writing nothing.
+    With `approves` (`ergon choose`) the confirmation covers the approval too, and once the choice
+    is written the task is stamped as `approve` would stamp it;
     returns stamp_approved's waiting list, and a stamping failure leaves the choice written.
     Never touches tier, touches: or accept:. Raises SystemExit, writing nothing, if any of that
     fails or isn't confirmed."""
@@ -1174,7 +1176,7 @@ def choose_task(t, picks=None, own=None, approves=False):
             picks = words  # a number or lens names, checked below like the command line's
         else:
             own = got
-    lenses = None
+    lenses, builds = None, ""
     if own is not None:
         text = _dispatch.note_line(_dispatch.md_trim(own))
         if not text:
@@ -1192,9 +1194,13 @@ def choose_task(t, picks=None, own=None, approves=False):
         lenses = _tasks.lens_order(named)
         option, text = " + ".join(lenses), " + ".join(by_lens[x] for x in lenses)
         what = option + "".join(f"\n  {by_lens[x]}" for x in lenses)
-        if len(lenses) > 1:
-            what += ("\n(a combination: the worker builds what these options share and takes each one's "
-                     "distinct part)")
+        if len(lenses) > 1:  # the options' distinct parts may contradict: the human says what the pair builds
+            builds = _dispatch.note_line(_dispatch.md_trim(ask(
+                f"\n{option}: a combination. What does it build (the worker builds exactly this)? ")))
+            if not builds:
+                raise SystemExit(f"{tid}: a combination needs what it builds (the worker would otherwise guess "
+                                 f"which option's distinct part wins); nothing written")
+            what += f"\n  combined: {builds}"
     else:
         if any(not p.isdigit() for p in picks):
             raise SystemExit(f"{tid}: its options are a numbered list, chosen by number, not lens: pick one "
@@ -1210,13 +1216,13 @@ def choose_task(t, picks=None, own=None, approves=False):
         t = _tasks.load(_config.ITEMS).get(tid)
         if not t or t["status"] != "proposed" or not _tasks.has_options(t):
             raise SystemExit(f"{tid} is now {t['status'] if t else 'gone'}; nothing written")
-        if lenses and _tasks.lens_choice_problems(_tasks.options(t)[0], lenses):
+        if lenses and _tasks.lens_choice_problems(_tasks.options(t)[0], lenses, builds):
             raise SystemExit(f"{tid}'s options changed meanwhile; nothing written")
         t["_body"] = _tasks.set_chosen(t["_body"], _tasks.chosen_line(lenses or option, approver(),
-                                                                      _tasks.today(), text))
+                                                                      _tasks.today(), builds or text))
         _tasks.dump(t, _tasks.TASK_KEYS)
         _history.record("chosen", t, by=approver(), option=option, text=text,
-                        **({"options": lenses} if lenses else {}))
+                        **({"options": lenses} if lenses else {}), **({"builds": builds} if builds else {}))
     if not approves:
         print(f"{tid}: chose {option if lenses else what} — approve it with `ergon approve {tid}` "
               "or [a] in `review -i`")

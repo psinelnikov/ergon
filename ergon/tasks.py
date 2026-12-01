@@ -322,8 +322,13 @@ def brief_digest(t):
 # order whatever order they were written in, so an old `Chosen: <N>` counts in that order.
 #
 # A lens section is chosen by lens name (T-253): `Chosen: <lens>[ + <lens> ...] by <name> <date>`,
-# one option or a combination of several, written in LENSES order. A combination tells the worker
-# to build what the named options share and take each one's distinct part.
+# one option or a combination of several, written in LENSES order. A combination carries what it
+# builds (T-401): `Chosen: <lens> + <lens> by <name> <date> — <what the combination builds>`, the
+# human's own words asked at choose time, because the options' distinct parts can contradict (two
+# options on the crux's own axis) and "what they share plus each one's distinct part" is then no
+# definition. The invariant: a combination's `Chosen:` line without that text fails check (but on
+# a done task, built already) and approve refuses it (choice_problem); it still renders its lenses
+# as chosen. One lens or a number never carries the text.
 
 # The smallest-thing rule (T-349) is the default test for every feature an agent proposes (`new
 # task`, a breakdown block, a worker's FOUND line, `ergon learn`). If one approach meets it, the
@@ -741,8 +746,9 @@ def options(t):
     lenses the lenses it names, lower-cased, as written ([] for own or a number on a numbered
     section, the option's lens for an old number on a lens section); text the chosen option's text,
     the options' texts joined by ` + ` for lenses, or the human's own ('' when a number or lens names
-    no option, or a lens repeats). A Chosen: line that doesn't read gives {"option": None, "line"}.
-    ([], None) when t has no section."""
+    no option, or a lens repeats). A lens choice also has
+    "builds": the `— <text>` a combination carries ('' on one lens). A Chosen: line that doesn't
+    read gives {"option": None, "line"}. ([], None) when t has no section."""
     text = sections(t.get("_body") or "", "options")
     opts, chosen = Options(), None
     for l in text.split("\n"):
@@ -759,7 +765,7 @@ def options(t):
                 else:
                     lenses = [x.strip().lower() for x in m[1].split("+")]
                     chosen = {"option": " + ".join(lenses), "lenses": lenses, "text": "", "by": m[2],
-                              "date": m[3], "line": s}
+                              "date": m[3], "line": s, "builds": (m[4] or "").strip()}
             continue
         m = OPTION_ITEM.match(l)
         if m and m[2]:
@@ -803,7 +809,8 @@ def options_problems(t):
                    f"`Chosen: <lens>[ + <lens> ...] by <name> <YYYY-MM-DD>`, `Chosen: <N> by <name> <YYYY-MM-DD>` "
                    f"or `Chosen: own by <name> <YYYY-MM-DD> — <text>`)")
     elif is_lens_choice(chosen):
-        out += [f"## Options has `Chosen: {chosen['option']}`: {why}" for why in lens_choice_problems(opts, chosen["lenses"])]
+        out += [f"## Options has `Chosen: {chosen['option']}`: {why}"
+                for why in lens_choice_problems(opts, chosen["lenses"], built_check(t, chosen))]
     elif chosen and chosen["option"] == "own" and not chosen["text"]:
         out.append("## Options has `Chosen: own` without its text (`… — <text>`)")
     elif chosen and isinstance(chosen["option"], int) and not 1 <= chosen["option"] <= len(opts):
@@ -835,10 +842,19 @@ def single_missing(t):
             and not str(t.get(SINGLE_KEY) or "").strip() and bool(AGENT_SOURCE.match(str(t.get("source") or ""))))
 
 
-def lens_choice_problems(opts, lenses):
+def built_check(t, chosen):
+    """The builds text lens_choice_problems holds t's written lens choice to: None (names only) on
+    a done task, whose combination was built already (one from before T-401 keeps passing), else
+    the line's `— <text>` ('' for none)."""
+    return None if t.get("status") == "done" else chosen.get("builds", "")
+
+
+def lens_choice_problems(opts, lenses, builds=None):
     """Why naming these lenses doesn't choose from opts (an Options list), one line each, or []: a
     numbered section (it is chosen by number), no lens, a lens the section has no option for, or
-    one named twice."""
+    one named twice. With builds given (the `— <text>` of a written line, '' for none): a
+    combination without it, or one lens with it. builds=None checks the names only (choose asks
+    for the text after the names pass)."""
     if opts.crux is None:
         return ["the section is a numbered list, chosen by its number, not by lens"]
     if not lenses:
@@ -847,6 +863,11 @@ def lens_choice_problems(opts, lenses):
     out = [f"the section has no {x} option (its lenses: {', '.join(have)})" for x in dict.fromkeys(lenses)
            if x not in have]
     out += [f"it names the {x} lens more than once" for x in dict.fromkeys(lenses) if lenses.count(x) > 1]
+    if builds is not None and len(set(lenses)) > 1 and not builds.strip():
+        out.append("it combines lenses without what the combination builds (`… — <what the combination "
+                   "builds>`): a human chooses again with `ergon choose`, which asks for it")
+    elif builds is not None and len(set(lenses)) == 1 and builds.strip():
+        out.append("it names one lens and carries a combination's text (`— …`); only a combination has one")
     return out
 
 
@@ -860,8 +881,9 @@ def choose_hint(t, opts=None):
 
 def choice_problem(t):
     """Why t can't be approved yet for want of a choice, or None: it has a `## Options` section
-    with no `Chosen:` line, or one that doesn't name a listed option (or own text). A task with no
-    section is approved as before."""
+    with no `Chosen:` line, or one that doesn't name a listed option (or own text), or a
+    combination that doesn't say what it builds (T-401). A task with no section is approved as
+    before."""
     if is_epic(t) or not has_options(t):
         return None
     opts, chosen = options(t)
@@ -870,6 +892,9 @@ def choice_problem(t):
                 f"`{choose_hint(t, opts)}` (or `--own \"<text>\"`), in their own terminal")
     if chosen["option"] is None or not chosen["text"]:
         return (f"{t['id']}'s `Chosen:` line doesn't name one of its options (`ergon check` says why): a human "
+                f"chooses again with `{choose_hint(t, opts)}`, in their own terminal")
+    if is_lens_choice(chosen) and lens_choice_problems(opts, chosen["lenses"], built_check(t, chosen)):
+        return (f"{t['id']}'s `Chosen:` line doesn't define its combination (`ergon check` says why): a human "
                 f"chooses again with `{choose_hint(t, opts)}`, in their own terminal")
     return None
 
@@ -882,10 +907,12 @@ def lens_order(lenses):
 
 def chosen_line(option, by, date, text=""):
     """The `Chosen:` line `ergon choose` writes: option is a number, "own" (with its text), or a
-    list of lenses, written in LENSES order joined by ` + `."""
+    list of lenses, written in LENSES order joined by ` + `; several lenses carry text, what the
+    combination builds (T-401), the way own carries its approach."""
+    combo = isinstance(option, (list, tuple)) and len(option) > 1
     if isinstance(option, (list, tuple)):
         option = " + ".join(lens_order(option))
-    return f"Chosen: {option} by {by} {date}" + (f" — {text}" if option == "own" else "")
+    return f"Chosen: {option} by {by} {date}" + (f" — {text}" if option == "own" or (combo and text) else "")
 
 
 def set_chosen(body, line):
@@ -926,6 +953,8 @@ def option_lines(t, indent="  "):
             out += [f"{indent}   {label}: {text}" for label, text in o.field_lines()]
     if chosen and chosen["option"] == "own":
         out.append(f"{indent}own. {chosen['text']}  (chosen)")
+    if chosen and chosen["text"] and chosen.get("builds"):
+        out.append(f"{indent}combined: {chosen['builds']}  (chosen)")
     return out
 
 
@@ -967,6 +996,8 @@ def choice_text(t):
         what = f"own: {chosen['text']}"
     elif is_lens_choice(chosen):
         what = chosen["text"] or f"{chosen['option']} (names no option)"
+        if chosen["text"] and chosen.get("builds"):
+            what += f"; combined: {chosen['builds']}"
     else:
         what = f"{chosen['option']}. {chosen['text']}"
     return f"{what}  (by {chosen['by']} {chosen['date']})"
