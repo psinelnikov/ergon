@@ -918,11 +918,12 @@ def run_proc(cmd, cwd, timeout):
 
 
 def run_worker(t, base, wt, branch, pubs, args, agents, settings, rnd=None, prompt=None, resume=None, veto=None, lines=None,
-               after=None):
+               after=None, premise=False):
     """Run one headless worker and record its worker_end. Returns (verdict, reason, run info);
     never raises. A fix round (rnd, from 2) either resumes the worker's session with `prompt`, or
     starts a fresh worker whose prompt quotes the reviewer's `veto`; `after` names what sent it
-    back (fix_round's kind, or "review"), for the worker_end row."""
+    back (fix_round's kind, or "review"), for the worker_end row, and `premise` marks a round
+    whose prompt carried PREMISE_SECTION (`premise: true` on that row)."""
     start = time.monotonic()
     if prompt is None:
         prompt = worker_prompt(t, base, wt, branch, pubs, veto, lines)
@@ -930,7 +931,8 @@ def run_worker(t, base, wt, branch, pubs, args, agents, settings, rnd=None, prom
     info["seconds"] = round(time.monotonic() - start, 1)
     _history.record("worker_end", t, tier=t["tier"], verdict=verdict, reason=why,
                     session=info.get("session"), cost=info.get("cost", 0), seconds=info["seconds"],
-                    log=info.get("log"), **_round(rnd), **({"after": after} if after else {}))
+                    log=info.get("log"), **_round(rnd), **({"after": after} if after else {}),
+                    **({"premise": True} if premise else {}))
     return verdict, why, info
 
 
@@ -3434,6 +3436,28 @@ before: a `FOUND: <title> — <why>` line for each piece of work you find but do
 """
 
 
+# From pstack's attack-the-premise (T-384): once the worker attempts in one dispatch have failed
+# the same gate twice, the next fix round is told to suspect what they all assumed, not the fixes.
+PREMISE_AFTER = 2  # same-gate failures (the first attempt's counts) before a round gets PREMISE_SECTION
+
+PREMISE_SECTION = """
+This gate ({gate}) has now failed {count} times in this dispatch. Suspect the premise, not the
+fixes: write down the one sentence every failed attempt assumed, then run something whose result
+would differ if that sentence were false. Either fix from what that showed, or end
+`RESULT: blocked — premise: <what it found>`.
+"""
+
+
+def gate_name(failed, fixable):
+    """The gate a fix round answers, for counting same-gate failures: a verify layer named in
+    run_verify's reason (`verify (runtime gate)`), the check's kind (weaken, prove, harden,
+    evidence), or "review" for a reviewer's fail (fixable is then True, not a kind)."""
+    if fixable == "verify":
+        m = re.search(r"verify \((\w+) gate\)", failed or "")
+        return m[1] if m else "verify"
+    return fixable if isinstance(fixable, str) else "review"
+
+
 def evidence_lines(failed):
     """Prompt lines for a fresh worker told its done lacked evidence."""
     return (f"The last attempt lacked its evidence: {failed}\nEnd with a line `EVIDENCE: <path in the worktree> — "
@@ -3515,7 +3539,7 @@ def resume_choice(session, wt):
 
 
 def fix_round(t, tier, base, wt, branch, pubs, args, agents, settings, session, veto, rnd, verify=None, n=None,
-              kind="verify", merged=""):
+              kind="verify", merged="", premise=""):
     """Hand a reviewer's veto back to a worker on the same branch: its own session resumed if
     resume_choice() allows, else a fresh worker with the retry prompt. Returns run_worker's
     (verdict, reason, info), with info["resumed"] and, for a fresh one, info["fresh_because"].
@@ -3524,7 +3548,8 @@ def fix_round(t, tier, base, wt, branch, pubs, args, agents, settings, session, 
     the base (run_prove's) or kind="harden" for a failed harden proof (run_harden's). `rnd` numbers
     every worker run
     (logs, history); a review fix round's own count is `n`. `merged` (merged_text's) goes in the
-    prompt after its first line: the failure is on dispatch's merge of a base that moved."""
+    prompt after its first line: the failure is on dispatch's merge of a base that moved. `premise`
+    (PREMISE_SECTION, filled) is added to the prompt, resumed or fresh, and marks the worker_end."""
     n, rounds = verify or (n, _config.REVIEW_ROUNDS)
     weaken = bool(verify) and kind == "weaken"
     harden = bool(verify) and kind == "harden"
@@ -3563,15 +3588,17 @@ def fix_round(t, tier, base, wt, branch, pubs, args, agents, settings, session, 
             head, _, rest = prompt.partition("\n")
             prompt = f"{head}\n\n{merged.rstrip()}\n{rest}"
         verdict, why, info = run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd,
-                                        prompt=prompt, resume=session, after=after)
+                                        prompt=prompt + premise, resume=session, after=after, premise=bool(premise))
     else:
         _history.record("dispatched", t, tier=tier, model=agents[f"task-{tier}"]["model"], base=base,
                         branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
                         round=rnd, fresh_because=fresh_because)
         print(f"  {what:<8} {t['id']}  round {n}/{rounds}: fresh session ({fresh_because})", flush=True)
+        lines = (merged + lines) if merged and lines else lines
+        if premise:
+            lines = (lines or veto_lines(veto)) + premise
         verdict, why, info = run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd,
-                                        veto=veto, lines=(merged + lines) if merged and lines else lines,
-                                        after=after)
+                                        veto=veto, lines=lines, after=after, premise=bool(premise))
     info["resumed"], info["fresh_because"] = resume, fresh_because
     return verdict, why, info
 
@@ -5350,8 +5377,16 @@ def run_dispatch(args):
 
         def fix(failed, verify=None, n=None, kind="verify"):
             """One fix worker on the branch. Returns (verdict, reason); folds its cost, FOUND lines,
-            log and session into info. A review round whose worker commits nothing blocks."""
+            log and session into info. A review round whose worker commits nothing blocks.
+            Each failure it answers is counted per gate in info["gate_fails"], which lives as long
+            as info (the whole dispatch, merge passes included); at PREMISE_AFTER failures of one
+            gate, this round's prompt gets PREMISE_SECTION."""
             nonlocal rnd, round_cost
+            gate_ = gate_name(failed, kind if verify else True)
+            fails = info.setdefault("gate_fails", {})
+            fails[gate_] = fails.get(gate_, 0) + 1
+            premise = (PREMISE_SECTION.format(gate=gate_, count=fails[gate_])
+                       if fails[gate_] >= PREMISE_AFTER else "")
             rnd += 1
             info["rnd"] = rnd
             # where a usage-limit stop would park the task, and what the round was fixing
@@ -5363,7 +5398,7 @@ def run_dispatch(args):
                 tips = None
             v, w, finfo = fix_round(t, tier, base, wt, branch, pubs, args, agents, settings,
                                     info.get("session"), failed, rnd, verify, n, kind,
-                                    merged=merged[0] if merged else "")
+                                    merged=merged[0] if merged else "", premise=premise)
             round_cost = finfo.get("cost", 0)
             info["cost"] = info.get("cost", 0) + round_cost
             info["found"] = (info.get("found") or []) + (finfo.get("found") or [])

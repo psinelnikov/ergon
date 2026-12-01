@@ -250,6 +250,9 @@ if resume and os.environ.get("FAKE_PROVE_FIX") and "red-on-base proof" in prompt
 if resume and os.environ.get("FAKE_FIX_NOTHING"):
     print(json.dumps({"result": "nothing to change\nRESULT: done", "session_id": resume, "total_cost_usd": 0.01}))
     sys.exit()
+if resume and os.environ.get("FAKE_PREMISE_RESULT") and "Suspect the premise" in prompt:  # T-384's premise round
+    print(json.dumps({"result": os.environ["FAKE_PREMISE_RESULT"], "session_id": resume, "total_cost_usd": 0.01}))
+    sys.exit()
 if resume and os.environ.get("FAKE_FIX_RESULT"):  # a fix round that changes nothing and ends so
     print(json.dumps({"result": os.environ["FAKE_FIX_RESULT"], "session_id": resume, "total_cost_usd": 0.01}))
     sys.exit()
@@ -3909,6 +3912,36 @@ class TestReview(DispatchProject):
         self.assertIn("review lists worker tiers", r.stderr)
 
 
+class TestPremiseAcrossGates(DispatchProject):
+    """T-384: the premise round counts failures per gate; one runtime red then one review fail is no premise."""
+    config = DispatchProject.config.replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
+                                            '        verify = "test $(wc -l < T-001.txt) -ge 2"\n'
+                                            '        review = ["haiku"]')
+
+    def setUp(self):
+        super().setUp()
+        self.seen = Path(self.tmp.name) / "seen.jsonl"
+        home = Path(self.tmp.name) / "home"
+        home.mkdir()
+        self.env.update(FAKE_SEEN=str(self.seen), HOME=str(home), FAKE_TRANSCRIPT_AGE="0",
+                        FAKE_REVIEWS="REPRO: false\nREVIEW: fail \u2014 no test for the empty list|REVIEW: pass")
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
+        self.ergon("new", "task", "Mixed", "--tier", "haiku")
+        stamp(self.task_file("T-001"))
+
+    def test_runtime_then_review_fail_gets_no_premise_round(self):
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        rows = [json.loads(l) for l in self.seen.read_text().splitlines()]
+        workers = [c for c in rows if c["agent"] == "HAIKU"]
+        self.assertEqual(len(workers), 3, out)  # the worker, a verify fix round, a review fix round
+        self.assertIn("verify fix round 1 of 2", workers[1]["prompt"])
+        self.assertIn("The reviewer vetoed your work on T-001 (fix round 1 of 2)", workers[2]["prompt"])
+        self.assertFalse([c for c in workers if "Suspect the premise" in c["prompt"]])
+        ends = [r for r in history(self.root) if r["task"] == "T-001" and r["event"] == "worker_end"]
+        self.assertEqual([r.get("premise") for r in ends], [None, None, None])
+
+
 class TestReviewRounds(DispatchProject):
     """review_rounds (default 2): a reviewer's fail goes back to the worker, then review again."""
     config = DispatchProject.config.replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
@@ -5498,6 +5531,31 @@ class TestVerifyRounds(DispatchProject):
         self.assertEqual([r["ok"] for r in self.rows("verify")], [False] * 3)
         self.assertIn("no verify fix rounds left (verify_rounds = 2)", self.notes())
         self.assertEqual(len(list((self.root / "tasks" / "items").glob("T-002*"))), 0)
+
+    def test_third_runtime_red_gets_the_premise_round(self):
+        # T-384: runtime red on the first attempt and on fix round 1: fix round 2 (the third attempt)
+        # is told to test the premise; fix round 1 (the second) is not.
+        self.env["FAKE_FIX_RESULT"] = "tried\nRESULT: done"
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        calls = [c for c in self.calls() if c["agent"] == "HAIKU"]
+        self.assertEqual(len(calls), 3)
+        self.assertNotIn("Suspect the premise", calls[0]["prompt"])
+        self.assertNotIn("Suspect the premise", calls[1]["prompt"])
+        self.assertIn("Suspect the premise", calls[2]["prompt"])
+        self.assertIn("This gate (runtime) has now failed 2 times", calls[2]["prompt"])
+        self.assertIn("RESULT: blocked — premise: <what it found>", calls[2]["prompt"])
+        self.assertEqual([r.get("premise") for r in self.rows("worker_end")], [None, None, True])
+
+    def test_premise_block_blocks_with_its_reason(self):
+        self.env["FAKE_FIX_RESULT"] = "tried\nRESULT: done"
+        self.env["FAKE_PREMISE_RESULT"] = ("ran the gate by hand\n"
+                                           "RESULT: blocked \u2014 premise: the gate counts lines of the wrong file")
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual(len([c for c in self.calls() if c["agent"] == "HAIKU"]), 3)
+        self.assertIn("premise: the gate counts lines of the wrong file", self.notes())
+        self.assertEqual(self.rows("worker_end")[-1].get("premise"), True)
 
     def test_zero_rounds_blocks_at_once(self):
         (self.root / ".ergon.toml").write_text("verify_rounds = 0\n" + (self.root / ".ergon.toml").read_text())
