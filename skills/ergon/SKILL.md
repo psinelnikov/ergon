@@ -1,6 +1,6 @@
 ---
 name: ergon
-description: The ergon task-tracker workflow (humans approve, agents execute). Use in any repo with an .ergon.toml for any request for work — it is filed as an ergon task by default, not done directly, unless the human says otherwise — and when asked to add, pick up, work, break down or dispatch tasks or epics, to "break down E-NNN", "what's next", "file a task for this", or before touching a task file. Covers the approval rule, tiers, task file schema, epic branches and headless dispatch.
+description: The ergon task-tracker workflow (humans approve, agents execute). Use in any repo with an .ergon.toml for any request for work — it is filed as an ergon task by default, not done directly, unless the human says otherwise — a direct ask is worked in a worktree the agent makes, or by the human in the trunk, since the guard refuses agent edits of trunk-tracked files — and when asked to add, pick up, work, break down or dispatch tasks or epics, to "break down E-NNN", "what's next", "file a task for this", or before touching a task file. Covers the approval rule, tiers, task file schema, epic branches and headless dispatch.
 ---
 
 # ergon: open work, sized by which model can do it
