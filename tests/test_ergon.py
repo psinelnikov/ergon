@@ -2,6 +2,7 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import atexit
 import datetime
 import json
 import os
@@ -311,6 +312,49 @@ if os.environ.get("FAKE_ASK") and "answered" not in prompt:
     sys.exit()
 print(json.dumps({"result": "did it\n" + found + evidence + os.environ.get("FAKE_RESULT_" + tier, os.environ.get("FAKE_RESULT", "RESULT: done")), "session_id": "s-1", "total_cost_usd": 0.01}))
 '''
+
+# T-400: dispatch reads the battery (pmset) and holds the device awake (caffeinate) through whatever is on
+# PATH, so every test runs with these fakes first on it: the suite never reads the real battery (a
+# discharging laptop under 20% would pause every dispatch) nor holds the real device awake. FAKE_BATTERY
+# names a file holding "<percent> <discharging|charging>" (no file: on AC, 100%); FAKE_WAKE_LOG, a file
+# the fake keep-awake appends "up <pid>" and "down <pid>" to. The fake keep-awake ends, as the real one
+# does, when the pid it was given (caffeinate -w N, or tail's --pid=N) is gone.
+FAKE_PMSET = r'''#!/usr/bin/env python3
+import os
+f = os.environ.get("FAKE_BATTERY")
+pct, state = open(f).read().split() if f and os.path.exists(f) else ("100", "charged")
+src = "Battery Power" if state == "discharging" else "AC Power"
+print(f"Now drawing from '{src}'\n -InternalBattery-0 (id=1)\t{pct}%; {state}; 3:00 remaining present: true")
+'''
+FAKE_WAKE = r'''#!/usr/bin/env python3
+import os, signal, sys, time
+a = sys.argv[1:]
+pid = int(a[a.index("-w") + 1]) if "-w" in a else int([x for x in a if x.startswith("--pid=")][0][6:])
+log = os.environ.get("FAKE_WAKE_LOG")
+def say(what):
+    if log:
+        with open(log, "a") as f:
+            f.write(f"{what} {os.getpid()}\n")
+def down(*_):
+    say("down")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, down)
+say("up")
+while True:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        down()
+    except PermissionError:
+        pass
+    time.sleep(0.05)
+'''
+FAKE_DEVICE = Path(tempfile.mkdtemp(prefix="ergon-fake-device-"))
+atexit.register(shutil.rmtree, FAKE_DEVICE, True)
+for _name, _src in (("pmset", FAKE_PMSET), ("caffeinate", FAKE_WAKE)):
+    (FAKE_DEVICE / _name).write_text(_src.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+    (FAKE_DEVICE / _name).chmod(0o755)
+os.environ["PATH"] = f"{FAKE_DEVICE}{os.pathsep}{os.environ.get('PATH', '')}"
 
 
 def sh(*cmd, cwd, check=True, env=None, inp=None):
@@ -14103,6 +14147,205 @@ class TestDispatchStatus(DispatchProject):
         self.assertEqual([f.name for f in (self.root / "tasks" / "runs" / "dispatch").iterdir()],
                          ["status.json"])  # no temp file left behind
 
+
+
+class TestKeepAwakeUnits(unittest.TestCase):
+    """T-400: the keep-awake helper (dispatch.WakeHold) and the battery read (dispatch.battery)."""
+
+    def setUp(self):
+        from ergon import dispatch as D
+        self.D = D
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def which(self, names):
+        """shutil.which as a device with only `names` ({name: path}) installed."""
+        from unittest import mock
+        return mock.patch.object(self.D.shutil, "which", lambda n, *a, **k: names.get(n))
+
+    def run(self, result=None):  # WakeHold says it holds the device awake: not into the test output
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            return super().run(result)
+
+    def test_the_helper_each_platform_runs(self):
+        with self.which({"caffeinate": "/usr/bin/caffeinate", "tail": "/usr/bin/tail"}):
+            self.assertEqual(self.D.wake_cmd(42), ["/usr/bin/caffeinate", "-i", "-s", "-w", "42"])
+        with self.which({"systemd-inhibit": "/usr/bin/systemd-inhibit", "tail": "/usr/bin/tail"}):
+            self.assertEqual(self.D.wake_cmd(42), [
+                "/usr/bin/systemd-inhibit", "--what=sleep:idle", "--who=ergon", f"--why={self.D.WAKE_WHY}",
+                "--", "/usr/bin/tail", "-f", "/dev/null", "--pid=42"])
+        with self.which({"tail": "/usr/bin/tail"}):
+            self.assertIsNone(self.D.wake_cmd(42))
+
+    def test_the_hold_comes_up_once_and_goes_down_on_each_platform(self):
+        fake = str(FAKE_DEVICE / "caffeinate")  # takes either tool's arguments
+        for tools in ({"caffeinate": fake}, {"systemd-inhibit": fake, "tail": "/usr/bin/tail"}):
+            with self.subTest(tools=sorted(tools)), self.which(tools):
+                h = self.D.WakeHold()
+                h.want(True)
+                p = h.proc
+                self.assertIsNotNone(p)
+                self.assertIsNone(p.poll())
+                h.want(True)  # a second running slot: the same helper
+                self.assertIs(h.proc, p)
+                h.want(False)
+                self.assertIsNotNone(p.poll())  # down, and reaped
+                self.assertIsNone(h.proc)
+                h.want(True)  # up again with the next worker
+                self.assertIsNotNone(h.proc)
+                h.release()
+                self.assertIsNone(h.proc)
+        with self.which({}):  # neither tool: the run goes on without a hold
+            h = self.D.WakeHold()
+            h.want(True)
+            self.assertIsNone(h.proc)
+            h.want(False)
+            h.release()
+
+    def test_the_real_helper_ends_with_the_pid_it_is_bound_to(self):
+        path = os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep) if d != str(FAKE_DEVICE))
+        tools = {n: shutil.which(n, path=path) for n in ("caffeinate", "systemd-inhibit", "tail")}
+        tools = {n: p for n, p in tools.items() if p}
+        if not (tools.get("caffeinate") or (tools.get("systemd-inhibit") and tools.get("tail"))):
+            self.skipTest("no keep-awake tool on this platform")
+        loop = subprocess.Popen(["sleep", "30"])  # stands in for the dispatch loop
+        with self.which(tools):
+            h = self.D.WakeHold(pid=loop.pid)
+        try:
+            h.want(True)
+            time.sleep(0.3)
+            if h.proc.poll() is not None:
+                self.skipTest(f"{h.cmd[0]} refused to hold here (no logind session?)")
+            loop.kill()  # as a SIGKILLed loop: nobody calls release()
+            loop.wait()
+            h.proc.wait(timeout=10)  # the helper's own pid binding ends it
+        finally:
+            loop.kill()
+            h.release()
+
+    def test_battery_from_pmset(self):
+        from unittest import mock
+        batt = Path(self.tmp.name) / "batt"
+        with mock.patch.dict(os.environ, FAKE_BATTERY=str(batt)):
+            self.assertEqual(self.D.battery(), (100, False))  # the fake's default: on AC
+            for text, want, low in (("15 discharging", (15, True), True), ("15 charging", (15, False), False),
+                                    ("19 discharging", (19, True), True), ("20 discharging", (20, True), False)):
+                batt.write_text(text)
+                self.assertEqual(self.D.battery(), want, text)
+                self.assertEqual(bool(self.D.low_battery()), low, text)
+
+    def test_battery_from_sysfs(self):
+        from unittest import mock
+        ps = Path(self.tmp.name) / "power_supply"
+        for name, files in (("AC", {"type": "Mains", "online": "0"}),
+                            ("BAT0", {"type": "Battery", "capacity": "12", "status": "Discharging"})):
+            (ps / name).mkdir(parents=True)
+            for f, v in files.items():
+                (ps / name / f).write_text(v + "\n")
+        with self.which({}), mock.patch.object(self.D, "POWER_SUPPLY", ps):
+            self.assertEqual(self.D.battery(), (12, True))
+            self.assertEqual(self.D.low_battery(), (12, True))
+            (ps / "BAT0" / "status").write_text("Charging\n")
+            self.assertEqual(self.D.battery(), (12, False))
+            self.assertIsNone(self.D.low_battery())
+            shutil.rmtree(ps / "BAT0")
+            self.assertIsNone(self.D.battery())  # no battery (a desktop): never a pause
+        with self.which({}), mock.patch.object(self.D, "POWER_SUPPLY", ps / "missing"):
+            self.assertIsNone(self.D.battery())
+
+
+class TestKeepAwake(DispatchProject):
+    """T-400: a dispatch run holds the device awake exactly while it has running workers, and a
+    discharging battery under 20% pauses launches until it charges or is back at 20%."""
+
+    def setUp(self):
+        super().setUp()
+        self.batt = Path(self.tmp.name) / "batt"
+        self.wake = Path(self.tmp.name) / "wake.log"
+        self.env.update(FAKE_BATTERY=str(self.batt), FAKE_WAKE_LOG=str(self.wake))
+
+    def wake_log(self):
+        return self.wake.read_text().split() if self.wake.exists() else []
+
+    def wait_for(self, ok, proc, what, secs=30):
+        end = time.time() + secs
+        while time.time() < end:
+            if ok():
+                return
+            time.sleep(0.05)
+        proc.kill()
+        self.fail(f"never: {what} (wake log {self.wake_log()}): {proc.communicate()[0]}")
+
+    def test_the_hold_follows_the_workers_and_a_low_battery_pauses_launches(self):
+        for n in "AB":
+            self.ergon("new", "task", f"Job {n}", "--tier", "sonnet")
+        stamp(self.task_file("T-001"))
+        self.batt.write_text("50 discharging")  # discharging, but above 20%: no pause
+        self.env["FAKE_SLEEP"] = "2"
+        p = TestDispatch.watch(self, "--budget-total", "5")
+        self.wait_for(lambda: self.wake_log()[:1] == ["up"], p, "the hold comes up with the first worker")
+        self.batt.write_text("15 discharging")
+        rec = wait_dispatch_json(self.root, lambda r: r["state"] == "paused", p)
+        self.assertEqual((rec["why"], rec["until"]), ("battery", None))
+        self.assertEqual(self.wake_log()[::2], ["up"])  # still held: T-001 runs on
+        TestDispatch.wait_status(self, "T-001", "done", p)  # the running worker finishes
+        self.wait_for(lambda: self.wake_log()[::2] == ["up", "down"], p, "the hold drops with the last worker")
+        stamp(self.task_file("T-002"))
+        time.sleep(1)  # several scans: paused, so nothing launches
+        self.assertEqual(self.status("T-002"), "ready")
+        self.assertEqual(dispatch_json(self.root)["why"], "battery")
+        self.batt.write_text("15 charging")  # charging clears it
+        TestDispatch.wait_status(self, "T-002", "done", p)
+        self.wait_for(lambda: self.wake_log()[::2] == ["up", "down"] * 2, p, "a second hold, up and down")
+        self.batt.write_text("15 discharging")
+        wait_dispatch_json(self.root, lambda r: r["state"] == "paused" and r["why"] == "battery", p)
+        self.batt.write_text("20 discharging")  # back at 20% clears it too
+        wait_dispatch_json(self.root, lambda r: r["state"] == "running", p)
+        p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=30)[0]
+        self.assertEqual(out.count("  awake    holding the device awake (caffeinate) while workers run"), 1, out)
+        self.assertEqual(out.count("  battery  discharging at 15%: nothing launches until it charges or reaches 20%"),
+                         2, out)
+        self.assertEqual(out.count("  battery  charging or back at 20%: launches resume"), 2, out)
+        self.assertEqual(self.wake_log()[::2], ["up", "down"] * 2)  # nothing held after the run
+
+    def test_ctrl_c_and_sigkill_release_the_hold(self):
+        self.ergon("new", "task", "Job A", "--tier", "sonnet")
+        stamp(self.task_file("T-001"))
+        self.env["FAKE_SLEEP"] = "3"
+        p = TestDispatch.watch(self, "--budget-total", "5")
+        self.wait_for(lambda: self.wake_log() and self.wake_log()[0] == "up", p, "the hold comes up")
+        p.send_signal(signal.SIGINT)  # --stop's signal: the worker finishes, then the run ends
+        p.send_signal(signal.SIGINT)  # a second one kills the worker
+        p.communicate(timeout=30)
+        self.assertEqual(self.wake_log()[::2], ["up", "down"])
+        sh("git", "worktree", "prune", cwd=self.root)
+        self.ergon("new", "task", "Job B", "--tier", "sonnet")
+        stamp(self.task_file("T-002"))
+        self.wake.unlink()
+        p = TestDispatch.watch(self, "--budget-total", "5", "--ids", "T-002")
+        self.wait_for(lambda: self.wake_log()[:1] == ["up"], p, "the hold comes up")
+        p.kill()  # SIGKILL: no finally runs in the loop
+        p.wait()  # reaped, so its pid is gone
+        p.stdout.close()
+        self.wait_for(lambda: self.wake_log()[::2] == ["up", "down"], p, "the helper ends with the loop's pid",
+                      secs=10)
+
+    def test_a_plain_run_on_a_low_battery_launches_nothing(self):
+        self.ergon("new", "task", "Job A", "--tier", "sonnet")
+        stamp(self.task_file("T-001"))
+        self.batt.write_text("10 discharging")
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "ready", out)
+        self.assertIn("paused by low battery (10%, discharging)", out)
+        self.assertEqual(dispatch_json(self.root)["why"], "battery")
+        self.assertEqual(self.wake_log(), [])
+        self.batt.write_text("10 charging")
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual(self.wake_log()[::2], ["up", "down"])
 
 
 class TestDispatchOnBoard(Project):

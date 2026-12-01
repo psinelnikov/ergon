@@ -4936,6 +4936,105 @@ def obsidian_write_back(dry=False):
             print(f"Obsidian: {r['id']}: {r['note']} changed since it was read; skipped, run again")
 
 
+# ---------- keep-awake and low battery (T-400) ----------
+# Every dispatch run (plain, --watch, standing) holds the device awake exactly while its loop has
+# running slots (tasks, breakdowns, learn, prep, diagnose). The hold is a helper process bound to the
+# loop's pid, so it never outlives the loop: caffeinate -w exits when the pid dies; on Linux GNU tail
+# --pid does, and systemd-inhibit drops its lock when its child exits. The helper runs in a session of
+# its own, so ending it is one killpg and kill_workers() never reaches it. The tool is picked by what
+# is on PATH (caffeinate first), not by sys.platform: a platform with neither runs without a hold.
+WAKE_WHY = "ergon dispatch has workers running"
+
+
+def wake_cmd(pid):
+    """The argv that holds the device awake until `pid` dies, or None where no tool for it exists."""
+    caf, inhibit, tail = shutil.which("caffeinate"), shutil.which("systemd-inhibit"), shutil.which("tail")
+    if caf:
+        return [caf, "-i", "-s", "-w", str(pid)]
+    if inhibit and tail:
+        return [inhibit, "--what=sleep:idle", "--who=ergon", f"--why={WAKE_WHY}",
+                "--", tail, "-f", "/dev/null", f"--pid={pid}"]
+    return None
+
+
+class WakeHold:
+    """The keep-awake helper of one dispatch loop. want(True) starts it if it isn't up, want(False)
+    and release() end it. Invariant: at most one helper per loop, and none once release() returns.
+    A helper that couldn't start, or exited on its own (refused a lock), isn't retried this run."""
+
+    def __init__(self, pid=None):
+        self.cmd = wake_cmd(os.getpid() if pid is None else pid)
+        self.proc, self.said = None, False
+
+    def want(self, on):
+        if on and self.proc is None and self.cmd:
+            try:
+                self.proc = subprocess.Popen(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                self.cmd = None
+                return
+            if not self.said:
+                print(f"  awake    holding the device awake ({Path(self.cmd[0]).name}) while workers run", flush=True)
+                self.said = True
+        elif not on and self.proc is not None:
+            self.release()
+
+    def release(self):
+        p, self.proc = self.proc, None
+        if p is None:
+            return
+        if p.poll() is not None:  # it exited on its own: don't start another one this run
+            self.cmd = None
+            return
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            p.wait()
+
+
+BATTERY_LOW = 20  # percent: discharging below it pauses launches; charging or at it resumes them
+POWER_SUPPLY = Path("/sys/class/power_supply")
+
+
+def battery():
+    """(percent, discharging) of the device's battery, or None when none is readable. `pmset -g batt`
+    where pmset is on PATH, else the first Battery under POWER_SUPPLY (Linux sysfs)."""
+    if shutil.which("pmset"):
+        try:
+            out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        m = re.search(r"(\d+)%;\s*([^;]+);", out)
+        if not m:
+            return None
+        return int(m.group(1)), "'Battery Power'" in out or m.group(2).strip().lower() == "discharging"
+    try:
+        for d in sorted(POWER_SUPPLY.iterdir()):
+            try:
+                if (d / "type").read_text().strip() != "Battery":
+                    continue
+                pct = int((d / "capacity").read_text().strip())
+                status = (d / "status").read_text().strip().lower()
+            except (OSError, ValueError):
+                continue
+            return pct, status == "discharging"
+    except OSError:
+        pass
+    return None
+
+
+def low_battery():
+    """The battery's (percent, discharging) when it pauses dispatch (discharging below BATTERY_LOW), else None."""
+    b = battery()
+    return b if b and b[1] and b[0] < BATTERY_LOW else None
+
+
 def run_dispatch(args):
     from . import prep as _prep  # here, not at the top: prep reads config, which imports this module
     from . import diagnose as _diagnose  # likewise: diagnose imports this module
@@ -6190,6 +6289,7 @@ def run_dispatch(args):
         except _gitops.GitError:
             return 0
 
+    battery_wait = None  # (percent, discharging) while a low battery pauses launches (T-400)
     if args.dry_run:
         tasks = _tasks.load(_config.ITEMS)
         plan = list(eligible(tasks))
@@ -6362,6 +6462,7 @@ def run_dispatch(args):
         running, launched, active = {}, 0, {}  # active: running task id -> task
         fu_launched = 0  # auto-approved follow-ups launched, bounded by follow_ups
         limit_wait = False
+        awake = WakeHold()  # the device stays awake exactly while `running` is non-empty (T-400)
         probe_limited_said = False  # a scan's probe already reported the limit still holding
         capped_said = set()  # (cap, task id) pairs already reported as held back by a cap
         held_by_cap = held_said = False  # budget_cap holds launches this scan; said so since it began to
@@ -6428,6 +6529,16 @@ def run_dispatch(args):
                                           flush=True)
                                     probe_limited_said = True
                                 paused, limit_wait = r, True
+                        # T-400: one cheap battery read a scan; discharging below BATTERY_LOW launches
+                        # nothing, so running work finishes, the hold drops and the device may sleep
+                        low = low_battery()
+                        if low and not battery_wait:
+                            print(f"  battery  discharging at {low[0]}%: nothing launches until it charges or "
+                                  f"reaches {BATTERY_LOW}%; running workers finish", flush=True)
+                        elif battery_wait and not low:
+                            print("  battery  charging or back at "
+                                  f"{BATTERY_LOW}%: launches resume", flush=True)
+                        battery_wait = low
                         with _gitops.state_lock():
                             if cap is not None and spent() >= cap:
                                 capped = True
@@ -6439,11 +6550,11 @@ def run_dispatch(args):
                                 print(f"  capped   {cap_line(st)}", flush=True)
                             held_said = held_by_cap
                             limited_until.clear()
-                            if not (capped or held_by_cap or unsynced or limit_wait):
+                            if not (capped or held_by_cap or unsynced or limit_wait or battery_wait):
                                 readied(_tasks.load(_config.ITEMS))
-                            queue = [] if capped or held_by_cap or unsynced or limit_wait else \
+                            queue = [] if capped or held_by_cap or unsynced or limit_wait or battery_wait else \
                                 list(eligible(_tasks.load(_config.ITEMS), limit_free))
-                            if first_ready is None and not unsynced and not limit_wait:
+                            if first_ready is None and not unsynced and not limit_wait and not battery_wait:
                                 first_ready = {t["id"] for t in queue}
                             cap_held = {}
                             while queue and len(running) < args.jobs:
@@ -6535,7 +6646,8 @@ def run_dispatch(args):
                                           + ("" if not args.watch else " (--watch has nothing else to launch)"
                                              if not running and len(new) == len(held_ids) else ""), flush=True)
                             # an approved epic with no tasks: break it down (a slot, not a launch)
-                            bq = [] if capped or held_by_cap or unsynced or limit_wait or len(running) >= args.jobs else \
+                            bq = [] if capped or held_by_cap or unsynced or limit_wait or battery_wait \
+                                or len(running) >= args.jobs else \
                                 to_break(_tasks.load(_config.ITEMS))
                             while bq and len(running) < args.jobs:
                                 e = bq.pop(0)
@@ -6551,11 +6663,13 @@ def run_dispatch(args):
                                 running[pool.submit(break_down, e, mine)] = e["id"]
                             # --watch: new incidents become proposed harden tasks each scan (learn = true)
                             if (args.watch and not capped and not held_by_cap and not unsynced and not limit_wait
+                                    and not battery_wait
                                     and len(running) < args.jobs
                                     and "learn" not in running.values() and learn_due()):
                                 running[pool.submit(learn_job)] = "learn"
                             # T-337: each undiagnosed block (this run's or an earlier one's), a diagnosis in a slot
-                            dq = [] if capped or held_by_cap or unsynced or limit_wait or len(running) >= args.jobs \
+                            dq = [] if capped or held_by_cap or unsynced or limit_wait or battery_wait \
+                                or len(running) >= args.jobs \
                                 else diagnose_due(_tasks.load(_config.ITEMS))
                             while dq and len(running) < args.jobs:
                                 d, drow = dq.pop(0)
@@ -6573,7 +6687,7 @@ def run_dispatch(args):
                                 running[pool.submit(diagnose_job, d, drow, dmine)] = "diagnose " + d["id"]
                             # stale prep work (fill, grade, tag, quiz, restate, mock, arch): one prep job in a slot, every scan
                             if (not capped and not held_by_cap and not unsynced and not limit_wait
-                                    and len(running) < args.jobs
+                                    and not battery_wait and len(running) < args.jobs
                                     and "prep" not in running.values() and prep_due()):
                                 running[pool.submit(prep_job)] = "prep"
                         # while the usage limit holds, the next scan is at its reset — but a probe can
@@ -6585,6 +6699,8 @@ def run_dispatch(args):
                             put_state("paused", why=f"sync failed: {unsynced}", until=last_scan + args.interval)
                         elif limit_wait:
                             put_state("paused", why="usage limit", until=paused)
+                        elif battery_wait:
+                            put_state("paused", why="battery", until=None)
                         elif capped or held_by_cap:  # --budget-total's ends the run once work finishes
                             put_state("paused", why="cap", until=None if capped else st["frees"])
                         else:
@@ -6594,6 +6710,7 @@ def run_dispatch(args):
                         put_state()
                         next_beat = time.monotonic() + args.interval
                     scan = False
+                    awake.want(bool(running))  # up with the first running slot, down with the last
                     # nothing running means no worker can file a follow-up now, and the scan above has launched any ready
                     # budget_cap ends a run that isn't --watch; --watch waits for its spend to free up
                     over = stopping or capped or launched >= args.max or (held_by_cap and not args.watch)
@@ -6652,16 +6769,23 @@ def run_dispatch(args):
             put_state("stopped", why=f"crashed: {type(err).__name__}: {err}"[:300])
             raise
         finally:
+            awake.release()  # normal end, --stop and a crash; a SIGKILL ends the helper by its pid binding
             signal.signal(signal.SIGINT, old_handler)
         stopped = bool(stops)
         if before and (results or breaks or diags) and not KILL_ALL.is_set():
             window = _limits.measure(before, _limits.probe(), spent())
-        if not stopped and paused <= time.time() and learn_due():  # the run's incidents, as proposed harden tasks (learn = true)
-            learns.append(learn_job())
+        if not stopped and paused <= time.time() and not battery_wait and learn_due():
+            # the run's incidents, as proposed harden tasks (learn = true); a slot of its own, held awake
+            awake.want(True)
+            try:
+                learns.append(learn_job())
+            finally:
+                awake.release()
         put_state("stopped", **(
             {"why": "--stop" if standing else "Ctrl-C"} if stopped else {"why": "cap"} if capped or held_by_cap
             else {"why": "usage limit", "until": paused} if paused > time.time()
-            else {"why": "--max reached"} if launched >= args.max else {"why": "drained"}))
+            else {"why": "--max reached"} if launched >= args.max
+            else {"why": "battery"} if battery_wait else {"why": "drained"}))
     for tid, why in sorted(skipped.items()):
         print(f"  skipped  {tid}  {why}")
     if results:
@@ -6720,6 +6844,10 @@ def run_dispatch(args):
                    if failed else [])).lstrip("; ") + ". `ergon review` lists each block's next step")
     if stopped:
         print("\ninterrupted: stopped launching" + ("; killed running workers" if KILL_ALL.is_set() else ""))
+    if battery_wait:
+        print(f"\npaused by low battery ({battery_wait[0]}%, discharging): launched nothing more. "
+              "The next `ergon dispatch` once it charges or reaches "
+              f"{BATTERY_LOW}% goes on")
     held_back = sorted(i for i, t in _tasks.load(_config.ITEMS).items() if _tasks.limited(t)) if paused else []
     if held_back:
         print(f"\npaused by the 5-hour limit until {_limits.clock(paused)}: {', '.join(held_back)}. "
