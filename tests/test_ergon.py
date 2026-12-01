@@ -10268,11 +10268,41 @@ class TestStats(Project):
         (runs / "notes.json").write_text("not json")  # neither a log's name nor its shape: ignored
         out = self.ergon("stats", "--since", "2026-11-01").stdout
         rows = {l.split()[0]: l.split() for l in out.splitlines() if l.split()[:1] in (["sonnet"], ["haiku"])}
-        self.assertEqual(rows["sonnet"], ["sonnet", "3", "1", "2", "67%", "$2.00", "$0.67", "0"])
-        self.assertEqual(rows["haiku"], ["haiku", "2", "1", "1", "50%", "$0.25", "$0.12", "1"])
+        self.assertEqual(rows["sonnet"], ["sonnet", "3", "1", "2", "67%", "$2.00", "$0.67", "0", "0"])
+        self.assertEqual(rows["haiku"], ["haiku", "2", "1", "1", "50%", "$0.25", "$0.12", "1", "0"])
         self.assertIn("T-001 x2", out)
         self.assertIn("skipped 2", out)
 
+
+    def test_stats_main_checkout_sessions(self):  # T-407
+        cfg, home = self.root / "cfg", self.root / "home"
+        home.mkdir()
+        self.env.update(CLAUDE_CONFIG_DIR=str(cfg), HOME=str(home))
+        name = re.sub(r"[^A-Za-z0-9]", "-", str(home))
+        line = lambda mid, ts, out: json.dumps({"type": "assistant", "timestamp": ts, "message": {
+            "id": mid, "model": "m", "usage": {"input_tokens": 1, "output_tokens": out, "cache_read_input_tokens": 500}}}, separators=(",", ":"))
+        for folder, sid, ts, out in ((name, "a", "2026-11-20T10:00:00Z", 100), (name, "b", "2026-10-01T10:00:00Z", 50),
+                                     (name + "--claude-worktrees-T-1", "w", "2026-11-20T10:00:00Z", 999)):
+            (cfg / "projects" / folder).mkdir(parents=True, exist_ok=True)
+            (cfg / "projects" / folder / f"{sid}.jsonl").write_text(line("m" + sid, ts, out) + "\n")
+        pick = lambda *a: [l for l in self.ergon("stats", *a).stdout.splitlines() if l.startswith("main checkout sessions:")]
+        self.assertEqual(pick(), ["main checkout sessions: 2, $0.00, cache-read 1K, output 150 (not counted in budget_cap)"])
+        self.assertEqual(pick("--since", "2026-11-01"),
+                         ["main checkout sessions: 1, $0.00, cache-read 500, output 100 (not counted in budget_cap)"])
+
+    def test_stats_mean_cache_read_per_tier(self):  # T-406
+        self.ergon("new", "task", "A", "--tier", "opus")
+        runs = self.root / "tasks" / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        use = lambda n: {"usage": {"cache_read_input_tokens": n}}
+        for name, extra in (("20261101", use(1_000_000)), ("20261110", use(2_500_000)), ("20261120", {})):
+            (runs / f"T-001-{name}-100000.json").write_text(json.dumps(
+                {"result": "RESULT: done", "total_cost_usd": 1, **extra}))
+        row = lambda *a: [l.split() for l in self.ergon("stats", *a).stdout.splitlines() if l.startswith("opus")][0]
+        # a log without usage counts as 0 and is a run, not skipped: (1.0M + 2.5M + 0) / 3
+        self.assertEqual(row()[-1], "1.17M")
+        self.assertNotIn("skipped", self.ergon("stats").stdout)
+        self.assertEqual(row("--since", "2026-11-05")[-1], "1.25M")  # (2.5M + 0) / 2
 
     def test_stats_ignores_a_limit_stop(self):
         self.ergon("new", "task", "A", "--tier", "sonnet")
