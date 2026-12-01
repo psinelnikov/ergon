@@ -18,6 +18,14 @@ import unittest
 from pathlib import Path
 
 ERGON = Path(__file__).resolve().parent.parent / "ergon"
+SKILL_DIR = ERGON.parent / "skills" / "ergon"
+
+
+def skill_docs():
+    """The guide: SKILL.md (the core every session loads) plus the reference files next to it
+    (T-405), so a fact moved out of the core still counts as documented."""
+    return "\n\n".join(f.read_text() for f in [SKILL_DIR / "SKILL.md"]
+                       + sorted(f for f in SKILL_DIR.glob("*.md") if f.name != "SKILL.md"))
 sys.path.insert(0, str(ERGON.parent))
 # The fixtures below import test_shared by its bare name, which only resolves with tests/ on the path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -2499,14 +2507,28 @@ class TestEpicApproval(Project):
             self.assertIn("for `ergon new epic` only", r.stderr)
         self.assertEqual(list((self.root / "tasks" / "items").glob("T-*.md")), [])
 
+    def test_skill_core_is_short_and_names_each_reference_file(self):  # T-405
+        """Every session loads SKILL.md, so it stays under 40,000 bytes; the rest lives in
+        reference files it names, and short lines keep one grep hit from dumping a paragraph."""
+        core = (SKILL_DIR / "SKILL.md").read_text()
+        self.assertLess(len(core.encode()), 40000)
+        refs = sorted(f.name for f in SKILL_DIR.glob("*.md") if f.name != "SKILL.md")
+        self.assertTrue(refs)
+        for name in refs:
+            # each named on its own bullet with when to read it (lines are wrapped, so flatten)
+            self.assertRegex(" ".join(core.split()), r"- `%s`: [^`]*(?:`[^`]*`[^`]*)*?Read it (?:when|before)" % re.escape(name), name)
+        for f in SKILL_DIR.glob("*.md"):
+            for n, line in enumerate(f.read_text().splitlines(), 1):
+                self.assertLessEqual(len(line), 400, f"{f.name}:{n}")
+
     def test_skill_tells_agents_to_ask_why_and_when_done_before_new_epic(self):  # T-287
-        skill = (ERGON.parent / "skills" / "ergon" / "SKILL.md").read_text()
+        skill = (SKILL_DIR / "SKILL.md").read_text()  # the core: every session needs this one
         start = skill.index("### Before `ergon new epic`: ask why, and what done looks like")
         section = skill[start:skill.index("\n## Epics → tasks", start)]
         for want in ("--why", "--when-done", "at most 4 suggestions", "own words", "ask again",
                      "in the person's words", "goes in Goal", "A dispatched agent",
                      "with both sections empty", "says so in its final report"):
-            self.assertIn(want, section)
+            self.assertIn(want, " ".join(section.split()))  # lines are wrapped
         self.assertIsNone(re.search(r"(?i)recommend", section))
         # the worked exchange ends in a real `new epic` command with both flags
         self.assertRegex(section, r'ergon new epic "[^"]+" \\\n  --why "[^"]+" \\\n  --when-done "')
@@ -7554,7 +7576,7 @@ class TestBreakdown(DispatchProject):
         texts = {"FOUND_CLAUSE": D.FOUND_CLAUSE, "WORKER_PROMPT": D.WORKER_PROMPT,
                  "BREAKDOWN_PROMPT": D.BREAKDOWN_PROMPT.replace("{rule}", D.SMALLEST_RULE),
                  "learn PROMPT": L.PROMPT.replace("{rule}", T.SMALLEST_RULE),
-                 "SKILL.md": (ERGON.parent / "skills" / "ergon" / "SKILL.md").read_text(),
+                 "SKILL.md": skill_docs(),
                  "README.md": (ERGON.parent / "README.md").read_text(),
                  "new --help": self.ergon("new", "--help").stdout}
         for a in ("haiku", "sonnet", "opus", "breakdown"):
@@ -10604,8 +10626,8 @@ class TestBudgetCap(DispatchProject):
 
     def test_docs_and_help_name_budget_cap(self):
         flat = lambda t: " ".join(t.split())
-        for doc in (ERGON.parent / "README.md", ERGON.parent / "skills" / "ergon" / "SKILL.md"):
-            text = flat(doc.read_text())
+        for doc, raw in (("README.md", (ERGON.parent / "README.md").read_text()), ("SKILL.md", skill_docs())):
+            text = flat(raw)
             for word in ("budget_cap", "budget_call", '"20%/7d"', "rolling"):
                 self.assertIn(word, text, (doc, word))
         helptext = flat(self.ergon("-h").stdout)
@@ -13975,8 +13997,8 @@ class TestPrep(PrepProject):
         out = flat(self.ergon("-h").stdout)
         self.assertIn("ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]", out)
         self.assertIn("`prep = []` turns prep off", out)
-        for doc in (ERGON.parent / "README.md", ERGON.parent / "skills" / "ergon" / "SKILL.md"):
-            text = flat(doc.read_text())
+        for doc, raw in (("README.md", (ERGON.parent / "README.md").read_text()), ("SKILL.md", skill_docs())):
+            text = flat(raw)
             self.assertIn("ergon prep", text, doc)
             self.assertIn('prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch"]', text, doc)
 
@@ -14094,8 +14116,8 @@ class TestDispatchPrep(PrepProject):
 
     def test_docs_say_when_dispatch_runs_prep(self):
         flat = lambda t: " ".join(t.split())
-        for doc in (ERGON.parent / "README.md", ERGON.parent / "skills" / "ergon" / "SKILL.md"):
-            text = flat(doc.read_text())
+        for doc, raw in (("README.md", (ERGON.parent / "README.md").read_text()), ("SKILL.md", skill_docs())):
+            text = flat(raw)
             self.assertIn("`would run prep`", text, doc)  # flattened: the line itself has two spaces
             self.assertIn("each dispatch scan", text, doc)
 
