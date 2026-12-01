@@ -5035,6 +5035,55 @@ def low_battery():
     return b if b and b[1] and b[0] < BATTERY_LOW else None
 
 
+# T-418: under the hold a closed lid keeps the device working and its built-in panel lit, so while
+# workers run the lid is polled (ioreg's AppleClamshellState) and a closed one sleeps the display
+# (pmset displaysleepnow), re-asserted every DIM_EVERY so a notification or spurious wake can't
+# leave it lit. Opening the lid stops it; the panel wakes on user activity as usual. Nothing dims
+# while an external display is attached — a closed lid then is clamshell mode, a screen someone is
+# watching — nor where the lid can't be read (no ioreg: Linux, a desktop, a garbled reply).
+DIM_EVERY = 2  # seconds between lid checks while workers run
+
+
+def lid_closed():
+    """The device's lid is closed: ioreg's AppleClamshellState reads Yes. False on a laptop with
+    the lid open, on a desktop (no such key) and wherever ioreg won't say."""
+    if not shutil.which("ioreg"):
+        return False
+    try:
+        out = subprocess.run(["ioreg", "-r", "-k", "AppleClamshellState", "-d", "1"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return '"AppleClamshellState" = Yes' in out
+
+
+def external_display():
+    """A display that isn't the built-in panel is attached (clamshell mode: a screen someone is
+    watching), counted by system_profiler's `Connection Type` lines: anything not Internal. None
+    where it can't be told (no system_profiler, or a reply with no Connection Type lines)."""
+    if not shutil.which("system_profiler"):
+        return None
+    try:
+        out = subprocess.run(["system_profiler", "SPDisplaysDataType"],
+                             capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if "Connection Type" not in out:
+        return None
+    return any("Internal" not in l for l in out.splitlines() if "Connection Type" in l)
+
+
+def display_sleep():
+    """Sleep the displays (`pmset displaysleepnow`), best effort. Any user activity wakes them."""
+    if not shutil.which("pmset"):
+        return
+    try:
+        subprocess.run(["pmset", "displaysleepnow"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def run_dispatch(args):
     from . import prep as _prep  # here, not at the top: prep reads config, which imports this module
     from . import diagnose as _diagnose  # likewise: diagnose imports this module
@@ -6463,6 +6512,7 @@ def run_dispatch(args):
         fu_launched = 0  # auto-approved follow-ups launched, bounded by follow_ups
         limit_wait = False
         awake = WakeHold()  # the device stays awake exactly while `running` is non-empty (T-400)
+        next_dim, dim_said = 0.0, False  # T-418: while it is, a closed lid sleeps the display
         probe_limited_said = False  # a scan's probe already reported the limit still holding
         capped_said = set()  # (cap, task id) pairs already reported as held back by a cap
         held_by_cap = held_said = False  # budget_cap holds launches this scan; said so since it began to
@@ -6711,6 +6761,18 @@ def run_dispatch(args):
                         next_beat = time.monotonic() + args.interval
                     scan = False
                     awake.want(bool(running))  # up with the first running slot, down with the last
+                    if running and time.monotonic() >= next_dim:
+                        # T-418: the hold keeps a closed-lid device working and its panel lit; sleep
+                        # it (again each DIM_EVERY, so a spurious wake doesn't leave it on). An
+                        # external display means clamshell mode — a watched screen — so it stays.
+                        next_dim = time.monotonic() + DIM_EVERY
+                        if lid_closed() and external_display() is False:
+                            display_sleep()
+                            if not dim_said:
+                                print("  lid      closed: the display sleeps while workers run", flush=True)
+                                dim_said = True
+                        else:
+                            dim_said = False
                     # nothing running means no worker can file a follow-up now, and the scan above has launched any ready
                     # budget_cap ends a run that isn't --watch; --watch waits for its spend to free up
                     over = stopping or capped or launched >= args.max or (held_by_cap and not args.watch)

@@ -319,12 +319,35 @@ print(json.dumps({"result": "did it\n" + found + evidence + os.environ.get("FAKE
 # names a file holding "<percent> <discharging|charging>" (no file: on AC, 100%); FAKE_WAKE_LOG, a file
 # the fake keep-awake appends "up <pid>" and "down <pid>" to. The fake keep-awake ends, as the real one
 # does, when the pid it was given (caffeinate -w N, or tail's --pid=N) is gone.
+# T-418: the same for the lid poll: fake ioreg prints AppleClamshellState from a FAKE_LID file
+# ("closed", anything else is open; no file: open), fake system_profiler prints a FAKE_DISPLAYS file
+# verbatim (no file: the built-in panel only), and `pmset displaysleepnow` appends "dim" to FAKE_DIM_LOG.
 FAKE_PMSET = r'''#!/usr/bin/env python3
-import os
+import os, sys
+if sys.argv[1:] == ["displaysleepnow"]:
+    f = os.environ.get("FAKE_DIM_LOG")
+    if f:
+        open(f, "a").write("dim\n")
+    sys.exit()
 f = os.environ.get("FAKE_BATTERY")
 pct, state = open(f).read().split() if f and os.path.exists(f) else ("100", "charged")
 src = "Battery Power" if state == "discharging" else "AC Power"
 print(f"Now drawing from '{src}'\n -InternalBattery-0 (id=1)\t{pct}%; {state}; 3:00 remaining present: true")
+'''
+FAKE_IOREG = r'''#!/usr/bin/env python3
+import os
+f = os.environ.get("FAKE_LID")
+closed = bool(f) and os.path.exists(f) and open(f).read().strip() == "closed"
+print("+-o IOPMrootDomain")
+print("    {")
+print(f'      "AppleClamshellState" = {"Yes" if closed else "No"}')
+print("    }")
+'''
+FAKE_SYSPROF = r'''#!/usr/bin/env python3
+import os
+f = os.environ.get("FAKE_DISPLAYS")
+print(open(f).read() if f and os.path.exists(f)
+      else "Displays:\n    Color LCD:\n      Connection Type: Internal\n")
 '''
 FAKE_WAKE = r'''#!/usr/bin/env python3
 import os, signal, sys, time
@@ -351,7 +374,8 @@ while True:
 '''
 FAKE_DEVICE = Path(tempfile.mkdtemp(prefix="ergon-fake-device-"))
 atexit.register(shutil.rmtree, FAKE_DEVICE, True)
-for _name, _src in (("pmset", FAKE_PMSET), ("caffeinate", FAKE_WAKE)):
+for _name, _src in (("pmset", FAKE_PMSET), ("caffeinate", FAKE_WAKE), ("ioreg", FAKE_IOREG),
+                    ("system_profiler", FAKE_SYSPROF)):
     (FAKE_DEVICE / _name).write_text(_src.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
     (FAKE_DEVICE / _name).chmod(0o755)
 os.environ["PATH"] = f"{FAKE_DEVICE}{os.pathsep}{os.environ.get('PATH', '')}"
@@ -14330,19 +14354,56 @@ class TestKeepAwakeUnits(unittest.TestCase):
         with self.which({}), mock.patch.object(self.D, "POWER_SUPPLY", ps / "missing"):
             self.assertIsNone(self.D.battery())
 
+    def test_the_lid_state_comes_from_ioreg(self):
+        from unittest import mock
+        lid = Path(self.tmp.name) / "lid"
+        with mock.patch.dict(os.environ, FAKE_LID=str(lid)), \
+                self.which({"ioreg": "/usr/sbin/ioreg"}):
+            self.assertFalse(self.D.lid_closed())  # no file: the fake says open
+            lid.write_text("closed")
+            self.assertTrue(self.D.lid_closed())
+            lid.write_text("open")
+            self.assertFalse(self.D.lid_closed())
+        with self.which({}):  # no ioreg (Linux, a desktop): no dim
+            self.assertFalse(self.D.lid_closed())
+
+    def test_an_external_display_is_counted_by_system_profiler(self):
+        from unittest import mock
+        dsp = Path(self.tmp.name) / "displays"
+        with mock.patch.dict(os.environ, FAKE_DISPLAYS=str(dsp)), \
+                self.which({"system_profiler": "/usr/bin/system_profiler"}):
+            self.assertFalse(self.D.external_display())  # no file: the built-in panel only
+            dsp.write_text("Displays:\n    Big Monitor:\n      Connection Type: DisplayPort\n"
+                           "    Color LCD:\n      Connection Type: Internal\n")
+            self.assertTrue(self.D.external_display())
+            dsp.write_text("Displays:\n    Color LCD:\n      Connection Type: Internal\n")
+            self.assertFalse(self.D.external_display())
+            dsp.write_text("not a display list\n")
+            self.assertIsNone(self.D.external_display())  # unreadable: unknown, not "none"
+        with self.which({}):
+            self.assertIsNone(self.D.external_display())
+
 
 class TestKeepAwake(DispatchProject):
     """T-400: a dispatch run holds the device awake exactly while it has running workers, and a
-    discharging battery under 20% pauses launches until it charges or is back at 20%."""
+    discharging battery under 20% pauses launches until it charges or is back at 20%. T-418: while
+    the hold is up a closed lid sleeps the display (never with an external display attached)."""
 
     def setUp(self):
         super().setUp()
         self.batt = Path(self.tmp.name) / "batt"
         self.wake = Path(self.tmp.name) / "wake.log"
-        self.env.update(FAKE_BATTERY=str(self.batt), FAKE_WAKE_LOG=str(self.wake))
+        self.lid = Path(self.tmp.name) / "lid"
+        self.dsp = Path(self.tmp.name) / "displays"
+        self.dim = Path(self.tmp.name) / "dim.log"
+        self.env.update(FAKE_BATTERY=str(self.batt), FAKE_WAKE_LOG=str(self.wake),
+                        FAKE_LID=str(self.lid), FAKE_DISPLAYS=str(self.dsp), FAKE_DIM_LOG=str(self.dim))
 
     def wake_log(self):
         return self.wake.read_text().split() if self.wake.exists() else []
+
+    def dim_log(self):
+        return self.dim.read_text().split() if self.dim.exists() else []
 
     def wait_for(self, ok, proc, what, secs=30):
         end = time.time() + secs
@@ -14417,6 +14478,34 @@ class TestKeepAwake(DispatchProject):
         self.assertIn("paused by low battery (10%, discharging)", out)
         self.assertEqual(dispatch_json(self.root)["why"], "battery")
         self.assertEqual(self.wake_log(), [])
+
+    def test_a_closed_lid_sleeps_the_display_while_workers_run(self):
+        # dispatch's DIM_EVERY is 2s: 5s quiet covers two polls plus a margin
+        self.ergon("new", "task", "Job A", "--tier", "sonnet")
+        stamp(self.task_file("T-001"))
+        self.env["FAKE_SLEEP"] = "20"
+        self.lid.write_text("closed")
+        p = TestDispatch.watch(self, "--budget-total", "5")
+        self.wait_for(lambda: "dim" in self.dim_log(), p, "a closed lid under the hold dims")
+        self.dsp.write_text("Displays:\n    Monitor:\n      Connection Type: DisplayPort\n"
+                            "    Color LCD:\n      Connection Type: Internal\n")
+        time.sleep(5)  # an external display means clamshell mode: nothing more dims
+        still = list(self.dim_log())
+        self.dsp.unlink()
+        self.wait_for(lambda: len(self.dim_log()) > len(still), p, "back to one display: it dims")
+        self.lid.write_text("open")
+        time.sleep(5)  # the lid open dims nothing
+        still = list(self.dim_log())
+        self.lid.write_text("closed")
+        self.wait_for(lambda: len(self.dim_log()) > len(still), p, "closing again dims again")
+        TestDispatch.wait_status(self, "T-001", "done", p)
+        time.sleep(5)  # the run drains the worker; the hold drops with the last slot
+        n = len(self.dim_log())
+        time.sleep(5)  # nothing running: nothing dims, whatever the lid
+        self.assertEqual(len(self.dim_log()), n, self.dim_log())
+        p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=30)[0]
+        self.assertEqual(out.count("  lid      closed: the display sleeps while workers run"), 3, out)
         self.batt.write_text("10 charging")
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
