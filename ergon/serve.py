@@ -1301,6 +1301,60 @@ def current_questions(quiz, tasks):
     return keep, stale
 
 
+# ---------- restatements: an agent's plain reading of each proposed brief (T-388) ----------
+# `ergon restate` (cli.py) writes them; serve only reads. One file, <state>/runs/restate/restate.json:
+# {"restatements": {<brief_hash>: {"task", "text", "model", "generated"}}}. Invariants: an entry is
+# shown only for a proposed task whose current brief_hash is its key (so an edit hides it, and
+# reverting the edit shows it again), its text never holds recommendation wording (cli refuses that
+# before writing), and it is always escaped where shown, never read as markdown.
+
+def restate_file():
+    return _config.RUNS / "restate" / "restate.json"
+
+
+def load_restatements():
+    """{brief hash: entry} from restate_file(), {} if it's missing, a symlink or unreadable."""
+    p = restate_file()
+    try:
+        if p.is_symlink() or not p.is_file():
+            return {}
+        d = json.loads(p.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    r = d.get("restatements") if isinstance(d, dict) else None
+    return {k: v for k, v in r.items() if isinstance(v, dict) and isinstance(v.get("text"), str)
+            and isinstance(v.get("task"), str)} if isinstance(r, dict) else {}
+
+
+def restatement(t, store=None):
+    """The stored entry restating t's current brief, or None (none written, or the brief changed since)."""
+    if t.get("status") != "proposed":
+        return None
+    e = (load_restatements() if store is None else store).get(brief_hash(t))
+    return e if e and e["task"] == t["id"] and e["text"].strip() else None
+
+
+def restate_lines(t, store=None, indent="         "):
+    """The terminal lines `ergon review` (plain and interactive) prints under a brief; [] with no current one."""
+    e = restatement(t, store)
+    if not e:
+        return []
+    import textwrap
+    who = f" ({e['model']})" if isinstance(e.get("model"), str) and e["model"] else ""
+    return [f"{indent}agent's reading{who}, not the brief:"] + textwrap.wrap(
+        " ".join(e["text"].split()), 96, initial_indent=indent + "  ", subsequent_indent=indent + "  ")
+
+
+def restate_html(t, store=None):
+    e = restatement(t, store)
+    if not e:
+        return ""
+    who = f" ({esc(e['model'])})" if isinstance(e.get("model"), str) and e["model"] else ""
+    return (f'<div class=restate><h3>Agent\'s reading</h3><p class=muted>An agent\'s plain restatement of '
+            f'this brief{who}, from <code>ergon restate</code>; not part of the brief.</p>'
+            f'<p>{esc(" ".join(e["text"].split()))}</p></div>')
+
+
 def dep_layers(nodes, deps):
     """Column of each node: 0 with no dependency on the map, else one past its deepest one."""
     col = {}
@@ -1688,7 +1742,7 @@ def change_row(t, mapstate):
     return f'<tr><th>change</th><td class=why>{body}</td></tr>'
 
 
-def review_card(t, tasks, found, mapstate=None):
+def review_card(t, tasks, found, mapstate=None, store=None):
     deps = t.get("depends") or []
     dep_html = ", ".join(f'{link_ids(esc(d), tasks)} <span class=muted>({esc(tasks.get(d, {}).get("status", "missing"))})</span>'
                          for d in deps) or '<span class=muted>none</span>'
@@ -1719,7 +1773,7 @@ def review_card(t, tasks, found, mapstate=None):
             + change_row(t, mapstate or review_map())
             + (f'<tr><th>epic</th><td><a href="/e/{esc(t["epic"])}">{esc(t["epic"])}</a></td></tr>' if t.get("epic") else "")
             + (f'<tr><th>source</th><td class=why>{link_ids(esc(t["source"]), tasks)}</td></tr>' if t.get("source") else "")
-            + f'</tbody></table></div><div class=brief>{brief}</div>{options_html(t)}{mock_block(t, page_open=False)}</section>')
+            + f'</tbody></table></div><div class=brief>{brief}</div>{restate_html(t, store)}{options_html(t)}{mock_block(t, page_open=False)}</section>')
 
 
 def quiz_html(tasks):
@@ -1850,7 +1904,7 @@ def epic_task_cards(proposed, tasks, epics, found, mapstate=None):
     for t in proposed:
         by_epic.setdefault(str(t["epic"]) if t.get("epic") else None, []).append(t)
     keys = sorted(k for k in by_epic if k) + ([None] if None in by_epic else [])
-    h, mapstate = [], mapstate or review_map()
+    h, mapstate, store = [], mapstate or review_map(), load_restatements()
     for k in keys:
         ts = by_epic[k]
         if keys != [None]:
@@ -1865,11 +1919,11 @@ def epic_task_cards(proposed, tasks, epics, found, mapstate=None):
         groups, alone = review_groups(ts, tasks)
         for g in groups:
             h.append(group_header(g, tasks))
-            h.extend(review_card(t, tasks, found[t["id"]], mapstate) for t in g)
+            h.extend(review_card(t, tasks, found[t["id"]], mapstate, store) for t in g)
         if alone:
             if groups:
                 h.append(f"<h3 class=ghead id=g-independent{'' if k is None else '-' + esc(k)}>Independent</h3>")
-            h.extend(review_card(t, tasks, found[t["id"]], mapstate) for t in alone)
+            h.extend(review_card(t, tasks, found[t["id"]], mapstate, store) for t in alone)
     return h
 
 

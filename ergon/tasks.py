@@ -1542,6 +1542,8 @@ def review(args):
         by_epic.setdefault(t.get("epic") or "", []).append(t)
     # shared mode: who has approved each two-person task so far, and how many more it needs
     apr = _gitops.approvals() if any(two_person(t) for t in waiting) else None
+    from . import serve as _serve  # serve imports tasks at load time
+    store = _serve.load_restatements() if waiting else {}
     for eid, group in sorted(by_epic.items()):
         print(f"\n{eid + '  ' + epics[eid]['title'] if eid in epics else '(no epic)'}")
         for t in sorted(group, key=lambda t: t["id"]):
@@ -1556,6 +1558,8 @@ def review(args):
                 print("         no options and no single: line: nobody said whether a second variant meets the rule")
             if apr and two_person(t):
                 print(f"         two-person: {apr.tally(t)}")
+            for ln in _serve.restate_lines(t, store):  # T-388: an agent's reading, from `ergon restate`
+                print(ln)
     if not waiting and not briefs:
         print("nothing awaiting approval")
     else:
