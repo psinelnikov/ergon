@@ -439,7 +439,7 @@ class Project(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve() / "proj"
         git_init(self.root)
         self.env = clean_env()
-        self.ergon("init")
+        self.ergon("init", "--unsigned")  # T-426: a new config is signed by default
         if self.config:
             (self.root / ".ergon.toml").write_text(textwrap.dedent(self.config))
         if not self.journal:
@@ -539,8 +539,79 @@ class TestBasics(Project):
         gi = (self.root / ".gitignore").read_text()
         for line in ("tasks/items/", "tasks/epics/", "tasks/runs/", ".claude/worktrees/"):
             self.assertIn(line, gi)
-        self.ergon("init")  # idempotent
+        cfg = (self.root / ".ergon.toml").read_text()
+        r = self.ergon("init")  # idempotent
         self.assertEqual((self.root / ".gitignore").read_text(), gi)
+        # T-426: an existing config without [signing] is left as it is, and init says what that means
+        self.assertEqual((self.root / ".ergon.toml").read_text(), cfg)
+        self.assertIn("approvals here are unsigned", r.stdout)
+
+    def fresh(self, name="fresh"):
+        root = Path(self.tmp.name).resolve() / name
+        git_init(root)
+        return root
+
+    def test_init_signs_a_new_project_by_default(self):
+        # T-426: a human's init writes [signing] and the commit-msg hook, and prints the key and
+        # approvers-file steps; it makes no key and writes no approvers file itself
+        root = self.fresh()
+        r = self.ergon("init", cwd=root)
+        cfg = (root / ".ergon.toml").read_text()
+        self.assertIn('\n[signing]\napprovers = ".ergon/approvers"\n', cfg)
+        hook = root / ".git" / "hooks" / "commit-msg"
+        self.assertIn("ergon hook commit-msg", hook.read_text())
+        self.assertIn("git config user.signingkey", r.stdout)
+        self.assertIn("Then add your key to .ergon/approvers", r.stdout)
+        self.assertIn("commit it to main yourself", r.stdout)
+        self.assertIn("Commit .ergon.toml to main too", r.stdout)
+        self.assertFalse((root / ".ergon").exists())
+        self.assertEqual(sh("git", "config", "--get", "user.signingkey", cwd=root, check=False).stdout, "")
+        self.assertEqual(sh("git", "status", "--porcelain", "--", ".ergon", cwd=root).stdout, "")
+        # and it holds: a hand-written stamp counts for nothing, and approving fails closed until set up
+        self.ergon("new", "task", "Sneak", "--tier", "haiku", cwd=root)
+        stamp(next((root / "tasks").rglob("T-001-*.md")))
+        r = self.ergon("check", cwd=root, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("T-001: ready, but its approval doesn't verify", r.stdout)
+        r = self.ergon("next", cwd=root)
+        self.assertIn("left out because their approval doesn't verify: T-001", r.stdout)
+
+    def test_init_unsigned_leaves_signing_out(self):
+        root = self.fresh()
+        r = self.ergon("init", "--unsigned", cwd=root)
+        cfg = (root / ".ergon.toml").read_text()
+        self.assertNotIn("\n[signing]", cfg)
+        from ergon import config
+        self.assertEqual(cfg, config.CONFIG_TEMPLATE)  # the template, nothing added
+        self.assertFalse((root / ".git" / "hooks" / "commit-msg").exists())
+        self.assertIn("approvals here are unsigned", r.stdout)
+        self.assertNotIn("user.signingkey", r.stdout)
+
+    def test_init_refuses_in_an_agent_shell(self):
+        # T-426: no config, so no [signing] and no unsigned project either; it says whose step it is
+        for flags in ((), ("--unsigned",), ("--hooks",)):
+            for var in ("CLAUDECODE", "AI_AGENT"):
+                root = self.fresh(f"agent-{var}-{len(flags) and flags[0][2:]}")
+                r = self.ergon("init", *flags, cwd=root, check=False, env=clean_env(**{var: "1"}))
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("refused: running inside an agent shell", r.stderr)
+                self.assertIn("is a human's step", r.stderr)
+                self.assertFalse((root / ".ergon.toml").exists())
+                self.assertFalse((root / ".git" / "hooks" / "commit-msg").exists())
+                self.assertFalse((root / ".gitignore").exists())
+
+    def test_init_leaves_existing_signing_untouched(self):
+        # T-426: a project that already has [signing] keeps its config byte for byte (its own path too)
+        root = self.fresh()
+        text = 'trunk = "main"\nstate = "tasks"\n\n[signing]\napprovers = "keys/allowed"   # ours\n'
+        (root / ".ergon.toml").write_text(text)
+        r = self.ergon("init", cwd=root)
+        self.assertEqual((root / ".ergon.toml").read_text(), text)
+        self.assertIn("already exists; leaving it", r.stdout)
+        self.assertIn("Then add your key to keys/allowed", r.stdout)  # its path, not the default
+        self.assertFalse((root / ".git" / "hooks" / "commit-msg").exists())  # not ours to add unasked
+        r = self.ergon("init", "--unsigned", cwd=root)  # --unsigned is for a new config only
+        self.assertEqual((root / ".ergon.toml").read_text(), text)
 
     def test_unconfigured_repo(self):
         other = Path(self.tmp.name).resolve() / "other"
