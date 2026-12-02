@@ -2156,6 +2156,34 @@ class TestEpicBranch(Project):
         self.assertEqual(branches.strip(), "")
 
 
+    def test_bookkeeping_moves_work_from_the_main_checkout(self):
+        """T-451: only status=doing is tied to the epic's checkout; ready/blocked/done/dropped are
+        queue bookkeeping on shared task files and work from anywhere."""
+        self.ergon("new", "epic", "Big thing")
+        approve_epic(self)
+        for n in ("One", "Two"):
+            self.ergon("new", "task", n, "--tier", "sonnet", "--epic", "E-001")
+        for t in ("T-001", "T-002"):
+            stamp(self.task_file(t))
+        self.ergon("set", "T-001", "status=doing", check=False)  # opens the worktree, refuses
+        self.assertTrue((self.root / ".claude" / "worktrees" / "E-001").is_dir())
+        r = self.ergon("set", "T-001", "status=doing", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cd there", r.stdout + r.stderr)
+        for st in ("blocked", "ready"):
+            self.ergon("set", "T-001", f"status={st}")
+            self.assertIn(f"status: {st}", self.task_file("T-001").read_text())
+        # done with no citing commit warns, from main; finishing the last open task closes the epic
+        wt = self.root / ".claude" / "worktrees" / "E-001"
+        self.ergon("set", "T-001", "status=doing", cwd=wt)
+        r = self.ergon("set", "T-001", "status=done")
+        self.assertIn("cites T-001", r.stdout + r.stderr)
+        self.ergon("set", "T-002", "status=doing", cwd=wt)
+        self.ergon("set", "T-002", "status=done")  # set has no dropped move (AGENT_MOVES); close does that
+        self.assertIn("status: done", self.task_file("T-002").read_text())
+        self.assertIn("status: done", next((self.root / "tasks/epics").glob("E-001-*/EPIC.md")).read_text())
+
+
 class TestTidyWorktrees(Project):
     def wt(self, eid):
         path = self.root / ".claude" / "worktrees" / eid

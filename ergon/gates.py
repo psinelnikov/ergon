@@ -121,9 +121,9 @@ def setf(args):
             for note in _concepts.fn_notes({"touches": val}, _concepts.fn_map()):
                 print(f"{args.id}: touches: {note}", file=sys.stderr)
         item[key] = val
-    if epic and new_status:
+    if epic and new_status == "doing":  # only starting work is tied to the branch's checkout (T-451)
         try:
-            _gitops.enter_epic(epic, starting=new_status == "doing")
+            _gitops.enter_epic(epic, starting=True)
         except _gitops.GitError as err:
             raise SystemExit(str(err))
     if is_task and any(kv.partition("=")[0] == "epic" for kv in args.pairs):
