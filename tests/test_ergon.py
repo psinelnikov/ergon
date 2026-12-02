@@ -535,6 +535,34 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(mini, tomllib.loads(text))
 
 
+class TestRunParallelTimeout(unittest.TestCase):
+    def test_hung_test_fails_by_name_and_run_ends(self):
+        # T-432: a test past --test-timeout is an ERROR naming it; the other test still passes.
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "hang_mod.py").write_text(textwrap.dedent("""\
+                import time, unittest
+                class T(unittest.TestCase):
+                    def test_sleeps(self):
+                        time.sleep(120)
+                    def test_passes(self):
+                        pass
+                """))
+            env = {**os.environ, "PYTHONPATH": d + os.pathsep + os.environ.get("PYTHONPATH", "")}
+            start = time.time()
+            r = subprocess.run([sys.executable, str(Path(__file__).parent / "run_parallel.py"),
+                                "--test-timeout", "2", "-j", "2", "hang_mod"],
+                               capture_output=True, text=True, env=env, timeout=60)
+            took = time.time() - start
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 1, out)
+        self.assertLess(took, 30, out)
+        self.assertIn("ERROR: hang_mod.T.test_sleeps\n", out)
+        self.assertIn("timed out after 2 s", out)
+        self.assertNotIn("hang_mod.T.test_passes", out.split("Ran ")[0].split("running ")[1].split("\n", 1)[1])
+        self.assertIn("FAILED (errors=1)", out)
+        self.assertIn("Ran 2 tests", out)
+
+
 class TestDispatchHelp(Project):
     def test_help_mentions_conflict_rounds(self):
         self.assertIn("conflict_rounds", self.ergon("dispatch", "--help").stdout)
