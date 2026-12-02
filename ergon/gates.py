@@ -1342,8 +1342,14 @@ SHELL_WRITE = re.compile(r"\bsed\s+(-\w+\s+)*-i|\bperl\s+-\w*i|(?<![0-9&>])>(?!\
 TAR_WRITE = re.compile(r"\btar\s+[xcru]|\btar\s[^;&|]*(\s-\w*[xcru]|--(extract|create|append|update|get))")
 # The human-only commands as plain text. human_cmd falls back to it for text it can't split into
 # words and for strings handed to a program that runs them as code (bash -c, python -c, ssh, ...).
-HUMAN_CMD = re.compile(r"\bergon(?:\.py)?[\"']?\s+(approve|reject|close|accept|answer|sync|pin|choose)\b|\breview\s+(-i|--interactive)\b")
+HUMAN_CMD = re.compile(r"\bergon(?:\.py)?[\"']?\s+(approve|reject|close|accept|answer|sync|pin|choose|init)\b|"
+                       r"\breview\s+(-i|--interactive)\b")
 HUMAN_VERBS = {"approve", "reject", "close", "accept", "answer", "sync", "pin", "choose"}
+# Human-only verbs that count only after a program the text names as ergon (T-447). `init` is git's
+# verb too (and many tools'), so a program that's still an expansion ahead of it (`$GIT init`) is let
+# through, unlike one ahead of a HUMAN_VERBS verb (`$E approve`, T-249). The CLI's own refusal
+# (in_agent_shell) sees only CLAUDECODE / AI_AGENT; this holds in every harness in EDGES.
+ERGON_ONLY_VERBS = {"init"}
 # Programs that run a string argument or their stdin as code: what's quoted for them is a command.
 CODE_RUNNER = re.compile(r"(?:ba|da|z|k|mk|c|tc|fi|a)?sh|busybox|eval|env|ssh|su|watch|script|tmux|screen|"
                          r"parallel|flock|expect|osascript|python[0-9.]*|pypy[0-9.]*|perl|ruby|node|nodejs|"
@@ -2419,7 +2425,7 @@ def _runs_human(cmd, cmds):
             at = next((m for m, a in enumerate(rest) if not a.startswith("-")), None)
             if at is None:
                 continue
-            if rest[at] in HUMAN_VERBS or (ergon and _unseen(rest[at])):
+            if rest[at] in HUMAN_VERBS or (ergon and (rest[at] in ERGON_ONLY_VERBS or _unseen(rest[at]))):
                 return True
             if rest[at] == "review" and any(a == "-i" or (a.startswith("--i") and "--interactive".startswith(a))
                                             for a in rest[at + 1:]):
@@ -2427,7 +2433,7 @@ def _runs_human(cmd, cmds):
     return False
 
 
-HUMAN_MSG = ("approve / reject / close / accept / answer / sync / pin / choose / review -i are human-only; ask the "
+HUMAN_MSG = ("approve / reject / close / accept / answer / sync / pin / choose / init / review -i are human-only; ask the "
              "user to run them in their own terminal")
 # The sections GIT_COMMAND_KEYS names keys in: `git config --rename-section user alias` turns keys the
 # guard never read as commands (user.name) into ones git runs. The include sections too: renaming one

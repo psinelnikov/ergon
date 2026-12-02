@@ -1168,6 +1168,45 @@ class TestBasics(Project):
             self.assertIn("can't read this gemini hook payload", gemini(None, None, raw=bad), bad)
         self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"gemini"})
 
+    def test_guard_refuses_init_in_every_harness(self):
+        """T-447: `ergon init` (any flags) is human-only at the guard, so it holds in a harness that sets
+        neither CLAUDECODE nor AI_AGENT. `init` counts only after a program named as ergon: git's init,
+        sync's --init flag and a program still an expansion (`$GIT init`) aren't read as it."""
+        import unittest.mock
+        from ergon import gates as G
+        from ergon.gates import human_cmd
+        shell = {"claude": "Bash", "codex": "Bash", "gemini": "run_shell_command", "cursor": "Shell"}
+        self.assertEqual(set(G.EDGES), set(shell))  # a new harness needs its shell tool named here
+
+        def guard(harness, command):
+            event = {"tool_name": shell[harness], "tool_input": {"command": command}, "cwd": str(self.root)}
+            if harness == "gemini":
+                event["hook_event_name"] = "BeforeTool"
+            return self.ergon("hook", "guard", "--harness", harness, inp=json.dumps(event)).stdout
+
+        self.assertFalse({"CLAUDECODE", "AI_AGENT"} & set(self.env))  # a harness that sets neither
+        refused = ["ergon init", "ergon init --unsigned", "ergon init --hooks --unsigned", "ergon --x init",
+                   "cd x && ergon init --unsigned", "python3 ergon.py init", "bash -c 'ergon init --unsigned'",
+                   "git -c alias.x='!ergon init --unsigned' x"]
+        allowed = ["git init", "git init --bare x", "git -C x init", "GIT=git; $GIT init", "$GIT init",
+                   "git commit -m 'ergon init'", "grep -n 'ergon init' README.md"]
+        for harness in shell:
+            for cmd in refused:
+                self.assertIn(G.HUMAN_MSG, guard(harness, cmd), (harness, cmd))
+            for cmd in allowed:
+                self.assertEqual(guard(harness, cmd).strip(), "", (harness, cmd))
+        for cmd in refused:
+            self.assertTrue(human_cmd(cmd), cmd)
+        for cmd in allowed:
+            self.assertFalse(human_cmd(cmd), cmd)
+        # `ergon sync --init` is refused as sync (human-only already), never as init: without sync
+        # among the human-only verbs, its --init flag alone doesn't count
+        self.assertTrue(human_cmd("ergon sync --init"))
+        with unittest.mock.patch.object(G, "HUMAN_VERBS", G.HUMAN_VERBS - {"sync"}):
+            self.assertFalse(human_cmd("ergon sync --init"))
+            self.assertFalse(human_cmd("ergon sync --init --join"))
+            self.assertTrue(human_cmd("ergon init --unsigned"))
+
     def test_guard_human_cmd_only_real_calls(self):
         """T-044: a human-only verb in a grep pattern or a commit message is data; a real call is
         refused wherever it sits in the command."""
