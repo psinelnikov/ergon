@@ -14843,7 +14843,16 @@ class TestStanding(DispatchProject):
             try:
                 os.killpg(pid, signal.SIGKILL)  # the supervisor leads its own session; the loop is in its group
             except OSError:
-                pass
+                return
+            # SIGKILL is async: wait until the whole group is gone, so nothing still writes under
+            # tasks/ when the temp dir is removed (T-439: rmtree "Directory not empty").
+            end = time.time() + 10
+            while time.time() < end:
+                try:
+                    os.killpg(pid, 0)
+                except OSError:
+                    return
+                time.sleep(0.02)
 
     def alive(self, pid):
         try:
