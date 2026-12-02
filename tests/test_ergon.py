@@ -673,6 +673,19 @@ class TestBasics(Project):
         self.assertIn("warning: T-001: pin: last", r.stdout)
         self.assertEqual(r.returncode, 0)
 
+    def test_check_warns_on_unsigned_local_mode(self):
+        # T-446: local mode without [signing] (here: `init --unsigned`) warns and still exits 0
+        r = self.ergon("check", check=False)
+        self.assertIn("warning: local mode with no [signing]", r.stdout)
+        self.assertIn("`ergon init`", r.stdout)
+        self.assertEqual(r.returncode, 0)
+        # [signing] in the working tree: no warning
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + '\n[signing]\napprovers = ".ergon/approvers"\n')
+        r = self.ergon("check", check=False)
+        self.assertNotIn("no [signing]", r.stdout)
+        self.assertEqual(r.returncode, 0)
+
     def test_check_names_a_dropped_dependency(self):
         # T-390: a task waiting on a dropped one waits forever; check names it and how to clear it
         for title in ("Base", "Other", "Waits"):
