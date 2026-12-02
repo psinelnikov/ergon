@@ -2,7 +2,7 @@
 
     python3 tests/run_parallel.py                      # every test, one worker per core
     python3 tests/run_parallel.py -j 4                 # four workers
-    python3 tests/run_parallel.py test_ergon.TestAccept test_serve   # only these
+    python3 tests/run_parallel.py test_dispatch.TestAccept test_serve   # only these
     python3 tests/run_parallel.py -v                   # a line per test with its time
 
 Most tests build a throwaway git repo and drive the real CLI, so each is isolated and they can
@@ -42,7 +42,7 @@ def flatten(suite):
 
 def collect(names):
     """The test cases to run: everything discover finds under tests/, or only the named
-    modules, classes and methods (as unittest names them, e.g. test_ergon.TestAccept)."""
+    modules, classes and methods (as unittest names them, e.g. test_dispatch.TestAccept)."""
     ld = loader()
     suite = ld.loadTestsFromNames(names) if names else ld.discover(TESTS, top_level_dir=TESTS)
     return list(flatten(suite))  # a module that can't be imported comes back as a _FailedTest
@@ -79,7 +79,7 @@ def run_here(test):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Run the test suite in parallel (standard library only).")
-    ap.add_argument("names", nargs="*", help="test modules, classes or methods, e.g. test_ergon.TestAccept "
+    ap.add_argument("names", nargs="*", help="test modules, classes or methods, e.g. test_dispatch.TestAccept "
                                               "(default: every test under tests/)")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1,
                     help="worker processes (default: one per core, %(default)s here)")

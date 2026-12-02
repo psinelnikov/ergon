@@ -1,0 +1,412 @@
+"""Tests for `ergon prep` (split from test_ergon.py, T-436); shared fixtures live in test_ergon.py.
+
+Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
+"""
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_ergon import ERGON, PrepProject, clean_env, sh, stamp  # noqa: E402
+
+
+class TestPrepFunctions(PrepProject):
+    """T-326: fill, grade, tag, quiz, mock and arch as functions: each due() lists only what is
+    stale, each run picks only that, returns {ran, wrote, cost, warning} and never raises on a
+    failed claude call."""
+
+    def test_grade_picks_only_stale_tasks(self):
+        from ergon import grade as G
+        self.assertEqual(G.due(), ["T-001", "T-002", "T-003", "T-004"])
+        with self.patched():
+            info, _ = self.quiet(G.run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((sorted(info["wrote"]), info["cost"], info["warning"]),
+                         (["T-001", "T-002", "T-003", "T-004"], 0.25, None))
+        self.assertEqual(G.due(), [])
+        with self.patched():  # nothing stale: no call at all
+            info, _ = self.quiet(G.run)
+        self.assertEqual((info["ran"], info["wrote"], info["cost"], len(self.calls)), ([], {}, 0, 1))
+        self.edit("T-002")
+        self.assertEqual(G.due(), ["T-002"])
+        with self.patched():
+            info, _ = self.quiet(G.run)
+        self.assertEqual(list(info["wrote"]), ["T-002"])  # the anchors were asked about, not rewritten
+        self.assertIn("T-002", info["ran"])
+
+    def test_fill_picks_only_tasks_with_gaps(self):
+        from ergon import fill as F
+        self.assertEqual(sorted(F.due()), ["T-001", "T-002", "T-003", "T-004"])
+        with self.patched():
+            info, out = self.quiet(F.run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((sorted(info["ran"]), sorted(info["wrote"]), info["cost"], info["warning"]),
+                         (["T-001", "T-002", "T-003", "T-004"], ["T-001", "T-002", "T-003", "T-004"], 0.25, None))
+        self.assertEqual(F.due(), {})
+        self.ergon("new", "task", "Bare one", "--tier", "haiku")
+        self.assertEqual(list(F.due()), ["T-005"])
+        with self.patched():
+            info, _ = self.quiet(F.run)
+        self.assertEqual(self.calls[-1], ("fill", ["T-005"]))
+
+    def test_tag_picks_only_stale_tags(self):
+        from ergon import concepts as C
+        self.assertEqual(C.due(), ["T-001", "T-002", "T-003", "T-004"])
+        with self.patched():
+            info, _ = self.quiet(C.run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((sorted(info["wrote"]), info["cost"], info["warning"]),
+                         (["T-001", "T-002", "T-003", "T-004"], 0.25, None))
+        self.assertEqual(C.due(), [])
+        self.edit("T-003")
+        self.assertEqual(C.due(), ["T-003"])
+        with self.patched():
+            info, _ = self.quiet(C.run)
+        self.assertEqual((info["ran"], list(info["wrote"])), (["T-003"], ["T-003"]))
+
+    def test_quiz_picks_only_tasks_without_current_questions(self):
+        from ergon import cli
+        stamp(self.task_file("T-004"))  # not proposed: no quiz
+        self.assertEqual(cli.quiz_due(), ["T-001", "T-002", "T-003"])
+        with self.patched():
+            info, _ = self.quiet(cli.quiz_run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((info["ran"], sorted(info["wrote"]), info["cost"], info["warning"]),
+                         (["T-001", "T-002", "T-003"], ["T-001", "T-002", "T-003"], 0.25, None))
+        self.assertEqual(cli.quiz_due(), [])
+        self.edit("T-001")
+        self.assertEqual(cli.quiz_due(), ["T-001"])
+        with self.patched():
+            info, _ = self.quiet(cli.quiz_run)
+        self.assertEqual((info["ran"], list(info["wrote"]), info["kept"]), (["T-001"], ["T-001"], 2))
+
+    def test_restate_picks_only_proposed_tasks_with_a_missing_or_stale_restatement(self):
+        from ergon import cli
+        self.assertEqual(cli.restate_due(), ["T-001", "T-002", "T-003", "T-004"])
+        with self.patched():
+            info, _ = self.quiet(cli.restate_run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((sorted(info["wrote"]), info["cost"], info["warning"]),
+                         (["T-001", "T-002", "T-003", "T-004"], 0.25, None))
+        self.assertEqual(cli.restate_due(), [])
+        self.edit("T-003")  # an edited brief's restatement is stale
+        self.assertEqual(cli.restate_due(), ["T-003"])
+        with self.patched():
+            info, _ = self.quiet(cli.restate_run)
+        self.assertEqual((self.calls[-1], list(info["wrote"])), (("restate", ["T-003"]), ["T-003"]))
+
+    def test_mock_picks_only_visible_tasks_with_a_stale_mock(self):
+        from ergon import mock as M
+        self.assertEqual(M.due(), ["T-001", "T-003"])  # touch ergon/serve.py, in ui.serve
+        with self.patched():
+            info, _ = self.quiet(M.run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((info["ran"], sorted(info["wrote"]), info["cost"], info["warning"]),
+                         (["T-001", "T-003"], ["T-001", "T-003"], 0.5, None))
+        self.assertEqual(M.due(), [])
+        self.edit("T-003")
+        self.assertEqual(M.due(), ["T-003"])
+
+    def test_mock_with_no_ids_skips_a_current_mock_and_says_so(self):
+        import argparse
+        from ergon import mock as M
+        with self.patched():
+            self.quiet(M.run, todo=["T-001"])
+            args = argparse.Namespace(ids=[], model="sonnet", budget=None)
+            _, out = self.quiet(M.mock, args)
+        self.assertEqual(self.calls[-1], ("mock", ["T-003"]))
+        self.assertIn("skip T-001: mock current", out)
+        out = self.ergon("mock").stdout  # both current now: no claude is run at all
+        self.assertIn("every proposed task that touches a visible part has a current mock (T-001 T-003)", out)
+        self.assertIn("default: proposed tasks that change something visible and have no current mock",
+                      " ".join(self.ergon("mock", "-h").stdout.split()))
+
+    def test_arch_picks_only_epics_with_a_stale_plan_and_needs_a_map(self):
+        from unittest import mock
+        from ergon import concepts as C
+        from ergon import config as _config
+        self.assertEqual(C.arch_due(), ["E-001"])
+        with self.patched():
+            info, _ = self.quiet(C.arch_run, "sonnet", 1.0)
+        self.check_shape(info)
+        self.assertEqual((info["ran"], list(info["wrote"]), info["cost"], info["warning"]),
+                         (["E-001"], ["E-001"], 0.25, None))
+        self.assertEqual(C.arch_due(), [])
+        f = next((self.root / "tasks" / "epics").rglob("EPIC.md"))
+        f.write_text(f.read_text() + "\nMore of the plan.\n")
+        self.assertEqual(C.arch_due(), ["E-001"])
+        with mock.patch.object(_config, "CONCEPTS", None):
+            self.assertEqual((C.arch_due(), C.due()), ([], []))
+
+    def test_a_failed_claude_call_is_a_warning_not_an_exit(self):
+        from ergon import cli
+        from ergon import concepts as C
+        from ergon import fill as F
+        from ergon import grade as G
+        from ergon import mock as M
+        for name, run in (("grade", G.run), ("fill", F.run), ("tag", C.run), ("quiz", cli.quiz_run),
+                          ("restate", cli.restate_run), ("mock", M.run), ("arch", C.arch_run)):
+            with self.subTest(step=name), self.patched(self.broken):
+                info, _ = self.quiet(run, "sonnet", 1.0)
+                self.check_shape(info)
+                self.assertIn(f"ergon {name}: claude failed (rate limited); nothing written", info["warning"])
+                self.assertEqual((info["wrote"], info["cost"]), ({}, 0))
+        self.assertEqual((sorted(F.due()), G.due(), C.due(), cli.quiz_due(), cli.restate_due(), M.due(),
+                          C.arch_due()),
+                         (["T-001", "T-002", "T-003", "T-004"], ["T-001", "T-002", "T-003", "T-004"],
+                          ["T-001", "T-002", "T-003", "T-004"], ["T-001", "T-002", "T-003", "T-004"],
+                          ["T-001", "T-002", "T-003", "T-004"], ["T-001", "T-003"], ["E-001"]))
+
+    def test_quiz_and_restate_failures_name_the_parse_verdict(self):
+        # T-404: like grade (T-403), a reply that doesn't parse says why, so a reply cut off
+        # mid-JSON reads apart from a complete but misshapen one; the verdict is reply_verdict's
+        from ergon import cli
+        cut = '[{"task": "T-001", "question": "What'
+        def cut_off(text, model, budget, who="grade", **kw):
+            self.calls.append((who, []))
+            return {"result": cut, "total_cost_usd": 0.25}
+        with self.patched(cut_off):
+            for name, run in (("quiz", cli.quiz_run), ("restate", cli.restate_run)):
+                with self.subTest(step=name):
+                    info, _ = self.quiet(run, "sonnet", 1.0)
+                    self.check_shape(info)
+                    self.assertIn(f"ergon {name}: claude's reply wasn't a JSON array ", info["warning"])
+                    self.assertIn("(Unterminated string starting at char 31 of 36: "
+                                  "the reply stops mid-JSON (truncated)); nothing written:", info["warning"])
+                    self.assertEqual(info["wrote"], {})
+
+    def test_the_commands_still_exit_non_zero_on_a_failed_call(self):
+        r = self.ergon("grade", check=False, env=clean_env(PATH="/usr/bin:/bin"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("ergon grade: `claude` isn't on PATH", r.stderr)
+        r = self.ergon("tag", check=False, env=clean_env(PATH="/usr/bin:/bin"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("ergon tag: `claude` isn't on PATH", r.stderr)
+
+
+class TestPrep(PrepProject):
+    """T-327: `ergon prep` runs fill, grade, tag, quiz, mock and arch in that order, each only on
+    what is stale and only when `prep` in .ergon.toml lists it, within --budget-total."""
+
+    def prep(self, *argv):
+        import argparse
+        from ergon import prep as P
+        args = argparse.Namespace(dry_run="--dry-run" in argv, model="sonnet", budget=1.0, budget_total=None)
+        with self.patched():
+            return self.quiet(P.prep, args)[1]
+
+    def rows(self):
+        from ergon import history as H
+        return [r for r in H.read() if r.get("event") == "prepped"]
+
+    def test_dry_run_lists_each_steps_stale_items_and_calls_nothing(self):
+        out = self.prep("--dry-run")
+        self.assertEqual(self.calls, [])
+        self.assertIn("fill     would run on 4: T-001 T-002 T-003 T-004", out)
+        self.assertIn("grade    would run on 4: T-001 T-002 T-003 T-004", out)
+        self.assertIn("restate  would run on 4: T-001 T-002 T-003 T-004", out)
+        self.assertIn("mock     would run on 2: T-001 T-003", out)
+        self.assertIn("arch     would run on 1: E-001", out)
+        self.assertEqual(self.rows(), [])
+
+    def test_runs_the_stale_steps_in_order_then_nothing_is_stale(self):
+        out = self.prep()
+        self.assertEqual([who for who, _ in self.calls], ["fill", "grade", "tag", "quiz", "restate", "mock", "mock", "arch"])
+        self.assertIn("fill     wrote T-001 T-002 T-003 T-004; $0.25", out)
+        self.assertIn("restate  wrote T-001 T-002 T-003 T-004; $0.25", out)
+        self.assertIn("mock     wrote T-001 T-003; $0.50", out)
+        self.assertIn("total  $2.00", out)
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["steps"], {"fill": 0.25, "grade": 0.25, "tag": 0.25, "quiz": 0.25,
+                                            "restate": 0.25, "mock": 0.5, "arch": 0.25})
+        self.assertEqual(rows[0]["cost"], 2.0)
+        n = len(self.calls)
+        out = self.prep("--dry-run")
+        self.assertIn("nothing is stale; no call would be made", out)
+        out = self.prep()
+        self.assertIn("nothing is stale; no call made", out)
+        self.assertEqual((len(self.calls), len(self.rows())), (n, 1))
+        self.edit("T-002")  # an edited brief makes its grade, tags, quiz and restatement stale, nothing else
+        self.prep()
+        self.assertEqual(self.calls[n:], [("grade", self.calls[n][1]), ("tag", ["T-002"]), ("quiz", ["T-002"]),
+                                          ("restate", ["T-002"])])
+
+    def test_a_step_left_out_of_prep_is_skipped_and_dry_run_says_off(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + 'prep = ["grade", "quiz"]\n')
+        from ergon import config as _config
+        _config.configure(self.root)
+        out = self.prep("--dry-run")
+        for s in ("fill", "tag", "restate", "mock", "arch"):
+            self.assertIn(f"{s:<7}  off (left out of prep in .ergon.toml)", out)
+        self.assertIn("quiz     would run on 4", out)
+        out = self.prep()
+        self.assertEqual([who for who, _ in self.calls], ["grade", "quiz"])
+        self.assertIn("fill     off (left out of prep in .ergon.toml)", out)
+        self.assertEqual(self.rows()[0]["steps"], {"grade": 0.25, "quiz": 0.25})
+        cfg.write_text(cfg.read_text().replace('prep = ["grade", "quiz"]', "prep = []"))
+        _config.configure(self.root)
+        self.assertIn("ergon prep: off", self.prep())
+        cfg.write_text(cfg.read_text().replace("prep = []", 'prep = ["fill", "lint"]'))
+        r = self.ergon("check", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("prep is a list of steps from", r.stderr)
+
+    def test_prep_leaves_an_approved_briefs_digest_unchanged(self):
+        from ergon import tasks as _tasks
+        stamp(self.task_file("T-004"))
+        before = _tasks.brief_digest(_tasks.parse(self.task_file("T-004")))
+        self.prep()
+        after = self.task_file("T-004").read_text()
+        self.assertEqual(_tasks.brief_digest(_tasks.parse(self.task_file("T-004"))), before)
+        self.assertRegex(after, r"(?m)^cod: \d+")  # grade and tag did write it, outside the digest
+        self.assertRegex(after, r"(?m)^concepts: \[model\.tasks\]")
+        self.assertNotIn("It does x.", after)  # fill never wrote its brief
+        self.assertIn("It does x.", self.task_file("T-001").read_text())
+
+    def test_no_new_step_starts_once_the_total_is_spent(self):
+        import argparse
+        from ergon import prep as P
+        budgets = []
+        def fake(text, model, budget, who="grade", **kw):
+            budgets.append((who, budget))
+            return self.fake(text, model, budget, who, **kw)
+        args = argparse.Namespace(dry_run=False, model="sonnet", budget=1.0, budget_total=0.3)
+        with self.patched(fake):
+            _, out = self.quiet(P.prep, args)
+        self.assertEqual(budgets, [("fill", 0.3), ("grade", 0.3 - 0.25)])
+        self.assertIn("tag      the $0.30 cap is spent", out)
+        self.assertIn("total  $0.50", out)
+        self.assertEqual(self.rows()[0]["steps"], {"fill": 0.25, "grade": 0.25})
+
+    def test_the_command_and_its_setting_are_documented(self):
+        flat = lambda t: " ".join(t.split())
+        out = flat(self.ergon("-h").stdout)
+        self.assertIn("ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]", out)
+        self.assertIn("`prep = []` turns prep off", out)
+        for doc in (ERGON.parent / "README.md", ERGON.parent / "skills" / "ergon" / "SKILL.md"):
+            text = flat(doc.read_text())
+            self.assertIn("ergon prep", text, doc)
+            self.assertIn('prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch"]', text, doc)
+
+
+class TestDispatchPrep(PrepProject):
+    """T-328: each dispatch scan that finds stale prep work runs one prep job in a --jobs slot,
+    within --budget-total; not while the cap is spent, the usage limit holds or prep is off."""
+
+    def setUp(self):
+        super().setUp()
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + "limit_probe = false\n")
+        sh("git", "commit", "-qam", "config", cwd=self.root)
+        self.bindir = Path(self.tmp.name) / "bin"
+        self.bindir.mkdir()
+        (self.bindir / "claude").write_text("#!/bin/sh\nexit 1\n")  # dispatch wants one on PATH; prep calls grade.call
+        (self.bindir / "claude").chmod(0o755)
+        from ergon import config as _config
+        _config.configure(self.root)
+
+    def dispatch(self, fn=None, **kw):
+        import argparse
+        from unittest import mock
+        from ergon import dispatch as D
+        a = dict(tier=None, epic=None, ids=None, max=None, jobs=3, permission_mode="auto", timeout=60,
+                 budget=1.0, budget_total=None, budget_pct=100, watch=False, interval=0.05, escalate=False,
+                 until_done=0, dry_run=False)
+        a.update(kw)
+        with self.patched(fn), mock.patch.dict(os.environ, {"PATH": f"{self.bindir}:{os.environ['PATH']}"}):
+            return self.quiet(D.dispatch, argparse.Namespace(**a))[1]
+
+    def prepped(self):
+        from ergon import history as H
+        return [r for r in H.read() if r.get("event") == "prepped"]
+
+    def test_a_plain_run_runs_one_prep_job_and_its_summary_shows_the_cost(self):
+        out = self.dispatch(dry_run=True)
+        self.assertIn("would run  prep  fill on T-001 T-002 T-003 T-004; grade on T-001 T-002 T-003 T-004", out)
+        self.assertIn("arch on E-001", out)
+        self.assertEqual(self.calls, [])
+        out = self.dispatch()
+        self.assertEqual([who for who, _ in self.calls], ["fill", "grade", "tag", "quiz", "restate", "mock", "mock", "arch"])
+        self.assertIn("1 prep run(s), $2.00: wrote E-001, T-001, T-002, T-003, T-004", out)
+        self.assertEqual(len(self.prepped()), 1)
+        n = len(self.calls)
+        out = self.dispatch()  # nothing stale: no job, no call
+        self.assertEqual(len(self.calls), n)
+        self.assertNotIn("prep run(s)", out)
+        self.assertNotIn("would run  prep", self.dispatch(dry_run=True))
+
+    def test_its_cost_counts_toward_the_budget_total(self):
+        budgets = []
+
+        def fake(text, model, budget, who="grade", **kw):
+            budgets.append((who, budget))
+            return self.fake(text, model, budget, who, **kw)
+        out = self.dispatch(fake, watch=True, budget_total=0.3)
+        self.assertEqual(budgets, [("fill", 0.3), ("grade", 0.3 - 0.25)])
+        self.assertIn("1 prep run(s), $0.50", out)
+        self.assertIn("budget cap $0.30 reached (spent $0.50)", out)
+
+    def test_no_prep_when_the_cap_is_spent_the_limit_holds_or_it_is_off(self):
+        from unittest import mock
+        from ergon import config as _config
+        from ergon import limits as _limits
+        out = self.dispatch(budget_total=1.0, budget_pct=0)  # a $0 cap: spent before anything starts
+        self.assertEqual(self.calls, [])
+        self.assertNotIn("prep run(s)", out)
+        # the usage limit holds: a parked task, and the probe says the limit is still on
+        self.ergon("new", "task", "Parked", "--tier", "sonnet", "--touches", "a.py")
+        f = self.task_file("T-005")
+        reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        f.write_text(f.read_text().replace("status: proposed", f"status: blocked\nlimited: {reset} worker"))
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text().replace("limit_probe = false\n", ""))
+        _config.configure(self.root)
+        with mock.patch.object(_limits, "probe", lambda: None), \
+                mock.patch.object(_limits, "active", lambda now=None: {"limited": {"resets_at": time.time() + 3600}}):
+            out = self.dispatch(max=1)
+        self.assertIn("still limited", out)
+        self.assertEqual(self.calls, [])
+        cfg.write_text(cfg.read_text().replace("prep = []\n", "") + "limit_probe = false\nprep = []\n")
+        _config.configure(self.root)
+        self.assertNotIn("would run  prep", self.dispatch(dry_run=True))
+        self.dispatch(max=1)  # max: a drain would wait for T-005's reset
+        self.assertEqual((self.calls, self.prepped()), ([], []))
+
+    def test_a_failing_step_is_not_asked_again_until_its_brief_changes(self):
+        from unittest import mock
+        from ergon import prep as P
+        calls, scans = [], []
+        real_due = P.due
+
+        def failing(text, model, budget, who="grade", **kw):
+            calls.append((who, "T-002" in text))
+            raise SystemExit(f"ergon {who}: claude failed (rate limited); nothing written")
+
+        def due():
+            scans.append(1)
+            if len(scans) == 8:  # a few scans in: a human edits T-002's brief
+                self.edit("T-002")
+            if len(scans) == 16:  # and later stops the watch
+                os.kill(os.getpid(), signal.SIGINT)
+            return real_due()
+        with mock.patch.object(P, "due", due):
+            out = self.dispatch(failing, watch=True, budget_total=5.0)
+        self.assertGreaterEqual(len(scans), 16)
+        rows = self.prepped()
+        self.assertEqual(len(rows), 2, out)  # once at the start, once after the edit; not every scan
+        self.assertEqual(rows[0]["cost"], 0)
+        first = len(calls) // 2
+        self.assertEqual(calls[:first], calls[first:])  # the second job asked the same steps again
+        self.assertIn("2 prep run(s), $0.00", out)
+
+    def test_docs_say_when_dispatch_runs_prep(self):
+        flat = lambda t: " ".join(t.split())
+        for doc in (ERGON.parent / "README.md", ERGON.parent / "skills" / "ergon" / "SKILL.md"):
+            text = flat(doc.read_text())
+            self.assertIn("`would run prep`", text, doc)  # flattened: the line itself has two spaces
+            self.assertIn("each dispatch scan", text, doc)
