@@ -66,12 +66,12 @@ def parse(out):
 def _probe_out():
     """The probe call's stream-json output, or None: probes off, `claude` failed or timed out.
     Never raises."""
-    from . import dispatch as _dispatch  # dispatch imports this module
+    from . import worker as _worker  # worker imports this module
     try:
         if not enabled():
             return None
         with tempfile.TemporaryDirectory() as cwd:  # no project hooks or CLAUDE.md to load
-            return _dispatch.run_proc(["claude", "-p", "--model", "haiku", "--max-turns", "1",
+            return _worker.run_proc(["claude", "-p", "--model", "haiku", "--max-turns", "1",
                                        "--max-budget-usd", str(PROBE_BUDGET),
                                        "--output-format", "stream-json", "--verbose", "Reply: ok"],
                                       cwd, PROBE_TIMEOUT)[0]

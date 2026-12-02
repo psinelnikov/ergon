@@ -1,0 +1,173 @@
+# The one rule in full
+
+Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
+
+`SKILL.md` gives the rule in short; this is every case and mechanism behind it.
+
+## The one rule: humans approve, agents execute
+
+- Every task an agent creates starts `status: proposed`. That includes tasks from breaking down an
+  epic.
+- **Epics are gated the same way.** Agents may propose epics: `ergon new epic` writes `status:
+  proposed`. Only a human's `ergon approve E-NNN` approves the brief (Why / When it's done / Goal /
+  Out of scope / Constraints), stamps `approved:` and opens the epic. Until then `next`, `start`,
+  `set … status=doing` and dispatch leave its tasks alone, even approved ones. Once it's open,
+  `ergon approve E-NNN` approves its proposed tasks, as before. To turn a brief down instead, a
+  human runs `ergon reject E-NNN --reason R` on the proposed epic: it becomes `dropped`, the reason
+  kept in its file and a `rejected` history row (in shared mode a signed state commit with an
+  `Ergon-Reject: E-NNN` trailer), and its tasks are never offered or started. Like approving, that
+  acts on the brief alone and says so: the epic's proposed tasks stay proposed until the human names
+  the dropped epic again, which drops them. On an epic that isn't proposed, `ergon reject E-NNN`
+  drops its proposed tasks, as before. In shared mode the epic's approval is signed over its brief's
+  digest like a task's, so editing an approved Goal, Why or When it's done un-approves the epic: its
+  tasks stop being offered, `check` fails, and a human approves it again. Epics from before this
+  rule (open or done with no `approved:`) count as approved in local mode without `[signing]` only.
+  In shared mode, and with `[signing]`, an open epic counts only if its signed approval verifies,
+  stamp or no stamp, so an old unstamped one (or one a clone without the guard pushed) holds its
+  tasks back and fails `check` until a human runs `ergon approve E-NNN` on it, which approves its
+  brief again. `set` won't move an epic into or out of `proposed`, and the guard refuses agent edits
+  of an epic file's `status:` or `approved:`, and a new `EPIC.md` that isn't `proposed`.
+- Only a human moves a task to `ready`: either `ergon approve <ID|E-ID>` from their own terminal (it
+  refuses inside agent shells and asks for confirmation), or by hand-editing `status: ready` +
+  `approved: <name> <date>` (which counts for nothing in shared mode or with `[signing]`, where only
+  a signed approval does).
+- **One exception: follow-ups that aren't features.** A FOUND line from a dispatched worker
+  (Dispatch below) is approved by inheritance from the task that found it, and dispatch files it
+  straight to `ready`, only if all six of these hold when it is filed:
+  1. its `category:` is `bugfix`, `refactor` or `chore` (empty or unknown counts as `feature`);
+  2. its tier isn't `human`;
+  3. its `touches:` is non-empty and no entry falls under a `[[protect]]` rule, whatever that rule's
+     `min_tier`;
+  4. its depth is at most `follow_up_depth` (`.ergon.toml`, default 3; `0` turns this off). Depth is
+     the length of its `source:` chain of auto-approved tasks back to a human-approved root: a
+     follow-up of a human-approved task is depth 1, a follow-up of that one depth 2;
+  5. approvals aren't signed. In shared mode, or with `[signing]`, an approval is a signature over
+     one task's brief, and a parent's signature can't vouch for a task that didn't exist when it was
+     signed, so follow-ups stay `proposed` there;
+  6. its `## Done when` isn't empty: a follow-up with nothing to work or review against waits for a
+     human (its Notes line says `ergon fill <ID>` writes one).
+
+  On top of these, the run that found it must have finished `done` (or held for `accept`), so a
+  reviewer, where one is set, passed what it reported; a blocked, vetoed or asking run files every
+  FOUND line `proposed`. A feature always waits for a human. The stamp says where the approval came
+  from: `approved: auto bugfix follow-up of T-095 (root T-095, Pavel Sinelnikov 2026-11-17)`, and an
+  `approved` history row records `by: auto` with `parent`, `root` and `depth`. `ergon check` holds
+  an `auto` stamp to the six conditions for as long as the task is open. It also checks that the
+  stamp names the task's `source:` and `category:`, and that its parent is validly approved itself
+  (human, or `auto` all the way up). It reports a task that fails any of these, so a hand-written
+  `auto` stamp on a feature fails `check`; dispatch skips such a task, and the commit-msg hook
+  refuses a commit citing it. The hook also refuses a commit citing a task whose epic's brief isn't
+  approved (`proposed`, dropped, or in shared mode open without a signed approval that verifies).
+  The guard and `ergon set` refuse an agent's change to `category:` or `touches:` of an
+  auto-approved task, so a follow-up can't be relabelled or widened after it was approved. To take
+  such a task over, a human edits it back to `proposed` (its `status:` and `approved:`) and approves
+  it, or drops it.
+- **Agents never write `approved:`, never set `status: ready` on a proposed task, and never work a
+  task that isn't `ready`.** `ergon set` enforces this, and `ergon check` fails on any task past
+  `proposed` that has no stamp. The plugin's PreToolUse hook (`ergon hook guard`) also refuses agent
+  edits that change a task file's `status:`, `approved:`, `asking:`, `answered:` or `pin:`, or the
+  `Chosen:` line under its `## Options` (adding, changing or removing it), or the `touches:` or
+  `tier:` of a task past `proposed` (part of what a human approved: changing either is a re-plan, so
+  a dispatched worker ends `RESULT: blocked — re-plan: <why>`; `ergon set` refuses both from an
+  agent shell or a `task/` branch too), shell writes to task files, any write to `<state>/runs/`
+  (`history.jsonl` and the run logs),
+  `approve`/`reject`/`close`/`accept`/`answer`/`pin`/`choose`/`review -i`, and touching
+  `CLAUDECODE`/`AI_AGENT`.
+  Its Stop hook runs `check` once before a session ends. All of it is a speed bump, not security.
+  Bypassing it breaks this rule. (The guard refuses edits to `pin:` as well.)
+- **An agent never edits code outside an approved task's worktree.** Code changes through a task:
+  file it with `ergon new task`, wait for a human to approve it, and it is worked in its own
+  worktree (dispatch makes one per task, `ergon start` one per epic). In the trunk's checkout the
+  guard refuses the edit even when the human asked for it directly: file the task, or ask them to
+  make the change themselves. An agent's edit left in the trunk's checkout makes dispatch's merges
+  there fail over local changes, so the guard refuses an agent's Edit, Write, MultiEdit or
+  NotebookEdit of a file git tracks in the trunk's checkout (the main worktree), and the shell
+  writes whose target it can name (a redirect, `tee`, `sed -i`, `rm`, `mv`, `cp`, `git rm`/`mv`,
+  also inside `bash -c` or after a `cd`), and says to file a task instead. Task files under
+  `<state>/` (through `ergon new`/`set`, and Edit of a body), `.claude/` scratch, new untracked
+  files and reads stay allowed, and so does everything in a task's or epic's worktree. Like the rest
+  of the guard, a speed bump: a write it can't name the target of (`python -c`, `git apply`) passes,
+  and a human's own shell is never checked.
+- **Pins are a human's too.** `ergon pin <ID> first|last|clear` (human only: it refuses inside agent
+  shells) sets or clears the `pin:` field, which puts a task first or last in the order whatever its
+  score (see Priority). It reorders only, so it asks for no confirmation.
+- **Humans accept output too, where the project asks for it.** A task marked for acceptance (its own
+  `accept: yes`, or an `[[accept]]` rule in `.ergon.toml` matching its tier or `touches:`) stops at
+  `status: review` when dispatch would land it: verify and any reviewer agent have passed, the
+  branch and worktree are kept, nothing is merged. Only a human moves it on: `ergon accept
+  <ID|E-ID>` lands it (the merge dispatch would have done, then the epic closes if that was its last
+  task), and `ergon reject <ID> --reason R` sends it back to `ready` with the reason in its Notes.
+  Both refuse inside agent shells and ask for confirmation, like `approve`. **Agents never move a
+  task out of `review`, never take `accept:` off a task, and never run `accept`.** `set` refuses the
+  move, and the guard refuses the file edits and the command.
+- **Answers are a human's too.** `ergon answer <ID> "<text>"` (or `ergon answer <ID>` to pick from
+  the worker's options) steers what an approved task does, so it is gated like `approve`: it refuses
+  inside agent shells, asks for confirmation, and the guard refuses it from a tool call. It is never
+  to be exposed over HTTP. An answer only steers: it never changes `approved:`, tier, `touches:` or
+  `accept:`. A question that needs one of those is a re-plan. Edit the task yourself, or close it
+  and file a new one.
+- **Choices are a human's too, when there is one to make.** Every feature an agent proposes
+  (category `feature`, or empty: `ergon new task`, a breakdown block, a worker's FOUND line, `ergon
+  learn`) is judged by the smallest-thing rule: "Build the smallest thing that meets the real
+  requirements, and make its invariants explicit so it can be hardened or replaced later." If one
+  variant meets it, the feature is filed as that one approach with no `## Options` and a `single:`
+  line in its frontmatter saying why no second variant meets the rule (`ergon new task … --single
+  "<why>"`), and a human approves it as usual; `ergon show` and `ergon review` print that line. Only
+  when two or more variants meet it and the pick is a genuine human decision does the agent give a
+  crux and those variants as peer alternatives, none recommended, as the task's `## Options` section
+  (`ergon new task … --crux "<what the choice turns on>" --option "<lens>: <approach> | <optimizes
+  for> | <gives up> | <regret if>" --option "…"`, 2 to 4, one option per lens: minimal, durable,
+  operator, risk, defer; most real choices are minimal vs durable, operator and risk rarely). In an
+  agent shell `new task` refuses a feature with neither `--single` nor options, `--single` beside
+  options or on a bugfix, refactor or chore, and malformed options, and names each problem. `ergon
+  check` fails a `single:` with no text or beside an `## Options` section, and warns on a proposed
+  feature an agent filed (`source:` a task, a breakdown or `learn`) with neither. A worker building
+  a feature states the invariants its change relies on, in the code or its tests. An option's
+  optional fact fields (`Size`, `Complexity`, `Uncertainty`, `Reuse`, `Example strength`, `Example
+  weakness`, `Touches`, `Tier fit`, `Leaves behind`, `Undo cost`, `Upgrade path`, `Assumes`,
+  `Checked`, `Precedent`, `You'll notice`, `Done when changes`, `Combines with`) go after its fourth
+  part as `| <Label>: <text>` parts, in any order and any left out, e.g. `--option "minimal: … | … |
+  … | … | Assumes: one worker | Touches: ergon/serve.py"`; the crux's `Settled by:` goes the same
+  way, `--crux "<what the choice turns on> | Settled by: <fact>"`. A bugfix, refactor or chore needs
+  none, and outside an agent shell plain `--option "<approach>"` text writes an unmarked numbered
+  list. A human picks lens options by name, one lens or several to combine them (`ergon choose T-NNN
+  operator minimal` writes `Chosen: minimal + operator by <name> <date>`, lenses in lens order: the
+  worker builds what the named options share and takes each one's distinct part), a numbered list by
+  exactly one number (`ergon choose T-NNN <N>`), or `ergon choose T-NNN --own "<text>"` for an
+  approach of their own (`ergon choose T-NNN` alone offers the options and takes lens names, a
+  number or their own words, as `c` in `review -i` does). It refuses an unknown or repeated lens, a
+  lens on a numbered list and a number on lens options. It is gated like `approve`: it refuses
+  inside agent shells, prints the options and asks for confirmation, and the guard refuses it from a
+  tool call. It works on a `proposed` task with an `## Options` section only. It writes (or
+  replaces) `Chosen: <lens>[ + <lens> ...] by <name> <date>`, `Chosen: <N> by <name> <date>` or
+  `Chosen: own by <name> <date> — <text>` as the section's first line and records a `chosen` history
+  row (`option`, `text`, and for a lens choice `options`, the list of lenses). A confirmed choice
+  also approves the task, as `ergon approve` would (in `review -i`, `c` writes the choice and `a`
+  approves). `ergon approve` and `review -i`'s approve refuse a task whose `## Options` has no
+  `Chosen:` line and name `ergon choose`; a task with no `## Options` section is approved as before.
+  `ergon check` fails a task past `proposed` whose options have no choice (so a hand-written
+  `status: ready` can't skip it), and a malformed section: fewer than 2 numbered items, a
+  lens-format section that breaks its rules (see the task file format), or a `Chosen:` line that
+  doesn't read, names a number not in the list, or names a lens the section lacks (or one twice).
+  The section, choice included, is in the brief digest, so in shared mode the signed approval covers
+  the choice. A choice steers only: it never changes `tier`, `touches:` or `accept:`. If the chosen
+  option needs a different tier or touches, the human edits those before the choice is confirmed —
+  confirming approves.
+- Reviewing a long queue: `ergon review -i [--epic E-00N] [--tier T]` walks it one item at a time,
+  in three groups. Proposed work, each epic brief due for approval just before its tasks (a proposed
+  epic, or in shared mode an open one whose stamp doesn't verify): for a brief it prints the Why,
+  When it's done, Goal, Out of scope and Constraints and offers approve / reject (a proposed brief
+  only: drops it as `ergon reject E-NNN` does, its tasks stay proposed) / open in `$EDITOR` / skip,
+  where approving does what `ergon approve E-NNN` does for a brief (signed in shared mode; the epic
+  opens and its tasks stay `proposed`); for a task, approve / reject / change tier / open in
+  `$EDITOR` / skip, plus `c` to choose for a task with options (the choice alone: `a` still
+  approves, and is refused until it has one); rejecting, brief or task, asks for the reason — there
+  is no dropping without one. `ergon review` lists proposed tasks with options and no choice under
+  AWAITING A CHOICE, each with its options, instead of with the tasks to approve. `--tier` leaves
+  briefs out (they have none); `--epic` keeps that epic's brief. Tasks awaiting an answer
+  (`asking`): it prints the worker's questions and offers `a` to answer, which does what `ergon
+  answer` does (same confirmation, same Notes line, the task goes `ready`; it lands at once), or
+  skip. Tasks held on a review veto: `p` to save the finding as a policy, or skip. Human only, like
+  `approve`.
+- Pick work with `ergon next --tier <your tier>`. Take only tasks at your tier or below. To run many
+  at once, see Dispatch below.

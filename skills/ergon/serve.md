@@ -1,0 +1,100 @@
+# Web board and prep: serve, quiz, restate, mock, prep, journal
+
+Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
+
+## Web board: `ergon serve`
+
+`ergon serve [PATH] [--port N] [--bind 127.0.0.1]` starts a read-only web view of the tracker
+(standard library only, no assets fetched). Pages: `/` the board (open work by status and tier,
+epics with progress, what waits on a human, live `doing` state), `/review` (what to read before
+approving: proposed epics with their Why, When it's done, Goal, Out of scope and Constraints and the
+command to approve them, then proposed tasks grouped by `depends:` (linked chains together in
+dependency order, each group with its own approve command; unlinked tasks under "Independent" by
+tier), a dependency map per epic (then one for tasks with no epic), a card per task with What and
+Done when, findings from files such as missing `file:line` citations or touches, empty Done when /
+`tier_why` / touches and dead depends, a multiple-choice quiz scored in the page, and the approve
+command to copy; the page approves nothing), `/metrics` (stats, review, latency, trust pyramid,
+tokens; `?epic=&since=&until=`), `/e/E-NNN` (the epic's journal entry, then its replay timeline),
+`/t/T-NNN` (a task's brief, history, runs and `claude --resume` commands, and with a concept map the
+tasks it relates to), `/runs/NAME` (one raw file from `<state>/runs/`). It only answers GET and
+HEAD, writes nothing, runs no git and launches no claude. Task text is escaped; the Host header must
+be `localhost` or an IP literal.
+
+Several projects: each `ergon serve` process serves one project, the one around PATH (default: the
+cwd's). With no `--port` it takes the first free port from 4300 up (4301, 4302, ..., up to 4399) and
+prints `ergon serve: http://127.0.0.1:4301/  (<project>, read-only; ...)`, so `ergon serve ~/code/a`
+and then `ergon serve ~/code/b` just work. Ports follow the start order, so bookmarks can move: pass
+`--port N` for a fixed one (a taken `--port` is an error, never moved). Every page names its project
+in the title and the header.
+
+Options: `/review` and `/t/T-NNN` show a task's `## Options` as a numbered list with none
+recommended (a lens section shows its crux and fields in lens order; every chosen lens is marked
+with who and when), with an `ergon choose T-NNN <lens>` command per lens, one for a combination and
+one for `--own` while nothing is chosen (`ergon choose T-NNN N` per option on a numbered list), and
+none once chosen. `/review`'s approve command leaves out tasks with options and no choice (listed as
+"choose first"), findings flag a proposed feature with no options or no choice, and the board counts
+and lists "awaiting choice". Serve takes no input.
+
+The quiz comes from `ergon quiz [--all] [--per 2] [--model sonnet] [--budget USD]`, since serve
+can't launch claude. It runs one `claude -p` with no tools over the proposed briefs and writes
+`<state>/runs/quiz/quiz-<time>.json`. Each question carries its task ID and a hash of that task's
+brief, and `/review` hides it once the task changes or stops being `proposed`. A second run keeps
+the questions that are still current and asks only about tasks without one. It's safe for agents to
+run (it writes only that file), but it costs a sonnet call.
+
+An agent's reading of each proposed brief comes from `ergon restate [--all] [--model haiku]
+[--budget USD]`. It runs one `claude -p` with no tools (haiku by default) that restates each brief
+in two or three plain sentences, saying what will change for a user and what won't. Each restatement
+goes in `<state>/runs/restate/restate.json`, keyed by the hash of the brief it read. `ergon review`,
+the interactive review and `/review` show it under the brief, marked as the agent's reading, and
+hide it once the brief changes. A second run restates only tasks with no current one; `ergon prep`
+(and dispatch's prep job) runs it as its `restate` step. A restatement with recommendation wording
+is refused with a warning, not stored. It's safe for agents to run (it writes only that file).
+
+`ergon mock [T-NNN ...] [--model sonnet] [--budget USD]` draws a script-free mock of each named
+task's planned result into `<state>/runs/mock/`, checked against a fixed layout schema. With no IDs
+it mocks the proposed tasks that change something visible (`ui.serve` or `ui.stats` in the concept
+map, or `ergon/cli.py`) whose mock is missing or stale, and says which ones it skipped as current;
+name a task to mock it again.
+
+Prep steps as functions. `fill`, `grade`, `tag`, `quiz`, `restate`, `mock` and `arch` each have a
+`due()` that lists what is stale for it, using the step's own check (fill: blank parts, `fill.due`;
+grade: no current `graded:` stamp, `grade.due`; tag: no current `tagged:` stamp, `concepts.due`;
+quiz: no current question in the newest quiz, `cli.quiz_due`; restate: a proposed task with no
+restatement for its current brief, `cli.restate_due`; mock: a visible proposed task with a missing
+or stale mock, `mock.due`; arch: a proposed or open epic with a missing or stale planned map, only
+with `concepts`, `concepts.arch_due`), and a run function (`fill.run`, `grade.run`, `concepts.run`,
+`cli.quiz_run`, `cli.restate_run`, `mock.run`, `concepts.arch_run`) shaped like `learn.run`: it
+takes a model and a per-call budget, asks claude only about what is due, and returns `{ran, wrote,
+cost, warning}`. A failed claude call or an unreadable reply is the warning, not an exit. The
+commands wrap these functions; their output and exit codes are as before.
+
+`ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]` runs those steps in
+order (fill, grade, tag, quiz, restate, mock, arch; fill first, since it edits briefs and makes the
+rest stale), each only on what its `due()` calls stale; a step with nothing stale makes no call.
+`--budget` caps each call, and no new step starts once `--budget-total` is spent. It prints what
+each step wrote and the total cost, and writes one `prepped` history row with each step's cost; a
+step that warns makes it exit non-zero after the rest run. `--dry-run` lists each step's stale items
+(or says nothing is stale) and asks nothing. `prep = ["fill", "grade", "tag", "quiz", "restate",
+"mock", "arch"]` in `.ergon.toml` is the default; leave a step out to turn it off (`--dry-run` says
+it is off), `prep = []` turns prep off. It never changes an approved brief's digest. Dispatch runs
+prep too: each dispatch scan, plain runs and `--watch` alike, that finds something stale submits one
+prep job in a `--jobs` slot (one at a time). Each of its calls is capped at `--budget` and at what's
+left of `--budget-total`, and its cost counts toward that cap. It doesn't run while the cap is
+spent, while the usage limit holds, or with `prep = []`. A run asks again about an item only once
+its brief changes, so a step whose reply keeps failing isn't asked every scan. `--dry-run` lists it
+as `would run  prep` with each step's stale items, and the run summary prints prep's cost.
+
+The epic journal comes from `ergon journal [E-NNN ...] [--all] [--model sonnet] [--budget USD]`, for
+the same reason. One `claude -p` per epic (no tools, empty folder) gets the epic's Why / When it's
+done (if filled) / Goal / Out of scope / Constraints, its tasks, its history rows and the commits
+citing them, and writes `<state>/runs/journal/E-NNN-<time>.json` (`{generated, model, cost, epic,
+body}`; the newest wins, older ones stay). No IDs: epics with no entry or newer history rows;
+`--all`: every epic. `/e/E-NNN` shows the newest entry (escaped) above the timeline, or `no journal
+entry yet: ergon journal E-NNN`. Finishing an epic writes its entry too, after the state lock is
+released, unless `journal = false` in `.ergon.toml`; a failing `claude` only warns.
+
+**There is no login.** It listens on loopback by default. Any other `--bind` prints a warning:
+anyone who can reach that address reads every task brief, run log, cost and session ID. Bind only an
+interface you trust (a tailnet IP), never a public or shared network. Agents don't need it; it's for
+humans watching dispatch.
