@@ -9959,6 +9959,36 @@ class TestAutoApprove(DispatchProject):
         self.assertIn("## Done when\n- x holds\n", text)
         self.assertNotIn("no Done when", text)
 
+    def fill_touches(self, tid="T-002", touches="a.py"):
+        """What fill does to a TOUCHES-less follow-up: write touches:, then ask for a second chance."""
+        from ergon import config as _config
+        from ergon import dispatch as _dispatch
+        _config.configure(self.root)
+        f = self.task_file(tid)
+        f.write_text(re.sub(r"(?m)^touches:.*$", f"touches: [{touches}]", f.read_text(), count=1))
+        return _dispatch.inherit_after_fill(tid)
+
+    def test_follow_up_without_touches_is_approved_once_fill_writes_them(self):
+        self.found("Fix X — y breaks\nDONE WHEN: ok\nCATEGORY: bugfix")
+        self.assert_proposed()
+        self.assertTrue(self.fill_touches())
+        self.assertEqual(self.status("T-002"), "ready")
+        self.assertIn(f"\napproved: {self.STAMP}\n", self.task_file("T-002").read_text())
+        row = [r for r in history(self.root) if r["task"] == "T-002" and r["event"] == "approved"]
+        self.assertEqual([(r["by"], r["parent"], r["depth"], r["touches"]) for r in row],
+                         [("auto", "T-001", 1, ["a.py"])])
+        self.assertFalse(self.fill_touches())  # already approved: no second stamp
+
+    def test_follow_up_of_an_unfinished_run_stays_proposed_after_fill(self):
+        self.found("Fix X — y breaks\nDONE WHEN: ok\nCATEGORY: bugfix", result="RESULT: blocked — nope")
+        self.assertFalse(self.fill_touches())
+        self.assert_proposed()
+
+    def test_follow_up_of_a_feature_stays_proposed_after_fill(self):
+        self.found("Fix X — y breaks\nDONE WHEN: ok\nCATEGORY: feature")
+        self.assertFalse(self.fill_touches())
+        self.assert_proposed()
+
     def test_follow_up_stops_at_the_budget_cap(self):
         self.ergon("new", "task", "Source", "--tier", "sonnet")
         stamp(self.task_file("T-001"))
