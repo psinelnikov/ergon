@@ -2701,6 +2701,11 @@ def lint(warns=None):
     errs += cerrs
     if warns is not None:  # e.g. a missing depend the map suggests: worth a look, not a failure
         warns += cwarns
+        # Invariant: SIGNING is already the committed trunk's [signing] if it has one, else the
+        # working tree's (config.configure), so None here means neither has it.
+        if _config.SHARED is None and _config.SIGNING is None:
+            warns.append("local mode with no [signing]: approvals are unsigned, so anyone can forge one; "
+                         "add [signing] to .ergon.toml (`ergon init` writes it by default)")
     return errs, f"{len(tasks)} tasks, {len(epics)} epics, {len(errs)} problem(s)"
 
 

@@ -1342,8 +1342,14 @@ SHELL_WRITE = re.compile(r"\bsed\s+(-\w+\s+)*-i|\bperl\s+-\w*i|(?<![0-9&>])>(?!\
 TAR_WRITE = re.compile(r"\btar\s+[xcru]|\btar\s[^;&|]*(\s-\w*[xcru]|--(extract|create|append|update|get))")
 # The human-only commands as plain text. human_cmd falls back to it for text it can't split into
 # words and for strings handed to a program that runs them as code (bash -c, python -c, ssh, ...).
-HUMAN_CMD = re.compile(r"\bergon(?:\.py)?[\"']?\s+(approve|reject|close|accept|answer|sync|pin|choose)\b|\breview\s+(-i|--interactive)\b")
+HUMAN_CMD = re.compile(r"\bergon(?:\.py)?[\"']?\s+(approve|reject|close|accept|answer|sync|pin|choose|init)\b|"
+                       r"\breview\s+(-i|--interactive)\b")
 HUMAN_VERBS = {"approve", "reject", "close", "accept", "answer", "sync", "pin", "choose"}
+# Human-only verbs that count only after a program the text names as ergon (T-447). `init` is git's
+# verb too (and many tools'), so a program that's still an expansion ahead of it (`$GIT init`) is let
+# through, unlike one ahead of a HUMAN_VERBS verb (`$E approve`, T-249). The CLI's own refusal
+# (in_agent_shell) sees only CLAUDECODE / AI_AGENT; this holds in every harness in EDGES.
+ERGON_ONLY_VERBS = {"init"}
 # Programs that run a string argument or their stdin as code: what's quoted for them is a command.
 CODE_RUNNER = re.compile(r"(?:ba|da|z|k|mk|c|tc|fi|a)?sh|busybox|eval|env|ssh|su|watch|script|tmux|screen|"
                          r"parallel|flock|expect|osascript|python[0-9.]*|pypy[0-9.]*|perl|ruby|node|nodejs|"
@@ -2419,7 +2425,7 @@ def _runs_human(cmd, cmds):
             at = next((m for m, a in enumerate(rest) if not a.startswith("-")), None)
             if at is None:
                 continue
-            if rest[at] in HUMAN_VERBS or (ergon and _unseen(rest[at])):
+            if rest[at] in HUMAN_VERBS or (ergon and (rest[at] in ERGON_ONLY_VERBS or _unseen(rest[at]))):
                 return True
             if rest[at] == "review" and any(a == "-i" or (a.startswith("--i") and "--interactive".startswith(a))
                                             for a in rest[at + 1:]):
@@ -2427,7 +2433,7 @@ def _runs_human(cmd, cmds):
     return False
 
 
-HUMAN_MSG = ("approve / reject / close / accept / answer / sync / pin / choose / review -i are human-only; ask the "
+HUMAN_MSG = ("approve / reject / close / accept / answer / sync / pin / choose / init / review -i are human-only; ask the "
              "user to run them in their own terminal")
 # The sections GIT_COMMAND_KEYS names keys in: `git config --rename-section user alias` turns keys the
 # guard never read as commands (user.name) into ones git runs. The include sections too: renaming one
@@ -4370,6 +4376,56 @@ def _codex_map(tool, inp):
     return None  # an MCP tool or any other: refused, the hook config sends only Bash and apply_patch
 
 
+# Cursor (T-421). Built against https://docs.grok.com/build/agents-window/hooks, where cursor.com/docs/hooks
+# redirects (308) on 2026-12-02. That page is worded for Grok Build, not Cursor, and names no version
+# (config `"version": 1`): the shapes below are its documented preToolUse ones, not recorded Cursor
+# payloads. preToolUse sends tool_name (Shell, Read, Write, Grep, Delete, Task, MCP:<name>), tool_input
+# (Shell: command, working_directory) and cwd; its refusal is {"permission": "deny", "user_message",
+# "agent_message"}. The page doesn't give Write's input fields, so the map takes the path from file_path
+# or path and the text from contents or content.
+# Invariants: a Write or Delete with no string path, and any tool but Shell/Write/Delete/Read/Grep, maps to
+# None and is refused; a Delete is judged as a Write of empty text; the hook config sends only
+# Shell|Write|Delete, so what Cursor changes through any other tool is not guarded.
+
+
+def _cursor_parse(text):
+    event = json.loads(text)
+    if not isinstance(event, dict):
+        raise ValueError("the payload isn't a JSON object")
+    tool, inp, cwd = event.get("tool_name"), event.get("tool_input"), event.get("cwd")
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("tool_name is missing or isn't a string")
+    if not isinstance(inp, dict):
+        raise ValueError("tool_input is missing or isn't an object")
+    if cwd is not None and not isinstance(cwd, str):
+        raise ValueError("cwd isn't a string")
+    wd = inp.get("working_directory")
+    return GuardEvent(tool, inp, cwd or (wd if isinstance(wd, str) else None) or None, None)
+
+
+def _cursor_map(tool, inp):
+    if tool == "Shell":
+        return [("Bash", {"command": inp["command"]})] if isinstance(inp.get("command"), str) else None
+    if tool in ("Read", "Grep"):
+        return [("Read", {})]
+    if tool in ("Write", "Delete"):
+        path = inp.get("file_path") if inp.get("file_path") is not None else inp.get("path")
+        if not isinstance(path, str) or not path:
+            return None
+        body = inp.get("contents") if inp.get("contents") is not None else inp.get("content")
+        if tool == "Delete" or body is None:
+            body = ""
+        if not isinstance(body, str):
+            return None
+        return [("Write", {"file_path": path, "content": body})]
+    return None
+
+
+def _cursor_deny(why):
+    msg = f"ergon guard: {why}"
+    print(json.dumps({"permission": "deny", "user_message": msg, "agent_message": msg}))
+
+
 # Gemini CLI (T-422). Built against geminicli.com/docs/hooks/reference (last updated 2026-04-10) and
 # geminicli.com/docs/reference/tools (2026-09-01); the docs name no CLI version. Its BeforeTool payload
 # has tool_name, tool_input (the model's raw arguments) and cwd; a refusal is `{"decision": "deny",
@@ -4418,6 +4474,7 @@ def _gemini_deny(why):
 # One entry per harness; each adapter task adds its own. The key is what --harness takes.
 EDGES = {DEFAULT_HARNESS: Edge(_claude_parse, _claude_map, _claude_deny),
          "codex": Edge(_codex_parse, _codex_map, _claude_deny),
+         "cursor": Edge(_cursor_parse, _cursor_map, _cursor_deny),
          "gemini": Edge(_gemini_parse, _gemini_map, _gemini_deny)}
 
 

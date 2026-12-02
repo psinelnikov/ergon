@@ -226,7 +226,8 @@ class TestRelated(ConceptProject):
         set_field(self.task_file("T-002"), "depends", "[T-005]")
         set_field(self.task_file("T-001"), "depends", "[T-002]")
         self.assertIn("MISSING DEPENDS\n  none", self.ergon("related", "T-001").stdout)
-        self.assertNotIn("warning:", self.ergon("check").stdout)
+        # the unsigned local-mode warning (T-446) is not what this test is about
+        self.assertNotIn("warning: T-", self.ergon("check").stdout)
 
     def test_untagged_and_unknown(self):
         set_field(self.task_file("T-003"), "concepts", "[]")
@@ -613,7 +614,8 @@ class TestNoMap(Project):
         self.ergon("new", "task", "One", "--tier", "haiku")
         set_field(self.task_file("T-001"), "concepts", "[made.up]")
         r = self.ergon("check")
-        self.assertEqual(r.stdout.strip(), "1 tasks, 0 epics, 0 problem(s)")
+        self.assertTrue(r.stdout.strip().endswith("\n1 tasks, 0 epics, 0 problem(s)"), r.stdout)  # after the unsigned warning (T-446)
+        self.assertNotIn("concepts", r.stdout)
         for cmd in (("related", "T-001"), ("tag",)):
             r = self.ergon(*cmd, check=False)
             self.assertNotEqual(r.returncode, 0)
