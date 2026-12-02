@@ -2156,6 +2156,34 @@ class TestEpicBranch(Project):
         self.assertEqual(branches.strip(), "")
 
 
+    def test_bookkeeping_moves_work_from_the_main_checkout(self):
+        """T-451: only status=doing is tied to the epic's checkout; ready/blocked/done/dropped are
+        queue bookkeeping on shared task files and work from anywhere."""
+        self.ergon("new", "epic", "Big thing")
+        approve_epic(self)
+        for n in ("One", "Two"):
+            self.ergon("new", "task", n, "--tier", "sonnet", "--epic", "E-001")
+        for t in ("T-001", "T-002"):
+            stamp(self.task_file(t))
+        self.ergon("set", "T-001", "status=doing", check=False)  # opens the worktree, refuses
+        self.assertTrue((self.root / ".claude" / "worktrees" / "E-001").is_dir())
+        r = self.ergon("set", "T-001", "status=doing", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cd there", r.stdout + r.stderr)
+        for st in ("blocked", "ready"):
+            self.ergon("set", "T-001", f"status={st}")
+            self.assertIn(f"status: {st}", self.task_file("T-001").read_text())
+        # done with no citing commit warns, from main; finishing the last open task closes the epic
+        wt = self.root / ".claude" / "worktrees" / "E-001"
+        self.ergon("set", "T-001", "status=doing", cwd=wt)
+        r = self.ergon("set", "T-001", "status=done")
+        self.assertIn("cites T-001", r.stdout + r.stderr)
+        self.ergon("set", "T-002", "status=doing", cwd=wt)
+        self.ergon("set", "T-002", "status=done")  # set has no dropped move (AGENT_MOVES); close does that
+        self.assertIn("status: done", self.task_file("T-002").read_text())
+        self.assertIn("status: done", next((self.root / "tasks/epics").glob("E-001-*/EPIC.md")).read_text())
+
+
 class TestTidyWorktrees(Project):
     def wt(self, eid):
         path = self.root / ".claude" / "worktrees" / eid
@@ -3447,6 +3475,46 @@ class TestDispatch(DispatchProject):
         cfg.write_text("overlap = 2\n" + cfg.read_text())
         dry = self.ergon("dispatch", "--dry-run").stdout
         self.assertRegex(dry, r"held       T-002 behind T-001: .*different bases")
+
+    def base_tasks(self, *specs, overlap=3):
+        """Two approved epics, then one task per (epic or None, touches) in `specs`, all ready."""
+        for name in ("Big thing", "Other thing"):
+            self.ergon("new", "epic", name)
+        approve_epic(self, "E-001")
+        approve_epic(self, "E-002")
+        for i, (epic, tt) in enumerate(specs, 1):
+            self.ergon("new", "task", f"Job {i}", "--tier", "sonnet", *(["--touches", tt] if tt else []),
+                       *(["--epic", epic] if epic else []))
+            stamp(self.task_file(f"T-{i:03d}"))
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(f"overlap = {overlap}\n" + cfg.read_text())
+
+    def test_different_bases_stay_held_whatever_overlap(self):
+        """T-438 (Chosen: defer): two tasks on different bases that share a path are held even when
+        `overlap` would let them run beside each other, epic against main and epic against epic."""
+        self.base_tasks(("E-001", "x.py"), ("E-002", "x.py"), (None, "x.py"))
+        dry = self.ergon("dispatch", "--dry-run").stdout
+        self.assertIn("held       T-002 behind T-001: different bases (E-002 and E-001)", dry)
+        self.assertIn("held       T-003 behind T-001: different bases (main and E-001)", dry)
+        self.assertNotIn("beside", dry)
+        self.env["FAKE_SLEEP"] = "1"
+        self.ergon("dispatch", "--jobs", "3")
+        held = {r["task"]: r["why"] for r in history(self.root) if r["event"] == "held"}
+        self.assertIn("different bases", held.get("T-002", ""), held)
+        self.assertEqual(sorted(held), ["T-002", "T-003"])
+        self.assertEqual([r.get("beside") for r in history(self.root) if r["event"] == "dispatched"], [None] * 3)
+
+    def test_different_bases_keep_the_other_holds(self):
+        """T-438: across bases a gate file, a reproduction path or a missing touches: still holds, and
+        the held row names that reason, which always_held checks before the bases."""
+        for one, two, word in ((".ergon.toml", ".ergon.toml", "gate file"), ("", "a.py", "no touches"),
+                               ("tests/harden/a.patch", "tests/harden", "reproduction")):
+            with self.subTest(word):
+                self.setUp()
+                self.base_tasks(("E-001", one), (None, two))
+                dry = self.ergon("dispatch", "--dry-run").stdout
+                self.assertRegex(dry, rf"held       T-002 behind T-001: .*{word}")
+                self.assertNotIn("different bases", dry)
 
     def test_check_refuses_a_bad_overlap(self):
         for bad in ("0", "-1", '"two"', "1.5", "true"):
@@ -6798,6 +6866,48 @@ class TestEpicConflict(DispatchProject):
         v = [r for r in rows if r["event"] == "verify"]
         self.assertEqual([r["ok"] for r in v], [True])
 
+    def clean_work_by_hand(self):
+        """T-001 done on the epic branch without touching what the trunk changed: the merge is clean."""
+        self.ergon("set", "T-001", "status=doing", cwd=self.ewt)
+        (self.ewt / "epic.txt").write_text("epic\n")
+        sh("git", "add", "-A", cwd=self.ewt)
+        sh("git", "commit", "-qm", "Add the epic file (T-001)", cwd=self.ewt)
+        return self.ergon("set", "T-001", "status=done", cwd=self.ewt).stdout
+
+    def test_clean_merge_into_a_moved_trunk_runs_the_gates_first(self):
+        # T-435: git calls this merge clean, but the gate sees epic.txt and trunk.txt together
+        self.add_config('verify = "! (test -f epic.txt && test -f trunk.txt)"')
+        sh("git", "merge", "-q", "--no-edit", "main", cwd=self.ewt)  # the epic's checkout reads the gates too
+        self.trunk_commit("trunk.txt", "x\n", "More trunk work")
+        out = self.clean_work_by_hand()
+        self.assertIn("E-001 is complete but not merged", out)  # the auto-finish stops: no gate has seen the merge
+        self.assertIn("no gate has run on that merge", out)
+        main, epic = self.tip("main"), self.tip(self.branch)
+        r = self.ergon("finish", "E-001", check=False)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("E-001 not merged: ", r.stderr)
+        self.assertIn("verify (runtime gate)", r.stderr)
+        self.assertEqual((self.tip("main"), self.tip(self.branch)), (main, epic))  # nothing merged, branch put back
+        self.assertEqual(self.epic_status(), "open")
+        self.assertEqual(self.calls(), [])
+        # green: the gate passes on the merge, a `verify` row marked merged, then it lands
+        cfg = self.root / ".ergon.toml"
+        self.trunk_commit(".ergon.toml", cfg.read_text().replace(
+            'verify = "! (test -f epic.txt && test -f trunk.txt)"', 'verify = "test -f epic.txt && test -f trunk.txt"'), "config")
+        out = self.ergon("finish", "E-001").stdout
+        self.assertEqual(self.epic_status(), "done", out)
+        self.assertTrue((self.root / "epic.txt").exists() and (self.root / "trunk.txt").exists())
+        v = [r for r in self.epic_rows() if r["event"] == "verify" and r["ok"]]
+        self.assertEqual([r.get("merged") for r in v], [True])
+
+    def test_clean_merge_into_an_unmoved_trunk_runs_no_gate(self):
+        self.add_config('verify = "exit 3"')
+        sh("git", "merge", "-q", "--no-edit", "main", cwd=self.ewt)  # trunk unmoved from here on
+        self.clean_work_by_hand()
+        out = self.ergon("finish", "E-001").stdout
+        self.assertEqual(self.epic_status(), "done", out)
+        self.assertEqual([r for r in self.epic_rows() if r["event"] == "verify"], [])
+
     def test_epic_resolver_lists_the_trunk_sides_tasks(self):
         self.ergon("new", "task", "Trunk work", "--tier", "sonnet", "--touches", "shared.txt")
         t2 = self.task_file("T-002")
@@ -9918,6 +10028,36 @@ class TestAutoApprove(DispatchProject):
         self.assertEqual(self.status("T-002"), "ready", text)
         self.assertIn("## Done when\n- x holds\n", text)
         self.assertNotIn("no Done when", text)
+
+    def fill_touches(self, tid="T-002", touches="a.py"):
+        """What fill does to a TOUCHES-less follow-up: write touches:, then ask for a second chance."""
+        from ergon import config as _config
+        from ergon import dispatch as _dispatch
+        _config.configure(self.root)
+        f = self.task_file(tid)
+        f.write_text(re.sub(r"(?m)^touches:.*$", f"touches: [{touches}]", f.read_text(), count=1))
+        return _dispatch.inherit_after_fill(tid)
+
+    def test_follow_up_without_touches_is_approved_once_fill_writes_them(self):
+        self.found("Fix X — y breaks\nDONE WHEN: ok\nCATEGORY: bugfix")
+        self.assert_proposed()
+        self.assertTrue(self.fill_touches())
+        self.assertEqual(self.status("T-002"), "ready")
+        self.assertIn(f"\napproved: {self.STAMP}\n", self.task_file("T-002").read_text())
+        row = [r for r in history(self.root) if r["task"] == "T-002" and r["event"] == "approved"]
+        self.assertEqual([(r["by"], r["parent"], r["depth"], r["touches"]) for r in row],
+                         [("auto", "T-001", 1, ["a.py"])])
+        self.assertFalse(self.fill_touches())  # already approved: no second stamp
+
+    def test_follow_up_of_an_unfinished_run_stays_proposed_after_fill(self):
+        self.found("Fix X — y breaks\nDONE WHEN: ok\nCATEGORY: bugfix", result="RESULT: blocked — nope")
+        self.assertFalse(self.fill_touches())
+        self.assert_proposed()
+
+    def test_follow_up_of_a_feature_stays_proposed_after_fill(self):
+        self.found("Fix X — y breaks\nDONE WHEN: ok\nCATEGORY: feature")
+        self.assertFalse(self.fill_touches())
+        self.assert_proposed()
 
     def test_follow_up_stops_at_the_budget_cap(self):
         self.ergon("new", "task", "Source", "--tier", "sonnet")
