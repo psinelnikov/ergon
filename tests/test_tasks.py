@@ -214,7 +214,7 @@ class TestBasics(Project):
                    "grep -rn guard . 2>/dev/null", "cat <(git log -1)", "find . -name '*.md'", "cd tasks && ls",
                    'echo "a > b"', "sort -k2 README.md | uniq -c", "git log -1 # it's > here",
                    "ls 'a'#' > f '"]
-        from ergon.dispatch import BREAKDOWN_ALLOW
+        from ergon.breakdown import BREAKDOWN_ALLOW
         from ergon.gates import read_only_reason
         for rule in ("Bash(git diff:*)", "Bash(ergon show:*)", "Bash(ergon next:*)", "Bash(ergon check:*)"):
             self.assertIn(rule, BREAKDOWN_ALLOW)
@@ -262,8 +262,8 @@ class TestBasics(Project):
         self.assertIn('"deny"', out)
         self.assertEqual(sh(sys.executable, str(ERGON), "hook", "guard", cwd=bare, env=self.env, inp=event).stdout, "")
         # dispatch installs it for the breakdown agent only (TestBreakdown has a run): a worker's guard isn't read-only
-        code = (f"import sys; sys.path.insert(0, {str(ERGON.parent)!r}); from ergon import config, dispatch; "
-                f"config.configure({str(self.root)!r}); print(dispatch.worker_settings())")
+        code = (f"import sys; sys.path.insert(0, {str(ERGON.parent)!r}); from ergon import config, worker; "
+                f"config.configure({str(self.root)!r}); print(worker.worker_settings())")
         worker = json.loads(sh(sys.executable, "-c", code, cwd=self.root, env=self.env).stdout)["hooks"]["PreToolUse"][0]
         self.assertNotIn("--read-only", worker["hooks"][0]["command"])
         self.assertEqual(worker["matcher"], "Edit|Write|MultiEdit|NotebookEdit|Bash")

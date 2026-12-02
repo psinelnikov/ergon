@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import ERGON, PrepProject, clean_env, sh, stamp  # noqa: E402
+from test_ergon import ERGON, PrepProject, clean_env, sh, skill_docs, stamp  # noqa: E402
 
 
 class TestPrepFunctions(PrepProject):
@@ -288,8 +288,8 @@ class TestPrep(PrepProject):
         out = flat(self.ergon("-h").stdout)
         self.assertIn("ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]", out)
         self.assertIn("`prep = []` turns prep off", out)
-        for doc in (ERGON.parent / "README.md", ERGON.parent / "skills" / "ergon" / "SKILL.md"):
-            text = flat(doc.read_text())
+        for doc, raw in (("README.md", (ERGON.parent / "README.md").read_text()), ("SKILL.md", skill_docs())):
+            text = flat(raw)
             self.assertIn("ergon prep", text, doc)
             self.assertIn('prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch"]', text, doc)
 
@@ -406,7 +406,7 @@ class TestDispatchPrep(PrepProject):
 
     def test_docs_say_when_dispatch_runs_prep(self):
         flat = lambda t: " ".join(t.split())
-        for doc in (ERGON.parent / "README.md", ERGON.parent / "skills" / "ergon" / "SKILL.md"):
-            text = flat(doc.read_text())
+        for doc, raw in (("README.md", (ERGON.parent / "README.md").read_text()), ("SKILL.md", skill_docs())):
+            text = flat(raw)
             self.assertIn("`would run prep`", text, doc)  # flattened: the line itself has two spaces
             self.assertIn("each dispatch scan", text, doc)

@@ -192,7 +192,7 @@ class TestWeakening(DispatchProject):
         self.assertEqual(self.status("T-001"), "done")
 
     def weakening(self, t, path, line):
-        """dispatch.weakening(t) on a branch off main that adds `line` to `path`, run in a process
+        """weakening.weakening(t) on a branch off main that adds `line` to `path`, run in a process
         of its own configured on the project."""
         sh("git", "checkout", "-qB", "weak", "main", cwd=self.root)
         f = self.root / path
@@ -204,9 +204,9 @@ class TestWeakening(DispatchProject):
         code = textwrap.dedent(f"""
             import json, sys
             sys.path.insert(0, {str(ERGON.parent)!r})
-            from ergon import config, dispatch
+            from ergon import config, weakening
             config.configure({str(self.root)!r})
-            print(json.dumps(dispatch.weakening(json.loads(sys.argv[1]), "main", "weak")))
+            print(json.dumps(weakening.weakening(json.loads(sys.argv[1]), "main", "weak")))
         """)
         r = subprocess.run([sys.executable, "-c", code, json.dumps(t)], cwd=self.root, env=self.env,
                            capture_output=True, text=True)
@@ -295,12 +295,12 @@ class TestWeakening(DispatchProject):
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "blocked", out)
         self.assertIn("only since its approval", self.notes())
-        from ergon import dispatch
+        from ergon import weakening
         rows = self.rows("approved") + self.rows("dispatched")
         t = {"id": "T-001", "touches": ["T-001.txt", "ruff.toml"]}
-        self.assertEqual(dispatch.unapproved_touches(t, rows), ["ruff.toml"])
-        self.assertEqual(dispatch.approved_touches(t, rows), {"T-001.txt", "src/app.py"})
-        self.assertEqual(dispatch.approved_touches(t, []), None)  # nothing recorded: the launch records it
+        self.assertEqual(weakening.unapproved_touches(t, rows), ["ruff.toml"])
+        self.assertEqual(weakening.approved_touches(t, rows), {"T-001.txt", "src/app.py"})
+        self.assertEqual(weakening.approved_touches(t, []), None)  # nothing recorded: the launch records it
 
     def test_a_companion_gate_file_is_caught(self):
         self.task("acme/public")
@@ -328,9 +328,9 @@ class TestWeakening(DispatchProject):
         script = textwrap.dedent(f"""
             import json, sys
             sys.path.insert(0, {str(ERGON.parent)!r})
-            from ergon import config, dispatch
+            from ergon import config, weakening
             config.configure({str(self.root)!r})
-            print(json.dumps(dispatch.weakening(json.loads(sys.argv[1]), "main", "probe")))
+            print(json.dumps(weakening.weakening(json.loads(sys.argv[1]), "main", "probe")))
         """)
         r = subprocess.run([sys.executable, "-c", script, json.dumps(task)], cwd=self.root, env=self.env,
                            capture_output=True, text=True)
@@ -377,11 +377,11 @@ class TestWeakening(DispatchProject):
         self.assertTrue(found[0].startswith("tests/harden/I-2.patch adds a suppression marker"), found)
         self.assertIn("(harden: names I-2 only since its approval", found[0])
         self.assertEqual(self.check(t, {"tests/harden/I-1.patch": self.REPRO}), [])  # the approved one still passes
-        from ergon import dispatch
+        from ergon import weakening
         rows = self.rows("approved")
-        self.assertEqual(dispatch.unapproved_harden(t, rows), ["I-2"])
-        self.assertEqual(dispatch.approved_harden(t, rows), {"I-1"})
-        self.assertEqual(dispatch.approved_harden(t, []), None)  # nothing recorded: the launch records it
+        self.assertEqual(weakening.unapproved_harden(t, rows), ["I-2"])
+        self.assertEqual(weakening.approved_harden(t, rows), {"I-1"})
+        self.assertEqual(weakening.approved_harden(t, []), None)  # nothing recorded: the launch records it
         # a human approves the new harden: and the reproduction passes
         r = approve()
         self.assertIn("approve again: harden: gained I-2 since its approval", r.stdout)
@@ -447,10 +447,10 @@ class TestWeakening(DispatchProject):
         found = self.check(t, {"a.py": self.NOQA})
         self.assertEqual(len(found), 1, found)
         self.assertIn("(suppress_ok: names it only since its approval", found[0])
-        from ergon import dispatch
+        from ergon import weakening
         rows = self.rows("approved")
-        self.assertEqual(dispatch.unapproved_suppress_ok(t, rows), ["a.py"])
-        self.assertEqual(dispatch.approved_suppress_ok(t, []), None)  # nothing recorded: the launch records it
+        self.assertEqual(weakening.unapproved_suppress_ok(t, rows), ["a.py"])
+        self.assertEqual(weakening.approved_suppress_ok(t, []), None)  # nothing recorded: the launch records it
         r = approve()
         self.assertIn("approve again: suppress_ok: gained a.py since its approval", r.stdout)
         self.assertEqual(self.rows("approved")[-1]["suppress_ok"], ["a.py"])
@@ -570,7 +570,7 @@ class TestEvidence(DispatchProject):
         return [r for r in history(self.root) if r["task"] == "T-001" and r["event"] == "decided"]
 
     def test_parse_decided(self):
-        from ergon import dispatch as d
+        from ergon import found as d
         self.assertEqual(d.parse_decided("x\n**DECIDED: a — b — c — d**\nDECIDED: only\nDECIDED: \n- DECIDED: p – q\n"),
                          [("a", "b", "c — d"), ("only", "", ""), ("p", "q", "")])
 
@@ -636,7 +636,7 @@ class TestHarden(DispatchProject):
         self.env.pop("CLAUDE_CONFIG_DIR", None)
 
     def incident(self, files, iid=IID):
-        """Save an incident as dispatch.save_incident would: the diff of a throwaway branch off main
+        """Save an incident as weakening.save_incident would: the diff of a throwaway branch off main
         that writes `files`, and its JSON."""
         sh("git", "checkout", "-qb", "oops", cwd=self.root)
         for name, text in files.items():
@@ -901,7 +901,7 @@ class TestHarden(DispatchProject):
 
 class TestProveUnits(unittest.TestCase):
     def test_test_file_patterns(self):
-        from ergon import config as cfg, dispatch as disp
+        from ergon import config as cfg, prove as disp
         old = cfg.TESTS
         try:
             cfg.TESTS = ["tests/**", "**/*_test.go", "spec", "test_*.py"]
@@ -2028,11 +2028,11 @@ class TestAutoApprove(DispatchProject):
     def fill_touches(self, tid="T-002", touches="a.py"):
         """What fill does to a TOUCHES-less follow-up: write touches:, then ask for a second chance."""
         from ergon import config as _config
-        from ergon import dispatch as _dispatch
+        from ergon import found as _found
         _config.configure(self.root)
         f = self.task_file(tid)
         f.write_text(re.sub(r"(?m)^touches:.*$", f"touches: [{touches}]", f.read_text(), count=1))
-        return _dispatch.inherit_after_fill(tid)
+        return _found.inherit_after_fill(tid)
 
     def test_follow_up_without_touches_is_approved_once_fill_writes_them(self):
         self.found("Fix X — y breaks\nDONE WHEN: ok\nCATEGORY: bugfix")
@@ -2253,7 +2253,8 @@ class TestAutoApproveReview(DispatchProject):
         self.assertEqual(self.status("T-002"), "ready")
 
     def test_review_prompt_shows_each_options_fact_fields(self):
-        from ergon.dispatch import found_lines, parse_found
+        from ergon.found import parse_found
+        from ergon.review import found_lines
         found = parse_found("FOUND: Cache it \u2014 slow\nCRUX: c\nOPTION-FIELD: Settled by: s\n"
                             "OPTION: minimal: lru \u2014 optimizes for a \u2014 gives up b \u2014 regret if r\n"
                             "OPTION-FIELD: Checked: ran x\nOPTION-FIELD: Touches: t.py\n"

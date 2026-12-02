@@ -309,7 +309,7 @@ def finish_epic(eid):
                        f"`ergon finish {eid}`:\n  " + "\n  ".join(stray))
     # T-435 invariant: a clean merge lands only if the trunk's gates saw it. The trunk moved (it isn't
     # in the branch yet) and gates are set: the branch must first get the trunk merged in and gated in
-    # its worktree (dispatch.gate_epic); after that the trunk is an ancestor and this check passes.
+    # its worktree (epic_conflict.gate_epic); after that the trunk is an ancestor and this check passes.
     if (trunk_gates_set() and not is_ancestor(_config.MAIN, branch) and not is_ancestor(branch, _config.MAIN)
             and merge_tree(_config.MAIN, branch)[0] is not None):
         raise StaleGateError(f"{_config.MAIN} moved since {branch} branched and merges cleanly, but no gate has run on "
@@ -547,13 +547,27 @@ def where():
     return f"{_config.SHARED['remote']} {_config.MAIN}" if _config.SHARED else _config.MAIN
 
 
+_APPROVERS = [None]  # (key, text) of the last approvers file read (T-453; shared.py, "asking git less")
+
+
 def approvers_text():
     """The approvers file as last fetched from the trunk on the [shared] remote, or in local mode
     ([signing]) as committed on the trunk here; None if there is none. Never the working tree."""
     ref = TRUNK_REF if _config.SHARED else f"refs/heads/{_config.MAIN}"
-    r = subprocess.run(["git", "-C", str(_config.HOME), "show", f"{ref}:{approvers_path()}"],
+    path = approvers_path()
+    # Keyed on the commit the ref points at, and read from that commit, so the text is that
+    # commit's for good: a fetch that moves the ref, here or in another process, misses the cache.
+    sha = _shared.ref_sha(_config.HOME, ref)
+    key = (str(_config.HOME), sha, path) if sha else None
+    last = _APPROVERS[0]
+    if key and last and last[0] == key:
+        return last[1]
+    r = subprocess.run(["git", "-C", str(_config.HOME), "show", f"{sha or ref}:{path}"],
                        capture_output=True, text=True)
-    return r.stdout if r.returncode == 0 and r.stdout.strip() else None
+    text = r.stdout if r.returncode == 0 and r.stdout.strip() else None
+    if key:
+        _APPROVERS[0] = (key, text)
+    return text
 
 
 def ssh_keygen():
@@ -584,24 +598,38 @@ def config_value(key):
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def signing_problem():
-    """Why this clone can't make an SSH-signed state commit, with how to set it up; None if it can."""
+def config_values():
+    """config_value for any key, from one `git config --list` read now (T-453), as a function of
+    the key. --list names each key in lower case and gives every value in the order --get reads
+    them, so the last one wins as with --get. Every key reads empty if git can't list."""
+    r = subprocess.run(["git", "-C", str(_config.HOME), "config", "--list", "-z"], capture_output=True, text=True)
+    out = {}
+    for entry in (r.stdout.split("\0") if r.returncode == 0 else []):
+        if entry:
+            key, _, value = entry.partition("\n")
+            out[key] = value
+    return lambda key: out.get(key.lower(), "").strip()
+
+
+def signing_problem(get=config_value):
+    """Why this clone can't make an SSH-signed state commit, with how to set it up; None if it can.
+    `get` reads a config key (config_value, or what config_values() returns)."""
     if not ssh_keygen():
         return "no ssh-keygen on PATH, so nothing can be signed or verified.\n" + signing_howto()
     if not _config.SHARED:  # [signing]: ergon runs ssh-keygen itself, so gpg.format doesn't matter
-        return None if config_value("user.signingkey") else (
+        return None if get("user.signingkey") else (
             "no signing key: user.signingkey isn't set.\n" + signing_howto())
-    if config_value("gpg.format") != "ssh":
+    if get("gpg.format") != "ssh":
         return "SSH commit signing isn't set up here (gpg.format isn't ssh).\n" + signing_howto()
-    if not (config_value("user.signingkey") or config_value("gpg.ssh.defaultKeyCommand")):
+    if not (get("user.signingkey") or get("gpg.ssh.defaultKeyCommand")):
         return "no signing key: user.signingkey isn't set.\n" + signing_howto()
     return None
 
 
-def own_key():
+def own_key(get=config_value):
     """The public key blob (base64) this clone signs with, if user.signingkey says without asking
-    for a passphrase; else None."""
-    key = config_value("user.signingkey")
+    for a passphrase; else None. `get` as for signing_problem."""
+    key = get("user.signingkey")
     if key.startswith("key::"):
         key = key[5:]
     elif not re.match(r"^(ssh-|sk-|ecdsa-)", key):
@@ -628,7 +656,8 @@ def approve_problem():
     if _config.SHARED and not _shared.joined():
         return (f"{_config.STATE} isn't a worktree of {_shared.branch()}, so an approval can't be signed: "
                 f"run `ergon sync --join` (or `ergon sync --init`) first")
-    why = signing_problem()
+    get = config_values()  # one git call for the keys below, not four
+    why = signing_problem(get)
     if why:
         return why
     text = approvers_text()
@@ -636,9 +665,9 @@ def approve_problem():
         return (f"there is no approvers file {approvers_path()} on {where()}"
                 + (" (as of the last fetch)" if _config.SHARED else " (as committed)")
                 + ", so no approval would count.\n" + signing_howto())
-    blob = own_key()
+    blob = own_key(get)
     if blob and not listed(blob, text):
-        return (f"your signing key ({config_value('user.signingkey')}) isn't in {approvers_path()} on "
+        return (f"your signing key ({get('user.signingkey')}) isn't in {approvers_path()} on "
                 f"{where()}, so your approval wouldn't count.\n" + signing_howto())
     return None
 
@@ -724,6 +753,9 @@ class Approvals:
         return f"{names} {max(d for _, _, d in who)} sha256:{_tasks.brief_digest(t)[:8]}"
 
 
+_APPROVALS_LOG = [None]  # (key, the git log run) of the last approvals() that read the log
+
+
 def approvals():
     """Approvals verified now; None in local mode without [signing]. Never raises: a failure is
     its error."""
@@ -742,17 +774,29 @@ def approvals():
     if text is None:
         return Approvals(error=f"no approvers file {approvers_path()} on {where()} as of the last "
                                f"`ergon sync`, so no approval can be verified")
-    with tempfile.TemporaryDirectory(prefix="ergon-approvers-") as d:
-        allowed = Path(d) / "allowed_signers"
-        allowed.write_text(text)
-        # Every setting that decides a verdict is given here, so no config (a repo's, say) can
-        # swap the verifier or the signers list.
-        r = subprocess.run(
-            ["git", "-C", str(_config.STATE), "-c", f"gpg.ssh.allowedSignersFile={allowed}",
-             "-c", f"gpg.ssh.program={keygen}", "-c", "log.showSignature=false",
-             "log", f"--grep=^{APPROVE_TRAILER}:", f"refs/heads/{_shared.branch()}",
-             f"--format=%G?%x1f%GS%x1f%GK%x1f%an%x1f%as%x1f%(trailers:key={APPROVE_TRAILER},valueonly,separator=%x1e)%x1d"],
-            capture_output=True, text=True)
+    # T-453 (shared.py, "asking git less"): the verdicts are fixed by the commits, the approvers
+    # file and the verifier, so the last log is reused while the branch tip and both are the same.
+    # Only a log that worked is kept, and every call parses it afresh into a new Approvals.
+    ref = f"refs/heads/{_shared.branch()}"
+    tip = _shared.ref_sha(_config.STATE, ref)
+    key = (str(_config.STATE), tip, text, keygen) if tip else None
+    last = _APPROVALS_LOG[0]
+    if key and last and last[0] == key:
+        r = last[1]
+    else:
+        with tempfile.TemporaryDirectory(prefix="ergon-approvers-") as d:
+            allowed = Path(d) / "allowed_signers"
+            allowed.write_text(text)
+            # Every setting that decides a verdict is given here, so no config (a repo's, say) can
+            # swap the verifier or the signers list.
+            r = subprocess.run(
+                ["git", "-C", str(_config.STATE), "-c", f"gpg.ssh.allowedSignersFile={allowed}",
+                 "-c", f"gpg.ssh.program={keygen}", "-c", "log.showSignature=false",
+                 "log", f"--grep=^{APPROVE_TRAILER}:", tip or ref,
+                 f"--format=%G?%x1f%GS%x1f%GK%x1f%an%x1f%as%x1f%(trailers:key={APPROVE_TRAILER},valueonly,separator=%x1e)%x1d"],
+                capture_output=True, text=True)
+        if key and not r.returncode:
+            _APPROVALS_LOG[0] = (key, r)
     if r.returncode:
         return Approvals(error=f"reading approvals failed: {(r.stderr or r.stdout).strip()[:300]}")
     good, seen = {}, set()
@@ -838,8 +882,8 @@ def sent_back_digest(t):
 
 def answer_digest(t):
     """answer: the session t's `answered:` resumes and the answer dispatch reads back from Notes."""
-    from . import dispatch as _dispatch  # imports this module
-    return decision_digest("answer", t["id"], session=str(t.get("answered") or ""), answer=_dispatch.asked(t)[1] or "")
+    from . import questions as _questions  # it imports this module, through tasks
+    return decision_digest("answer", t["id"], session=str(t.get("answered") or ""), answer=_questions.asked(t)[1] or "")
 
 
 def pin_digest(tid, where, at):

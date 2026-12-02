@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
-from test_ergon import BREAKDOWN_REPLY, DispatchProject, ERGON, FAKE_EPIC_CLAUDE, LENS_OPTIONS, Project, approve_epic, clean_env, history, sh, stamp  # noqa: E402
+from test_ergon import BREAKDOWN_REPLY, DispatchProject, ERGON, FAKE_EPIC_CLAUDE, FAKE_SHEBANG, LENS_OPTIONS, Project, SKILL_DIR, approve_epic, clean_env, history, sh, skill_docs, stamp  # noqa: E402
 
 
 class TestEpicBranch(Project):
@@ -424,14 +424,28 @@ class TestEpicApproval(Project):
             self.assertIn("for `ergon new epic` only", r.stderr)
         self.assertEqual(list((self.root / "tasks" / "items").glob("T-*.md")), [])
 
+    def test_skill_core_is_short_and_names_each_reference_file(self):  # T-405
+        """Every session loads SKILL.md, so it stays under 40,000 bytes; the rest lives in
+        reference files it names, and short lines keep one grep hit from dumping a paragraph."""
+        core = (SKILL_DIR / "SKILL.md").read_text()
+        self.assertLess(len(core.encode()), 40000)
+        refs = sorted(f.name for f in SKILL_DIR.glob("*.md") if f.name != "SKILL.md")
+        self.assertTrue(refs)
+        for name in refs:
+            # each named on its own bullet with when to read it (lines are wrapped, so flatten)
+            self.assertRegex(" ".join(core.split()), r"- `%s`: [^`]*(?:`[^`]*`[^`]*)*?Read it (?:when|before)" % re.escape(name), name)
+        for f in SKILL_DIR.glob("*.md"):
+            for n, line in enumerate(f.read_text().splitlines(), 1):
+                self.assertLessEqual(len(line), 400, f"{f.name}:{n}")
+
     def test_skill_tells_agents_to_ask_why_and_when_done_before_new_epic(self):  # T-287
-        skill = (ERGON.parent / "skills" / "ergon" / "SKILL.md").read_text()
+        skill = (SKILL_DIR / "SKILL.md").read_text()  # the core: every session needs this one
         start = skill.index("### Before `ergon new epic`: ask why, and what done looks like")
         section = skill[start:skill.index("\n## Epics → tasks", start)]
         for want in ("--why", "--when-done", "at most 4 suggestions", "own words", "ask again",
                      "in the person's words", "goes in Goal", "A dispatched agent",
                      "with both sections empty", "says so in its final report"):
-            self.assertIn(want, section)
+            self.assertIn(want, " ".join(section.split()))  # lines are wrapped
         self.assertIsNone(re.search(r"(?i)recommend", section))
         # the worked exchange ends in a real `new epic` command with both flags
         self.assertRegex(section, r'ergon new epic "[^"]+" \\\n  --why "[^"]+" \\\n  --when-done "')
@@ -743,6 +757,10 @@ class TestBreakdown(DispatchProject):
             time.sleep(0.05)
         self.assertTrue(pidfile.exists(), "the fake claude never started")
         child = int(pidfile.read_text())
+        # T-434: the fake can write its pid while ergon is still between Popen() and the try in
+        # worker.run_proc (a loaded machine preempts it there). A SIGINT in that gap leaves the child
+        # running with the pipes open, so communicate() hangs. Give ergon time to reach communicate().
+        time.sleep(1)
         p.send_signal(signal.SIGINT)
         out, err = p.communicate(timeout=60)
         self.assertNotEqual(p.returncode, 0)
@@ -833,7 +851,7 @@ class TestBreakdown(DispatchProject):
         self.assertEqual(len(self.calls()), 1)
 
     def test_parse_blocks_refuses_what_it_cannot_file_as_is(self):
-        from ergon import dispatch as D
+        from ergon import breakdown as D
         head = "TASK: T\ntier: haiku\ntier_why: w\ntouches:\ndepends:\n"
         got = D.parse_blocks(head + "## What\n# Big\nx\n## Done when\n- y\nEND TASK\n"
                              + head + "## What\n### fine\nx\n## Done when\n- y\nEND TASK\n"
@@ -848,7 +866,7 @@ class TestBreakdown(DispatchProject):
         self.assertEqual(got[0][1]["title"], "T")
 
     def test_feature_blocks_need_a_valid_lens_section_and_a_known_category(self):
-        from ergon import dispatch as D
+        from ergon import breakdown as D
         head = "TASK: T\ntier: haiku\ntier_why: w\n%stouches:\ndepends:\n## What\nx\n## Done when\n- y\n"
         good = LENS_OPTIONS
         swap = lambda a, b: good.replace(a, b)
@@ -889,7 +907,7 @@ class TestBreakdown(DispatchProject):
         instructions, so blocks pass the first time. A new refusal reason fails this test until
         it is mapped here to the words that state it in agents/task-breakdown.md."""
         import ast, inspect
-        from ergon import dispatch as D, tasks as T
+        from ergon import breakdown as D, tasks as T
         md = (ERGON.parent / "agents" / "task-breakdown.md").read_text()
         self.assertIn(f"at most {D.BLOCK_TITLE_MAX} characters", md)
         self.assertIn(f"At most {D.BREAKDOWN_MAX} blocks", md)
@@ -1016,13 +1034,13 @@ class TestBreakdown(DispatchProject):
         """T-349: the worker, breakdown, learn and reviewer prompts, the agent files, the guide, the README
         and `new task --help` state the rule and that options come only when two or more variants meet
         it; none still asks for options on every feature, or for a `defer` option."""
-        from ergon import dispatch as D, learn as L, tasks as T
+        from ergon import breakdown as B, learn as L, prompts as D, tasks as T
         self.assertEqual(D.SMALLEST_RULE, T.SMALLEST_RULE)
         flat = lambda x: " ".join(x.split())
         texts = {"FOUND_CLAUSE": D.FOUND_CLAUSE, "WORKER_PROMPT": D.WORKER_PROMPT,
-                 "BREAKDOWN_PROMPT": D.BREAKDOWN_PROMPT.replace("{rule}", D.SMALLEST_RULE),
+                 "BREAKDOWN_PROMPT": B.BREAKDOWN_PROMPT.replace("{rule}", D.SMALLEST_RULE),
                  "learn PROMPT": L.PROMPT.replace("{rule}", T.SMALLEST_RULE),
-                 "SKILL.md": (ERGON.parent / "skills" / "ergon" / "SKILL.md").read_text(),
+                 "SKILL.md": skill_docs(),
                  "README.md": (ERGON.parent / "README.md").read_text(),
                  "new --help": self.ergon("new", "--help").stdout}
         for a in ("haiku", "sonnet", "opus", "breakdown"):
@@ -1047,11 +1065,11 @@ class TestBreakdown(DispatchProject):
     def test_prompts_name_the_fact_fields(self):
         """T-321: the worker, breakdown and reviewer prompts name every fact field, say they are
         optional and ask for `Checked:` to record a check the agent ran."""
-        from ergon import dispatch as D, tasks as T
+        from ergon import breakdown as B, prompts as D, review as R, tasks as T
         labels = [label for _, label in T.FACT_FIELDS]
         self.assertIn(", ".join(f"`{l}`" for l in labels), D.FOUND_CLAUSE)  # written out, in table order
-        self.assertIn(", ".join(labels), D.REVIEW_FOUND)
-        texts = {"FOUND_CLAUSE": D.FOUND_CLAUSE, "BREAKDOWN_PROMPT": D.BREAKDOWN_PROMPT, "REVIEW_FOUND": D.REVIEW_FOUND}
+        self.assertIn(", ".join(labels), R.REVIEW_FOUND)
+        texts = {"FOUND_CLAUSE": D.FOUND_CLAUSE, "BREAKDOWN_PROMPT": B.BREAKDOWN_PROMPT, "REVIEW_FOUND": R.REVIEW_FOUND}
         for a in ("haiku", "sonnet", "opus", "breakdown"):
             texts[a] = (ERGON.parent / "agents" / f"task-{a}.md").read_text()
         for name, text in texts.items():
@@ -1365,7 +1383,7 @@ class TestAnsweredBreakdownShared(unittest.TestCase):
         test_shared.Shared.setUp(self)
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(test_shared.FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(test_shared.FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
         (bindir / "claude").chmod(0o755)
         self.calls = Path(self.tmp.name) / "breakdowns.jsonl"
         self.env_a = clean_env(USER="ann", LOGNAME="ann", ERGON_ASK_STDIN="1", PATH=f"{bindir}:{os.environ['PATH']}",

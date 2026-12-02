@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import ARGV_LOG_CLAUDE, DispatchProject, ERGON, approve_epic, dispatch_json, history, sh, stamp, wait_dispatch_json  # noqa: E402
+from test_ergon import ARGV_LOG_CLAUDE, DispatchProject, ERGON, approve_epic, dispatch_json, history, next_second, sh, skill_docs, stamp, wait_dispatch_json  # noqa: E402
 import test_dispatch  # noqa: E402
 import test_dispatch  # noqa: E402
 
@@ -184,7 +184,7 @@ class TestBudgetCap(DispatchProject):
     def test_old_spend_leaves_the_span(self):
         self.cfg("budget_cap = 1")
         self.rows((23.99, "worker_end", {"cost": 0.99}))
-        from ergon import config as C, dispatch as D
+        from ergon import budget as D, config as C
         C.configure(self.root)
         st = D.cap_state(need=0.1)
         self.assertFalse(st["ok"])
@@ -333,8 +333,8 @@ class TestBudgetCap(DispatchProject):
 
     def test_docs_and_help_name_budget_cap(self):
         flat = lambda t: " ".join(t.split())
-        for doc in (ERGON.parent / "README.md", ERGON.parent / "skills" / "ergon" / "SKILL.md"):
-            text = flat(doc.read_text())
+        for doc, raw in (("README.md", (ERGON.parent / "README.md").read_text()), ("SKILL.md", skill_docs())):
+            text = flat(raw)
             for word in ("budget_cap", "budget_call", '"20%/7d"', "rolling"):
                 self.assertIn(word, text, (doc, word))
         helptext = flat(self.ergon("-h").stdout)
@@ -502,7 +502,7 @@ class TestUsageLimit(DispatchProject):
         # After it, the scan moves it to doing and resumes the worker's session; it lands.
         self.reset_passes()
         self.assertIn("restarts its run (the usage limit has reset)", self.ergon("dispatch", "--dry-run").stdout)
-        time.sleep(1.1)  # run logs are named to the second
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         self.assertIsNone(self.mark())
@@ -631,7 +631,7 @@ class TestUsageLimit(DispatchProject):
         self.assertEqual(self.rows("incident"), [])  # not a finding
         self.assertFalse(list(self.root.glob("tasks/**/T-002*")))
         self.reset_passes()
-        time.sleep(1.1)
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         self.assertEqual([c["agent"] for c in self.calls()], ["SONNET", "REVIEW", "REVIEW"])
@@ -645,7 +645,7 @@ class TestUsageLimit(DispatchProject):
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.rows("limited")[0]["decided"], [["kept the name", "it was there", "a.py:1"]], out)
         self.reset_passes()
-        time.sleep(1.1)
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         review = [c for c in self.calls() if c["agent"] == "REVIEW"][-1]["prompt"]
@@ -662,7 +662,7 @@ class TestUsageLimit(DispatchProject):
         self.assertTrue(self.mark().endswith(" fix 1"), self.mark())
         self.assertIn("review (opus) failed: name it better", self.rows("limited")[0]["fixing"])
         self.reset_passes()
-        time.sleep(1.1)
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         calls = self.calls()

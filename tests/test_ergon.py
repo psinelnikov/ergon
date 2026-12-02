@@ -52,6 +52,16 @@ from pathlib import Path
 ERGON = Path(__file__).resolve().parent.parent / "ergon"
 
 
+SKILL_DIR = ERGON.parent / "skills" / "ergon"
+
+
+def skill_docs():
+    """The guide: SKILL.md (the core every session loads) plus the reference files next to it
+    (T-405), so a fact moved out of the core still counts as documented."""
+    return "\n\n".join(f.read_text() for f in [SKILL_DIR / "SKILL.md"]
+                       + sorted(f for f in SKILL_DIR.glob("*.md") if f.name != "SKILL.md"))
+
+
 sys.path.insert(0, str(ERGON.parent))
 
 
@@ -60,6 +70,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 import ergon  # noqa: E402
+import forkcli  # noqa: E402
+
+# T-417: no git auto-maintenance in the tests' throwaway repos. After most commits, fetches and pushes git starts
+# `git maintenance run --auto` (and a receiving repo `gc --auto`), which finds nothing to do in a repo this small:
+# ~6% of the git processes a shared-state test starts. Set in this process's environment, so every git the tests
+# and the ergon they run start inherits it (clean_env copies it); nothing a test checks reads it.
+os.environ.update(GIT_CONFIG_COUNT="3", GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false",
+                  GIT_CONFIG_KEY_1="gc.auto", GIT_CONFIG_VALUE_1="0",
+                  GIT_CONFIG_KEY_2="receive.autogc", GIT_CONFIG_VALUE_2="false")
 
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
@@ -80,7 +99,9 @@ ends with (if any) has passed. A worker writes its task ID over
 $FAKE_SHARED (and $FAKE_PUB_SHARED in the companion) too, so two tasks conflict. With $FAKE_NESTED (a
 gitlink path) it commits in that nested worktree first, so its own commit bumps the gitlink ($FAKE_BUMP
 = no commits there only after it, stale both before and after). It sleeps
-$FAKE_SLEEP_<TIER> first. Handed a conflict round, it merges each base named and keeps both sides
+$FAKE_SLEEP_<TIER> first. Any agent call (not the probe) sleeps $FAKE_SLEEP first, then with $FAKE_HOLD set
+waits until that file exists (at most 120s), so a test keeps it running exactly until it has checked what it
+needs (T-417: a fixed sleep cost its full length every run, and was too short under load). Handed a conflict round, it merges each base named and keeps both sides
 of each conflicted file (a conflicted gitlink: it merges main in that nested worktree and stages the
 bump), then ends $FAKE_CONFLICT_RESULT (default RESULT: done), and so does an
 epic's resolver (its prompt names the epic where a task's names the task); $FAKE_CONFLICT
@@ -103,7 +124,9 @@ A $FAKE_STOPS kind `limit`, or a $FAKE_REVIEWS verdict `LIMIT`, ends the call th
 usage limit does (is_error, a 429, the message $FAKE_LIMIT_TEXT) without committing anything. With
 $FAKE_LIMIT_IN = <secs> the message's reset is that long after the first worker's stop, kept in
 $FAKE_LIMIT_AT, so a slow start can't put it in the past; before that stop the probe isn't limited.
-A probe stops reporting the limit once the reset its message names has passed, as a real login does."""
+A probe stops reporting the limit once the reset its message names has passed, as a real login does.
+$FAKE_SILENT has a fresh worker commit and exit with empty stdout; = transcript leaves its final
+message (RESULT: done, cost $0.25) in a transcript at its --session-id path first."""
 import json, os, re, subprocess, sys, time
 def limit_text(stop=False):
     if os.environ.get("FAKE_LIMIT_IN"):
@@ -140,6 +163,10 @@ if "--agent" not in sys.argv:
     print(json.dumps({"type": "result", "result": "ok", "total_cost_usd": 0}))
     sys.exit()
 time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
+if os.environ.get("FAKE_HOLD"):  # wait until the test makes that file (bounded: a broken test doesn't hang)
+    _end = time.time() + 120
+    while not os.path.exists(os.environ["FAKE_HOLD"]) and time.time() < _end:
+        time.sleep(0.05)
 prompt = sys.argv[-1]
 tier = sys.argv[sys.argv.index("--agent") + 1].replace("task-", "").upper()
 resume = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else None
@@ -150,7 +177,8 @@ if os.environ.get("FAKE_SEEN"):
     agents = json.loads(sys.argv[sys.argv.index("--agents") + 1])
     with open(os.environ["FAKE_SEEN"], "a") as f:
         f.write(json.dumps({"agent": tier, "model": agents["task-" + tier.lower()]["model"], "prompt": prompt,
-                            "resume": resume}) + "\n")
+                            "resume": resume,
+                            "session_id": sys.argv[sys.argv.index("--session-id") + 1] if "--session-id" in sys.argv else None}) + "\n")
 if tier == "REVIEW":
     if os.environ.get("FAKE_REVIEW_COMMIT"):
         subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "sneaky"], check=True)
@@ -349,6 +377,19 @@ if os.environ.get("FAKE_ASK") and "answered" not in prompt:
     print(json.dumps({"result": "need a call\n" + found + os.environ["FAKE_ASK"] + "\nRESULT: asking",
                       "session_id": "s-1", "total_cost_usd": 0.01}))
     sys.exit()
+if os.environ.get("FAKE_SILENT") and not resume:  # T-414: the turn ends, then claude -p exits 0 with empty stdout
+    if os.environ["FAKE_SILENT"] == "transcript":  # its transcript, at the --session-id path, holds the last message
+        sid = sys.argv[sys.argv.index("--session-id") + 1]
+        d = os.path.join(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"), "projects", re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()))
+        os.makedirs(d, exist_ok=True)
+        rows = [{"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "starting"}]}},
+                {"type": "assistant", "isSidechain": True, "message": {"id": "m2", "content": [{"type": "text", "text": "RESULT: blocked — a subagent"}]}},
+                {"type": "assistant", "message": {"id": "m3", "content": [{"type": "text", "text": "did it"}]}},
+                {"type": "assistant", "message": {"id": "m3", "content": [{"type": "text", "text": "RESULT: done"}]}},
+                {"type": "cost-state", "startTime": 1, "totalCostUSD": 0.25}]
+        with open(os.path.join(d, sid + ".jsonl"), "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+    sys.exit()
 print(json.dumps({"result": "did it\n" + found + evidence + os.environ.get("FAKE_RESULT_" + tier, os.environ.get("FAKE_RESULT", "RESULT: done")), "session_id": "s-1", "total_cost_usd": 0.01}))
 '''
 
@@ -420,15 +461,18 @@ while True:
 '''
 
 
+# The interpreter line of the fakes dispatch runs many times per test (claude, pmset, caffeinate). -S skips
+# site and its sitecustomize, half of Python's start here (T-408); they use the standard library only.
+FAKE_SHEBANG = f"#!{sys.executable} -S"
+
+
 FAKE_DEVICE = Path(tempfile.mkdtemp(prefix="ergon-fake-device-"))
 
 
 atexit.register(shutil.rmtree, FAKE_DEVICE, True)
-
-
 for _name, _src in (("pmset", FAKE_PMSET), ("caffeinate", FAKE_WAKE), ("ioreg", FAKE_IOREG),
                     ("system_profiler", FAKE_SYSPROF)):
-    (FAKE_DEVICE / _name).write_text(_src.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+    (FAKE_DEVICE / _name).write_text(_src.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
     (FAKE_DEVICE / _name).chmod(0o755)
 
 
@@ -444,12 +488,29 @@ def sh(*cmd, cwd, check=True, env=None, inp=None):
     return r
 
 
+def cli(*args, cwd, check=True, env=None, inp=None):
+    """`sh(sys.executable, ERGON, *args, ...)`, run in a fork of a process that has already imported ergon
+    (tests/forkcli.py, T-408): the same CLI code, argv, cwd, environment and stdio, without the interpreter
+    start and the imports that were most of the suite's time."""
+    r = forkcli.run(args, cwd=cwd, env=env, inp=inp)
+    if check and r.returncode:
+        raise AssertionError(f"{r.args} failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")
+    return r
+
+
 def clean_env(**extra):
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "AI_AGENT", "CLAUDE_PROJECT_DIR")}
     env.update(GIT_AUTHOR_NAME="Tester", GIT_AUTHOR_EMAIL="t@example.com",
                GIT_COMMITTER_NAME="Tester", GIT_COMMITTER_EMAIL="t@example.com")
     env.update(extra)
     return env
+
+
+def next_second():
+    """Wait until the clock's whole second turns over (T-417), so what a command names to the second from now on
+    (run logs) gets a later name than what any command named before this call. A fixed 1.1s sleep did the same in
+    twice the time on average."""
+    time.sleep(1.01 - time.time() % 1)
 
 
 def today():
@@ -482,6 +543,13 @@ def stamp(path):
     path.write_text(text)
 
 
+_TEMPLATES = {}  # (config, journal, prep) -> the freshly set-up project Project.setUp copies
+
+
+_TEMPLATE_DIR = tempfile.mkdtemp(prefix="ergon-templates-")
+atexit.register(shutil.rmtree, _TEMPLATE_DIR, True)
+
+
 class Project(unittest.TestCase):
     config = ""
     journal = False  # finishing an epic would run `claude -p` for its journal entry; only tests of that turn it on
@@ -491,26 +559,53 @@ class Project(unittest.TestCase):
         self.since = today()  # what the test's commands stamp is this day or a later one: see stamped()
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve() / "proj"
-        git_init(self.root)
         self.env = clean_env()
-        self.ergon("init")
-        if self.config:
-            (self.root / ".ergon.toml").write_text(textwrap.dedent(self.config))
-        if not self.journal:
-            cfg = self.root / ".ergon.toml"
-            cfg.write_text("journal = false\n" + cfg.read_text())
-        if not self.prep:
-            cfg = self.root / ".ergon.toml"
-            cfg.write_text("prep = []\n" + cfg.read_text())
-        sh("git", "add", "-A", cwd=self.root)
-        sh("git", "commit", "-qm", "ergon", cwd=self.root)
+        # T-408: the project every test starts from is built once per process for each (config, journal,
+        # prep) and copied, as building it took 7 git calls and an `ergon init` per test. A copy is the same
+        # project: `ergon init` writes no absolute path (only .ergon.toml and .gitignore, checked when this
+        # was written), and the refresh below puts the copied files' new inodes and ctimes in git's index,
+        # so git sees a clean tree whether or not a command refreshes the index itself.
+        shutil.copytree(self.template(), self.root, symlinks=True)
+        for repo in self.template_repos:
+            sh("git", "update-index", "-q", "--refresh", cwd=self.root / repo)
+
+    template_repos = (".",)  # every git checkout in the template, relative to root: each copy refreshes its index
+
+    def template_key(self):
+        """What the template is built from: two tests whose keys match start from the same project."""
+        return (self.config, self.journal, self.prep)
+
+    def build_template(self, root):
+        """The setup a subclass bakes into its template (T-417), run once per process for each key; a subclass
+        that overrides this adds whatever it reads to template_key and each git checkout it makes to
+        template_repos, and the setup must write no absolute path and nothing from the test (its tmp folder,
+        env or clock beyond commit times), as a copy keeps it."""
+
+    def template(self):
+        key = (type(self).build_template, self.template_key())
+        if key not in _TEMPLATES:
+            root = Path(tempfile.mkdtemp(prefix="ergon-template-", dir=_TEMPLATE_DIR)) / "proj"
+            git_init(root)
+            self.ergon("init", cwd=root)
+            if self.config:
+                (root / ".ergon.toml").write_text(textwrap.dedent(self.config))
+            if not self.journal:
+                cfg = root / ".ergon.toml"
+                cfg.write_text("journal = false\n" + cfg.read_text())
+            if not self.prep:
+                cfg = root / ".ergon.toml"
+                cfg.write_text("prep = []\n" + cfg.read_text())
+            sh("git", "add", "-A", cwd=root)
+            sh("git", "commit", "-qm", "ergon", cwd=root)
+            self.build_template(root)
+            _TEMPLATES[key] = root
+        return _TEMPLATES[key]
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def ergon(self, *args, cwd=None, check=True, env=None, inp=None):
-        return sh(sys.executable, str(ERGON), *args, cwd=cwd or self.root, check=check,
-                  env=env or self.env, inp=inp)
+        return cli(*args, cwd=cwd or self.root, check=check, env=env or self.env, inp=inp)
 
     def task_file(self, tid):
         hits = list((self.root / "tasks").rglob(f"{tid}-*.md"))
@@ -599,21 +694,29 @@ class DispatchProject(Project):
         forbid_tracker_ids = true
     '''
     diagnose = False  # dispatch diagnoses each block (claude -p, T-337); only tests of that turn it on
+    template_repos = (".", "pub/src")
+
+    def template_key(self):
+        return super().template_key() + (self.diagnose,)
+
+    def build_template(self, root):
+        # T-417: built once per process, in the template, as it was 7 git calls per test (the companion's
+        # git_init and the setup commit); every test still starts from this same project
+        if not self.diagnose:
+            cfg = root / ".ergon.toml"
+            cfg.write_text("diagnose = false\n" + cfg.read_text())
+        git_init(root / "pub" / "src")
+        with open(root / ".gitignore", "a") as f:
+            f.write("pub/\n")
+        (root / "WORKER.md").write_text("Never touch prod.\n")
+        sh("git", "add", "-A", cwd=root)
+        sh("git", "commit", "-qm", "setup", cwd=root)
 
     def setUp(self):
         super().setUp()
-        if not self.diagnose:
-            cfg = self.root / ".ergon.toml"
-            cfg.write_text("diagnose = false\n" + cfg.read_text())
-        git_init(self.root / "pub" / "src")
-        with open(self.root / ".gitignore", "a") as f:
-            f.write("pub/\n")
-        (self.root / "WORKER.md").write_text("Never touch prod.\n")
-        sh("git", "add", "-A", cwd=self.root)
-        sh("git", "commit", "-qm", "setup", cwd=self.root)
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
         (bindir / "claude").chmod(0o755)
         self.env = clean_env(PATH=f"{bindir}:{os.environ['PATH']}")
 

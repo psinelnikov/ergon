@@ -384,8 +384,8 @@ class TestOptions(Project):
 
     def test_no_prompt_help_or_surface_marks_a_recommended_option(self):
         """T-260: options are peers; nothing the agents read or a human sees says "recommend"."""
-        import ergon.dispatch, ergon.learn
-        self.assertNotIn("recommend", ergon.dispatch.BREAKDOWN_PROMPT.lower())
+        import ergon.breakdown, ergon.learn
+        self.assertNotIn("recommend", ergon.breakdown.BREAKDOWN_PROMPT.lower())
         self.assertNotIn("recommend", ergon.learn.PROMPT.lower())
         for f in sorted((ERGON.parent / "agents").glob("task-*.md")):
             self.assertNotIn("recommend", f.read_text().lower(), f.name)

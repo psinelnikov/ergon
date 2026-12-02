@@ -361,10 +361,13 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import breakdown as _breakdown
+from . import budget as _budget
 from . import concepts as _concepts
 from . import config as _config
 from . import diagnose as _diagnose
 from . import dispatch as _dispatch
+from . import epic_conflict as _epic_conflict
 from . import fill as _fill
 from . import gates as _gates
 from . import gitops as _gitops
@@ -378,6 +381,7 @@ from . import report as _report
 from . import serve as _serve
 from . import shared as _shared
 from . import tasks as _tasks
+from . import worker as _worker
 
 
 # ---------- setup ----------
@@ -692,7 +696,7 @@ def journal(args):
 
 
 def rules(args):
-    text = _dispatch.worker_rules()
+    text = _worker.worker_rules()
     print(text or f"(no worker_rules in {_config.CONFIG_FILE}: follow the project's CLAUDE.md / AGENTS.md)")
 
 
@@ -1004,7 +1008,7 @@ def main():
                     if _config.JOURNAL:
                         print("journal entries not written: the spend cap is reached; `ergon journal` writes them")
                 else:
-                    _gitops.flush_journals(_dispatch.call_budget(args) if args.cmd == "dispatch" else None)
+                    _gitops.flush_journals(_budget.call_budget(args) if args.cmd == "dispatch" else None)
             except KeyboardInterrupt:
                 raise SystemExit(f"\nergon {args.cmd or 'board'}: interrupted while writing journal entries") from None
 
@@ -1016,7 +1020,7 @@ def run(args):
             args.all = False
         _tasks.board(args)
     elif args.cmd == "finish":  # the resolver and the gates on the merge run for minutes: the lock is taken only to merge
-        _dispatch.finish_resolve(args)
+        _epic_conflict.finish_resolve(args)
     elif args.cmd in ("set", "start", "finish", "tidy"):  # read, then write state: one at a time
         with _gitops.state_lock():
             {"set": _gates.setf, "start": _gitops.start, "finish": _gitops.finish,
@@ -1025,7 +1029,7 @@ def run(args):
         # (and tag) around their writes only, not the minutes claude takes to answer; new around its
         # write, not the questions it asks a person
         {"new": _tasks.new, "next": _tasks.nxt, "review": _tasks.review, "show": _tasks.show, "approve": _gates.approve, "reject": _gates.reject, "close": _gates.close, "accept": _gates.accept, "answer": _gates.answer, "choose": _gates.choose, "pin": _gates.pin,
-         "audit": _tasks.audit, "stats": _report.stats, "report": _report.report, "check": _tasks.check, "dispatch": _dispatch.dispatch, "breakdown": _dispatch.breakdown, "diagnose": _diagnose.diagnose, "rules": rules,
+         "audit": _tasks.audit, "stats": _report.stats, "report": _report.report, "check": _tasks.check, "dispatch": _dispatch.dispatch, "breakdown": _breakdown.breakdown, "diagnose": _diagnose.diagnose, "rules": rules,
          "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "restate": restate, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "arch": _concepts.arch, "mock": _mock.mock, "prep": _prep.prep, "sync": _shared.sync}[args.cmd](args)
 
 

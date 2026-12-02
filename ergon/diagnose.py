@@ -18,7 +18,7 @@ of it changed, nothing is written.
 The logs and diffs it reads are a worker's and a tool's output, so the prompt fences them with a
 random marker and labels them as data. Its reply is trusted only for three lines: `DIAGNOSIS:
 <cause>`, then exactly one of `NEXT: fix` (followed by one TASK block in the breakdown's format,
-checked as a breakdown's block is, dispatch.check_block), `NEXT: retry — <cause that has passed>`
+checked as a breakdown's block is, breakdown.check_block), `NEXT: retry — <cause that has passed>`
 or `NEXT: replan — <note>`. Each is collapsed to one line and cut to a length before it is written.
 A reply with no NEXT line, more than one, or a `NEXT: fix` whose TASK block is refused is still
 written, as `next: none` with a warning. A reply with no DIAGNOSIS line writes nothing.
@@ -35,19 +35,19 @@ and a `diagnosis_next` history row for it:
 - fix: the TASK block is filed with `source:` the blocked task, which depends on it. It is
   `proposed`, or `ready` with an `auto` stamp when tasks.auto_approval passes (a bugfix, refactor
   or chore, not human, touches declared and none protected, within follow_up_depth, approvals
-  not signed, a Done when), as a worker's FOUND line is (dispatch.file_found). A block that
+  not signed, a Done when), as a worker's FOUND line is (found.file_found). A block that
   depends on the blocked task, or on a task that leads back to it, is not filed (a cycle).
 - retry: the task goes blocked -> ready, only if its approval holds (tasks.approval_of) and, where
   approvals are signed, verifies; its brief digest is the one the approval recorded (the last
   `approved` row's `digest`, or for an approval from before rows held one the first launch's
   after it); and, when the block was a red gate, that gate is green on a clean worktree of the
-  base (dispatch.base_gate_log). Every other cause is the agent's word.
+  base (found.base_gate_log). Every other cause is the agent's word.
   A worker's `RESULT: blocked` also filed a proposed human task for its question (file_human),
   which the task depends on. The retry leaves that dependency (T-361, the operator option: a
   diagnosis doesn't close a question dispatch handed to a human). It names that task on the row
   (`human`) and in its Notes line, which say plainly it waits; `ergon review` lists it, and
   `ergon reject <that task>` drops the question and the dependency with it, so the retry runs.
-- replan: a proposed human-tier task is filed, as dispatch.file_human does, and the blocked task
+- replan: a proposed human-tier task is filed, as found.file_human does, and the blocked task
   depends on it.
 Once only: a task that blocks again for the same reason (reason_key) after a retry gets no next
 step at all, whatever NEXT says, and its Notes say it waits for a human. And retries are capped at
@@ -67,17 +67,22 @@ import sys
 import time
 from pathlib import Path
 
+from . import breakdown as _breakdown
 from . import config as _config
-from . import dispatch as _dispatch
+from . import found as _found
 from . import gitops as _gitops
 from . import history as _history
+from . import nested as _nested
 from . import tasks as _tasks
+from . import usage_limit as _usage_limit
+from . import weakening as _weakening
+from . import worker as _worker
 
 AGENT = "task-diagnose"
 ALLOW = ["Read", "Grep", "Glob"] + [f"Bash({c}:*)" for c in (
     "git log", "git show", "git diff", "git grep", "git ls-files", "git blame", "git status",
     "ls", "cat", "head", "tail", "wc", "grep")]
-DENY = _dispatch.BREAKDOWN_DENY
+DENY = _breakdown.BREAKDOWN_DENY
 LOG_TAIL = 8000  # characters of the run log's result (and of its stderr) the prompt quotes
 DIFF_MAX = 60_000  # characters of diff inlined; past that the prompt gets the --stat and the agent reads the rest
 STATUS_MAX = 200  # uncommitted paths listed
@@ -196,8 +201,8 @@ def refusal(t, tid):
         return f"no such task: {tid}", None
     if t.get("status") != "blocked":
         return f"{tid} is {t.get('status')}, not blocked: only a blocked task is diagnosed", None
-    if t.get(_dispatch.LIMITED):
-        return (f"{tid} is parked by the usage limit (`limited: {t[_dispatch.LIMITED]}`), not blocked by a fault: "
+    if t.get(_usage_limit.LIMITED):
+        return (f"{tid} is parked by the usage limit (`limited: {t[_usage_limit.LIMITED]}`), not blocked by a fault: "
                 f"the next dispatch at or after the reset resumes it"), None
     if _tasks.is_asking(t):
         return (f"{tid} waits on an answer to its worker's question, not on a fault: a human answers it with "
@@ -303,7 +308,7 @@ def places(t, branch):
     wt = Path(wt) if wt and Path(wt).is_dir() else None
     pubs = []
     for c in _config.COMPANIONS:
-        if not _dispatch.companion_touch(t, c) or not _dispatch.has_checkout(c):
+        if not _nested.companion_touch(t, c) or not _nested.has_checkout(c):
             continue
         held = _gitops.worktrees(c["path"]).get(branch)
         if held and Path(held).is_dir():
@@ -343,7 +348,7 @@ def tree_state(wt, pubs, branch):
     except ValueError:
         state = None
     trees = ([("", _config.HOME, state)] + [(c["name"], c["path"], None) for c in _config.COMPANIONS
-                                            if _dispatch.has_checkout(c)]
+                                            if _nested.has_checkout(c)]
              + ([("task", wt, None)] if wt else []) + [(f"task {c['name']}", p, None) for c, p in pubs])
     out = []
     for label, tree, skip in trees:
@@ -360,7 +365,7 @@ def prompt(t, row, base, branch, where, wt, pubs, fence):
     comps = "".join(f"\nThe {c['name']} branch {branch}, against its trunk {c['trunk']}:\n<<<branch {fence}>>>\n"
                     f"{fenced(branch_text(branch, c['trunk'], p, c['path']), fence)}\n<<<end {fence}>>>\n"
                     for c, p in pubs)
-    rules = _dispatch.worker_rules()
+    rules = _worker.worker_rules()
     return PROMPT.format(
         id=t["id"], fence=fence, branch=branch, base=base, path=t["_path"].relative_to(_config.HOME),
         where=(f"the task's kept worktree, {wt}, where {branch} sits as its worker left it (uncommitted files "
@@ -373,11 +378,11 @@ def prompt(t, row, base, branch, where, wt, pubs, fence):
         err=(f"\nIts stderr's tail:\n<<<stderr {fence}>>>\n{fenced(err, fence)}\n<<<end {fence}>>>\n" if err else ""),
         branch_text=fenced(branch_text(branch, base, wt), fence), companions=comps,
         rules=f"\nThe project's worker rules, which the task's worker followed:\n\n{rules}\n" if rules else "",
-        block=_dispatch.BLOCK_FORMAT, title_max=_dispatch.BLOCK_TITLE_MAX)
+        block=_breakdown.BLOCK_FORMAT, title_max=_breakdown.BLOCK_TITLE_MAX)
 
 
 def one_line(s, n=LINE_MAX):
-    s = " ".join(_dispatch.md_trim(s or "").split())
+    s = " ".join(_worker.md_trim(s or "").split())
     return s if len(s) <= n else s[:n - 1].rstrip() + "…"
 
 
@@ -400,12 +405,12 @@ def parse_reply(text, tasks):
         return out
     kind, note = m.group(1).lower(), one_line(m.group(2))
     if kind == "fix":
-        blocks = _dispatch.parse_blocks(text)
+        blocks = _breakdown.parse_blocks(text)
         if len(blocks) != 1:
             out["warning"] = f"NEXT: fix needs exactly one TASK block, the reply has {len(blocks)}"
             return out
         n, f, why = blocks[0]
-        why = why or _dispatch.check_block(1, f, tasks, {}, set())
+        why = why or _breakdown.check_block(1, f, tasks, {}, set())
         if why:
             out["warning"] = f"NEXT: fix's TASK block ({one_line(f.get('title'), 80)}) is refused: {why}"
             return out
@@ -470,17 +475,17 @@ def _run(t, row, args, log, info):
     info["where"] = "worktree" if wt else "main checkout"
     cmd = ["claude", "-p", "--agents", json.dumps({AGENT: agent()}), "--agent", AGENT,
            "--permission-mode", "dontAsk", "--allowedTools", ",".join(ALLOW),
-           "--disallowedTools", ",".join(DENY), "--settings", _dispatch.worker_settings(read_only=True),
+           "--disallowedTools", ",".join(DENY), "--settings", _worker.worker_settings(read_only=True),
            "--output-format", "json"]
     if args.budget:
         cmd += ["--max-budget-usd", str(args.budget)]
     text = prompt(t, row, base, branch, where, wt, pubs, secrets.token_hex(8))
     before = tree_state(wt, pubs, branch)
-    out, err = _dispatch.run_proc(cmd + [text], where, args.timeout * 60)
+    out, err = _worker.run_proc(cmd + [text], where, args.timeout * 60)
     log.write_text(out)
     if err.strip():
         log.with_suffix(".err").write_text(err)
-    if err.startswith(_dispatch.KILLED):
+    if err.startswith(_worker.KILLED):
         return "killed by a second Ctrl-C"
     try:
         d = json.loads(out)
@@ -511,7 +516,7 @@ def _run(t, row, args, log, info):
         why, now = refusal(cur, t["id"])
         if why or not same_block(now, row):
             return f"{why or 'it blocked again'} while the diagnosis ran; nothing written"
-        _dispatch.add_note(cur, note_text(info, row), who="diagnose")
+        _worker.add_note(cur, note_text(info, row), who="diagnose")
         _tasks.dump(cur, _tasks.TASK_KEYS)
         record_diagnosed(cur, row, info)
         info["ok"] = True
@@ -596,7 +601,7 @@ def gate_check(t, row, base):
     if not layer:
         return None
     try:
-        ran, out = _dispatch.base_gate_log(t, f"verify ({layer} gate)", base)
+        ran, out = _found.base_gate_log(t, f"verify ({layer} gate)", base)
     except Exception as err:  # noqa: BLE001 - a rerun that can't run refuses the retry, never the diagnosis
         return layer, f"couldn't rerun the {layer} gate on a clean {base}: {one_line(str(err), 200)}"
     if not ran:
@@ -675,7 +680,7 @@ def file_fix(t, b, epics, tasks):
     _history.record("created", meta, tier=meta["tier"], title=meta["title"], source=t["id"], by="diagnose")
     if auto:
         _history.record("approved", meta, by="auto", tier=meta["tier"], category=meta["category"],
-                        parent=t["id"], root=auto[1], depth=auto[2], **_dispatch.approval_record(meta))
+                        parent=t["id"], root=auto[1], depth=auto[2], **_weakening.approval_record(meta))
     cur = _tasks.load(_config.ITEMS)[t["id"]]
     cur["depends"] = list(cur.get("depends") or []) + [tid]
     _tasks.dump(cur, _tasks.TASK_KEYS)
@@ -720,7 +725,7 @@ def next_step(t, row, info, gate, epics):
             out["refused"] = why
             text = f"retry refused — {why}; it waits for a human"
         else:
-            _dispatch.put_status(tid, "ready")
+            _worker.put_status(tid, "ready")
             _history.record("status", t, by="diagnose", **{"from": "blocked", "to": "ready"})
             out["moved"] = True
             open_deps = [d for d in t.get("depends") or [] if tasks.get(d, {}).get("status") != "done"]
@@ -739,11 +744,11 @@ def next_step(t, row, info, gate, epics):
                     + (f"; it still waits on {', '.join(rest)}" if rest else "")
                     + "; a second block for the same reason, or a second retry, waits for a human")
     else:
-        hid, _ = _dispatch.file_human(t, info["note"], epics, by="diagnose")
+        hid, _ = _found.file_human(t, info["note"], epics, by="diagnose")
         out.update(filed=hid, status="proposed")
         text = f"replan — filed {hid} (human, proposed); {tid} now depends on it"
     cur = _tasks.load(_config.ITEMS)[tid]
-    _dispatch.add_note(cur, f"diagnosis next: {text}", who="diagnose")
+    _worker.add_note(cur, f"diagnosis next: {text}", who="diagnose")
     _tasks.dump(cur, _tasks.TASK_KEYS)
     _history.record("diagnosis_next", cur, **out)
     out["text"] = text
