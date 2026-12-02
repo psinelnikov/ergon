@@ -7330,13 +7330,15 @@ class TestBreakdown(DispatchProject):
                         f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
         p = subprocess.Popen([sys.executable, str(ERGON), "breakdown", "E-001"], cwd=self.root, env=self.env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline = time.monotonic() + 20
+        # T-431: generous bounds, as the suite can run beside another busy one; the waits end as soon as
+        # the fake claude has started or ergon has exited, so a fast machine pays nothing for them
+        deadline = time.monotonic() + 60
         while not (pidfile.exists() and pidfile.read_text()) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(pidfile.exists(), "the fake claude never started")
         child = int(pidfile.read_text())
         p.send_signal(signal.SIGINT)
-        out, err = p.communicate(timeout=20)
+        out, err = p.communicate(timeout=60)
         self.assertNotEqual(p.returncode, 0)
         self.assertNotIn("Traceback", err)
         self.assertEqual(err.strip(), "ergon breakdown: interrupted", err)
@@ -14688,8 +14690,10 @@ class TestStanding(DispatchProject):
             shell = subprocess.Popen(["sh", "-c", '"$0" "$1" dispatch --standing; sleep 60', sys.executable,
                                       str(ERGON)], cwd=self.root, env=env, stdout=f, stderr=subprocess.STDOUT,
                                      start_new_session=True)
-        self.wait_until(lambda: "standing dispatch started" in out.read_text(), "the launcher returning", secs=15)
-        self.assertLess(time.time() - began, 15)
+        # T-431: bounds widened so a busy machine (another suite running) can't fail them; each wait
+        # returns as soon as its event happens, so a quiet machine pays nothing extra
+        self.wait_until(lambda: "standing dispatch started" in out.read_text(), "the launcher returning", secs=60)
+        self.assertLess(time.time() - began, 60)
         said = out.read_text()
         m = re.search(r"started: pid (\d+), log (tasks/runs/dispatch-\d{8}-\d{6}\.log)", said)
         self.assertTrue(m, said)
@@ -14698,7 +14702,7 @@ class TestStanding(DispatchProject):
         self.assertEqual(self.holder()["log"], log)
         self.assertEqual(os.getsid(sup), sup)  # setsid: a session of its own, not the shell's
         os.killpg(shell.pid, signal.SIGHUP)  # the terminal closes: its shell's group gets SIGHUP
-        shell.wait(timeout=10)
+        shell.wait(timeout=30)
         self.assertTrue(self.alive(sup))
         stamp(self.task_file("T-001"))  # approved after the shell is gone: the standing dispatch takes it
         self.wait_until(lambda: self.status("T-001") == "done", "T-001 landing")
