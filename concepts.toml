@@ -72,7 +72,7 @@ introduced_by = "none"
 [[component]]
 id = "approval.auto"
 concern = "approval"
-files = ["ergon/dispatch.py", "ergon/gates.py", "ergon/tasks.py"]
+files = ["ergon/dispatch.py", "ergon/found.py", "ergon/gates.py", "ergon/tasks.py"]
 terms = ["automatically", "auto-approved", "auto-approve"]
 introduced_by = "T-136"
 
@@ -80,7 +80,7 @@ introduced_by = "T-136"
 [[component]]
 id = "dispatch.worker"
 concern = "dispatch"
-files = ["ergon/dispatch.py", "ergon/diagnose.py", "agents"]
+files = ["ergon/dispatch.py", "ergon/worker.py", "ergon/prompts.py", "ergon/standing.py", "ergon/unit.py", "ergon/status.py", "ergon/awake.py", "ergon/diagnose.py", "agents"]
 fns = ["prepare", "run_worker", "worker_prompt", "worker_rules", "worker_agents", "worker_settings"]
 terms = ["worker", "prompt"]
 # introduced_by: run_worker and the task-* agents came with the initial import 1bbbb87; T-005 only added the reviewer agent
@@ -89,7 +89,7 @@ introduced_by = "none"
 [[component]]
 id = "dispatch.found"
 concern = "dispatch"
-files = ["ergon/dispatch.py", "agents"]
+files = ["ergon/dispatch.py", "ergon/found.py", "ergon/prompts.py", "agents"]
 fns = ["parse_found", "file_found", "file_human"]
 terms = ["found", "follow-up", "file a "]
 # introduced_by: cfc1ae9 first filed FOUND lines; the suggested T-005 only added the reviewer agent
@@ -98,7 +98,7 @@ introduced_by = "T-001"
 [[component]]
 id = "dispatch.ask"
 concern = "dispatch"
-files = ["ergon/dispatch.py", "ergon/gates.py"]
+files = ["ergon/dispatch.py", "ergon/questions.py", "ergon/gates.py"]
 fns = ["parse_questions", "asked", "park", "answer_lines", "answer", "answer_task"]
 terms = ["asks a question", "asking", "answer"]
 # introduced_by: 1d73ab6 added parse_questions and ergon answer; the suggested T-023 67d5131 only moved code
@@ -107,7 +107,7 @@ introduced_by = "T-028"
 [[component]]
 id = "dispatch.conflict"
 concern = "dispatch"
-files = ["ergon/dispatch.py", "ergon/gitops.py", "ergon/gates.py"]
+files = ["ergon/dispatch.py", "ergon/conflicts.py", "ergon/landing.py", "ergon/epic_conflict.py", "ergon/gitops.py", "ergon/gates.py"]
 fns = ["find_conflicts", "conflict_body", "conflict_checks", "conflict_note", "resolved_note", "merge_tree", "merge_check"]
 terms = ["conflict"]
 # introduced_by: merge_check came with the initial import 1bbbb87 and T-095 1b1c3cd added handing conflicts to the worker; T-023 67d5131 only moved code
@@ -116,7 +116,7 @@ introduced_by = "none"
 [[component]]
 id = "dispatch.budget"
 concern = "dispatch"
-files = ["ergon/dispatch.py", "ergon/limits.py", "ergon/cli.py"]
+files = ["ergon/dispatch.py", "ergon/budget.py", "ergon/usage_limit.py", "ergon/breakdown.py", "ergon/fix_rounds.py", "ergon/limits.py", "ergon/cli.py"]
 fns = ["print_limit", "rounds_note"]
 terms = ["budget", "dry-run", "estimate", "--help"]
 # introduced_by: a budget came with the initial import 1bbbb87, then --budget-total T-010 and print_limit T-055; T-023 67d5131 only moved code
@@ -125,7 +125,7 @@ introduced_by = "none"
 [[component]]
 id = "dispatch.claim"
 concern = "shared"
-files = ["ergon/dispatch.py", "ergon/tasks.py", "ergon/shared.py", "ergon/serve.py"]
+files = ["ergon/dispatch.py", "ergon/claims.py", "ergon/tasks.py", "ergon/shared.py", "ergon/serve.py"]
 fns = ["claim", "unclaim", "held_by", "held_elsewhere", "clone_id"]
 terms = ["claim", "held on", "holds it", "other clones"]
 # introduced_by: 57fd98b added claim and held_by; the suggested T-023 67d5131 only moved code
@@ -135,7 +135,7 @@ introduced_by = "T-019"
 [[component]]
 id = "gates.verify"
 concern = "gates"
-files = ["ergon/dispatch.py"]
+files = ["ergon/dispatch.py", "ergon/fix_rounds.py", "ergon/weakening.py"]
 fns = ["run_verify", "verify_detail", "verify_lines", "fix_round"]
 terms = ["verify", "fix round"]
 # introduced_by: 298bf5d added run_verify; the suggested T-023 67d5131 only moved it
@@ -144,7 +144,7 @@ introduced_by = "T-004"
 [[component]]
 id = "gates.reviewer"
 concern = "gates"
-files = ["ergon/dispatch.py", "agents"]
+files = ["ergon/dispatch.py", "ergon/review.py", "ergon/repro.py", "agents"]
 fns = ["reviewer_tier", "review_agent", "review_diff", "run_review", "review_retry"]
 terms = ["reviewer"]
 introduced_by = "T-005"
@@ -152,7 +152,7 @@ introduced_by = "T-005"
 [[component]]
 id = "gates.weakening"
 concern = "gates"
-files = ["ergon/dispatch.py", "ergon/config.py", "ergon/gates.py"]
+files = ["ergon/dispatch.py", "ergon/weakening.py", "ergon/prove.py", "ergon/fix_rounds.py", "ergon/repro.py", "ergon/config.py", "ergon/gates.py"]
 fns = ["gate", "veto_lines"]
 terms = ["weaken", "weakening", "suppression", "red-on-base", "prove:", "gate file", "gates (`verify:`"]
 # introduced_by: built up over T-005 (gate), T-026 (veto_lines), T-102 (red-on-base) and T-105 (weaken); T-023 67d5131 only moved code
@@ -161,14 +161,14 @@ introduced_by = "none"
 [[component]]
 id = "gates.harden"
 concern = "gates"
-files = ["ergon/dispatch.py", "ergon/history.py", "ergon/tasks.py", "skills/ergon/SKILL.md"]
+files = ["ergon/dispatch.py", "ergon/harden.py", "ergon/history.py", "ergon/tasks.py", "skills/ergon/SKILL.md"]
 terms = ["harden", "incident", "reproduction"]
 introduced_by = "T-106"
 
 [[component]]
 id = "gates.policies"
 concern = "gates"
-files = ["ergon/gates.py", "ergon/dispatch.py", "ergon/shared.py", "ergon/learn.py"]
+files = ["ergon/gates.py", "ergon/dispatch.py", "ergon/policies.py", "ergon/shared.py", "ergon/learn.py"]
 fns = ["write_policy", "policies_text", "is_policies"]
 terms = ["policies", "policy", "learn"]
 # introduced_by: 0f56c2e added write_policy; the suggested T-023 67d5131 only moved code
@@ -187,14 +187,14 @@ introduced_by = "none"
 [[component]]
 id = "epic.breakdown"
 concern = "planning"
-files = ["ergon/dispatch.py", "ergon/gates.py", "ergon/shared.py", "ergon/serve.py", "ergon/report.py"]
+files = ["ergon/dispatch.py", "ergon/breakdown.py", "ergon/gates.py", "ergon/shared.py", "ergon/serve.py", "ergon/report.py"]
 terms = ["breakdown", "break down"]
 introduced_by = "T-099"
 
 [[component]]
 id = "plan.category"
 concern = "planning"
-files = ["ergon/tasks.py", "ergon/dispatch.py"]
+files = ["ergon/tasks.py", "ergon/dispatch.py", "ergon/found.py", "ergon/breakdown.py", "ergon/review.py"]
 terms = ["category", "bugfix", "refactor", "chore"]
 introduced_by = "T-135"
 
@@ -261,7 +261,7 @@ introduced_by = "T-020"
 [[component]]
 id = "model.touches"
 concern = "model"
-files = ["ergon/dispatch.py", "ergon/gates.py", "ergon/shared.py"]
+files = ["ergon/dispatch.py", "ergon/nested.py", "ergon/weakening.py", "ergon/gates.py", "ergon/shared.py"]
 fns = ["nested_touch", "companion_touch"]
 terms = ["touches", "tasks/` exclusion", "exclusion"]
 # introduced_by: nested_touch and companion_touch came with the initial import 1bbbb87; T-023 67d5131 only moved them

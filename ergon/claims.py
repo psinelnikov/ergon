@@ -1,0 +1,265 @@
+"""Claims: how dispatchers in several clones share one queue (shared mode)."""
+import datetime
+import os
+import re
+
+from . import config as _config
+from . import gitops as _gitops
+from . import shared as _shared
+from . import tasks as _tasks
+from . import usage_limit as _usage_limit
+from . import worker as _worker
+
+
+# ---------- claims (shared mode) ----------
+# docs/shared-state.md, "Dispatch claims". With [shared], other clones dispatch from the same
+# queue. Every scan syncs the state branch first (which is also how --watch sees a teammate's
+# approval). Then each task is claimed before its worker launches: ready -> doing in a local commit
+# that names this clone, pushed. A rejected push fetches and merges, and status merges as
+# compare-and-set: if another dispatcher moved the task first, this clone's move is dropped and the
+# task isn't launched. An epic's breakdown is claimed the same way, with a `breakdown:` field on
+# the epic (claim_breakdown, below). done, blocked, asking and review are pushed as each task stops. Task
+# branches stay in the clone that ran them, so a `review` hold's Note names it (`held: <user>@<host>`)
+# and only that clone's `check` and `accept` look for the branch.
+
+def say_sync(line):
+    print(f"  sync     {line}", flush=True)
+
+
+def sync_state():
+    """Shared mode: sync the state branch for dispatch. Returns None, or why it failed (the
+    commits stay local, and the next sync pushes them). Takes the state lock itself."""
+    try:
+        _shared.sync_core(say=say_sync, quiet=True)
+    except SystemExit as err:
+        return str(err)
+    return None
+
+
+def claim(tid, limited=None):
+    """Shared mode, under the state lock, after the scan's sync: move tid ready -> doing (dropping
+    `answered:`, as every launch does) in a commit naming this clone, and push it. With `limited`
+    (its `limited:` mark as the scan saw it) the move is blocked -> doing, and the mark goes too.
+    Returns None if this dispatcher holds the task now, else why not: then the task is as the
+    remote has it, or back where it was if the claim couldn't be pushed."""
+    cur = _tasks.load(_config.ITEMS).get(tid)
+    if not cur or (cur["status"] != "ready" if not limited
+                   else cur["status"] != "blocked" or cur.get(_usage_limit.LIMITED) != limited):
+        return f"now {cur['status'] if cur else 'gone'} here, since the scan; not launched"
+    answered = cur.get("answered")
+    _worker.put_status(tid, "doing", drop=("answered", _usage_limit.LIMITED))
+    # The body makes each claim its own commit: two clones claiming from the same tip in the same
+    # second would otherwise make the very same commit, and both pushes would "succeed".
+    _shared.commit_pending("dispatch", body=f"Claimed by {_tasks.clone_id()} in {_config.HOME} "
+                                            f"({os.getpid()}-{os.urandom(4).hex()})")
+    dropped = set()
+    try:
+        _shared.push_rounds(say_sync, dropped, quiet=True)
+    except SystemExit as err:
+        if tid not in dropped:
+            unclaim(tid, answered, limited=limited)
+            return (f"couldn't push the claim, so it's back at {'blocked' if limited else 'ready'} and not "
+                    f"launched: {err}")
+    if tid in dropped:
+        now = _tasks.load(_config.ITEMS).get(tid, {}).get("status")
+        return f"another dispatcher claimed it first ({_shared.remote()} has it {now}); not launched"
+    return None
+
+
+def unclaim(tid, answered=None, push=False, limited=None):
+    """Undo this clone's claim on tid: back to ready, with its `answered:` mark if it had one, or
+    back to blocked with its `limited:` mark, in a commit; pushed if `push` (best effort). Caller
+    holds the state lock."""
+    cur = _tasks.load(_config.ITEMS).get(tid)
+    if not cur or cur["status"] != "doing":
+        return
+    cur["status"] = "blocked" if limited else "ready"
+    if answered:
+        cur["answered"] = answered
+    if limited:
+        cur[_usage_limit.LIMITED] = limited
+    _tasks.dump(cur, _tasks.TASK_KEYS)
+    _shared.commit_pending("dispatch")
+    if push:
+        try:
+            _shared.push_rounds(say_sync, quiet=True)
+        except SystemExit as err:
+            say_sync(f"{tid} back at {cur['status']}, not pushed yet: {err}")
+
+
+# A breakdown has no status to move, so its claim is a field on the epic: `breakdown: <user>@<host>
+# until <UTC deadline> (<nonce>)`, written and pushed before the agent launches, the way claim()
+# pushes a task's ready -> doing. The nonce makes each claim a different value, so when two clones
+# claim from the same tip the merge sees both sides change the field and keeps the remote's
+# (shared.merge_item): the clone whose push landed first holds it, and the other finds its value
+# gone. The claim goes when the breakdown ends, however it ends (filed, blocked, crashed, killed),
+# so a failed run doesn't hold the epic; this clone's `breakdown` history row still keeps its own
+# dispatch from running it again, as in local mode. A dispatcher that dies outright leaves its
+# claim behind, and that claim lapses at its deadline: the call's --timeout plus CLAIM_SLACK.
+# `ergon breakdown E-NNN` by hand neither takes nor checks one.
+
+BREAKDOWN_CLAIM = _shared.BREAKDOWN_CLAIM
+CLAIM_SLACK = 15  # minutes a claim outlives its call's --timeout: filing and pushing after it
+CLAIM_UNTIL = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def breakdown_claim(e, now=None):
+    """The live breakdown claim on epic e (its `breakdown:` value), or None: no claim, one past
+    its deadline, or one that doesn't say until when (so a garbled value never holds an epic)."""
+    return live_claim(e, BREAKDOWN_CLAIM, now)
+
+
+def live_claim(item, field, now=None):
+    """The live claim in field `field` of a task or epic (see breakdown_claim), or None."""
+    v = str((item or {}).get(field) or "").strip()
+    m = re.search(r"\buntil (\S+)", v)
+    if not m:
+        return None
+    try:
+        until = datetime.datetime.strptime(m[1], CLAIM_UNTIL).replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+    return v if until > (now or datetime.datetime.now(datetime.timezone.utc)) else None
+
+
+def claim_holder(v):
+    """`dana@laptop until …` from a claim's value, without its nonce."""
+    return re.sub(r"\s*\([0-9a-f]+\)$", "", v)
+
+
+def claim_breakdown(eid, minutes):
+    """Shared mode, under the state lock, after the scan's sync: write a breakdown claim on epic
+    eid in a commit naming this clone, and push it. Returns (the claim's value, None) if this
+    dispatcher holds it now, else (None, why not): then no claim of this clone's is left."""
+    e = _tasks.load(_config.EPICS).get(eid)
+    held = breakdown_claim(e)
+    if held:
+        return None, f"another dispatcher holds it ({claim_holder(held)}); not started"
+    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes + CLAIM_SLACK)
+    mine = f"{_tasks.clone_id()} until {until:{CLAIM_UNTIL}} ({os.urandom(4).hex()})"
+    e[BREAKDOWN_CLAIM] = mine
+    _tasks.dump(e, _tasks.EPIC_KEYS)
+    _shared.commit_pending("dispatch", body=f"Breakdown of {eid} claimed by {_tasks.clone_id()} in "
+                                            f"{_config.HOME} ({os.getpid()})")
+    try:
+        _shared.push_rounds(say_sync, quiet=True)
+    except SystemExit as err:
+        release_breakdown(eid, mine)
+        return None, f"couldn't push the claim, so it's dropped and the breakdown not started: {err}"
+    cur = _tasks.load(_config.EPICS).get(eid)
+    if not cur:
+        return None, f"{eid} is gone since the sync; not started"
+    now = cur.get(BREAKDOWN_CLAIM)
+    if now != mine:
+        return None, ("another dispatcher claimed it first (" + _shared.remote()
+                      + (f" has it held by {claim_holder(now)}" if now else " had it claimed and released")
+                      + "); not started")
+    # what the claim's merge brought in: a teammate's breakdown that filed tasks, an edit to the brief
+    why = (None if cur.get("status") == "open" else f"{eid} is {cur.get('status')}") \
+        or _tasks.epic_problem(cur, _gitops.approvals()) \
+        or (f"{eid} got tasks from another clone" if any(t.get("epic") == eid for t in
+                                                          _tasks.load(_config.ITEMS).values()) else None)
+    if why:
+        release_breakdown(eid, mine, push=True)
+        return None, f"{why}; claim released, not started"
+    return mine, None
+
+
+def release_breakdown(eid, mine, push=False):
+    """Take this dispatcher's breakdown claim (value `mine`) off epic eid, in a commit; pushed if
+    `push` (best effort). A claim that isn't `mine` any more is left alone. Caller holds the state
+    lock."""
+    e = _tasks.load(_config.EPICS).get(eid)
+    if not e or e.get(BREAKDOWN_CLAIM) != mine:
+        return
+    e.pop(BREAKDOWN_CLAIM)
+    _tasks.dump(e, _tasks.EPIC_KEYS)
+    _shared.commit_pending("dispatch")
+    if push:
+        try:
+            _shared.push_rounds(say_sync, quiet=True)
+        except SystemExit as err:
+            say_sync(f"breakdown claim on {eid} released, not pushed yet: {err}")
+
+
+# A diagnosis (T-337) is claimed the same way (T-373): `diagnosing: <user>@<host> until <UTC deadline>
+# (<nonce>)` on the blocked task, pushed before the opus call and taken off when it ends, however it
+# ends. Task files merge every field three-way (shared.merge_item), so this one is compare-and-set as
+# the breakdown claim is: two claims from one tip both change it, and the remote's stands. While the
+# claim is held, no other dispatcher (another clone, or another dispatch in this checkout) starts a
+# diagnosis of the task. Once it ends, the `diagnosed` history row keeps this checkout from doing that
+# block again; another clone's history has its own blocks. In local mode (T-377) the claim is the same
+# field, written to the task file under the state lock and never committed or pushed: two dispatch
+# processes in one checkout (only a standing dispatch refuses a second, T-374) check and take it under
+# that one lock, so only one of them diagnoses a block. Invariant: only dispatch takes or checks it, in
+# either mode; `ergon diagnose T-ID` by hand neither takes nor checks one.
+
+DIAGNOSE_CLAIM = "diagnosing"
+
+
+def diagnose_claim(t, now=None):
+    """The live diagnosis claim on task t (its `diagnosing:` value), or None."""
+    return live_claim(t, DIAGNOSE_CLAIM, now)
+
+
+def claim_diagnosis(tid, row, minutes):
+    """Under the state lock, after the scan (and in shared mode its sync): write a diagnosis claim on
+    task tid (whose newest block is history row `row`). Shared mode commits it naming this clone and
+    pushes it; local mode only writes the task file, which the other dispatch processes of this
+    checkout read under the same lock (T-377). Returns (the claim's value, None) if this dispatcher
+    holds it now, else (None, why not): then no claim of this clone's is left."""
+    from . import diagnose as _diagnose  # here: diagnose imports this module
+    t = _tasks.load(_config.ITEMS).get(tid)
+    held = diagnose_claim(t)
+    if held:
+        return None, f"another dispatcher holds it ({claim_holder(held)}); not started"
+    if not t:
+        return None, f"{tid} is gone since the scan; not started"
+    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes + CLAIM_SLACK)
+    mine = f"{_tasks.clone_id()} until {until:{CLAIM_UNTIL}} ({os.urandom(4).hex()})"
+    t[DIAGNOSE_CLAIM] = mine
+    _tasks.dump(t, _tasks.TASK_KEYS)
+    if not _config.SHARED:  # T-377: the scan read t under this lock, so nothing else moved it since
+        return mine, None
+    _shared.commit_pending("dispatch", body=f"Diagnosis of {tid} claimed by {_tasks.clone_id()} in "
+                                            f"{_config.HOME} ({os.getpid()})")
+    try:
+        _shared.push_rounds(say_sync, quiet=True)
+    except SystemExit as err:
+        release_diagnosis(tid, mine)
+        return None, f"couldn't push the claim, so it's dropped and the diagnosis not started: {err}"
+    cur = _tasks.load(_config.ITEMS).get(tid)
+    if not cur:
+        return None, f"{tid} is gone since the sync; not started"
+    now = cur.get(DIAGNOSE_CLAIM)
+    if now != mine:
+        return None, ("another dispatcher claimed it first (" + _shared.remote()
+                      + (f" has it held by {claim_holder(now)}" if now else " had it claimed and released")
+                      + "); not started")
+    # what the claim's merge brought in: a teammate's answer or retry that moved the task, a new block
+    why, now_row = _diagnose.refusal(cur, tid)
+    if not why and not _diagnose.same_block(now_row, row):
+        why = f"{tid} blocked again since the scan"
+    if why:
+        release_diagnosis(tid, mine, push=True)
+        return None, f"{why}; claim released, not started"
+    return mine, None
+
+
+def release_diagnosis(tid, mine, push=False):
+    """Take this dispatcher's diagnosis claim (value `mine`) off task tid, in a commit; pushed if
+    `push` (best effort). A claim that isn't `mine` any more is left alone. Caller holds the state
+    lock."""
+    t = _tasks.load(_config.ITEMS).get(tid)
+    if not t or t.get(DIAGNOSE_CLAIM) != mine:
+        return
+    t.pop(DIAGNOSE_CLAIM)
+    _tasks.dump(t, _tasks.TASK_KEYS)
+    if not _config.SHARED:  # T-377: a local claim is never committed
+        return
+    _shared.commit_pending("dispatch")
+    if push:
+        try:
+            _shared.push_rounds(say_sync, quiet=True)
+        except SystemExit as err:
+            say_sync(f"diagnosis claim on {tid} released, not pushed yet: {err}")

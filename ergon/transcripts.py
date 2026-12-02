@@ -258,3 +258,33 @@ def last_request(session, cwd, base=None):
             if held and at is not None:
                 got = (at, held)
     return got
+
+
+def main_sessions(cwd, since=None, cache_path=None, base=None):
+    """Totals over the sessions run directly in cwd (the main checkout, not its worktrees: those
+    keep their own project folder, so they are never listed here): {"sessions", "cost", "tokens",
+    "models"}. `since` is a "YYYY-MM-DD"; a session whose last request is older is left out, and
+    so is one with no dated request. Invariant: only <session>.jsonl directly in the folder are
+    sessions; subagents are folded into their parent by session_summary."""
+    out = {"sessions": 0, "cost": 0.0, "tokens": {}, "models": {}}
+    d = os.path.join(base or root(), project_name(cwd))
+    try:
+        names = sorted(n[:-6] for n in os.listdir(d) if n.endswith(".jsonl"))
+    except OSError:
+        return out
+    floor = _unix(f"{since}T00:00:00Z") if since else None
+    for session in names:
+        if floor is not None:
+            last = last_request(session, cwd, base)
+            if last is None or last[0] < floor:
+                continue
+        s = session_summary(session, cwd, cache_path, base)
+        if s is None:
+            continue
+        out["sessions"] += 1
+        out["cost"] += s["cost"] or 0
+        for k, n in s["tokens"].items():
+            out["tokens"][k] = out["tokens"].get(k, 0) + n
+        for m, c in s["models"].items():
+            out["models"][m] = out["models"].get(m, 0) + c
+    return out

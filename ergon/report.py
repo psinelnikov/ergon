@@ -18,10 +18,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config as _config
-from . import dispatch as _dispatch
 from . import gitops as _gitops
 from . import history as _history
 from . import limits as _limits
+from . import questions as _questions
 from . import shared as _shared
 from . import tasks as _tasks
 
@@ -64,10 +64,21 @@ def _looks_like_run_log(path):
     return isinstance(d, dict) and ("result" in d or "total_cost_usd" in d)
 
 
+def _cache_read(d):
+    """usage.cache_read_input_tokens of a run log; 0 when usage or the field is missing or malformed (never skips a log)."""
+    u = d.get("usage")
+    n = u.get("cache_read_input_tokens") if isinstance(u, dict) else 0
+    return n if isinstance(n, (int, float)) and not isinstance(n, bool) else 0
+
+
+def _tokens(n):
+    return f"{n / 1e6:.2f}M" if n >= 1e6 else f"{n / 1e3:.0f}K" if n >= 1e3 else f"{n:.0f}"
+
+
 def aggregate_stats(runs_dir, tasks, since=None, epic=None, until=None):
     """Per-tier numbers from the dispatch logs in runs_dir, joined with tasks (id -> meta).
     since / until: 'YYYY-MM-DD' (runs started that day or later / that day or earlier); epic: only that epic's tasks.
-    Returns {"breakdown": {runs, cost} of the epic breakdown logs in runs_dir/breakdown/, "tiers": {tier: {runs, done, blocked, timeouts, cost}}, "repeat": {id: blocked
+    Returns {"breakdown": {runs, cost} of the epic breakdown logs in runs_dir/breakdown/, "tiers": {tier: {runs, done, blocked, timeouts, cost, cache_read (summed tokens)}}, "repeat": {id: blocked
     count} for tasks blocked more than once, "skipped": logs that were unreadable, not JSON
     (and not a timeout), whose task is gone, or misnamed but shaped like a worker log}. Any other JSON in
     runs_dir whose name isn't a run log's (e.g. dispatch.json) isn't a log and is ignored. A reviewer's log (<ID>-<time>-review[N].json) and
@@ -89,7 +100,7 @@ def aggregate_stats(runs_dir, tasks, since=None, epic=None, until=None):
         if (since and day < since) or (until and day > until):
             continue
         tier_row = lambda: tiers.setdefault(t.get("tier") or "?", {"runs": 0, "done": 0, "blocked": 0,
-                                                                "timeouts": 0, "cost": 0.0})
+                                                                "timeouts": 0, "cost": 0.0, "cache_read": 0})
         if re.search(r"-(review\d*|fix\d+)$", log.stem):
             try:
                 d = json.loads(log.read_text())
@@ -123,6 +134,7 @@ def aggregate_stats(runs_dir, tasks, since=None, epic=None, until=None):
             row[verdict] += 1
         row["timeouts"] += timed_out
         row["cost"] += float(d.get("total_cost_usd") or 0)
+        row["cache_read"] += _cache_read(d)
         if verdict == "blocked":
             per_task[t["id"]] = per_task.get(t["id"], 0) + 1
     return {"tiers": tiers, "skipped": skipped, "breakdown": _breakdown_totals(runs_dir, since, until, epic),
@@ -134,7 +146,7 @@ def stats(args):
     tasks = _tasks.load(_config.ITEMS)
     r = aggregate_stats(_config.RUNS, tasks, since=args.since, epic=args.epic)
     per, measured = _limits.rate()  # percentage points of the 5-hour limit per $, once dispatch has measured it
-    print(f"{'tier':<8}{'runs':>5}{'done':>6}{'blocked':>8}{'block%':>8}{'cost':>10}{'mean':>9}{'timeouts':>9}"
+    print(f"{'tier':<8}{'runs':>5}{'done':>6}{'blocked':>8}{'block%':>8}{'cost':>10}{'mean':>9}{'timeouts':>9}{'cache/run':>11}"
           + (f"{'5h%':>8}{'5h%/run':>9}" if per is not None else ""))
     for tier in [*_tasks.TIERS, *(k for k in r["tiers"] if k not in _tasks.TIERS)]:
         row = r["tiers"].get(tier)
@@ -143,6 +155,7 @@ def stats(args):
         n = row["runs"] or 1  # only reviews: their worker run fell outside --since
         print(f"{tier:<8}{row['runs']:>5}{row['done']:>6}{row['blocked']:>8}{100 * row['blocked'] / n:>7.0f}%"
               f"{'$%.2f' % row['cost']:>10}{'$%.2f' % (row['cost'] / n):>9}{row['timeouts']:>9}"
+              f"{_tokens(row['cache_read'] / n):>11}"
               + (f"{_limits.pct(row['cost'], per):>8}{_limits.pct(row['cost'] / n, per):>9}" if per is not None else ""))
     if not r["tiers"] and not r["breakdown"]["runs"] and not r["resolve"]["runs"]:
         print("(no runs)")
@@ -154,6 +167,7 @@ def stats(args):
         b = r["resolve"]
         print(f"\nepic resolvers: {b['runs']} run{'s' if b['runs'] != 1 else ''}, ${b['cost']:.2f}"
               + " (not in the tier rows above)")
+    main_checkout_section(args)
     if per is not None and r["tiers"]:
         print(f"\n5h%: share of the 5-hour limit at {per:.1f}% per $, measured by dispatch over its last "
               f"{measured} run{'s' if measured != 1 else ''} (an upper bound: other use of the plan counts too)")
@@ -169,6 +183,21 @@ def stats(args):
     prove_section(args)
     pyramid_section(args)
     approver_section(tasks, args)
+
+
+def main_checkout_section(args):
+    """One line: interactive sessions in the main checkout. Report only: budget_cap never sees them."""
+    from . import transcripts
+    m = transcripts.main_sessions(os.path.expanduser("~"), since=args.since,
+                                  cache_path=str(_config.RUNS / "transcripts.json"))
+    if not m["sessions"]:
+        return
+    t = m["tokens"]
+    line = (f"\nmain checkout sessions: {m['sessions']}, ${m['cost']:.2f}, cache-read {_tokens(t.get('cache_read', 0))}, "
+            f"output {_tokens(t.get('output', 0))}")
+    if len(m["models"]) > 1:
+        line += " (" + ", ".join(f"{k} ${v:.2f}" for k, v in sorted(m["models"].items())) + ")"
+    print(line + " (not counted in budget_cap)")
 
 
 def layer_order(totals):
@@ -285,7 +314,7 @@ def report(args):
     for i, t in sorted(tasks.items()):
         if _tasks.is_asking(t):  # a worker's question: show it, not the last note
             asking.append(f"  {i}  {t['title']}  (`ergon answer {i}`)")
-            qs = _dispatch.asked(t)[0]
+            qs = _questions.asked(t)[0]
             for n, (q, opts) in enumerate(qs, 1):
                 full.add(len(asking))
                 asking.append(f"      Q{n} {q}" + (f"  [{' | '.join(opts)}]" if opts else ""))

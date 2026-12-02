@@ -1,6 +1,6 @@
 """`ergon learn`: turn recurring incidents into proposed harden tasks.
 
-An incident (dispatch.save_incident) is a mistake some layer above static caught: a red runtime
+An incident (weakening.save_incident) is a mistake some layer above static caught: a red runtime
 gate, a review fail, a weakening veto, a human reject. One incident is an anecdote; three of the
 same kind are a mistake class a check should catch. learn asks claude to find those classes.
 
@@ -37,11 +37,13 @@ import secrets
 import sys
 
 from . import config as _config
-from . import dispatch as _dispatch
 from . import gitops as _gitops
 from . import grade as _grade
+from . import harden as _harden
 from . import history as _history
+from . import policies as _policies
 from . import tasks as _tasks
+from . import worker as _worker
 
 SOURCE = "learn"
 LAYERS = ("constraint", "static", "runtime", "review", "human")
@@ -137,7 +139,7 @@ def incident_time(iid):
 def cited(tasks):
     """Every incident id any task's `harden:` names, open or closed: a dropped harden task is
     a human saying no, not an invitation to propose it again."""
-    return {i for t in tasks.values() for i in _dispatch.harden_ids(t)}
+    return {i for t in tasks.values() for i in _harden.harden_ids(t)}
 
 
 def uncited(tasks, since=None):
@@ -150,7 +152,7 @@ def uncited(tasks, since=None):
     for p in d.glob("*.json"):
         iid = p.stem
         when = incident_time(iid)
-        if iid in taken or not _dispatch.HARDEN_ID.fullmatch(iid) or when is None:
+        if iid in taken or not _harden.HARDEN_ID.fullmatch(iid) or when is None:
             continue
         if since and when.date().isoformat() < since:
             continue
@@ -191,7 +193,7 @@ def pending(since=None, tasks=None):
 
 def open_harden(tasks):
     """The proposed harden tasks a class may join: {id: task}."""
-    return {i: t for i, t in sorted(tasks.items()) if t.get("status") == "proposed" and _dispatch.harden_ids(t)}
+    return {i: t for i, t in sorted(tasks.items()) if t.get("status") == "proposed" and _harden.harden_ids(t)}
 
 
 def clip(text, n):
@@ -205,7 +207,7 @@ def fenced(kind, name, body, fence):
 
 
 def incident_text(iid, meta, tasks, fence):
-    tid = str(meta.get("task") or _dispatch.incident_task(iid))
+    tid = str(meta.get("task") or _policies.incident_task(iid))
     t = tasks.get(tid)
     head = [f"task: {tid}" + (f" ({t.get('title')})" if t else ""),
             f"caught by: {meta.get('layer') or '?'}",
@@ -221,13 +223,13 @@ def incident_text(iid, meta, tasks, fence):
 def task_text(t, fence):
     what = _tasks.sections(t.get("_body") or "", "what")
     body = (f"title: {t.get('title')}\nharden_layer: {t.get('harden_layer') or '(none)'}\n"
-            f"incidents: {', '.join(_dispatch.harden_ids(t))}\n{clip(what, 1500)}")
+            f"incidents: {', '.join(_harden.harden_ids(t))}\n{clip(what, 1500)}")
     return fenced("task", t["id"], body, fence)
 
 
 def prompt(inc, tasks, offered, fence):
-    pol = _dispatch.policies_text()
-    rules = _dispatch.worker_rules()
+    pol = _policies.policies_text()
+    rules = _worker.worker_rules()
     prose = ""
     if pol:
         prose += "\nPolicies (settled review findings, prose a check could replace):\n" + fenced("policies", "file", pol, fence)
@@ -365,7 +367,7 @@ def plan(classes, asked, offered):
 def incident_line(iid, inc):
     m = inc.get(iid) or {}
     reason = _grade.one_line(m.get("reason") or "")
-    return f"- `{iid}` ({m.get('task') or _dispatch.incident_task(iid)}, caught by {m.get('layer') or '?'}): {reason}"
+    return f"- `{iid}` ({m.get('task') or _policies.incident_task(iid)}, caught by {m.get('layer') or '?'}): {reason}"
 
 
 DONE_GATE = """- The harden proof passes: on the {gate} gate the check flags each incident in `harden:` and the \
@@ -434,7 +436,7 @@ def join(t, ids, inc, options=()):
     approval in progress goes stale (a first of two approvals). Only proposed tasks are joined, so
     an approved task's digest never changes this way.
     Returns the ids actually added. Caller holds the state lock."""
-    have = _dispatch.harden_ids(t)
+    have = _harden.harden_ids(t)
     add = [i for i in ids if i not in have]
     if not add:
         return []
@@ -482,7 +484,7 @@ def run(model="sonnet", budget=None, since=None, by="learn"):
             for tid, ids in joins.items():
                 t = now.get(tid)
                 ids = [i for i in ids if i not in taken]
-                if not t or t.get("status") != "proposed" or not _dispatch.harden_ids(t):
+                if not t or t.get("status") != "proposed" or not _harden.harden_ids(t):
                     info["refused"].append((tid, f"{tid} is no longer a proposed harden task; its incidents wait"))
                     continue
                 added = join(t, ids, metas, join_opts.get(tid, []))

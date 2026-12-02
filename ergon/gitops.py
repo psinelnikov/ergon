@@ -820,8 +820,8 @@ def sent_back_digest(t):
 
 def answer_digest(t):
     """answer: the session t's `answered:` resumes and the answer dispatch reads back from Notes."""
-    from . import dispatch as _dispatch  # imports this module
-    return decision_digest("answer", t["id"], session=str(t.get("answered") or ""), answer=_dispatch.asked(t)[1] or "")
+    from . import questions as _questions  # it imports this module, through tasks
+    return decision_digest("answer", t["id"], session=str(t.get("answered") or ""), answer=_questions.asked(t)[1] or "")
 
 
 def pin_digest(tid, where, at):

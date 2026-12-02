@@ -22,13 +22,19 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import budget as _budget
 from . import config as _config
-from . import dispatch as _dispatch
 from . import gates as _gates
 from . import gitops as _gitops
+from . import harden as _harden
 from . import history as _history
 from . import limits as _limits
+from . import nested as _nested
+from . import policies as _policies
+from . import questions as _questions
 from . import shared as _shared
+from . import status as _status
+from . import weakening as _weakening
 
 
 TIERS = ["haiku", "sonnet", "opus", "human"]
@@ -276,11 +282,11 @@ def brief_digest(t):
         doc["verify"] = verify
     if prove_off(t):
         doc["prove"] = "no"
-    harden = sorted(set(_dispatch.harden_ids(t)))
+    harden = sorted(set(_harden.harden_ids(t)))
     if harden:
         doc["harden"] = harden
-        doc["harden_layer"] = _dispatch.harden_layer(t)
-    suppress_ok = sorted(set(_dispatch.suppress_ok_paths(t)))
+        doc["harden_layer"] = _harden.harden_layer(t)
+    suppress_ok = sorted(set(_weakening.suppress_ok_paths(t)))
     if suppress_ok:
         doc["suppress_ok"] = suppress_ok
     for name in DIGEST_SECTIONS:
@@ -972,7 +978,7 @@ def choice_text(t):
     return f"{what}  (by {chosen['by']} {chosen['date']})"
 
 
-PROVE_NO = ("no", "false", "0")  # as dispatch.PROVE_NO reads `prove:`
+PROVE_NO = ("no", "false", "0")  # as prove.PROVE_NO reads `prove:`
 
 
 def prove_off(t):
@@ -1385,7 +1391,7 @@ def _epic_checkout(e):
 # ---------- dispatch's state and spend, for `ergon board`, `ergon review` and serve (T-331) ----------
 # Read-only: dispatch_status() (dispatch/status.json) for the state, the history (as budget_cap
 # counts it) for the spend. Invariants, checked in tests: SPEND_KINDS maps every history.SPEND_EVENTS
-# event to one of dispatch.STATUS_KINDS, so the kinds partition the cap's spend and sum to
+# event to one of status.STATUS_KINDS, so the kinds partition the cap's spend and sum to
 # cap_state()'s `spent`; AUTO_KINDS are the steps dispatch takes on its own, beside the workers it
 # runs and their reviews. A new kind of automatic call needs a row here, or its spend isn't shown.
 SPEND_KINDS = {"worker_end": "workers", "review": "reviews", "breakdown": "breakdowns", "learned": "learn",
@@ -1410,7 +1416,7 @@ def dispatch_view(now=None, rows=None):
     USD (None: no cap, or a % cap with no rate yet)}. With budget_cap the spend is the cap's period,
     from the history, whichever runs made it; without it, the status file's run."""
     now = time.time() if now is None else now
-    rec = _dispatch.dispatch_status(now=now)
+    rec = _status.dispatch_status(now=now)
     clock = lambda t: _limits.clock(t, now) if isinstance(t, (int, float)) and not isinstance(t, bool) else None
     state, why = rec.get("state"), str(rec.get("why") or "")
     if state == "stopped" and why == "never ran":
@@ -1423,8 +1429,8 @@ def dispatch_view(now=None, rows=None):
     else:
         state = "stopped"
         line = f"dispatch  stopped: {'cap reached' if why == 'cap' else why or 'unknown'}"
-    cap = _dispatch.cap_state(rows=rows, now=now)
-    kinds = {k: 0.0 for k in _dispatch.STATUS_KINDS}
+    cap = _budget.cap_state(rows=rows, now=now)
+    kinds = {k: 0.0 for k in _status.STATUS_KINDS}
     if cap:
         rows = _history.read() if rows is None else rows
         groups = {}
@@ -1433,10 +1439,10 @@ def dispatch_view(now=None, rows=None):
                 groups.setdefault(SPEND_KINDS[r["event"]], []).append(r)
         for k, g in groups.items():  # history.spend's own filter, so this sums to cap["spent"]
             kinds[k] = round(sum(x for _, x in _history.spend(g, since=now - cap["span"])), 4)
-        period = f"the last {_dispatch.SPAN_NAMES[cap['cap']['window']]}"
+        period = f"the last {_budget.SPAN_NAMES[cap['cap']['window']]}"
         left = cap["left"]
-        of = f"budget_cap {_dispatch.cap_amount(cap)}" if cap["cap"]["unit"] == "pct" else f"budget_cap {cap['cap']['text']}"
-        money = lambda x: _dispatch.cap_money(cap, x)
+        of = f"budget_cap {_budget.cap_amount(cap)}" if cap["cap"]["unit"] == "pct" else f"budget_cap {cap['cap']['text']}"
+        money = lambda x: _budget.cap_money(cap, x)
     else:
         for k, v in (rec.get("spend") or {}).items():
             if k in kinds and isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -1592,7 +1598,7 @@ def review(args):
         print(f"\nAWAITING ANSWER ({len(asking)}): a worker asked, its branch is kept")
         for t in asking:
             print(line(t, tasks))
-            for n, (q, opts) in enumerate(_dispatch.asked(t)[0], 1):
+            for n, (q, opts) in enumerate(_questions.asked(t)[0], 1):
                 print(f"         Q{n} {q}" + (f"  [{' | '.join(opts)}]" if opts else ""))
         print('\nfrom your own terminal:  ergon answer <ID> "<text>"   or   ergon answer <ID>  (pick from the options)')
     stuck = sorted((t for t in tasks.values() if is_blocked(t)), key=lambda t: t["id"])
@@ -2254,12 +2260,12 @@ def tracked_files():
     repo plus what's inside its nested repos; untracked leftovers in this checkout don't count.
     Each companion with a checkout is its own entry, keyed by its name."""
     here = set(_gitops.git("ls-files", raw=True).splitlines())
-    for g in _dispatch.gitlinks():
+    for g in _nested.gitlinks():
         if (_config.REPO / g).is_dir():
             here |= {f"{g}/{f}" for f in walk(_config.REPO / g)}
     index = {"here": (_config.REPO, here)}
     for c in _config.COMPANIONS:
-        if _dispatch.has_checkout(c) and not c["gitlink"]:  # a gitlink's files are "here" already
+        if _nested.has_checkout(c) and not c["gitlink"]:  # a gitlink's files are "here" already
             index[c["name"]] = (c["path"], set(walk(c["path"])))
     return index
 
@@ -2389,7 +2395,7 @@ def audit(args):
                 if want > n:
                     found["cites"].append(f"{i} cites {path}:{lo}{'-' + hi if hi else ''}: file has {n} lines")
         for c in _config.COMPANIONS:
-            if c["name"] in uses and not _dispatch.companion_touch(t, c):
+            if c["name"] in uses and not _nested.companion_touch(t, c):
                 found["touches"].append(f"{i} cites {c['name']} code but touches: doesn't name it; if it "
                                         f"changes that code, add {c['name']} or a dispatched worker stops blocked")
         text = (t.get("title", "") + "\n" + body).lower()
@@ -2573,15 +2579,15 @@ def lint(warns=None):
                         f"[[accept]] rules can't be opted out of)")
         if t.get("evidence") and str(t["evidence"]).lower() not in YES:
             errs.append(f"{where}: evidence: {t['evidence']!r} isn't `yes` (leave it out for no)")
-        harden = _dispatch.harden_ids(t)  # a harden task (T-106)
+        harden = _harden.harden_ids(t)  # a harden task (T-106)
         for i in harden:
-            if not _dispatch.HARDEN_ID.fullmatch(i):
+            if not _harden.HARDEN_ID.fullmatch(i):
                 errs.append(f"{where}: harden: {i!r} isn't an incident id (the file stem in <state>/runs/incidents)")
-        if t.get("harden_layer") and t["harden_layer"] not in _dispatch.HARDEN_LAYERS:
-            errs.append(f"{where}: harden_layer: {t['harden_layer']!r} isn't one of {', '.join(_dispatch.HARDEN_LAYERS)}")
+        if t.get("harden_layer") and t["harden_layer"] not in _harden.HARDEN_LAYERS:
+            errs.append(f"{where}: harden_layer: {t['harden_layer']!r} isn't one of {', '.join(_harden.HARDEN_LAYERS)}")
         if t.get("harden_layer") and not harden:
             errs.append(f"{where}: harden_layer: is set but harden: names no incident")
-        for x in _dispatch.suppress_ok_paths(t):  # T-160: a file, named on purpose
+        for x in _weakening.suppress_ok_paths(t):  # T-160: a file, named on purpose
             if any(ch in x for ch in "*?["):
                 errs.append(f"{where}: suppress_ok: {x!r} is a glob; it names files one by one (a glob exempts nothing)")
         if t.get("status") != "dropped":  # E-006: the options and the human's choice among them
@@ -2647,7 +2653,7 @@ def check(args):
         print(f"warning: {w}")
     for err in errs:
         print(err)
-    for w in _dispatch.policy_warnings(load(_config.ITEMS)):
+    for w in _policies.policy_warnings(load(_config.ITEMS)):
         print(w)
     print(summary)
     sys.exit(1 if errs else 0)
