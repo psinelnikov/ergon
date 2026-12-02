@@ -75,14 +75,100 @@ def run(*args, cwd=None, env=None):
     return subprocess.run(["git", "-C", str(cwd or _config.STATE), *args], capture_output=True, text=True, env=env)
 
 
+# ---------- asking git less (T-453) ----------
+# One `ergon approve` started ~110 git processes, most of them asking again what it had just been
+# told: is <state>/ joined, what does the approvers file say, which approvals verify, where is
+# HEAD. The helpers below read a ref from its loose ref file, and the caches keep git's last answer
+# under a key that changes whenever git's answer can. Invariants:
+# - a ref is read from a file only where git itself reads it first (the worktree's HEAD file, a
+#   loose ref file, which wins over packed-refs); anything else is git's own answer;
+# - a cache key is the commit a ref points at (what is at a commit never changes) or the bytes of
+#   the files git reads to answer, so a ref that moves, from this process or any other, misses it;
+# - when a key can't be read (packed or reftable refs, a GIT_DIR-style variable set, a .git that
+#   isn't the plain kind) there is no key: git is asked every time, as before;
+# - each cache holds one entry, so a dispatch that runs for days never grows it.
+
+GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY")
+SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def git_dirs(top):
+    """(git dir, common dir) of the checkout whose top folder is `top`, as its .git names them; None
+    when they can't be read plainly, and then only git can say where its refs are."""
+    if any(os.environ.get(v) for v in GIT_ENV):
+        return None
+    dot = Path(top) / ".git"
+    try:
+        if dot.is_dir():
+            gitdir = dot
+        else:
+            text = dot.read_text()
+            if not text.startswith("gitdir: "):
+                return None
+            gitdir = Path(text[len("gitdir: "):].strip())
+            gitdir = gitdir if gitdir.is_absolute() else dot.parent / gitdir
+        common = gitdir
+        if (gitdir / "commondir").exists():
+            c = Path((gitdir / "commondir").read_text().strip())
+            common = c if c.is_absolute() else gitdir / c
+    except OSError:
+        return None
+    if (common / "reftable").exists():  # refs live in reftable files: no loose ref to read
+        return None
+    return gitdir, common
+
+
+def loose_ref(top, ref):
+    """The text of `ref`'s loose ref file in `top`'s repo (HEAD is the worktree's own), stripped;
+    None if there is no such file to read."""
+    dirs = git_dirs(top)
+    if not dirs or ".." in ref.split("/"):
+        return None
+    try:
+        return ((dirs[0] if ref == "HEAD" else dirs[1]) / ref).read_text().strip()
+    except (OSError, UnicodeError):
+        return None
+
+
+def ref_sha(top, ref):
+    """The commit `ref` (HEAD, or a full ref name) points at in `top`'s repo, read from loose ref
+    files; None if it isn't there (packed, missing, unborn), and then the caller asks git. A
+    loose ref is what git reads first, so where there is one this is git's answer."""
+    text = loose_ref(top, ref)
+    if text and text.startswith("ref: ") and ref == "HEAD":
+        text = loose_ref(top, text[len("ref: "):])
+    return text if text and SHA.fullmatch(text) else None
+
+
+def rev(ref, cwd=None):
+    """`git rev-parse <ref>` in <state>/ (or cwd), read from the loose ref when there is one."""
+    return ref_sha(cwd or _config.STATE, ref) or git("rev-parse", ref, cwd=cwd)
+
+
+_JOINED = [None]  # (key, answer) of the last joined() that asked git
+
+
 def joined():
     """Whether <state>/ is a worktree checked out on the state branch."""
     if not _config.SHARED or not (_config.STATE / ".git").exists():
         return False
-    r = run("symbolic-ref", "-q", "HEAD")
-    top = run("rev-parse", "--show-toplevel")
-    return (r.returncode == 0 and r.stdout.strip() == f"refs/heads/{branch()}"
-            and top.returncode == 0 and Path(top.stdout.strip()).resolve() == _config.STATE.resolve())
+    # Keyed on what git reads to answer: where <state>/.git points, and that worktree's HEAD.
+    dirs = git_dirs(_config.STATE)
+    head = loose_ref(_config.STATE, "HEAD") if dirs else None
+    key = (str(_config.STATE.resolve()), branch(), str(dirs[0]), str(dirs[1]), head) if head else None
+    last = _JOINED[0]
+    if key and last and last[0] == key:
+        return last[1]
+    if head:  # what `git symbolic-ref -q HEAD` reads: the worktree's HEAD file, `ref: <name>` when on a branch
+        on_branch = head == f"ref: refs/heads/{branch()}"
+    else:
+        r = run("symbolic-ref", "-q", "HEAD")
+        on_branch = r.returncode == 0 and r.stdout.strip() == f"refs/heads/{branch()}"
+    top = run("rev-parse", "--show-toplevel") if on_branch else None
+    answer = on_branch and top.returncode == 0 and Path(top.stdout.strip()).resolve() == _config.STATE.resolve()
+    if key:
+        _JOINED[0] = (key, answer)
+    return answer
 
 
 def log_all():
@@ -117,14 +203,22 @@ def status_of(text):
     return s.group(1) if s else None
 
 
+def name_status(a, b=None):
+    """[(change letter, path at a, path at b)] of the files in items/, epics/ and .gitignore that
+    differ between commit a and commit b, or the index if b is None."""
+    args = ["diff", "--name-status", "-M"] + ([a, b] if b else ["--cached", a]) + ["--", "items", "epics", ".gitignore"]
+    out = []
+    for line in git(*args, raw=True).splitlines():
+        parts = line.split("\t")
+        out.append((parts[0][:1], parts[1], parts[-1]))
+    return out
+
+
 def changes(a, b=None):
     """{task or epic ID (a path for other files): (what changed, its path at b or None)} between
     commit a and commit b, or the index if b is None."""
-    args = ["diff", "--name-status", "-M"] + ([a, b] if b else ["--cached", a]) + ["--", "items", "epics", ".gitignore"]
     out = {}
-    for line in git(*args, raw=True).splitlines():
-        parts = line.split("\t")
-        code, old, new = parts[0][:1], parts[1], parts[-1]
+    for code, old, new in name_status(a, b):
         before = None if code == "A" else blob(a, old)
         after = None if code == "D" else blob(b or "", new)
         key = item_id(new)
@@ -148,9 +242,15 @@ def commit_pending(label=None, body=None, trailers=None):
     sha256:…` and the like) the commit is made even if nothing changed, SSH-signed, with the
     trailers as its last paragraph; a failure to sign raises GitError and commits nothing."""
     paths = [p for p in ("items", "epics", ".gitignore") if (_config.STATE / p).exists()]
-    git("add", "-A", "--", *paths)
-    git("rm", "-q", "--cached", "--ignore-unmatch", "--", "items/.lock")  # in case .gitignore went missing
-    parts = [what for what, _ in changes("HEAD").values()]
+    # T-453: most calls find nothing to commit, and one `git status` says so. Nothing in its output
+    # means the index and the files match HEAD there, with no untracked file git doesn't ignore, so
+    # the add, rm and diff below would find no change; anything at all, and they run as ever.
+    if git("status", "--porcelain", "-z", "--untracked-files=all", "--", *paths, raw=True):
+        git("add", "-A", "--", *paths)
+        git("rm", "-q", "--cached", "--ignore-unmatch", "--", "items/.lock")  # in case .gitignore went missing
+        parts = [what for what, _ in changes("HEAD").values()]
+    else:
+        parts = []
     if not parts and not trailers:
         return []
     label = label or COMMAND or "ergon"
@@ -191,7 +291,7 @@ def fetch(cwd=None):
         if "couldn't find remote ref" in (r.stderr + r.stdout).lower():
             return None
         raise _gitops.GitError(f"fetching {branch()} from {remote()} failed: {(r.stderr or r.stdout).strip()[:400]}")
-    return git("rev-parse", remote_ref(), cwd=cwd)
+    return rev(remote_ref(), cwd=cwd)
 
 
 def push(cwd=None):
@@ -540,7 +640,7 @@ def merge(theirs):
     """Merge the fetched remote state into the state branch. Returns (what came in, [what the
     merge had to drop or keep, to report], {IDs whose status move here lost to the remote's}).
     Raises Conflict, merging nothing, if each side created one ID for a different task."""
-    ours = git("rev-parse", "HEAD")
+    ours = rev("HEAD")
     if theirs is None or is_ancestor(theirs, ours):
         return [], [], set()
     if is_ancestor(ours, theirs):
@@ -575,17 +675,32 @@ def refuse():
                          f"nothing to sync (docs/shared-state.md)")
 
 
-def tree_ids(rev):
-    """{ID: path} of every task and epic file at rev."""
-    out = git("ls-tree", "-r", "--name-only", rev, "--", "items", "epics", raw=True)
-    return {item_id(p): p for p in out.splitlines() if ID_IN_PATH.search(p)}
+_TREE_IDS = [None]  # (commit, its tree_ids) of the last commit asked about by its hash
+
+
+def tree_ids(at):
+    """{ID: path} of every task and epic file at commit (or ref) `at`."""
+    last = _TREE_IDS[0]
+    if last and last[0] == at:  # a commit's files never change
+        return dict(last[1])
+    out = git("ls-tree", "-r", "--name-only", at, "--", "items", "epics", raw=True)
+    ids = {item_id(p): p for p in out.splitlines() if ID_IN_PATH.search(p)}
+    if SHA.fullmatch(at):
+        _TREE_IDS[0] = (at, dict(ids))
+    return ids
 
 
 def remote_paths():
     """{ID: path} of every task and epic in the remote's state branch as last fetched ({} if never)."""
-    if not _config.SHARED or not joined() or run("rev-parse", "-q", "--verify", remote_ref()).returncode:
+    if not _config.SHARED or not joined():
         return {}
-    return tree_ids(remote_ref())
+    sha = ref_sha(_config.STATE, remote_ref())
+    if not sha:
+        r = run("rev-parse", "-q", "--verify", remote_ref())
+        if r.returncode:
+            return {}
+        sha = r.stdout.strip()
+    return tree_ids(sha)
 
 
 def remote_ids(prefix):
@@ -595,17 +710,19 @@ def remote_ids(prefix):
 def collisions(theirs):
     """Local tasks and epics that are new here (not in the merge base) whose ID the remote has
     taken for a different task. Returns the IDs."""
-    ours = git("rev-parse", "HEAD")
+    ours = rev("HEAD")
     r = run("merge-base", ours, theirs)
     if r.returncode:
         return []
     taken = tree_ids(theirs)
-    out = []
-    for key, (what, path) in sorted(changes(r.stdout.strip(), ours).items()):
-        if what.split(" ", 1)[-1].startswith("new") and key in taken and path \
-                and blob(ours, path) != blob(theirs, taken[key]):
-            out.append(key)
-    return out
+    # What changes() calls new is a file the diff marks A; only those can collide, so the list of
+    # names is enough, without reading each changed file twice to say what changed (T-453). As in
+    # changes(), a later line about the same ID replaces an earlier one.
+    added = {}
+    for code, _, new in name_status(r.stdout.strip(), ours):
+        added[item_id(new)] = new if code == "A" else None
+    return [key for key, path in sorted(added.items())
+            if path and key in taken and blob(ours, path) != blob(theirs, taken[key])]
 
 
 def references(old):
@@ -762,7 +879,7 @@ def push_rounds(say=print, dropped=None, quiet=False):
             say("pulled: " + ", ".join(came))
         for line in said:
             say(f"merged: {line}")
-        if theirs and git("rev-parse", "HEAD") == theirs:
+        if theirs and rev("HEAD") == theirs:
             if not quiet:
                 say(f"{branch()} is up to date with {remote()}")
             return renamed
