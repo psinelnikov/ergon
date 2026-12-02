@@ -32,6 +32,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
 import forkcli  # noqa: E402
 
+# T-417: no git auto-maintenance in the tests' throwaway repos. After most commits, fetches and pushes git starts
+# `git maintenance run --auto` (and a receiving repo `gc --auto`), which finds nothing to do in a repo this small:
+# ~6% of the git processes a shared-state test starts. Set in this process's environment, so every git the tests
+# and the ergon they run start inherits it (clean_env copies it); nothing a test checks reads it.
+os.environ.update(GIT_CONFIG_COUNT="3", GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false",
+                  GIT_CONFIG_KEY_1="gc.auto", GIT_CONFIG_VALUE_1="0",
+                  GIT_CONFIG_KEY_2="receive.autogc", GIT_CONFIG_VALUE_2="false")
+
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 """Stands in for `claude -p`: commits a change citing the task, in the task worktree and in
 any companion worktree inside it, then reports RESULT: done. As the task-review agent it
@@ -50,7 +58,9 @@ ends with (if any) has passed. A worker writes its task ID over
 $FAKE_SHARED (and $FAKE_PUB_SHARED in the companion) too, so two tasks conflict. With $FAKE_NESTED (a
 gitlink path) it commits in that nested worktree first, so its own commit bumps the gitlink ($FAKE_BUMP
 = no commits there only after it, stale both before and after). It sleeps
-$FAKE_SLEEP_<TIER> first. Handed a conflict round, it merges each base named and keeps both sides
+$FAKE_SLEEP_<TIER> first. Any agent call (not the probe) sleeps $FAKE_SLEEP first, then with $FAKE_HOLD set
+waits until that file exists (at most 120s), so a test keeps it running exactly until it has checked what it
+needs (T-417: a fixed sleep cost its full length every run, and was too short under load). Handed a conflict round, it merges each base named and keeps both sides
 of each conflicted file (a conflicted gitlink: it merges main in that nested worktree and stages the
 bump), then ends $FAKE_CONFLICT_RESULT (default RESULT: done), and so does an
 epic's resolver (its prompt names the epic where a task's names the task); $FAKE_CONFLICT
@@ -112,6 +122,10 @@ if "--agent" not in sys.argv:
     print(json.dumps({"type": "result", "result": "ok", "total_cost_usd": 0}))
     sys.exit()
 time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
+if os.environ.get("FAKE_HOLD"):  # wait until the test makes that file (bounded: a broken test doesn't hang)
+    _end = time.time() + 120
+    while not os.path.exists(os.environ["FAKE_HOLD"]) and time.time() < _end:
+        time.sleep(0.05)
 prompt = sys.argv[-1]
 tier = sys.argv[sys.argv.index("--agent") + 1].replace("task-", "").upper()
 resume = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else None
@@ -412,6 +426,13 @@ def clean_env(**extra):
     return env
 
 
+def next_second():
+    """Wait until the clock's whole second turns over (T-417), so what a command names to the second from now on
+    (run logs) gets a later name than what any command named before this call. A fixed 1.1s sleep did the same in
+    twice the time on average."""
+    time.sleep(1.01 - time.time() % 1)
+
+
 def today():
     """The local date, as ergon stamps it."""
     return time.strftime("%Y-%m-%d")
@@ -463,10 +484,23 @@ class Project(unittest.TestCase):
         # was written), and the refresh below puts the copied files' new inodes and ctimes in git's index,
         # so git sees a clean tree whether or not a command refreshes the index itself.
         shutil.copytree(self.template(), self.root, symlinks=True)
-        sh("git", "update-index", "-q", "--refresh", cwd=self.root)
+        for repo in self.template_repos:
+            sh("git", "update-index", "-q", "--refresh", cwd=self.root / repo)
+
+    template_repos = (".",)  # every git checkout in the template, relative to root: each copy refreshes its index
+
+    def template_key(self):
+        """What the template is built from: two tests whose keys match start from the same project."""
+        return (self.config, self.journal, self.prep)
+
+    def build_template(self, root):
+        """The setup a subclass bakes into its template (T-417), run once per process for each key; a subclass
+        that overrides this adds whatever it reads to template_key and each git checkout it makes to
+        template_repos, and the setup must write no absolute path and nothing from the test (its tmp folder,
+        env or clock beyond commit times), as a copy keeps it."""
 
     def template(self):
-        key = (self.config, self.journal, self.prep)
+        key = (type(self).build_template, self.template_key())
         if key not in _TEMPLATES:
             root = Path(tempfile.mkdtemp(prefix="ergon-template-", dir=_TEMPLATE_DIR)) / "proj"
             git_init(root)
@@ -481,6 +515,7 @@ class Project(unittest.TestCase):
                 cfg.write_text("prep = []\n" + cfg.read_text())
             sh("git", "add", "-A", cwd=root)
             sh("git", "commit", "-qm", "ergon", cwd=root)
+            self.build_template(root)
             _TEMPLATES[key] = root
         return _TEMPLATES[key]
 
@@ -3154,18 +3189,26 @@ class DispatchProject(Project):
         forbid_tracker_ids = true
     '''
     diagnose = False  # dispatch diagnoses each block (claude -p, T-337); only tests of that turn it on
+    template_repos = (".", "pub/src")
+
+    def template_key(self):
+        return super().template_key() + (self.diagnose,)
+
+    def build_template(self, root):
+        # T-417: built once per process, in the template, as it was 7 git calls per test (the companion's
+        # git_init and the setup commit); every test still starts from this same project
+        if not self.diagnose:
+            cfg = root / ".ergon.toml"
+            cfg.write_text("diagnose = false\n" + cfg.read_text())
+        git_init(root / "pub" / "src")
+        with open(root / ".gitignore", "a") as f:
+            f.write("pub/\n")
+        (root / "WORKER.md").write_text("Never touch prod.\n")
+        sh("git", "add", "-A", cwd=root)
+        sh("git", "commit", "-qm", "setup", cwd=root)
 
     def setUp(self):
         super().setUp()
-        if not self.diagnose:
-            cfg = self.root / ".ergon.toml"
-            cfg.write_text("diagnose = false\n" + cfg.read_text())
-        git_init(self.root / "pub" / "src")
-        with open(self.root / ".gitignore", "a") as f:
-            f.write("pub/\n")
-        (self.root / "WORKER.md").write_text("Never touch prod.\n")
-        sh("git", "add", "-A", cwd=self.root)
-        sh("git", "commit", "-qm", "setup", cwd=self.root)
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir()
         (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
@@ -3323,18 +3366,25 @@ class TestDispatch(DispatchProject):
         for n, touches in (("A", "a.txt"), ("B", "b.txt"), ("C", "a.txt")):
             self.ergon("new", "task", f"Job {n}", "--tier", "sonnet", "--touches", touches)
         stamp(self.task_file("T-001"))
-        self.env["FAKE_SLEEP"] = "6"
+        # T-417: the workers run until the test makes `release`, not for a fixed 6s each (T-001's, then T-003's
+        # after it, were most of this test's time). The invariant the asserts rely on: T-001 is still running
+        # (so T-003 is held behind it) until `release` exists.
+        release = Path(self.tmp.name) / "release"
+        self.env["FAKE_HOLD"] = str(release)
         p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--interval", "0.2", "--jobs", "3"],
                              cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT)
-        self.wait_status("T-001", "doing", p)
-        stamp(self.task_file("T-002"))  # disjoint: launches beside T-001
-        stamp(self.task_file("T-003"))  # shares a.txt with T-001: held
-        self.wait_status("T-002", "doing", p)
-        self.assertEqual(self.status("T-001"), "doing")
-        import time
-        time.sleep(1)
-        self.assertEqual(self.status("T-003"), "ready")
+        try:
+            self.wait_status("T-001", "doing", p)
+            stamp(self.task_file("T-002"))  # disjoint: launches beside T-001
+            stamp(self.task_file("T-003"))  # shares a.txt with T-001: held
+            self.wait_status("T-002", "doing", p)
+            self.assertEqual(self.status("T-001"), "doing")
+            import time
+            time.sleep(1)
+            self.assertEqual(self.status("T-003"), "ready")
+        finally:
+            release.touch()  # a failed assert above leaves no fake waiting out its bound
         out = p.communicate(timeout=60)[0]
         self.assertEqual(self.status("T-001"), "done", out)
         self.assertEqual(self.status("T-003"), "done", out)  # launched once T-001 landed
@@ -3342,8 +3392,8 @@ class TestDispatch(DispatchProject):
         self.assertRegex(out, r"doing\s+T-003.*\(approved during this run\)")
         self.assertNotRegex(out, r"doing\s+T-001.*approved during")
 
-    def test_watch_ctrl_c_lets_workers_finish_and_second_kills(self):
-        import signal, time
+    def test_watch_ctrl_c_lets_workers_finish(self):
+        import signal
         for n in "AB":
             self.ergon("new", "task", f"Job {n}", "--tier", "sonnet")
             stamp(self.task_file("T-001" if n == "A" else "T-002"))
@@ -3354,7 +3404,10 @@ class TestDispatch(DispatchProject):
         out = p.communicate(timeout=30)[0]
         self.assertEqual(self.status("T-001"), "done", out)  # finished despite the interrupt
         self.assertEqual(self.status("T-002"), "ready", out)  # never launched
-        self.setUp()
+
+    def test_watch_second_ctrl_c_kills_the_workers(self):
+        # T-417: its own test, where it ran after the one above in the same test from a second setUp
+        import signal, time
         self.ergon("new", "task", "Job A", "--tier", "sonnet")
         stamp(self.task_file("T-001"))
         self.env["FAKE_SLEEP"] = "20"
@@ -3420,41 +3473,53 @@ class TestDispatch(DispatchProject):
                     self.assertEqual(order[:2], ["doingT-001", "doingT-002"], out)
                     self.assertEqual(held, [])
 
-    def test_empty_touches_and_parent_dirs_overlap(self):
-        cases = [  # (touches of One, touches of Two, held?)
-            ("", "x.py", True),          # empty vs anything
-            ("x.py", "", True),
-            ("", "", True),
-            ("ergon", "ergon/gates.py", True),   # parent / child
-            ("skills/ergon/SKILL.md", "skills", True),
-            ("ergon", "ergonx/a.py", False),     # near miss
-            ("ergon/a.py", "ergon/b.py", False),
-            ("shared.py", "shared.py", True),
-        ]
-        for one, two, want in cases:
-            with self.subTest(one=one, two=two):
-                self.setUp()
-                for title, touches in (("One", one), ("Two", two)):
-                    args = ["new", "task", title, "--tier", "sonnet"] + (["--touches", touches] if touches else [])
-                    self.ergon(*args)
-                for t in ("T-001", "T-002"):
-                    stamp(self.task_file(t))
-                dry = self.ergon("dispatch", "--dry-run").stdout
-                self.assertEqual("held       T-002 behind T-001" in dry, want, dry)
-                self.assertEqual("overlap" in dry, False, dry)
-                if not (one and two):
-                    self.assertIn("no touches: declared", dry)
-                out = self.ergon("dispatch", "--jobs", "2").stdout
-                self.assertEqual(self.status("T-002"), "done", out)
-                order = [l.split()[0] + l.split()[1] for l in out.splitlines() if l.split()[:1] in (["doing"], ["done"])]
-                held = [r for r in history(self.root) if r["event"] == "held"]
-                if want:
-                    self.assertEqual(order, ["doingT-001", "doneT-001", "doingT-002", "doneT-002"], out)
-                    reason = ["(none declared)"] if not (one and two) else [max(one, two, key=lambda p: p.count("/"))]
-                    self.assertEqual([(r["task"], r["touches"]) for r in held], [("T-002", reason)])
-                else:
-                    self.assertEqual(order[:2], ["doingT-001", "doingT-002"], out)
-                    self.assertEqual(held, [])
+    def check_overlap(self, one, two, want):
+        # T-417: one test per case, each from its own setUp, where they were one test's subTests run in turn
+        for title, touches in (("One", one), ("Two", two)):
+            args = ["new", "task", title, "--tier", "sonnet"] + (["--touches", touches] if touches else [])
+            self.ergon(*args)
+        for t in ("T-001", "T-002"):
+            stamp(self.task_file(t))
+        dry = self.ergon("dispatch", "--dry-run").stdout
+        self.assertEqual("held       T-002 behind T-001" in dry, want, dry)
+        self.assertEqual("overlap" in dry, False, dry)
+        if not (one and two):
+            self.assertIn("no touches: declared", dry)
+        out = self.ergon("dispatch", "--jobs", "2").stdout
+        self.assertEqual(self.status("T-002"), "done", out)
+        order = [l.split()[0] + l.split()[1] for l in out.splitlines() if l.split()[:1] in (["doing"], ["done"])]
+        held = [r for r in history(self.root) if r["event"] == "held"]
+        if want:
+            self.assertEqual(order, ["doingT-001", "doneT-001", "doingT-002", "doneT-002"], out)
+            reason = ["(none declared)"] if not (one and two) else [max(one, two, key=lambda p: p.count("/"))]
+            self.assertEqual([(r["task"], r["touches"]) for r in held], [("T-002", reason)])
+        else:
+            self.assertEqual(order[:2], ["doingT-001", "doingT-002"], out)
+            self.assertEqual(held, [])
+
+    def test_empty_touches_overlap_a_declared_file(self):
+        self.check_overlap("", "x.py", True)
+
+    def test_a_declared_file_overlaps_empty_touches(self):
+        self.check_overlap("x.py", "", True)
+
+    def test_two_empty_touches_overlap(self):
+        self.check_overlap("", "", True)
+
+    def test_a_parent_dir_overlaps_a_file_in_it(self):
+        self.check_overlap("ergon", "ergon/gates.py", True)
+
+    def test_a_file_overlaps_its_parent_dir(self):
+        self.check_overlap("skills/ergon/SKILL.md", "skills", True)
+
+    def test_a_near_miss_prefix_doesnt_overlap(self):
+        self.check_overlap("ergon", "ergonx/a.py", False)
+
+    def test_sibling_files_dont_overlap(self):
+        self.check_overlap("ergon/a.py", "ergon/b.py", False)
+
+    def test_the_same_file_overlaps(self):
+        self.check_overlap("shared.py", "shared.py", True)
 
     def overlap_tasks(self, *touches, overlap=None):
         if overlap:
@@ -3490,21 +3555,28 @@ class TestDispatch(DispatchProject):
         self.assertNotIn("beside", rows["T-001"])
         self.assertTrue([r for r in history(self.root) if r["event"] == "held" and r["task"] == "T-003"])
 
-    def test_overlap_two_still_holds_gate_files_no_touches_and_other_bases(self):
-        for one, two, word in ((".ergon.toml", ".ergon.toml", "gate file"), ("", "a.py", "no touches"),
-                               ("tests/harden/a.patch", "tests/harden", "reproduction")):
-            with self.subTest(word):
-                self.setUp()
-                self.overlap_tasks(one, two, overlap=2)
-                dry = self.ergon("dispatch", "--dry-run").stdout
-                self.assertRegex(dry, rf"held       T-002 behind T-001: .*{word}")
-                self.assertNotIn("beside", dry)
-                self.env["FAKE_SLEEP"] = "1"
-                self.ergon("dispatch", "--jobs", "2")
-                held = [r for r in history(self.root) if r["event"] == "held"]
-                self.assertEqual([r["task"] for r in held], ["T-002"])
-                self.assertIn(word, held[0]["why"])
-        self.setUp()
+    def check_overlap_two_still_holds(self, one, two, word):
+        # T-417: one test per case, each from its own setUp, where they were one test's subTests run in turn
+        self.overlap_tasks(one, two, overlap=2)
+        dry = self.ergon("dispatch", "--dry-run").stdout
+        self.assertRegex(dry, rf"held       T-002 behind T-001: .*{word}")
+        self.assertNotIn("beside", dry)
+        self.env["FAKE_SLEEP"] = "1"
+        self.ergon("dispatch", "--jobs", "2")
+        held = [r for r in history(self.root) if r["event"] == "held"]
+        self.assertEqual([r["task"] for r in held], ["T-002"])
+        self.assertIn(word, held[0]["why"])
+
+    def test_overlap_two_still_holds_gate_files(self):
+        self.check_overlap_two_still_holds(".ergon.toml", ".ergon.toml", "gate file")
+
+    def test_overlap_two_still_holds_no_touches(self):
+        self.check_overlap_two_still_holds("", "a.py", "no touches")
+
+    def test_overlap_two_still_holds_reproductions(self):
+        self.check_overlap_two_still_holds("tests/harden/a.patch", "tests/harden", "reproduction")
+
+    def test_overlap_two_still_holds_other_bases(self):
         self.ergon("new", "epic", "Big thing")
         approve_epic(self)
         self.ergon("new", "task", "In epic", "--tier", "sonnet", "--touches", "x.py", "--epic", "E-001")
@@ -4085,7 +4157,7 @@ class TestReview(DispatchProject):
         f.write_text(re.sub(r"^status: blocked$", "status: ready", f.read_text(), flags=re.M))
         self.env["FAKE_REVIEW"] = "REVIEW: pass"
         self.seen.unlink()
-        time.sleep(1.1)  # run logs are named to the second
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-002"), "done", out)
         worker = [c for c in self.calls() if c["agent"] == "OPUS"][0]["prompt"]
@@ -4290,7 +4362,7 @@ class TestReviewRounds(DispatchProject):
         f.write_text(re.sub(r"^status: blocked$", "status: ready", f.read_text(), flags=re.M))
         self.seen.unlink()
         self.env["FAKE_REVIEWS"] = "REVIEW: pass"
-        time.sleep(1.1)  # run logs are named to the second
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         worker = self.calls()[0]["prompt"]
@@ -6233,133 +6305,155 @@ class TestConflictRounds(DispatchProject):
         self.assertEqual([(r.get("round"), r.get("after")) for r in d], [(None, None), (2, "conflict")])
         self.assertEqual(d[1]["fresh_because"], "its transcript can't be read")
 
-    def test_a_bad_merge_blocks_and_keeps_the_branch(self):
-        cases = [("markers", "conflict markers left in shared.txt on task/T-002"),
-                 ("nomerge", "the worker said done but the tip of task/T-002 isn't a merge commit, so main isn't merged in"),
-                 ("still", "task/T-002 still conflicts with main in shared.txt after the merge")]
-        for mode, why in cases:
-            with self.subTest(mode):
-                self.setUp()
-                self.tasks()
-                self.env["FAKE_CONFLICT"] = mode
-                out = self.ergon("dispatch", "--jobs", "2").stdout
-                self.assertEqual(self.status("T-002"), "blocked", out)
-                self.assertIn(f"{why} (conflict round 1, after: conflicts with main in shared.txt). "
-                              "Branch task/T-002 and worktree", self.notes())
-                self.kept()
-                self.assertEqual((self.root / "shared.txt").read_text(), "third\n" if mode == "still" else "T-001\n")
-                self.assertEqual(len(self.calls()), 2)
-                self.assertFalse(list(self.root.glob("tasks/**/T-003*")))  # no human task: dispatch's check
-                self.assertEqual(self.rows("blocked")[0]["asked"], False)
+    def check_bad_merge(self, mode, why):
+        # T-417: one test per case, each from its own setUp, where they were one test's subTests run in turn
+        self.tasks()
+        self.env["FAKE_CONFLICT"] = mode
+        out = self.ergon("dispatch", "--jobs", "2").stdout
+        self.assertEqual(self.status("T-002"), "blocked", out)
+        self.assertIn(f"{why} (conflict round 1, after: conflicts with main in shared.txt). "
+                      "Branch task/T-002 and worktree", self.notes())
+        self.kept()
+        self.assertEqual((self.root / "shared.txt").read_text(), "third\n" if mode == "still" else "T-001\n")
+        self.assertEqual(len(self.calls()), 2)
+        self.assertFalse(list(self.root.glob("tasks/**/T-003*")))  # no human task: dispatch's check
+        self.assertEqual(self.rows("blocked")[0]["asked"], False)
 
-    def test_worker_that_cannot_reconcile_asks_or_blocks(self):
-        for result, want in (("QUESTION: keep whose wording?\nRESULT: asking", "blocked"),
-                             ("RESULT: blocked — the two sides contradict", "blocked")):
-            with self.subTest(result):
-                self.setUp()
-                self.tasks()
-                self.env.update(FAKE_CONFLICT="nomerge", FAKE_CONFLICT_RESULT=result)
-                out = self.ergon("dispatch", "--jobs", "2").stdout
-                self.assertEqual(self.status("T-002"), want, out)
-                self.kept()
-                text = self.task_file("T-002").read_text()
-                if "asking" in result:
-                    self.assertIn("asking: s-1", text)
-                    self.assertIn("question: keep whose wording?", text)
-                else:
-                    self.assertIn("the two sides contradict (conflict round 1, after: conflicts with main", text)
-                    self.assertIn("depends: [T-003]", text)  # the worker's own block files a human task
+    def test_a_merge_leaving_markers_blocks_and_keeps_the_branch(self):
+        self.check_bad_merge("markers", "conflict markers left in shared.txt on task/T-002")
 
-    def test_merge_after_an_answered_conflict_question_is_checked(self):
+    def test_a_done_without_a_merge_commit_blocks_and_keeps_the_branch(self):
+        self.check_bad_merge("nomerge", "the worker said done but the tip of task/T-002 isn't a merge commit, "
+                                        "so main isn't merged in")
+
+    def test_a_merge_that_still_conflicts_blocks_and_keeps_the_branch(self):
+        self.check_bad_merge("still", "task/T-002 still conflicts with main in shared.txt after the merge")
+
+    def check_cannot_reconcile(self, result, want):
+        # T-417: one test per case, each from its own setUp, where they were one test's subTests run in turn
+        self.tasks()
+        self.env.update(FAKE_CONFLICT="nomerge", FAKE_CONFLICT_RESULT=result)
+        out = self.ergon("dispatch", "--jobs", "2").stdout
+        self.assertEqual(self.status("T-002"), want, out)
+        self.kept()
+        text = self.task_file("T-002").read_text()
+        if "asking" in result:
+            self.assertIn("asking: s-1", text)
+            self.assertIn("question: keep whose wording?", text)
+        else:
+            self.assertIn("the two sides contradict (conflict round 1, after: conflicts with main", text)
+            self.assertIn("depends: [T-003]", text)  # the worker's own block files a human task
+
+    def test_worker_that_cannot_reconcile_asks(self):
+        self.check_cannot_reconcile("QUESTION: keep whose wording?\nRESULT: asking", "blocked")
+
+    def test_worker_that_cannot_reconcile_blocks(self):
+        self.check_cannot_reconcile("RESULT: blocked — the two sides contradict", "blocked")
+
+    def check_answered_conflict_merge(self, mode, age):
         # T-110: the conflict round asks; once answered, the worker's merge gets the conflict-round
         # checks, even though a merge that leaves markers in merges cleanly.
-        for mode, age in (("markers", "0"), ("markers", "4000"), ("resolve", "0")):
-            with self.subTest(mode=mode, age=age):
-                self.setUp()
-                self.tasks()
-                # an old transcript (age 4000) makes the answered run a fresh worker
-                self.env.update(FAKE_CONFLICT_ASK="QUESTION: keep whose wording?", FAKE_TRANSCRIPT_AGE=age)
-                out = self.ergon("dispatch", "--jobs", "2").stdout
-                self.assertEqual(self.status("T-002"), "blocked", out)
-                self.assertRegex(self.task_file("T-002").read_text(), r"(?m)^asking: s-1$")
-                q = self.rows("question")[0]
-                self.assertEqual(q["conflict"]["round"], 1)
-                self.assertEqual([(s["base"], s["files"], s["companion"]) for s in q["conflict"]["found"]],
-                                 [("main", ["shared.txt"], None)])
-                r = self.ergon("answer", "T-002", "keep both", inp="y\n", check=False,
-                               env=dict(self.env, ERGON_ASK_STDIN="1"))
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.env["FAKE_CONFLICT"] = mode
-                time.sleep(1.1)  # run logs are named to the second
-                out = self.ergon("dispatch").stdout
-                calls = self.calls()
-                self.assertEqual(len(calls), 3)
-                if age == "0":
-                    self.assertEqual(calls[2]["resume"], "s-1")
-                    self.assertIn("A human answered the question(s) you asked on T-002", calls[2]["prompt"])
-                    self.assertIn("conflict round 1", calls[2]["prompt"])
-                else:
-                    self.assertIsNone(calls[2]["resume"])
-                    self.assertIn("stopped to ask a human, who answered", calls[2]["prompt"])
-                    self.assertIn("task/T-002 conflicts with main", calls[2]["prompt"])  # the round's instructions
-                if mode == "markers":
-                    self.assertEqual(self.status("T-002"), "blocked", out)
-                    self.assertIn("conflict markers left in shared.txt on task/T-002 (conflict round 1, after: "
-                                  "conflicts with main in shared.txt). Branch task/T-002 and worktree", self.notes())
-                    self.kept()
-                    self.assertEqual((self.root / "shared.txt").read_text(), "T-001\n")  # nothing landed
-                    self.assertEqual(self.rows("blocked")[0]["asked"], False)
-                else:
-                    self.assertEqual(self.status("T-002"), "done", out)
-                    self.assertEqual((self.root / "shared.txt").read_text(), "T-002\nT-001\n")
-                    self.assertIn("resolved a conflict with main in shared.txt", self.notes())
+        # T-417: one test per case, each from its own setUp, where they were one test's subTests run in turn
+        self.tasks()
+        # an old transcript (age 4000) makes the answered run a fresh worker
+        self.env.update(FAKE_CONFLICT_ASK="QUESTION: keep whose wording?", FAKE_TRANSCRIPT_AGE=age)
+        out = self.ergon("dispatch", "--jobs", "2").stdout
+        self.assertEqual(self.status("T-002"), "blocked", out)
+        self.assertRegex(self.task_file("T-002").read_text(), r"(?m)^asking: s-1$")
+        q = self.rows("question")[0]
+        self.assertEqual(q["conflict"]["round"], 1)
+        self.assertEqual([(s["base"], s["files"], s["companion"]) for s in q["conflict"]["found"]],
+                         [("main", ["shared.txt"], None)])
+        r = self.ergon("answer", "T-002", "keep both", inp="y\n", check=False,
+                       env=dict(self.env, ERGON_ASK_STDIN="1"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.env["FAKE_CONFLICT"] = mode
+        next_second()  # run logs are named to the second
+        out = self.ergon("dispatch").stdout
+        calls = self.calls()
+        self.assertEqual(len(calls), 3)
+        if age == "0":
+            self.assertEqual(calls[2]["resume"], "s-1")
+            self.assertIn("A human answered the question(s) you asked on T-002", calls[2]["prompt"])
+            self.assertIn("conflict round 1", calls[2]["prompt"])
+        else:
+            self.assertIsNone(calls[2]["resume"])
+            self.assertIn("stopped to ask a human, who answered", calls[2]["prompt"])
+            self.assertIn("task/T-002 conflicts with main", calls[2]["prompt"])  # the round's instructions
+        if mode == "markers":
+            self.assertEqual(self.status("T-002"), "blocked", out)
+            self.assertIn("conflict markers left in shared.txt on task/T-002 (conflict round 1, after: "
+                          "conflicts with main in shared.txt). Branch task/T-002 and worktree", self.notes())
+            self.kept()
+            self.assertEqual((self.root / "shared.txt").read_text(), "T-001\n")  # nothing landed
+            self.assertEqual(self.rows("blocked")[0]["asked"], False)
+        else:
+            self.assertEqual(self.status("T-002"), "done", out)
+            self.assertEqual((self.root / "shared.txt").read_text(), "T-002\nT-001\n")
+            self.assertIn("resolved a conflict with main in shared.txt", self.notes())
 
-    def test_merge_after_a_conflict_round_the_usage_limit_stopped_is_checked(self):
+    def test_merge_after_an_answered_conflict_question_is_checked(self):
+        self.check_answered_conflict_merge("markers", "0")
+
+    def test_merge_after_an_answered_conflict_question_is_checked_in_a_fresh_worker(self):
+        self.check_answered_conflict_merge("markers", "4000")
+
+    def test_a_resolved_merge_after_an_answered_conflict_question_lands(self):
+        self.check_answered_conflict_merge("resolve", "0")
+
+    def check_limited_conflict_merge(self, mode, age):
         # T-185: the usage limit stops the conflict round; once it resets, the restarted run's merge
         # gets the conflict-round checks, even though a merge that leaves markers in merges cleanly.
-        for mode, age in (("markers", "0"), ("markers", "4000"), ("resolve", "0")):
-            with self.subTest(mode=mode, age=age):
-                self.setUp()
-                self.tasks()
-                at = int(time.time() + 3600)
-                # an old transcript (age 4000) makes the restart a fresh worker
-                self.env.update(FAKE_STOPS="ok|ok|limit|ok", FAKE_STOPS_FILE=str(Path(self.tmp.name) / "stops"),
-                                FAKE_LIMIT_TEXT=f"Claude AI usage limit reached|{at}", FAKE_TRANSCRIPT_AGE=age,
-                                FAKE_PROBE_LIMIT="1")
-                out = self.ergon("dispatch", "--max", "6", "--jobs", "2").stdout
-                self.assertEqual(self.status("T-002"), "blocked", out)
-                self.assertRegex(self.task_file("T-002").read_text(), r"(?m)^limited: \S+ conflict 1$")
-                lim = self.rows("limited")[0]
-                self.assertEqual(lim["conflict"]["round"], 1)
-                self.assertEqual([(s["base"], s["files"], s["companion"]) for s in lim["conflict"]["found"]],
-                                 [("main", ["shared.txt"], None)])
-                f = self.task_file("T-002")  # the reset passes
-                f.write_text(re.sub(r"(?m)^limited: \S+", "limited: 2026-01-01T00:00:00Z", f.read_text()))
-                self.env["FAKE_CONFLICT"] = mode
-                time.sleep(1.1)  # run logs are named to the second
-                out = self.ergon("dispatch").stdout
-                calls = self.calls()
-                self.assertEqual(len(calls), 3)
-                if age == "0":
-                    self.assertEqual(calls[2]["resume"], "s-1")
-                    self.assertIn("The usage limit stopped your work on T-002 during conflict round 1", calls[2]["prompt"])
-                    self.assertIn("It stopped in conflict round 1: when you finish, the dispatcher checks your merge",
-                                  calls[2]["prompt"])
-                else:
-                    self.assertIsNone(calls[2]["resume"])
-                    self.assertIn("task/T-002 conflicts with main", calls[2]["prompt"])  # the round's instructions
-                if mode == "markers":
-                    self.assertEqual(self.status("T-002"), "blocked", out)
-                    self.assertIn("conflict markers left in shared.txt on task/T-002 (conflict round 1, after: "
-                                  "conflicts with main in shared.txt). Branch task/T-002 and worktree", self.notes())
-                    self.kept()
-                    self.assertEqual((self.root / "shared.txt").read_text(), "T-001\n")  # nothing landed
-                    self.assertEqual(self.rows("blocked")[0]["asked"], False)
-                else:
-                    self.assertEqual(self.status("T-002"), "done", out)
-                    self.assertIn("conflict T-002  round 1, after the usage limit: merged; checking again", out)
-                    self.assertEqual((self.root / "shared.txt").read_text(), "T-002\nT-001\n")
-                    self.assertIn("resolved a conflict with main in shared.txt", self.notes())
+        # T-417: one test per case, each from its own setUp, where they were one test's subTests run in turn
+        self.tasks()
+        at = int(time.time() + 3600)
+        # an old transcript (age 4000) makes the restart a fresh worker
+        self.env.update(FAKE_STOPS="ok|ok|limit|ok", FAKE_STOPS_FILE=str(Path(self.tmp.name) / "stops"),
+                        FAKE_LIMIT_TEXT=f"Claude AI usage limit reached|{at}", FAKE_TRANSCRIPT_AGE=age,
+                        FAKE_PROBE_LIMIT="1")
+        out = self.ergon("dispatch", "--max", "6", "--jobs", "2").stdout
+        self.assertEqual(self.status("T-002"), "blocked", out)
+        self.assertRegex(self.task_file("T-002").read_text(), r"(?m)^limited: \S+ conflict 1$")
+        lim = self.rows("limited")[0]
+        self.assertEqual(lim["conflict"]["round"], 1)
+        self.assertEqual([(s["base"], s["files"], s["companion"]) for s in lim["conflict"]["found"]],
+                         [("main", ["shared.txt"], None)])
+        f = self.task_file("T-002")  # the reset passes
+        f.write_text(re.sub(r"(?m)^limited: \S+", "limited: 2026-01-01T00:00:00Z", f.read_text()))
+        self.env["FAKE_CONFLICT"] = mode
+        next_second()  # run logs are named to the second
+        out = self.ergon("dispatch").stdout
+        calls = self.calls()
+        self.assertEqual(len(calls), 3)
+        if age == "0":
+            self.assertEqual(calls[2]["resume"], "s-1")
+            self.assertIn("The usage limit stopped your work on T-002 during conflict round 1", calls[2]["prompt"])
+            self.assertIn("It stopped in conflict round 1: when you finish, the dispatcher checks your merge",
+                          calls[2]["prompt"])
+        else:
+            self.assertIsNone(calls[2]["resume"])
+            self.assertIn("task/T-002 conflicts with main", calls[2]["prompt"])  # the round's instructions
+        if mode == "markers":
+            self.assertEqual(self.status("T-002"), "blocked", out)
+            self.assertIn("conflict markers left in shared.txt on task/T-002 (conflict round 1, after: "
+                          "conflicts with main in shared.txt). Branch task/T-002 and worktree", self.notes())
+            self.kept()
+            self.assertEqual((self.root / "shared.txt").read_text(), "T-001\n")  # nothing landed
+            self.assertEqual(self.rows("blocked")[0]["asked"], False)
+        else:
+            self.assertEqual(self.status("T-002"), "done", out)
+            self.assertIn("conflict T-002  round 1, after the usage limit: merged; checking again", out)
+            self.assertEqual((self.root / "shared.txt").read_text(), "T-002\nT-001\n")
+            self.assertIn("resolved a conflict with main in shared.txt", self.notes())
+
+    def test_merge_after_a_conflict_round_the_usage_limit_stopped_is_checked(self):
+        self.check_limited_conflict_merge("markers", "0")
+
+    def test_merge_after_a_conflict_round_the_usage_limit_stopped_is_checked_in_a_fresh_worker(self):
+        self.check_limited_conflict_merge("markers", "4000")
+
+    def test_a_resolved_merge_after_a_conflict_round_the_usage_limit_stopped_lands(self):
+        self.check_limited_conflict_merge("resolve", "0")
 
     def test_zero_rounds_blocks_as_before(self):
         self.add_config("conflict_rounds = 0")
@@ -6374,33 +6468,37 @@ class TestConflictRounds(DispatchProject):
         self.assertEqual(self.rows("conflict"), [])
         self.kept()
 
-    def test_base_moving_again_takes_another_round_or_blocks(self):
+    def check_base_moving_again(self, rounds):
         # T-002's verify moves main again (a third change to shared.txt) the first time it runs
         # on the merged branch, so the branch conflicts again after round 1.
-        for rounds in (1, 2):
-            with self.subTest(rounds=rounds):
-                self.setUp()
-                flag, script = Path(self.tmp.name) / "moved", Path(self.tmp.name) / "move.sh"
-                script.write_text(f"if git rev-parse -q --verify HEAD^2 >/dev/null && [ ! -e {flag} ]; then\n"
-                                  f"  touch {flag}; cd {self.root} && echo fourth > shared.txt && "
-                                  "git commit -qm Later -- shared.txt\nfi\n")
-                self.add_config(f"conflict_rounds = {rounds}")
-                self.tasks()
-                f = self.task_file("T-002")
-                f.write_text(f.read_text().replace("\ntier:", f"\nverify: sh {script}\ntier:", 1))
-                out = self.ergon("dispatch", "--jobs", "2").stdout
-                if rounds == 1:
-                    self.assertEqual(self.status("T-002"), "blocked", out)
-                    self.assertRegex(self.notes(), r"conflicts with main in shared\.txt \(after 1 conflict round\(s\)\); "
-                                     r"no conflict rounds left \(conflict_rounds = 1\)\. Earlier rounds: round 1: conflicts "
-                                     r"with main in shared\.txt\. Branch task/T-002 and worktree \S+ kept: merge by hand")
-                    self.assertEqual([r["round"] for r in self.rows("conflict")], [2, 3])
-                    self.kept()
-                else:
-                    self.assertEqual(self.status("T-002"), "done", out)
-                    self.assertEqual((self.root / "shared.txt").read_text(), "T-002\nT-001\nfourth\n")
-                    self.assertEqual(self.notes().count("resolved a conflict with main in shared.txt"), 2)
-                    self.assertIn("round 2/2", out)
+        # T-417: one test per case, each from its own setUp, where they were one test's subTests run in turn
+        flag, script = Path(self.tmp.name) / "moved", Path(self.tmp.name) / "move.sh"
+        script.write_text(f"if git rev-parse -q --verify HEAD^2 >/dev/null && [ ! -e {flag} ]; then\n"
+                          f"  touch {flag}; cd {self.root} && echo fourth > shared.txt && "
+                          "git commit -qm Later -- shared.txt\nfi\n")
+        self.add_config(f"conflict_rounds = {rounds}")
+        self.tasks()
+        f = self.task_file("T-002")
+        f.write_text(f.read_text().replace("\ntier:", f"\nverify: sh {script}\ntier:", 1))
+        out = self.ergon("dispatch", "--jobs", "2").stdout
+        if rounds == 1:
+            self.assertEqual(self.status("T-002"), "blocked", out)
+            self.assertRegex(self.notes(), r"conflicts with main in shared\.txt \(after 1 conflict round\(s\)\); "
+                             r"no conflict rounds left \(conflict_rounds = 1\)\. Earlier rounds: round 1: conflicts "
+                             r"with main in shared\.txt\. Branch task/T-002 and worktree \S+ kept: merge by hand")
+            self.assertEqual([r["round"] for r in self.rows("conflict")], [2, 3])
+            self.kept()
+        else:
+            self.assertEqual(self.status("T-002"), "done", out)
+            self.assertEqual((self.root / "shared.txt").read_text(), "T-002\nT-001\nfourth\n")
+            self.assertEqual(self.notes().count("resolved a conflict with main in shared.txt"), 2)
+            self.assertIn("round 2/2", out)
+
+    def test_base_moving_again_blocks_with_no_round_left(self):
+        self.check_base_moving_again(1)
+
+    def test_base_moving_again_takes_another_round(self):
+        self.check_base_moving_again(2)
 
     def test_verify_and_review_run_again_after_the_merge(self):
         # Verify is red once shared.txt holds both lines, until T-002 commits a second line of its own.
@@ -6561,34 +6659,38 @@ class TestRemerge(DispatchProject):
         self.assertIn("Merge main into task/T-002 (T-002)",
                       sh("git", "log", "--format=%s", "main", cwd=self.root).stdout.splitlines())
 
-    def test_base_moving_again_takes_another_pass_or_blocks(self):
+    def check_base_moving_again(self, rounds):
         # T-002's verify commits another change to main the first time it runs on a merge, so main
         # has moved again by the time the lock is taken.
-        for rounds in (1, 3):
-            with self.subTest(rounds=rounds):
-                self.setUp()
-                flag, script = Path(self.tmp.name) / "moved", Path(self.tmp.name) / "move.sh"
-                script.write_text(f"if git rev-parse -q --verify HEAD^2 >/dev/null && [ ! -e {flag} ]; then\n"
-                                  f"  touch {flag}; cd {self.root} && echo later > later.txt && git add later.txt && "
-                                  "git commit -qm Later -- later.txt\nfi\n")
-                if rounds == 1:
-                    self.add_config("remerge_rounds = 1")
-                self.tasks(verify2=f"sh {script}")
-                out = self.ergon("dispatch", "--jobs", "2").stdout
-                if rounds == 1:
-                    self.assertEqual(self.status("T-002"), "blocked", out)
-                    self.assertRegex(self.notes(), r"the base kept moving: main moved again after 1 pass\(es\) merging "
-                                     r"it in and running the gates \(remerge_rounds = 1\)\. Branch task/T-002 and worktree")
-                    self.assertEqual(len(self.rows("merged_base")), 1)
-                    self.assertFalse((self.root / "T-002.txt").exists())
-                    self.kept()
-                else:
-                    self.assertEqual(self.status("T-002"), "done", out)
-                    self.assertIn("main moved again since the gates ran: another pass", out)
-                    self.assertEqual([r["round"] for r in self.rows("merged_base")], [1, 2])
-                    self.assertEqual([r.get("merged") for r in self.rows("verify")], [None, True, True])
-                    self.assertTrue((self.root / "later.txt").exists() and (self.root / "T-002.txt").exists())
-                self.assertEqual(len(self.calls()), 1)
+        # T-417: one test per case, each from its own setUp, where they were one test's subTests run in turn
+        flag, script = Path(self.tmp.name) / "moved", Path(self.tmp.name) / "move.sh"
+        script.write_text(f"if git rev-parse -q --verify HEAD^2 >/dev/null && [ ! -e {flag} ]; then\n"
+                          f"  touch {flag}; cd {self.root} && echo later > later.txt && git add later.txt && "
+                          "git commit -qm Later -- later.txt\nfi\n")
+        if rounds == 1:
+            self.add_config("remerge_rounds = 1")
+        self.tasks(verify2=f"sh {script}")
+        out = self.ergon("dispatch", "--jobs", "2").stdout
+        if rounds == 1:
+            self.assertEqual(self.status("T-002"), "blocked", out)
+            self.assertRegex(self.notes(), r"the base kept moving: main moved again after 1 pass\(es\) merging "
+                             r"it in and running the gates \(remerge_rounds = 1\)\. Branch task/T-002 and worktree")
+            self.assertEqual(len(self.rows("merged_base")), 1)
+            self.assertFalse((self.root / "T-002.txt").exists())
+            self.kept()
+        else:
+            self.assertEqual(self.status("T-002"), "done", out)
+            self.assertIn("main moved again since the gates ran: another pass", out)
+            self.assertEqual([r["round"] for r in self.rows("merged_base")], [1, 2])
+            self.assertEqual([r.get("merged") for r in self.rows("verify")], [None, True, True])
+            self.assertTrue((self.root / "later.txt").exists() and (self.root / "T-002.txt").exists())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_base_moving_again_blocks_with_no_pass_left(self):
+        self.check_base_moving_again(1)
+
+    def test_base_moving_again_takes_another_pass(self):
+        self.check_base_moving_again(3)
 
     def test_six_landing_at_once_all_land_in_line(self):
         # T-209: six finish at once. Run side by side, each landing sent the rest out for another
@@ -7170,7 +7272,7 @@ class TestAccept(DispatchProject):
 
         seen = Path(self.tmp.name) / "seen.jsonl"
         self.env["FAKE_SEEN"] = str(seen)
-        time.sleep(1.1)  # run logs are named to the second
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "review", out)  # held again
         prompt = json.loads(seen.read_text().splitlines()[0])["prompt"]
@@ -8706,9 +8808,12 @@ class TestDispatchDiagnose(DispatchProject):
         self.ergon("dispatch", "--ids", "T-001", "--budget-total", "0.01")  # the worker's $0.01 holds the diagnosis
         self.assertEqual(self.status("T-001"), "blocked")
         self.assertEqual(self.lines(self.seen), [])
+        # T-417: the first's diagnosis runs until the test makes `release` (as in T-411's shared twin), not for a
+        # fixed 4s the second dispatch and the dry run below could outlast under load: its claim is held until then
+        release = Path(self.tmp.name) / "release"
         p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--ids", "T-001"], cwd=self.root,
-                             env=dict(self.env, FAKE_SLEEP="4"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True)
+                             env=dict(self.env, FAKE_HOLD=str(release)), stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
         try:
             for _ in range(200):  # until the first's claim is on the task file (its diagnosis is running then)
                 if "\ndiagnosing: " in self.task_file("T-001").read_text():
@@ -8722,8 +8827,10 @@ class TestDispatchDiagnose(DispatchProject):
             dry = self.ergon("dispatch", "--dry-run").stdout
             self.assertIn("claimed  diagnose T-001  another dispatcher holds it", dry)
             self.assertNotIn("would run  diagnose", dry)
+            release.touch()
             out, err = p.communicate(timeout=120)
         finally:
+            release.touch()  # a failed assert above leaves no fake waiting out its bound
             if p.poll() is None:
                 p.kill()
         self.assertEqual(p.returncode, 0, out + err)
@@ -10998,7 +11105,7 @@ class TestUsageLimit(DispatchProject):
         # After it, the scan moves it to doing and resumes the worker's session; it lands.
         self.reset_passes()
         self.assertIn("restarts its run (the usage limit has reset)", self.ergon("dispatch", "--dry-run").stdout)
-        time.sleep(1.1)  # run logs are named to the second
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         self.assertIsNone(self.mark())
@@ -11127,7 +11234,7 @@ class TestUsageLimit(DispatchProject):
         self.assertEqual(self.rows("incident"), [])  # not a finding
         self.assertFalse(list(self.root.glob("tasks/**/T-002*")))
         self.reset_passes()
-        time.sleep(1.1)
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         self.assertEqual([c["agent"] for c in self.calls()], ["SONNET", "REVIEW", "REVIEW"])
@@ -11141,7 +11248,7 @@ class TestUsageLimit(DispatchProject):
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.rows("limited")[0]["decided"], [["kept the name", "it was there", "a.py:1"]], out)
         self.reset_passes()
-        time.sleep(1.1)
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         review = [c for c in self.calls() if c["agent"] == "REVIEW"][-1]["prompt"]
@@ -11158,7 +11265,7 @@ class TestUsageLimit(DispatchProject):
         self.assertTrue(self.mark().endswith(" fix 1"), self.mark())
         self.assertIn("review (opus) failed: name it better", self.rows("limited")[0]["fixing"])
         self.reset_passes()
-        time.sleep(1.1)
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         calls = self.calls()
@@ -11419,7 +11526,7 @@ class TestAsking(DispatchProject):
         self.assertIn("isn't waiting on an answer", self.answer("again").stderr)
         self.assertIn("resumes with your answer", self.ergon("dispatch", "--dry-run").stdout)
 
-        time.sleep(1.1)  # run logs are named to the second
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         self.assertIn("answer   T-001  resumed s-1", out)
@@ -11516,7 +11623,7 @@ class TestAsking(DispatchProject):
         r = self.answer("use", "json")  # text on the command line: still asks to confirm
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("answer by Tester: use json", self.text())
-        time.sleep(1.1)
+        next_second()  # run logs are named to the second
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         self.assertIn("answer   T-001  fresh session (its last request was 67 min ago", out)

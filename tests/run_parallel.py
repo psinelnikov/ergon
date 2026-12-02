@@ -1,4 +1,4 @@
-"""Run the test suite in parallel: one process per core, standard library only.
+"""Run the test suite in parallel: one process per core (default_jobs), standard library only.
 
     python3 tests/run_parallel.py                      # every test, one worker per core
     python3 tests/run_parallel.py -j 4                 # four workers
@@ -96,6 +96,26 @@ def collect(names):
     return list(flatten(suite))  # a module that can't be imported comes back as a _FailedTest
 
 
+def default_jobs():
+    """One worker per core, but on a Mac with efficiency cores, one per performance core and one per two
+    efficiency cores (T-417). Each worker drives its own git and ergon processes, so twelve workers on an
+    M4 Pro (8 performance + 4 efficiency cores) left the tests that landed on the slower cores at twice their
+    solo time: measured 2026-12-02, 12 workers ran the suite in 91-92s with its slowest test at 10.3-11.4s,
+    10 workers in 96s with it at 8.7s. Only the number of workers changes, never what a test checks; -j
+    still sets it."""
+    cores = os.cpu_count() or 1
+    if sys.platform == "darwin":
+        import subprocess
+        try:
+            perf, eff = (int(subprocess.run(["sysctl", "-n", f"hw.perflevel{n}.physicalcpu"], capture_output=True,
+                                            text=True, timeout=5).stdout) for n in (0, 1))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return cores  # no perflevels (an Intel Mac): every core is alike
+        if perf > 0 and eff > 0:
+            return min(cores, perf + eff // 2)
+    return cores
+
+
 TEST_TIMEOUT = 300  # seconds one test may run before it is reported as timed out
 
 
@@ -159,8 +179,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Run the test suite in parallel (standard library only).")
     ap.add_argument("names", nargs="*", help="test modules, classes or methods, e.g. test_ergon.TestAccept "
                                               "(default: every test under tests/)")
-    ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1,
-                    help="worker processes (default: one per core, %(default)s here)")
+    ap.add_argument("-j", "--jobs", type=int, default=default_jobs(),
+                    help="worker processes (default: one per core, counting two efficiency cores as one, "
+                         "%(default)s here)")
     ap.add_argument("-v", "--verbose", action="store_true", help="print each test with its time as it finishes")
     ap.add_argument("--test-timeout", type=float, default=TEST_TIMEOUT, metavar="SECONDS",
                     help="a test running longer than this is reported as an error "

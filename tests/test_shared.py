@@ -16,7 +16,7 @@ import time
 import unittest
 from pathlib import Path
 
-from test_ergon import ERGON, FAKE_CLAUDE, FAKE_SHEBANG, clean_env, cli, git_init, sh, stamp
+from test_ergon import ERGON, FAKE_CLAUDE, FAKE_SHEBANG, clean_env, cli, dispatch_json, git_init, sh, stamp
 
 SHARED_CONFIG = """\
 trunk = "main"
@@ -48,10 +48,48 @@ def throwaway_keys():
     return _KEYS[0]
 
 
+_SNAPSHOT = []  # (the case folder, its snapshot), once Shared.setUp has built the fixture in this process
+
+
+class _CaseDir:
+    """A test's folder, as TemporaryDirectory gives it (.name, .cleanup()), at the one path every Shared test in
+    this process uses (T-417)."""
+
+    def __init__(self, path):
+        self.name = str(path)
+
+    def cleanup(self):
+        shutil.rmtree(self.name, ignore_errors=True)
+
+
 class Shared(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        base = Path(self.tmp.name).resolve()
+        # T-417: the fixture below (a bare remote, clone A with `init --hooks` and the approvers, clone B, signing
+        # keys) took ~25 git calls, an `ergon init` and the commit-msg hook's python3 per test. It is built once per
+        # process, snapshotted, and each test gets a fresh copy of the snapshot at the same path, so every absolute
+        # path the fixture wrote (the remote in .ergon.toml, B's origin, the signing keys) still points into the
+        # test's own copy. Invariants: a process runs one test at a time (unittest and run_parallel both do), and
+        # the copy is the fixture as built, so the refresh below only puts the copies' new inodes and ctimes in git's
+        # index (as Project.setUp does).
+        if not _SNAPSHOT:
+            root = Path(tempfile.mkdtemp(prefix="ergon-shared-")).resolve()
+            atexit.register(shutil.rmtree, root, True)
+            case, snap = root / "case", root / "snapshot"
+            case.mkdir()
+            self.build(case)
+            shutil.copytree(case, snap, symlinks=True)
+            _SNAPSHOT.append((case, snap))
+        else:
+            case, snap = _SNAPSHOT[0]
+            shutil.rmtree(case, ignore_errors=True)  # gone already, unless the last test's tearDown didn't run
+            shutil.copytree(snap, case, symlinks=True)
+            for where in ("a", "b"):
+                sh("git", "update-index", "-q", "--refresh", cwd=case / where)
+        self.tmp = _CaseDir(case)
+        self.remote, self.a, self.b, self.keys = case / "state.git", case / "a", case / "b", case / "keys"
+        self.env = clean_env(ERGON_ASK_STDIN="1")
+
+    def build(self, base):
         self.remote = base / "state.git"
         sh("git", "init", "-q", "--bare", "-b", "main", str(self.remote), cwd=base)
         self.env = clean_env(ERGON_ASK_STDIN="1")
@@ -715,7 +753,15 @@ class TestDispatchClaims(Shared):
                               "--interval", "0.5", "--max", "1"], cwd=self.a, env=self.env_a,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            time.sleep(2)  # a few scans with nothing ready
+            # scans with nothing ready: until status.json has named two (T-417: the fixed 2s this replaces saw two
+            # scans unloaded, ~0.85s apart, and fewer under load, where it was a third of this test's time)
+            scans, end = set(), time.time() + 30
+            while len(scans) < 2 and time.time() < end and p.poll() is None:
+                rec = dispatch_json(self.a)
+                if rec and rec.get("last_scan"):
+                    scans.add(rec["last_scan"])
+                time.sleep(0.05)
+            self.assertGreaterEqual(len(scans), 2)
             self.assertIsNone(p.poll())
             self.assertEqual(self.workers(), [])
             self.ergon(self.b, "approve", "T-001", inp="y\n", env=self.env_b)
@@ -1047,9 +1093,12 @@ class TestBreakdownClaims(Shared):
 
     def test_a_second_clone_that_sees_the_claim_leaves_the_epic_alone(self):
         self.empty_epic_in_both()
+        # T-417: A's breakdown runs until the test makes `release`, not for a fixed 4s B's dispatch and dry run
+        # could outlast under load (as T-411 did for the diagnosis twin): A's claim is held until then
+        release = Path(self.tmp.name) / "release"
         p = subprocess.Popen([sys.executable, str(ERGON), "dispatch"], cwd=self.a,
-                             env=dict(self.env_a, FAKE_SLEEP="4"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True)
+                             env=dict(self.env_a, FAKE_HOLD=str(release)), stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
         try:
             for _ in range(200):  # until A's claim is on the remote (its breakdown is running then)
                 if "\nbreakdown: ann@" in self.remote_epic():
@@ -1064,8 +1113,10 @@ class TestBreakdownClaims(Shared):
             dry = self.ergon(self.b, "dispatch", "--dry-run", env=self.env_b).stdout
             self.assertIn("claimed  breakdown E-001  another dispatcher holds it", dry)
             self.assertNotIn("would run  breakdown", dry)
+            release.touch()
             out, err = p.communicate(timeout=120)
         finally:
+            release.touch()  # a failed assert above leaves no fake waiting out its bound
             if p.poll() is None:
                 p.kill()
         self.assertEqual(p.returncode, 0, out + err)
@@ -1468,7 +1519,7 @@ class TestTwoPerson(Shared):
         sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "a2@example.com", "-f", str(self.keys / "a2"), cwd=self.a)
         with open(self.a / ".ergon" / "approvers", "a") as f:
             f.write(f'a@example.com namespaces="git" {(self.keys / "a2.pub").read_text().strip()}\n')
-        sh("git", "commit", "-qam", "a's second key", cwd=self.a)
+        sh("git", "commit", "-qam", "a's second key", "--no-verify", cwd=self.a)  # cites no task: no hook python3 to start (T-417)
         sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
         for where in (self.a, self.b):
             with open(where / ".ergon.toml", "a") as f:
