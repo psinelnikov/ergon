@@ -420,12 +420,33 @@ def git_init(path):
     sh("git", "commit", "-qm", "init", cwd=path)
 
 
-def stamp(path):
-    """What a human does by hand: status ready + an approved: stamp."""
+def hist_row(path, **row):
+    """Append a history row for the task file `path`, as the command a human would have run does (T-425:
+    `check` compares hand-written stamps and endings against history). No row if the task has no history."""
+    hist = next((p / "runs" / "history.jsonl" for p in path.parents if (p / "runs").is_dir()), None)
+    tid = re.match(r"T-\d+", path.name)
+    if hist and tid and hist.exists() and f'"task": "{tid[0]}"' in hist.read_text():
+        with open(hist, "a") as h:
+            h.write(json.dumps({"at": "2026-01-01T00:00:00+00:00", "task": tid[0], "epic": None, "by": "Tester",
+                                "hand": True, **row}) + "\n")
+
+
+def stamp(path, record=True):
+    """What a human does by hand: status ready + an approved: stamp. `record`: also the `approved` row."""
     text = path.read_text()
     text = re.sub(r"^status: proposed$", "status: ready", text, flags=re.M)
     text = re.sub(r"^approved:.*$", "approved: Tester 2026-01-01", text, flags=re.M)
     path.write_text(text)
+    if record:
+        hist_row(path, event="approved")
+
+
+def end(path, status):
+    """Close a task file by hand, with the `status` row `ergon set` or `close` would have left."""
+    text = path.read_text()
+    old = re.search(r"^status: (\w+)$", text, flags=re.M)[1]
+    path.write_text(re.sub(r"^status: \w+$", f"status: {status}", text, count=1, flags=re.M))
+    hist_row(path, event="status", **{"from": old, "to": status})
 
 
 class Project(unittest.TestCase):
@@ -528,8 +549,7 @@ class TestProtect(Project):
         self.assertNotIn("T-002", r.stdout)
         self.assertNotIn("T-004", r.stdout)
         for tid in ("T-001", "T-003"):
-            f = self.task_file(tid)
-            f.write_text(f.read_text().replace("status: proposed", "status: dropped"))
+            end(self.task_file(tid), "dropped")
         self.ergon("check")
 
 
@@ -573,7 +593,7 @@ class TestBasics(Project):
         r = self.ergon("approve", "T-001", check=False, env=clean_env(CLAUDECODE="1"))
         self.assertIn("agent shell", r.stderr)
         self.assertEqual(self.status("T-001"), "proposed")
-        stamp(self.task_file("T-001"))
+        stamp(self.task_file("T-001"), record=True)
         self.ergon("check")
         self.ergon("set", "T-001", "status=doing")
         self.assertEqual(self.status("T-001"), "doing")
@@ -598,6 +618,7 @@ class TestBasics(Project):
         self.assertIsNone(self.guard("Edit", {"file_path": p, "old_string": "## What", "new_string": "## What\nmore"}))
         # a pin left on a closed task is a warning, not a failure
         f.write_text(f.read_text().replace("status: proposed", "status: dropped\npin: last"))
+        hist_row(f, event="status", to="dropped")
         r = self.ergon("check", check=False)
         self.assertIn("warning: T-001: pin: last", r.stdout)
         self.assertEqual(r.returncode, 0)
@@ -607,8 +628,7 @@ class TestBasics(Project):
         for title in ("Base", "Other", "Waits"):
             self.ergon("new", "task", title, "--tier", "sonnet")
         self.ergon("set", "T-003", "depends=T-001,T-002")
-        f = self.task_file("T-001")
-        f.write_text(f.read_text().replace("status: proposed", "status: dropped"))
+        end(self.task_file("T-001"), "dropped")
         r = self.ergon("check", check=False)
         self.assertIn("warning: T-003", r.stdout)
         self.assertIn("depends on dropped T-001", r.stdout)
@@ -703,6 +723,41 @@ class TestBasics(Project):
         r = self.ergon("check", check=False)
         self.assertEqual(r.returncode, 1)
         self.assertIn("without a human `approved:` stamp", r.stdout)
+
+    def t418(self, status="done"):
+        """T-418's shape (T-425): a `created` row, a human stamp, the status set by hand, no `approved` row."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        f = self.task_file("T-001")
+        stamp(f, record=False)
+        f.write_text(f.read_text().replace("status: ready", f"status: {status}"))
+        return f
+
+    def append_row(self, **row):
+        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as h:
+            h.write(json.dumps(dict(task="T-001", epic=None, at="2026-12-01T00:00:00+00:00", **row)) + "\n")
+
+    def test_check_fails_a_stamp_history_has_no_record_of(self):
+        self.t418("ready")
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("T-001: its `approved:` stamp has no record", r.stdout)
+        self.append_row(event="approved", by="Tester")  # a row since: recorded
+        self.assertEqual(self.ergon("check", check=False).returncode, 0)
+
+    def test_check_fails_a_done_task_with_no_ending_row(self):
+        self.t418("done")
+        self.append_row(event="approved", by="Tester")
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("T-001: it is done, but history.jsonl has no `landed`, `closed` or `status` row to done", r.stdout)
+        self.append_row(event="landed", by="dispatch")
+        self.assertEqual(self.ergon("check", check=False).returncode, 0)
+
+    def test_check_leaves_a_task_filed_before_history_alone(self):
+        f = self.t418("done")
+        (self.root / "tasks" / "runs" / "history.jsonl").unlink()
+        self.assertEqual(self.ergon("check", check=False).returncode, 0)
+        self.assertTrue(f.exists())
 
     def test_guard(self):
         self.ergon("new", "task", "Fix it", "--tier", "haiku")
@@ -8917,6 +8972,8 @@ def history(root):
     rows = []
     for n, line in enumerate(path.read_text().splitlines(), 1) if path.exists() else ():
         row = json.loads(line)  # raises on a torn or interleaved line
+        if row.get("hand"):  # a row hist_row() wrote for a stamp or ending made by hand (T-425), not an event
+            continue
         assert isinstance(row, dict) and {"at", "task", "epic", "event"} <= row.keys(), (n, line)
         rows.append(row)
     return rows
@@ -9146,6 +9203,7 @@ class TestCategory(Project):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("category 'nope'", r.stdout + r.stderr)
         f.write_text(f.read_text().replace("category: nope", "category: chore").replace("status: proposed", "status: done"))
+        hist_row(f, event="status", to="done")
         self.assertIn("chore 1", self.ergon("stats").stdout)
         self.assertIn("CATEGORY  chore", self.ergon("show", "T-001").stdout)
 
@@ -13444,6 +13502,9 @@ class TestPrecedentCheck(Project):
                 text = re.sub(r"^approved:.*$", "approved: Tester 2026-01-01", text, flags=re.M).replace(
                     "## Options\n", "## Options\nChosen: minimal by Tester 2026-01-01\n")
             f.write_text(text)
+            if status != "proposed":
+                hist_row(f, event="approved")
+                hist_row(f, event="status", to=status)
         r = self.ergon("check", check=False)
         self.assertEqual(r.returncode, 0, r.stdout)  # a warning: code moving on after filing fails nothing
         self.assertIn("warning: T-001", r.stdout)
