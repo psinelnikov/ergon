@@ -439,7 +439,7 @@ class Project(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve() / "proj"
         git_init(self.root)
         self.env = clean_env()
-        self.ergon("init")
+        self.ergon("init", "--unsigned")  # T-426: a new config is signed by default
         if self.config:
             (self.root / ".ergon.toml").write_text(textwrap.dedent(self.config))
         if not self.journal:
@@ -539,8 +539,79 @@ class TestBasics(Project):
         gi = (self.root / ".gitignore").read_text()
         for line in ("tasks/items/", "tasks/epics/", "tasks/runs/", ".claude/worktrees/"):
             self.assertIn(line, gi)
-        self.ergon("init")  # idempotent
+        cfg = (self.root / ".ergon.toml").read_text()
+        r = self.ergon("init")  # idempotent
         self.assertEqual((self.root / ".gitignore").read_text(), gi)
+        # T-426: an existing config without [signing] is left as it is, and init says what that means
+        self.assertEqual((self.root / ".ergon.toml").read_text(), cfg)
+        self.assertIn("approvals here are unsigned", r.stdout)
+
+    def fresh(self, name="fresh"):
+        root = Path(self.tmp.name).resolve() / name
+        git_init(root)
+        return root
+
+    def test_init_signs_a_new_project_by_default(self):
+        # T-426: a human's init writes [signing] and the commit-msg hook, and prints the key and
+        # approvers-file steps; it makes no key and writes no approvers file itself
+        root = self.fresh()
+        r = self.ergon("init", cwd=root)
+        cfg = (root / ".ergon.toml").read_text()
+        self.assertIn('\n[signing]\napprovers = ".ergon/approvers"\n', cfg)
+        hook = root / ".git" / "hooks" / "commit-msg"
+        self.assertIn("ergon hook commit-msg", hook.read_text())
+        self.assertIn("git config user.signingkey", r.stdout)
+        self.assertIn("Then add your key to .ergon/approvers", r.stdout)
+        self.assertIn("commit it to main yourself", r.stdout)
+        self.assertIn("Commit .ergon.toml to main too", r.stdout)
+        self.assertFalse((root / ".ergon").exists())
+        self.assertEqual(sh("git", "config", "--get", "user.signingkey", cwd=root, check=False).stdout, "")
+        self.assertEqual(sh("git", "status", "--porcelain", "--", ".ergon", cwd=root).stdout, "")
+        # and it holds: a hand-written stamp counts for nothing, and approving fails closed until set up
+        self.ergon("new", "task", "Sneak", "--tier", "haiku", cwd=root)
+        stamp(next((root / "tasks").rglob("T-001-*.md")))
+        r = self.ergon("check", cwd=root, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("T-001: ready, but its approval doesn't verify", r.stdout)
+        r = self.ergon("next", cwd=root)
+        self.assertIn("left out because their approval doesn't verify: T-001", r.stdout)
+
+    def test_init_unsigned_leaves_signing_out(self):
+        root = self.fresh()
+        r = self.ergon("init", "--unsigned", cwd=root)
+        cfg = (root / ".ergon.toml").read_text()
+        self.assertNotIn("\n[signing]", cfg)
+        from ergon import config
+        self.assertEqual(cfg, config.CONFIG_TEMPLATE)  # the template, nothing added
+        self.assertFalse((root / ".git" / "hooks" / "commit-msg").exists())
+        self.assertIn("approvals here are unsigned", r.stdout)
+        self.assertNotIn("user.signingkey", r.stdout)
+
+    def test_init_refuses_in_an_agent_shell(self):
+        # T-426: no config, so no [signing] and no unsigned project either; it says whose step it is
+        for flags in ((), ("--unsigned",), ("--hooks",)):
+            for var in ("CLAUDECODE", "AI_AGENT"):
+                root = self.fresh(f"agent-{var}-{len(flags) and flags[0][2:]}")
+                r = self.ergon("init", *flags, cwd=root, check=False, env=clean_env(**{var: "1"}))
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("refused: running inside an agent shell", r.stderr)
+                self.assertIn("is a human's step", r.stderr)
+                self.assertFalse((root / ".ergon.toml").exists())
+                self.assertFalse((root / ".git" / "hooks" / "commit-msg").exists())
+                self.assertFalse((root / ".gitignore").exists())
+
+    def test_init_leaves_existing_signing_untouched(self):
+        # T-426: a project that already has [signing] keeps its config byte for byte (its own path too)
+        root = self.fresh()
+        text = 'trunk = "main"\nstate = "tasks"\n\n[signing]\napprovers = "keys/allowed"   # ours\n'
+        (root / ".ergon.toml").write_text(text)
+        r = self.ergon("init", cwd=root)
+        self.assertEqual((root / ".ergon.toml").read_text(), text)
+        self.assertIn("already exists; leaving it", r.stdout)
+        self.assertIn("Then add your key to keys/allowed", r.stdout)  # its path, not the default
+        self.assertFalse((root / ".git" / "hooks" / "commit-msg").exists())  # not ours to add unasked
+        r = self.ergon("init", "--unsigned", cwd=root)  # --unsigned is for a new config only
+        self.assertEqual((root / ".ergon.toml").read_text(), text)
 
     def test_unconfigured_repo(self):
         other = Path(self.tmp.name).resolve() / "other"
@@ -890,7 +961,7 @@ class TestBasics(Project):
         event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git log -1"}, "cwd": str(self.root)})
         r = self.ergon("hook", "guard", "--harness", "nope", inp=event, check=False)
         self.assertEqual((r.returncode, r.stdout), (2, ""))
-        self.assertIn("unknown harness 'nope' (known: claude, codex, cursor), so it refuses", r.stderr)
+        self.assertIn("unknown harness 'nope' (known: claude, codex, cursor, gemini), so it refuses", r.stderr)
 
     def test_guard_refuses_a_payload_the_edge_cannot_parse(self):
         """T-419: the edge fails closed: a payload it can't read is refused, not let through."""
@@ -1049,6 +1120,40 @@ class TestBasics(Project):
             self.assertEqual(json.loads(out)["permission"], "deny", bad)
             self.assertIn("can't read this cursor hook payload", out, bad)
         self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"cursor"})
+
+    def test_guard_gemini_edge(self):
+        """T-422: Gemini CLI BeforeTool payloads are judged by the same rule and refused as
+        {"decision": "deny"}; a read passes; a payload or tool it can't read is refused."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        tf = self.task_file("T-001")
+        rel = str(tf.relative_to(self.root))
+        text = tf.read_text()
+
+        def gemini(tool, inp, raw=None):
+            event = {"hook_event_name": "BeforeTool", "tool_name": tool, "tool_input": inp, "cwd": str(self.root)}
+            out = self.ergon("hook", "guard", "--harness", "gemini", inp=raw or json.dumps(event)).stdout
+            if not out.strip():
+                return None
+            d = json.loads(out)
+            self.assertEqual(d["decision"], "deny")
+            return d["reason"]
+
+        self.assertIn("`approved:` is written by a human only", gemini("replace", {
+            "file_path": str(tf), "old_string": "approved:", "new_string": "approved: Me 2026-01-01"}))
+        self.assertIn("`approved:` is written by a human only", gemini("write_file", {
+            "file_path": str(tf), "content": text.replace("approved:", "approved: Me 2026-01-01", 1)}))
+        self.assertIn("don't write task files from the shell", gemini("run_shell_command", {"command": f"echo x >> {rel}"}))
+        self.assertIn("human-only", gemini("run_shell_command", {"command": "ergon approve T-001"}))
+        self.assertIn("tracked in the trunk's checkout", gemini("replace", {
+            "file_path": str(self.root / "README.md"), "old_string": "a", "new_string": "b"}))
+        self.assertIsNone(gemini("read_file", {"file_path": str(tf)}))
+        self.assertIsNone(gemini("run_shell_command", {"command": f"cat {rel}"}))
+        self.assertIn("can't map gemini tool", gemini("mcp_fs_write", {}))
+        self.assertIn("can't map gemini tool", gemini("web_fetch", {"prompt": "x"}))
+        for bad in ("[]", "{}", "not json", json.dumps({"tool_name": "run_shell_command", "tool_input": {}, "cwd": str(self.root)}),
+                    json.dumps({"tool_name": "run_shell_command", "tool_input": {"command": "ls"}})):
+            self.assertIn("can't read this gemini hook payload", gemini(None, None, raw=bad), bad)
+        self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"gemini"})
 
     def test_guard_human_cmd_only_real_calls(self):
         """T-044: a human-only verb in a grep pattern or a commit message is data; a real call is
@@ -2617,25 +2722,49 @@ class TestEpicQuestions(Project):
                 mock.patch.object(tasks.subprocess, "Popen", side_effect=AssertionError("ran")):
             self.assertIsNone(tasks._claude_json("hi"))
 
-    def test_in_a_real_terminal_it_asks_and_holds_no_lock_meanwhile(self):
-        import pty
+    def pty_until(self, fd, limit=30):
+        """A reader of the pty master `fd`: until(text) waits for `text`, dropping what it read up to it.
+        Invariants: every pass checks the deadline; an empty read or OSError is the child closing the
+        pty (macOS reports it readable with b"", not an error), so it fails with what was seen."""
         import select
-        pid, fd = pty.fork()
-        if pid == 0:
-            os.chdir(self.root)
-            os.execve(sys.executable, [sys.executable, str(ERGON), "new", "epic", "Shorter reviews"], self.base)
         seen = ""
 
         def until(text):
             nonlocal seen
-            end = time.monotonic() + 30
+            end = time.monotonic() + limit
             while text not in seen:
-                self.assertTrue(select.select([fd], [], [], max(0, end - time.monotonic()))[0], seen)
+                left = end - time.monotonic()
+                if left <= 0 or not select.select([fd], [], [], left)[0]:
+                    self.fail(f"timed out waiting for {text!r}; seen: {seen!r}")
                 try:
-                    seen += os.read(fd, 4096).decode(errors="replace")
-                except OSError:  # the other end closed
-                    self.fail(seen)
+                    data = os.read(fd, 4096)
+                except OSError:
+                    data = b""
+                if not data:
+                    self.fail(f"child closed the terminal before {text!r}; seen: {seen!r}")
+                seen += data.decode(errors="replace")
             seen = seen.split(text, 1)[1]
+        return until
+
+    def pty_wait(self, pid, limit=30):
+        """The child's exit code, polling waitpid up to `limit` s; then kill it and fail (never blocks forever).
+        The caller's finally reaps the killed child."""
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                return os.waitstatus_to_exitcode(status)
+            time.sleep(0.05)
+        os.kill(pid, 9)
+        self.fail(f"child {pid} still running after {limit} s")
+
+    def test_in_a_real_terminal_it_asks_and_holds_no_lock_meanwhile(self):
+        import pty
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.root)
+            os.execve(sys.executable, [sys.executable, str(ERGON), "new", "epic", "Shorter reviews"], self.base)
+        until = self.pty_until(fd)
         try:
             until("leave it empty]")
             self.ergon("new", "task", "Meanwhile", "--tier", "haiku")  # would wait for a held lock
@@ -2644,7 +2773,7 @@ class TestEpicQuestions(Project):
             os.write(fd, b"\n")
             until("breakdown will ask for it later")
             until("EPIC.md")
-            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+            self.assertEqual(self.pty_wait(pid), 0)
             pid = None
         finally:
             if pid:
@@ -2655,7 +2784,6 @@ class TestEpicQuestions(Project):
 
     def test_arrow_keys_edit_the_answer_and_never_reach_it(self):  # T-302
         import pty
-        import select
         try:
             import readline  # noqa: F401
         except ImportError:
@@ -2665,18 +2793,7 @@ class TestEpicQuestions(Project):
             os.chdir(self.root)
             os.execve(sys.executable, [sys.executable, str(ERGON), "new", "epic", "Shorter reviews"],
                       dict(self.base, EPIC_OK="OKAY"))
-        seen = ""
-
-        def until(text):
-            nonlocal seen
-            end = time.monotonic() + 30
-            while text not in seen:
-                self.assertTrue(select.select([fd], [], [], max(0, end - time.monotonic()))[0], seen)
-                try:
-                    seen += os.read(fd, 4096).decode(errors="replace")
-                except OSError:
-                    self.fail(seen)
-            seen = seen.split(text, 1)[1]
+        until = self.pty_until(fd)
         try:
             until("leave it empty]")
             # Left, Left, Right, then the missing "to"; Home, then "OKAY"; End, then Left and Right back
@@ -2685,7 +2802,7 @@ class TestEpicQuestions(Project):
             until("leave it empty]")
             os.write(fd, b"\n")
             until("EPIC.md")
-            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+            self.assertEqual(self.pty_wait(pid), 0)
             pid = None
         finally:
             if pid:
@@ -14847,7 +14964,16 @@ class TestStanding(DispatchProject):
             try:
                 os.killpg(pid, signal.SIGKILL)  # the supervisor leads its own session; the loop is in its group
             except OSError:
-                pass
+                return
+            # SIGKILL is async: wait until the whole group is gone, so nothing still writes under
+            # tasks/ when the temp dir is removed (T-439: rmtree "Directory not empty").
+            end = time.time() + 10
+            while time.time() < end:
+                try:
+                    os.killpg(pid, 0)
+                except OSError:
+                    return
+                time.sleep(0.02)
 
     def alive(self, pid):
         try:

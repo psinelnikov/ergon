@@ -487,7 +487,7 @@ class TestLocalOnly(unittest.TestCase):
         (bin_ / "git").chmod(0o755)
         env = clean_env(ERGON_ASK_STDIN="1", PATH=f"{bin_}{os.pathsep}{os.environ['PATH']}")
         run = lambda *a, **kw: sh(sys.executable, str(ERGON), *a, cwd=root, env=env, **kw)
-        run("init")
+        run("init", "--unsigned")  # T-426: local mode without [signing], as before
         run("new", "epic", "Epic")
         run("new", "task", "One", "--tier", "haiku")
         run("new", "task", "Two", "--tier", "haiku", "--epic", "E-001")
