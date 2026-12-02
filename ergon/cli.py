@@ -969,6 +969,8 @@ def main():
                     help="guard: refuse every tool but Read/Grep/Glob and read-only Bash, and fail closed "
                          "(dispatch sets it for the breakdown and diagnose agents)")
     hk.add_argument("--project", help="the project to guard (default: $CLAUDE_PROJECT_DIR, then the event's cwd)")
+    hk.add_argument("--harness", help="guard: the agent harness whose payload and refusal format to speak, "
+                                      "one of gates.EDGES (default: claude); an unknown one refuses")
     args = ap.parse_args()
     if args.cmd == "hook":
         return _gates.hook(args)  # configures itself, and stays silent outside an ergon project

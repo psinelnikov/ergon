@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import namedtuple
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
@@ -4232,24 +4233,129 @@ def replan_reason(key, status):
             f"edit it and run `ergon approve <ID>` again")
 
 
-def deny(why):
+# ---------- harness edges (T-419) ----------
+# The edge contract an adapter follows is guard_event's docstring.
+
+GuardEvent = namedtuple("GuardEvent", "tool inp cwd project")
+Edge = namedtuple("Edge", "parse map deny")
+READ = object()  # map's answer for a read-only tool the rule has no name for: only this object, by identity
+# The rule's vocabulary: what guard_reason knows how to judge. The shell, the file edits, the reads.
+RULE_SHELL = {"Bash"}
+RULE_EDITS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+RULE_TOOLS = RULE_SHELL | RULE_EDITS | READ_ONLY_TOOLS
+UNMAPPED_MSG = ("the guard can't map {harness} tool `{tool}` onto a shell command, a file edit or a read, "
+                "so it refuses it")
+DEFAULT_HARNESS = "claude"
+
+
+def _claude_parse(text):
+    """Claude Code's PreToolUse payload: tool_name, tool_input, cwd; $CLAUDE_PROJECT_DIR."""
+    event = json.loads(text)
+    if not isinstance(event, dict):
+        raise ValueError("the payload isn't a JSON object")
+    tool, inp, cwd = event.get("tool_name"), event.get("tool_input") or {}, event.get("cwd")
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("tool_name is missing or isn't a string")
+    if not isinstance(inp, dict):
+        raise ValueError("tool_input isn't an object")
+    if cwd is not None and not isinstance(cwd, str):
+        raise ValueError("cwd isn't a string")
+    return GuardEvent(tool, inp, cwd or None, os.environ.get("CLAUDE_PROJECT_DIR"))
+
+
+def _claude_map(tool, inp):
+    """Claude Code's names are the rule's own, so a known one maps to itself. Any other (WebFetch,
+    Task, an MCP tool) is refused: the plugin's matcher (GUARD_TOOLS) never sends one to the plain
+    guard, and the read-only guard (matcher `*`) refused each before edges existed."""
+    return [(tool, inp)] if tool in RULE_TOOLS else None
+
+
+def _claude_deny(why):
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny",
         "permissionDecisionReason": f"ergon guard: {why}"}}))
 
 
-def record_refusal(event, why, worker):
-    """Append a `guard` history row for a refused tool call. Never raises: a failed write only warns."""
+# One entry per harness; each adapter task adds its own. The key is what --harness takes.
+EDGES = {DEFAULT_HARNESS: Edge(_claude_parse, _claude_map, _claude_deny)}
+
+
+def deny(why):
+    """Claude Code's refusal (the default edge's), for callers that speak only Claude Code."""
+    _claude_deny(why)
+
+
+def guard_event(harness, ev, worker=False, read_only=False):
+    """Why the harness's call ev (a GuardEvent its edge parsed) must not run, or None. It maps ev
+    through the edge and refuses what the edge can't map.
+
+    guard_reason is the rule, and it speaks one vocabulary: Claude Code's tool names and inputs
+    (RULE_TOOLS). Every harness reaches it through this function, the one harness-neutral entry, by way of
+    an edge: what an adapter for a harness (Codex, Gemini CLI, Cursor, ...) supplies, one entry in EDGES,
+    picked by `ergon hook guard --harness <name>` (default `claude`). The contract an edge follows:
+
+    - parse(text) -> GuardEvent. text is the raw payload the harness wrote to the hook's stdin. tool is
+      the harness's own name for the tool (it's what a `guard` history row records), inp its input as
+      the harness sent it, cwd where the call runs (None if the payload doesn't say), project a
+      harness-specific hint at the project root (Claude Code's $CLAUDE_PROJECT_DIR), or None. Raise
+      (anything) on a payload it can't read: missing or ill-typed fields included. Never guess.
+    - map(tool, inp) -> the call(s) in the rule's vocabulary. One of:
+        * a list of (rule_tool, rule_inp) pairs, rule_tool in RULE_TOOLS and rule_inp a dict shaped as
+          that Claude Code tool's input: "Bash" {"command"}; "Write" {"file_path", "content"}; "Edit"
+          {"file_path", "old_string", "new_string", "replace_all"}; "MultiEdit" {"file_path", "edits"};
+          "NotebookEdit" {"notebook_path", ...}; a read tool ("Read", "Grep", ...) as Claude Code sends it.
+          Each pair is checked and the first refusal wins, so one harness call that writes several files
+          (a patch) maps to one pair per file;
+        * READ: a tool that only reads and has no counterpart in RULE_TOOLS. It passes unchecked, in the
+          read-only guard too, so mark a tool READ only if it can't write a file or run a program;
+        * None: a tool it can't map (one that writes, or one it doesn't know). Refused.
+      Raising counts as None.
+    - deny(why) writes the harness's refusal of the call to stdout. Silence (exit 0, no output) is the
+      allow every harness here reads.
+
+    Fails closed at the edge: a payload parse can't read, a tool map can't map, a pair outside
+    RULE_TOOLS or not a dict, and an unknown --harness are all refused (the unknown harness with exit
+    status 2 and the reason on stderr, which Claude Code, Codex and Gemini CLI read as a block, since
+    there's no edge to write its refusal). Only a tool mapped as READ passes unmapped. The rule itself
+    keeps the hook's fail-open on a crash (but for the read-only guard), as before.
+    A `guard` history row records the harness's tool name as `tool` and, for any harness but Claude
+    Code's, the edge's name as `harness`: a row without `harness` is Claude Code's, as every row from
+    before edges existed is.
+    """
+    try:
+        calls = EDGES[harness].map(ev.tool, ev.inp)
+    except Exception:  # noqa: BLE001 - an edge that can't map a tool refuses it
+        calls = None
+    if calls is READ:
+        return None
+    if calls is None or not isinstance(calls, list) or not calls:
+        if read_only:  # the read-only guard's own words, as it refused an unmapped tool before edges
+            return READ_ONLY_MSG.format(what=f"{ev.tool} isn't a read-only tool")
+        return UNMAPPED_MSG.format(harness=harness, tool=ev.tool)
+    for call in calls:
+        if not (isinstance(call, tuple) and len(call) == 2 and call[0] in RULE_TOOLS and isinstance(call[1], dict)):
+            return UNMAPPED_MSG.format(harness=harness, tool=ev.tool)
+    for tool, inp in calls:
+        why = guard_reason(tool, inp, worker, ev.cwd, read_only)
+        if why:
+            return why
+    return None
+
+
+def record_refusal(ev, why, worker, harness=DEFAULT_HARNESS):
+    """Append a `guard` history row for a refused tool call (ev a GuardEvent, or None for a payload
+    the edge couldn't parse). Never raises: a failed write only warns."""
     try:
         item = None
         try:
-            br = _gitops.git("branch", "--show-current", cwd=event.get("cwd") or None)
+            br = _gitops.git("branch", "--show-current", cwd=(ev and ev.cwd) or None)
         except Exception:  # noqa: BLE001 - not a git folder: no task
             br = ""
         if br.startswith(_config.TASK_BRANCH):
             tid = br[len(_config.TASK_BRANCH):]
             item = _tasks.load(_config.ITEMS).get(tid) or {"id": tid}
-        _history.record("guard", item, tool=event.get("tool_name"), reason=str(why)[:200], worker=bool(worker))
+        extra = {} if harness == DEFAULT_HARNESS else {"harness": harness}
+        _history.record("guard", item, tool=ev and ev.tool, reason=str(why)[:200], worker=bool(worker), **extra)
     except Exception as err:  # noqa: BLE001 - history never turns a deny into an error
         print(f"ergon: couldn't record guard refusal: {err}", file=sys.stderr)
 
@@ -4257,32 +4363,60 @@ def record_refusal(event, why, worker):
 def hook(args):
     if args.event == "commit-msg":
         return commit_msg_hook(args)
-    # The read-only guard (the breakdown agent's) fails closed: with no project, or on a crash, it refuses.
-    read_only = args.event == "guard" and getattr(args, "read_only", False)
+    if args.event == "guard":
+        return guard_hook(args)
     try:
         event = json.load(sys.stdin)
         try:
             _config.configure(args.project or os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd"))
         except _config.NotConfigured:
-            if read_only:
-                deny("the read-only guard found no ergon project, so it refuses everything")
             sys.exit(0)  # not an ergon project
-        if args.event == "guard":
-            why = guard_reason(event.get("tool_name"), event.get("tool_input") or {}, args.worker,
-                               event.get("cwd"), read_only)
-            if why:
-                record_refusal(event, why, args.worker)
-                deny(why)
-        elif args.event == "stop" and not event.get("stop_hook_active"):
+        if args.event == "stop" and not event.get("stop_hook_active"):
             errs, summary = _tasks.lint()
             if errs:
                 print(json.dumps({"decision": "block", "reason": (
                     "`ergon check` fails:\n" + "\n".join(errs[:20]) + f"\n{summary}\n"
                     "Fix what your change caused (e.g. a card's `→ task` link to a task you closed). "
                     "If it isn't yours, say so to the user and stop.")}))
+    except Exception as err:  # fail open
+        print(f"ergon hook error (ignored): {err}", file=sys.stderr)
+    sys.exit(0)
+
+
+def guard_hook(args):
+    """`ergon hook guard [--harness NAME]`: read the payload through the harness's edge, configure
+    the project, judge the call (guard_event) and write the edge's refusal. Outside an ergon project
+    it stays silent, but for the read-only guard (the breakdown and diagnose agents'), which fails
+    closed: with no project, or on a crash, it refuses."""
+    harness = getattr(args, "harness", None) or DEFAULT_HARNESS
+    edge = EDGES.get(harness)
+    if edge is None:
+        print(f"ergon guard: unknown harness {harness!r} (known: {', '.join(sorted(EDGES))}), so it refuses",
+              file=sys.stderr)
+        sys.exit(2)
+    read_only = getattr(args, "read_only", False)
+    try:
+        text = sys.stdin.read()
+        try:
+            ev, bad = edge.parse(text), None
+        except Exception as err:  # noqa: BLE001 - a payload the edge can't read is refused, below
+            ev, bad = None, err
+        try:
+            _config.configure(args.project or (ev and (ev.project or ev.cwd)) or None)
+        except _config.NotConfigured:
+            if read_only:
+                edge.deny("the read-only guard found no ergon project, so it refuses everything")
+            sys.exit(0)  # not an ergon project
+        if ev is None:
+            why = f"the guard can't read this {harness} hook payload ({bad}), so it refuses the call"
+        else:
+            why = guard_event(harness, ev, args.worker, read_only)
+        if why:
+            record_refusal(ev, why, args.worker, harness)
+            edge.deny(why)
     except Exception as err:  # fail open, but for the read-only guard
         if read_only:
-            deny(f"the read-only guard failed ({err}), so it refuses")
+            edge.deny(f"the read-only guard failed ({err}), so it refuses")
         else:
             print(f"ergon hook error (ignored): {err}", file=sys.stderr)
     sys.exit(0)

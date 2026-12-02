@@ -862,6 +862,120 @@ class TestBasics(Project):
         why =self.guard("Edit", {"file_path": f, "old_string": "status: proposed", "new_string": "status: ready"})
         self.assertIn("ergon set", why)
 
+    def guard_rows(self):
+        from ergon import history
+        return [r for r in history.read(self.root / "tasks" / "runs" / "history.jsonl") if r["event"] == "guard"]
+
+    def test_guard_harness_default_is_claude(self):
+        """T-419: `--harness claude` is what `hook guard` with no --harness runs, refusal and silence alike."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        f = str(self.task_file("T-001"))
+        calls = [("Bash", {"command": "ergon approve T-001"}), ("Bash", {"command": "git log -1"}),
+                 ("Edit", {"file_path": f, "old_string": "status: proposed", "new_string": "status: ready"}),
+                 ("Write", {"file_path": str(self.root / "notes.txt"), "content": "x"})]
+        for tool, inp in calls:
+            event = json.dumps({"tool_name": tool, "tool_input": inp, "cwd": str(self.root)})
+            plain = self.ergon("hook", "guard", inp=event)
+            named = self.ergon("hook", "guard", "--harness", "claude", inp=event)
+            self.assertEqual((plain.stdout, plain.returncode), (named.stdout, named.returncode), (tool, inp))
+        self.assertIn("human-only", self.guard("Bash", {"command": "ergon approve T-001"}, "--harness", "claude"))
+        # a refusal through the default edge records no harness: a row without one is Claude Code's
+        rows = self.guard_rows()
+        self.assertEqual(len(rows), 5)
+        self.assertFalse(any("harness" in r for r in rows), rows)
+
+    def test_guard_unknown_harness_refuses(self):
+        """T-419: there's no edge to write the refusal in, so it's exit status 2 and the reason on stderr,
+        which Claude Code, Codex and Gemini CLI each read as a block."""
+        event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git log -1"}, "cwd": str(self.root)})
+        r = self.ergon("hook", "guard", "--harness", "nope", inp=event, check=False)
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("unknown harness 'nope' (known: claude), so it refuses", r.stderr)
+
+    def test_guard_refuses_a_payload_the_edge_cannot_parse(self):
+        """T-419: the edge fails closed: a payload it can't read is refused, not let through."""
+        bad = ["not json", "[1, 2]", "null", json.dumps({"tool_input": {"command": "ls"}}),
+               json.dumps({"tool_name": 7, "tool_input": {}}),
+               json.dumps({"tool_name": "Bash", "tool_input": ["ergon approve T-001"]}),
+               json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": 5})]
+        for text in bad:
+            out = self.ergon("hook", "guard", inp=text).stdout
+            why = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] if out.strip() else ""
+            self.assertIn("ergon guard: the guard can't read this claude hook payload", why, text)
+        rows = self.guard_rows()
+        self.assertEqual([r["tool"] for r in rows], [None] * len(bad))
+        # outside an ergon project it stays silent, as the guard always has; the read-only guard refuses
+        bare = Path(self.tmp.name) / "bare"
+        bare.mkdir()
+        self.assertEqual(sh(sys.executable, str(ERGON), "hook", "guard", cwd=bare, env=self.env, inp="x").stdout, "")
+        out = sh(sys.executable, str(ERGON), "hook", "guard", "--read-only", cwd=bare, env=self.env, inp="x").stdout
+        self.assertIn('"deny"', out)
+
+    def test_guard_claude_edge_refuses_a_tool_it_cannot_map(self):
+        """T-419: only Claude Code's own shell, edit and read tools reach the rule; any other is refused."""
+        for tool in ("WebFetch", "mcp__fs__write_file"):
+            why = self.guard(tool, {"path": str(self.root / "README.md"), "content": "x"})
+            self.assertIn(f"the guard can't map claude tool `{tool}`", why or "", tool)
+        # the read-only guard words it as it did before edges existed
+        self.assertIn("this agent is read-only: WebFetch isn't a read-only tool",
+                      self.guard("WebFetch", {"url": "https://example.com"}, "--read-only"))
+
+    def test_guard_harness_registry_and_edge_contract(self):
+        """T-419: `--harness NAME` picks EDGES[NAME]. A tool the edge maps reaches guard_reason in the rule's
+        vocabulary, each pair checked; one it can't map, a pair outside the rule's tools and a map that
+        raises are refused; only a tool mapped READ passes unmapped, in the read-only guard too. The
+        refusal is the edge's own, and its history row names the harness."""
+        code = textwrap.dedent(f"""
+            import json, sys
+            sys.path.insert(0, {str(ERGON.parent)!r})
+            from ergon import gates as G, cli
+            def parse(text):
+                d = json.loads(text)
+                return G.GuardEvent(d["tool"], d["args"], d["dir"], None)
+            def mapping(tool, inp):
+                if tool == "shell":
+                    return [("Bash", {{"command": inp["cmd"]}})]
+                if tool == "patch":  # one call that writes two files: a pair each
+                    return [("Write", {{"file_path": p, "content": "x"}}) for p in inp["paths"]]
+                if tool == "look":
+                    return G.READ
+                if tool == "odd":
+                    return [("Shell", {{"command": "ls"}})]
+                if tool == "boom":
+                    raise KeyError(tool)
+                return None  # write_file: a tool that writes, which this edge can't map
+            G.EDGES["fake"] = G.Edge(parse, mapping, lambda why: print("FAKE-DENY " + why))
+            sys.argv = ["ergon", "hook", "guard", "--harness", "fake", *sys.argv[1:]]
+            cli.main()
+        """)
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+
+        def run(payload, *extra):
+            return sh(sys.executable, "-c", code, *extra, cwd=self.root, env=self.env, inp=payload).stdout
+
+        def call(tool, args, *extra):
+            return run(json.dumps({"tool": tool, "args": args, "dir": str(self.root)}), *extra)
+
+        out = call("shell", {"cmd": "ergon approve T-001"})
+        self.assertTrue(out.startswith("FAKE-DENY ") and "human-only" in out, out)
+        self.assertEqual(call("shell", {"cmd": "git log -1"}), "")
+        self.assertEqual(call("patch", {"paths": [str(self.root / "a.txt"), str(self.root / "b.txt")]}), "")
+        # the patch's second file is tracked in the trunk's checkout, so the whole call is refused
+        self.assertIn("is tracked in the trunk's checkout",
+                      call("patch", {"paths": [str(self.root / "a.txt"), str(self.root / "README.md")]}))
+        self.assertEqual(call("look", {}), "")
+        self.assertEqual(call("look", {}, "--read-only"), "")
+        for tool in ("write_file", "odd", "boom"):
+            self.assertEqual(call(tool, {}), f"FAKE-DENY the guard can't map fake tool `{tool}` onto a shell "
+                                             f"command, a file edit or a read, so it refuses it\n", tool)
+        self.assertIn("FAKE-DENY this agent is read-only: write_file isn't a read-only tool",
+                      call("write_file", {}, "--read-only"))
+        self.assertIn("FAKE-DENY the guard can't read this fake hook payload", run("{}"))
+        rows = self.guard_rows()
+        self.assertEqual(len(rows), 7)
+        self.assertEqual({r.get("harness") for r in rows}, {"fake"})
+        self.assertEqual([r["tool"] for r in rows][:2], ["shell", "patch"])
+
     def test_guard_human_cmd_only_real_calls(self):
         """T-044: a human-only verb in a grep pattern or a commit message is data; a real call is
         refused wherever it sits in the command."""
