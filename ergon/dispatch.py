@@ -1996,12 +1996,43 @@ def file_found(t, found, epics, vouch=True):
                 f"\nneither a SINGLE line nor options from {t['id']}: nobody said whether a second variant "
                 "meets the smallest-thing rule. Read its approach before approving it\n")
         _tasks.dump(meta, _tasks.TASK_KEYS)
-        _history.record("created", meta, tier=meta["tier"], title=title, source=t["id"], by="found")
+        # vouch: the finding run passed, so fill may retry auto_approval if it later writes the touches
+        # (inherit_after_fill).
+        _history.record("created", meta, tier=meta["tier"], title=title, source=t["id"], by="found", vouch=bool(vouch))
         if auto:
             _history.record("approved", meta, by="auto", tier=meta["tier"], category=meta["category"],
                             parent=t["id"], root=auto[1], depth=auto[2], **approval_record(meta))
         made.append((tid, title, meta["status"]))
     return made
+
+
+def inherit_after_fill(tid):
+    """fill just wrote touches: on proposed task tid; give a found follow-up its second chance at
+    approval by inheritance. Only a task whose `created` row says by=found, vouch=True qualifies
+    (the finding run was done or held, so a reviewer passed it): a vetoed or unfinished run's
+    follow-ups stay proposed. The same tasks.auto_approval decides, so a protect hit or a depth past
+    follow_up_depth still fails. Invariant: the auto stamp then attests touches fill guessed, which
+    no human or finder saw. Returns True when it went ready. Caller holds the state lock."""
+    if not any(r.get("event") == "created" and r.get("task") == tid and r.get("by") == "found"
+               and r.get("vouch") is True for r in _history.read()):
+        return False
+    tasks = _tasks.load(_config.ITEMS)
+    t = tasks.get(tid)
+    if not t or t.get("status") != "proposed" or str(t.get("approved") or "").strip():
+        return False
+    parent = tasks.get(str(t.get("source") or "").strip())
+    if not parent:
+        return False
+    auto = _tasks.auto_approval(t, parent, tasks)
+    if not auto:
+        return False
+    t["status"], t["approved"] = "ready", auto[0]
+    if "size it before approving" in str(t.get("tier_why") or ""):  # as file_found: nobody sizes it then
+        t["tier_why"] = f"tier of the task that found it ({parent['id']})"
+    _tasks.dump(t, _tasks.TASK_KEYS)
+    _history.record("approved", t, by="auto", tier=t["tier"], category=t["category"],
+                    parent=parent["id"], root=auto[1], depth=auto[2], **approval_record(t))
+    return True
 
 
 def file_human(t, why, epics, by="blocked"):
