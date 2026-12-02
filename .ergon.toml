@@ -3,7 +3,7 @@ trunk = "main"                  # epics branch from and merge back into this
 state = "tasks"                 # task files: <state>/items, <state>/epics, dispatch logs <state>/runs
 worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 concepts = "concepts.toml"
-budget_cap = 50          # USD/24h, or "20%" of the 5-hour window
+budget_cap = 100          # USD/24h, or "20%" of the 5-hour window
 worker_rules = ".ergon/WORKER.md" # inlined into every dispatched worker's prompt
 [standing]
 jobs = 3
