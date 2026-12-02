@@ -286,7 +286,7 @@ def approve_ready():
         raise SystemExit(f"refused: {why}")
 
 
-def stamp_approved(todo):
+def stamp_approved(todo, me=None):
     """Approve `todo`: proposed tasks move to ready, and each gets `approved: <name> <date>`. In
     shared mode the stamp also names its brief digest, and the stamps go in one SSH-signed state
     commit with an `Ergon-Approve: <ID> sha256:<digest>` trailer per task, which is what makes
@@ -300,6 +300,7 @@ def stamp_approved(todo):
     back to) proposed, and its approved: is emptied. What verifies decides, never who this clone
     thinks it is, so a second key of the same person still counts once. Returns the IDs of the
     two-person tasks still waiting for an approval."""
+    me = approver() if me is None else me  # one git config read per approve, passed down (T-459)
     no_choice = [why for t in todo if (why := _tasks.choice_problem(t))]
     if no_choice:  # E-006: a task with options is approved only once a human chose one
         raise SystemExit("refused: " + "; ".join(no_choice))
@@ -312,7 +313,7 @@ def stamp_approved(todo):
         sig = {}
         if signed and not shared:  # local [signing]: sign first, so a failure leaves every file as it was
             sig = {"signature": _gitops.sign_approvals([(t["id"], _tasks.brief_digest(t)) for t in todo]).name}
-        trailers, stamp = [], f"{approver()} {_tasks.today()}"
+        trailers, stamp = [], f"{me} {_tasks.today()}"
         for t in todo:
             digest = _tasks.brief_digest(t)
             trailers.append(f"{_gitops.APPROVE_TRAILER}: {t['id']} sha256:{digest}")
@@ -328,7 +329,7 @@ def stamp_approved(todo):
         apr = _gitops.approvals() if signed else None
         for t in todo:
             if t["id"] not in two:
-                _history.record("approved", t, by=approver(), tier=t.get("tier") or None, **approved_touches_field(t),
+                _history.record("approved", t, by=me, tier=t.get("tier") or None, **approved_touches_field(t),
                                 **sig)  # [signing]: the <state>/approvals/ file that signs it
                 continue
             # the files change after the signed commit, from what it verifies as: committed
@@ -338,7 +339,7 @@ def stamp_approved(todo):
             if len(who) >= apr.needed(t):
                 t["status"] = "ready" if old == "proposed" else old
                 t["approved"] = apr.stamp(t)
-                _history.record("approved", t, by=approver(), tier=t["tier"], approvers=[n for _, n, _ in who],
+                _history.record("approved", t, by=me, tier=t["tier"], approvers=[n for _, n, _ in who],
                                 **approved_touches_field(t))
             else:
                 if old == "ready":  # approved before, under another brief: it waits for its second approver
@@ -347,10 +348,10 @@ def stamp_approved(todo):
                 if who:
                     _worker.add_note(t, f"approved by {', '.join(n for _, n, _ in who)} "
                                           f"({len(who)} of {apr.needed(t)})", who="approve")
-                _history.record("approval", t, by=approver(), tier=t["tier"], count=len(who), needed=apr.needed(t))
+                _history.record("approval", t, by=me, tier=t["tier"], count=len(who), needed=apr.needed(t))
             _tasks.dump(t, _tasks.TASK_KEYS)
             if old == "ready" and t["status"] == "proposed":
-                _history.record("status", t, by=approver(), **{"from": old, "to": t["status"]})
+                _history.record("status", t, by=me, **{"from": old, "to": t["status"]})
     waiting = []
     if signed:  # e.g. a key user.signingkey didn't name, so approve_ready couldn't check it
         for t in todo:
@@ -461,9 +462,10 @@ def approve(args):
     n_epics = sum(map(_tasks.is_epic, todo))
     what = " and ".join(x for x in (f"{n_epics} epic brief(s)" if n_epics else "",
                                     f"{len(todo) - n_epics} task(s)" if len(todo) > n_epics else "") if x)
-    if not human_gate(f"Approve these {what} as {approver()}?"):
+    me = approver()  # read once: the prompt, the stamps and the history rows all name this one (T-459)
+    if not human_gate(f"Approve these {what} as {me}?"):
         raise SystemExit("aborted")
-    waiting = stamp_approved(todo)
+    waiting = stamp_approved(todo, me)
     print(f"approved {len(todo) - len(waiting)}"
           + (f"; {len(waiting)} wait for another approver: {', '.join(waiting)}" if waiting else ""))
     tasks = _tasks.load(_config.ITEMS)
