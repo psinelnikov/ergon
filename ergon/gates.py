@@ -20,12 +20,17 @@ from pathlib import Path
 
 from . import concepts as _concepts
 from . import config as _config
-from . import dispatch as _dispatch
+from . import conflicts as _conflicts
 from . import gitops as _gitops
 from . import history as _history
+from . import landing as _landing
+from . import nested as _nested
+from . import questions as _questions
 from . import report as _report
 from . import shared as _shared
 from . import tasks as _tasks
+from . import weakening as _weakening
+from . import worker as _worker
 
 
 def setf(args):
@@ -122,9 +127,9 @@ def setf(args):
             for note in _concepts.fn_notes({"touches": val}, _concepts.fn_map()):
                 print(f"{args.id}: touches: {note}", file=sys.stderr)
         item[key] = val
-    if epic and new_status:
+    if epic and new_status == "doing":  # only starting work is tied to the branch's checkout (T-451)
         try:
-            _gitops.enter_epic(epic, starting=new_status == "doing")
+            _gitops.enter_epic(epic, starting=True)
         except _gitops.GitError as err:
             raise SystemExit(str(err))
     if is_task and any(kv.partition("=")[0] == "epic" for kv in args.pairs):
@@ -289,7 +294,7 @@ def approve_ready():
         raise SystemExit(f"refused: {why}")
 
 
-def stamp_approved(todo, ratify=frozenset()):
+def stamp_approved(todo, me=None, ratify=frozenset()):
     """Approve `todo`: proposed tasks move to ready, and each gets `approved: <name> <date>`. In
     shared mode the stamp also names its brief digest, and the stamps go in one SSH-signed state
     commit with an `Ergon-Approve: <ID> sha256:<digest>` trailer per task, which is what makes
@@ -308,6 +313,7 @@ def stamp_approved(todo, ratify=frozenset()):
     and signed like any other; its status stays and its `approved` row says `ratified: true`."""
     assert not any(t["id"] in ratify and (t["id"] in two_person_ids(todo) or t["status"] not in ("done", "dropped"))
                    for t in todo), "ratify_due only lets in done or dropped tasks outside a two-person rule"
+    me = approver() if me is None else me  # one git config read per approve, passed down (T-459)
     no_choice = [why for t in todo if (why := _tasks.choice_problem(t))]
     if no_choice:  # E-006: a task with options is approved only once a human chose one
         raise SystemExit("refused: " + "; ".join(no_choice))
@@ -320,7 +326,7 @@ def stamp_approved(todo, ratify=frozenset()):
         sig = {}
         if signed and not shared:  # local [signing]: sign first, so a failure leaves every file as it was
             sig = {"signature": _gitops.sign_approvals([(t["id"], _tasks.brief_digest(t)) for t in todo]).name}
-        trailers, stamp = [], f"{approver()} {_tasks.today()}"
+        trailers, stamp = [], f"{me} {_tasks.today()}"
         for t in todo:
             digest = _tasks.brief_digest(t)
             trailers.append(f"{_gitops.APPROVE_TRAILER}: {t['id']} sha256:{digest}")
@@ -336,7 +342,7 @@ def stamp_approved(todo, ratify=frozenset()):
         apr = _gitops.approvals() if signed else None
         for t in todo:
             if t["id"] not in two:
-                _history.record("approved", t, by=approver(), tier=t.get("tier") or None, **approved_touches_field(t),
+                _history.record("approved", t, by=me, tier=t.get("tier") or None, **approved_touches_field(t),
                                 **sig,  # [signing]: the <state>/approvals/ file that signs it
                                 **({"ratified": True} if t["id"] in ratify else {}))
                 continue
@@ -347,19 +353,19 @@ def stamp_approved(todo, ratify=frozenset()):
             if len(who) >= apr.needed(t):
                 t["status"] = "ready" if old == "proposed" else old
                 t["approved"] = apr.stamp(t)
-                _history.record("approved", t, by=approver(), tier=t["tier"], approvers=[n for _, n, _ in who],
+                _history.record("approved", t, by=me, tier=t["tier"], approvers=[n for _, n, _ in who],
                                 **approved_touches_field(t))
             else:
                 if old == "ready":  # approved before, under another brief: it waits for its second approver
                     t["status"] = "proposed"
                 t["approved"] = ""
                 if who:
-                    _dispatch.add_note(t, f"approved by {', '.join(n for _, n, _ in who)} "
+                    _worker.add_note(t, f"approved by {', '.join(n for _, n, _ in who)} "
                                           f"({len(who)} of {apr.needed(t)})", who="approve")
-                _history.record("approval", t, by=approver(), tier=t["tier"], count=len(who), needed=apr.needed(t))
+                _history.record("approval", t, by=me, tier=t["tier"], count=len(who), needed=apr.needed(t))
             _tasks.dump(t, _tasks.TASK_KEYS)
             if old == "ready" and t["status"] == "proposed":
-                _history.record("status", t, by=approver(), **{"from": old, "to": t["status"]})
+                _history.record("status", t, by=me, **{"from": old, "to": t["status"]})
     waiting = []
     if signed:  # e.g. a key user.signingkey didn't name, so approve_ready couldn't check it
         for t in todo:
@@ -403,9 +409,9 @@ def ratify_due(named, ids):
 
 def approved_touches_field(t):
     """The `touches`, `harden` and `suppress_ok` fields of t's `approved` history row
-    (dispatch.approved_touches, approved_harden and approved_suppress_ok read them): a task's
+    (weakening.approved_touches, approved_harden and approved_suppress_ok read them): a task's
     touches:, harden: and suppress_ok: as approved; nothing for an epic."""
-    return {} if _tasks.is_epic(t) else _dispatch.approval_record(t)
+    return {} if _tasks.is_epic(t) else _weakening.approval_record(t)
 
 
 def brief_due(e, apr):
@@ -453,9 +459,9 @@ def approve(args):
         for t in named:
             if t["id"] in args.ids and t["status"] in ("ready", "blocked"):
                 why = [f"{k}: gained {', '.join(new)} since its approval"
-                       for k, new in (("touches", _dispatch.unapproved_touches(t, rows)),
-                                      ("harden", _dispatch.unapproved_harden(t, rows)),
-                                      ("suppress_ok", _dispatch.unapproved_suppress_ok(t, rows))) if new]
+                       for k, new in (("touches", _weakening.unapproved_touches(t, rows)),
+                                      ("harden", _weakening.unapproved_harden(t, rows)),
+                                      ("suppress_ok", _weakening.unapproved_suppress_ok(t, rows))) if new]
                 if why:
                     again[t["id"]] = "; ".join(why)
     ratify = ratify_due(named, args.ids)
@@ -501,9 +507,10 @@ def approve(args):
     n_epics = sum(map(_tasks.is_epic, todo))
     what = " and ".join(x for x in (f"{n_epics} epic brief(s)" if n_epics else "",
                                     f"{len(todo) - n_epics} task(s)" if len(todo) > n_epics else "") if x)
-    if not human_gate(f"Approve these {what} as {approver()}?"):
+    me = approver()  # read once: the prompt, the stamps and the history rows all name this one (T-459)
+    if not human_gate(f"Approve these {what} as {me}?"):
         raise SystemExit("aborted")
-    waiting = stamp_approved(todo, ratify=set(ratify))
+    waiting = stamp_approved(todo, me, ratify=set(ratify))
     print(f"approved {len(todo) - len(waiting)}"
           + (f"; {len(waiting)} wait for another approver: {', '.join(waiting)}" if waiting else ""))
     tasks = _tasks.load(_config.ITEMS)
@@ -841,7 +848,7 @@ def release_retries(dropped, reason):
         if hid not in dropped:
             continue
         d["depends"] = [x for x in d.get("depends") or [] if x != hid]
-        _dispatch.add_note(d, f"{hid}, the question its block filed, was rejected by {approver()} ({reason}); "
+        _worker.add_note(d, f"{hid}, the question its block filed, was rejected by {approver()} ({reason}); "
                               f"the diagnosis's retry no longer waits on it", who="review")
         _tasks.dump(d, _tasks.TASK_KEYS)
         out.setdefault(hid, []).append(d)
@@ -898,7 +905,7 @@ def reject(args):
     for t in back:  # keep the rejected diff before anything moves; only git diff, offline
         try:
             ibase, _wt, ibranch, ipubs = held_branch(t, epics)
-            _dispatch.save_incident(t, "reject", args.reason, ibase, ibranch, ipubs)
+            _weakening.save_incident(t, "reject", args.reason, ibase, ibranch, ipubs)
         except _gitops.GitError as err:
             print(f"ergon: no incident saved for {t['id']}: {err}", file=sys.stderr)
     with _gitops.state_lock():  # in shared mode, commits the change on the state branch, signed
@@ -909,7 +916,7 @@ def reject(args):
             t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {args.reason}\n"
         for t in back:
             t["status"] = "ready"
-            _dispatch.add_note(t, f"rejected by {approver()}: {args.reason}", who="review")
+            _worker.add_note(t, f"rejected by {approver()}: {args.reason}", who="review")
         # [signing]: one signature over what this rejection writes, before any of it is written (T-229)
         sig = _gitops.sign_decisions([("reject", t["id"], _gitops.ended_digest("reject", t)) for t in briefs + todo]
                                      + [("reject", t["id"], _gitops.sent_back_digest(t)) for t in back])
@@ -941,11 +948,11 @@ def held_branch(t, epics):
     if not _gitops.branch_exists(branch):
         raise _gitops.GitError(f"{t['id']}: no branch {branch} to land; `ergon reject {t['id']} --reason R` "
                        f"sends it back to ready")
-    base = _dispatch.base_branch(t, epics)
+    base = _worker.base_branch(t, epics)
     wt = Path(_gitops.worktrees().get(branch) or _config.WORKTREES / t["id"])
     pubs = []
     for c in _config.COMPANIONS:
-        if not _dispatch.companion_touch(t, c):
+        if not _nested.companion_touch(t, c):
             continue
         if not _gitops.branch_exists(branch, c["path"]):
             raise _gitops.GitError(f"{t['id']}: no {c['name']} branch {branch}, though its touches: names {c['name']}")
@@ -1010,7 +1017,7 @@ def accept(args):
                     recorded = True
                 if _config.CONFLICT_ROUNDS:
                     try:
-                        found = _dispatch.find_conflicts(base, wt, branch, pubs)
+                        found = _conflicts.find_conflicts(base, wt, branch, pubs)
                     except _gitops.GitError:
                         found = None  # land() reports it, and blocks as before
                     if found:  # the base moved while it waited: a conflict round, then a new accept
@@ -1018,32 +1025,32 @@ def accept(args):
                             _history.record("conflict", t, files=s["files"], base=s["base"], after="accept",
                                             companion=s["c"]["name"] if s["c"] else None)
                         where = "; ".join(f"{s['base']} in {', '.join(s['files'])}" if s["files"] else s["base"] for s in found)
-                        _dispatch.put_status(tid, "ready", f"accepted by {who}, but it conflicts with {where}; "
-                                             f"{_dispatch.ACCEPT_CONFLICT_MARK}", who="accept")
+                        _worker.put_status(tid, "ready", f"accepted by {who}, but it conflicts with {where}; "
+                                             f"{_questions.ACCEPT_CONFLICT_MARK}", who="accept")
                         print(f"  ready    {tid}  conflicts with {where}: the next dispatch resolves it")
                         break
                 try:
-                    moved = _dispatch.moved_bases(base, wt, branch, pubs)
+                    moved = _landing.moved_bases(base, wt, branch, pubs)
                 except _gitops.GitError:
                     moved = None  # land() reports it
                 if moved and all(s["clean"] for s in moved):
                     if passes >= _config.REMERGE_ROUNDS:  # it kept moving: the next dispatch takes it on
-                        note = _dispatch.moving_note(moved, passes)
-                        _dispatch.put_status(tid, "ready", f"accepted by {who}, but {note}; "
-                                             f"{_dispatch.ACCEPT_REMERGE_MARK}", who="accept")
+                        note = _landing.moving_note(moved, passes)
+                        _worker.put_status(tid, "ready", f"accepted by {who}, but {note}; "
+                                             f"{_questions.ACCEPT_REMERGE_MARK}", who="accept")
                         print(f"  ready    {tid}  {note}: the next dispatch runs the gates on its merge again")
                         break
                 else:  # nothing moved since it was held (or a conflict, which land() blocks on)
                     moved = None
-                    verdict, why = _dispatch.land(t, base, wt, branch, pubs, accepted=who)
+                    verdict, why = _landing.land(t, base, wt, branch, pubs, accepted=who)
                     if verdict != "done":
-                        _dispatch.put_status(tid, "blocked", f"couldn't land it for {who}: {why}", who="accept")
+                        _worker.put_status(tid, "blocked", f"couldn't land it for {who}: {why}", who="accept")
                         _history.record("blocked", t, id=os.urandom(6).hex(), reason=f"couldn't land it for {who}: {why}",
                                         log=None, session=None, asked=False)
                         print(f"  blocked  {tid}  {why}")
                         failed += 1
                         break
-                    _dispatch.put_status(tid, "done", f"accepted by {who}: {why}", who="accept")
+                    _worker.put_status(tid, "done", f"accepted by {who}: {why}", who="accept")
                     if sign:  # landed already, so a failure to sign only warns
                         _gitops.sign_state("accept", [f"{_gitops.ACCEPT_TRAILER}: {tid}"], undo=False)
                     print(f"  done     {tid}  {why}")
@@ -1056,13 +1063,13 @@ def accept(args):
                     break
             # outside the lock: merge what moved into the branch and run the gates on the merge (T-196)
             passes += 1
-            where = _dispatch.bases_text(moved)
+            where = _landing.bases_text(moved)
             print(f"  merging  {tid}  {where} moved since it was held: merging it into {branch} and running "
                   f"the gates on the merge (pass {passes}/{_config.REMERGE_ROUNDS})", flush=True)
             try:
                 for s in moved:
-                    _dispatch.merge_base_in(t, s, branch, passes, "accept")
-                red, _fixable = _dispatch.merged_gates(t, base, wt, branch, pubs)
+                    _landing.merge_base_in(t, s, branch, passes, "accept")
+                red, _fixable = _landing.merged_gates(t, base, wt, branch, pubs)
             except _gitops.GitError as err:
                 print(f"{tid} not landed, still in review: {err}")
                 failed += 1
@@ -1070,9 +1077,9 @@ def accept(args):
             if red:  # back to ready: the next dispatch runs the fix round and holds it at review again
                 with _gitops.state_lock():
                     if _tasks.load(_config.ITEMS)[tid]["status"] == "review":
-                        _dispatch.put_status(tid, "ready", f"accepted by {who}, but merged with {where}, which "
+                        _worker.put_status(tid, "ready", f"accepted by {who}, but merged with {where}, which "
                                              f"moved while it waited, its gates went red: {red}; "
-                                             f"{_dispatch.ACCEPT_REMERGE_MARK}", who="accept")
+                                             f"{_questions.ACCEPT_REMERGE_MARK}", who="accept")
                 print(f"  ready    {tid}  red on its merge with {where}: the next dispatch runs a fix round, "
                       "then it waits for your accept again")
                 break
@@ -1090,10 +1097,10 @@ RE_PLAN = ("An answer steers the work only. It never changes approved:, tier, to
 
 def show_questions(t):
     """Print the question(s) t's worker parked it on, each with its options, and the re-plan rule."""
-    for n, (q, opts) in enumerate(_dispatch.asked(t)[0], 1):
+    for n, (q, opts) in enumerate(_questions.asked(t)[0], 1):
         print(f"\nQ{n}  {q}")
         for i, o in enumerate(opts, 1):
-            print(f"    {o}" if _dispatch.option_lens(o) else f"    {i}. {o}")
+            print(f"    {o}" if _questions.option_lens(o) else f"    {i}. {o}")
     print("\n" + RE_PLAN.format(id=t["id"]))
 
 
@@ -1120,11 +1127,11 @@ def answer_task(t, text=""):
     tid = t["id"]
     decision_ready()  # [signing]: refuse before asking if the answer couldn't be signed
     if not text:
-        qs, parts = _dispatch.asked(t)[0], []
+        qs, parts = _questions.asked(t)[0], []
         for n, (q, opts) in enumerate(qs or [("(no question recorded)", [])], 1):
             got = ask(f"\nQ{n} answer" + (" (a lens name or number to pick, or your own words)" if opts else "") + ": ")
-            by_lens = {_dispatch.option_lens(o): o for o in opts if _dispatch.option_lens(o)}
-            if got.isdigit() and opts and 1 <= int(got) <= len(opts) and not _dispatch.option_lens(opts[int(got) - 1]):
+            by_lens = {_questions.option_lens(o): o for o in opts if _questions.option_lens(o)}
+            if got.isdigit() and opts and 1 <= int(got) <= len(opts) and not _questions.option_lens(opts[int(got) - 1]):
                 got = opts[int(got) - 1]
             elif got.lower() in by_lens:
                 got = by_lens[got.lower()]
@@ -1132,7 +1139,7 @@ def answer_task(t, text=""):
                 raise SystemExit("no answer given; nothing written")
             parts.append(got)
         text = parts[0] if len(parts) == 1 else " ".join(f"Q{n}: {a}." for n, a in enumerate(parts, 1))
-    text = _dispatch.note_line(text)
+    text = _questions.note_line(text)
     print(f"\nanswer: {text}")
     if not human_gate(f"Send this answer to {tid}'s worker as {approver()}?"):
         raise SystemExit("aborted")
@@ -1142,13 +1149,13 @@ def answer_task(t, text=""):
             raise SystemExit(f"{tid} is now {t['status']}; nothing written")
         session = t.pop("asking")
         t["status"], t["answered"] = "ready", session
-        _dispatch.add_note(t, text, who=f"answer by {approver()}")
+        _worker.add_note(t, text, who=f"answer by {approver()}")
         # [signing]: the session and the answer as dispatch will read them back, signed before
         # they're written (T-229)
         sig = _gitops.sign_decisions([("answer", tid, _gitops.answer_digest(t))])
         _tasks.dump(t, _tasks.TASK_KEYS)
         _history.record("answered", t, by=approver(), answer=text,
-                        session=None if session == _dispatch.NO_SESSION else session, **sig)
+                        session=None if session == _questions.NO_SESSION else session, **sig)
     print(f"{tid} is ready: the next `ergon dispatch` resumes its worker with your answer")
 
 
@@ -1223,7 +1230,7 @@ def choose_task(t, picks=None, own=None, approves=False):
             own = got
     lenses, builds = None, ""
     if own is not None:
-        text = _dispatch.note_line(_dispatch.md_trim(own))
+        text = _questions.note_line(_worker.md_trim(own))
         if not text:
             raise SystemExit("--own needs the text of your choice")
         option, what = "own", f"your own: {text}"
@@ -1240,7 +1247,7 @@ def choose_task(t, picks=None, own=None, approves=False):
         option, text = " + ".join(lenses), " + ".join(by_lens[x] for x in lenses)
         what = option + "".join(f"\n  {by_lens[x]}" for x in lenses)
         if len(lenses) > 1:  # the options may contradict on the crux's axis: the human says what the pair builds
-            builds = _dispatch.note_line(_dispatch.md_trim(ask(
+            builds = _questions.note_line(_worker.md_trim(ask(
                 f"\n{option}: a combination. What does it build (the worker builds exactly this)? ")))
             if not builds:
                 raise SystemExit(f"{tid}: a combination needs what it builds (the worker would otherwise guess "
@@ -4205,7 +4212,7 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     # touches: (it names the gate files the weakening check lets the task change) and tier: are
     # part of what a human approved: past proposed, an agent changing either is a re-plan (T-117).
     # Shared mode's digest un-approves such an edit; local mode has only this and dispatch's record
-    # of the approved touches: (dispatch.approved_touches).
+    # of the approved touches: (weakening.approved_touches).
     if not (p.name == _config.EPIC_FILE or is_flat_epic(path)) and before and fb.get("status", "") != "proposed":
         for key in ("touches", "tier"):
             if fm_value(fb, key) != fm_value(fa, key):
@@ -4258,14 +4265,14 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
 
 def fm_value(fm, key):
     """A frontmatter value as the guard compares it: touches: and suppress_ok: as their set of
-    entries (dispatch.touch_key), so reordering or re-spacing the list changes nothing; anything
+    entries (weakening.touch_key), so reordering or re-spacing the list changes nothing; anything
     else stripped."""
     val = fm.get(key, "")
     if key not in ("touches", "suppress_ok"):
         return ", ".join(val) if isinstance(val, list) else val.strip()
     if not isinstance(val, list):
         val = val.strip().strip("[]").split(",")
-    return frozenset(x for x in (_dispatch.touch_key(v) for v in val) if x)
+    return frozenset(x for x in (_weakening.touch_key(v) for v in val) if x)
 
 
 def replan_reason(key, status):

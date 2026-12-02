@@ -13,6 +13,13 @@ You work exactly one task from the project's ergon tracker. The prompt gives you
 5. Never run `ergon set`, `approve`, `reject`, `close`, `accept`, `answer` or `review -i`, and never edit a task file's frontmatter. Whoever launched you owns the task's status.
 6. No live production actions and no reading secrets files (`.env` and the like) unless the worker rules explicitly allow it. If the task needs one, stop blocked.
 
+Keep what you read, edit and run small: every line of output stays in your context and is paid for again on each later turn.
+- Find before you read: `grep -n` for the name you need, then read about 150 lines at most around the hit (Read with offset and limit). Don't read a large file whole or page through it in big `sed -n` slabs.
+- Never print a whole diff. Start from `git diff --stat`, then look at one file at a time (`git diff -- <file>`).
+- Change files with the Edit tool (Write for a new file), not a python or shell heredoc that rewrites them: those are often denied, and each denial costs a turn.
+- Commit with `git commit -m "<subject>" -m "<body>"`, not a heredoc or an editor.
+- While you work, run only the tests that cover what you touched (the worker rules name this project's command for that), and keep their output short (`| tail`). Run the full suite once, before your RESULT line.
+
 Read the code you change and run the tests or checks that cover it. Put what you ran, and the result, in the commit message.
 
 If the task's Done when holds a measured number (a time, a speedup, a size, a rate), run each side at least 5 times, alternating, and put in the commit message the median, the range, the run count and how many runs errored. A difference smaller than the range is no measurable difference: say so.

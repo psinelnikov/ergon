@@ -1140,8 +1140,16 @@ class TestServeUnits(unittest.TestCase):
     def test_first_free_skips_a_taken_port(self):
         # 0.0.0.0: macOS would let 127.0.0.1 bind beside it, and take over its URL
         for other in ("127.0.0.1", "0.0.0.0"):
-            base = self.free_port()
-            with mock.patch.object(S, "DEFAULT_PORT", base), S.make_server(other, base), S.first_free("127.0.0.1") as b:
+            for _ in range(5):  # T-434: another parallel test may take the port between free_port() and bind
+                base = self.free_port()
+                try:
+                    srv = S.make_server(other, base)
+                except OSError:
+                    continue
+                break
+            else:
+                self.fail("no free port in 5 tries")
+            with srv, mock.patch.object(S, "DEFAULT_PORT", base), S.first_free("127.0.0.1") as b:
                 self.assertGreater(b.server_address[1], base, other)
 
     def test_first_free_gives_up(self):
