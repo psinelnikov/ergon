@@ -897,6 +897,60 @@ class TestBasics(Project):
         self.assertEqual(self.ergon("check", check=False).returncode, 0)
         self.assertTrue(f.exists())
 
+    def approve_t001(self, answer="y", **env):
+        return self.ergon("approve", "T-001", check=False, inp=answer + "\n",
+                          env=dict(self.env, ERGON_ASK_STDIN="1", **env))
+
+    def approved_rows(self):
+        return [r for r in history(self.root) if r.get("task") == "T-001" and r["event"] == "approved"]
+
+    def ratifies(self, status):
+        """T-452: naming a finished task whose stamp history has no record of asks the human at
+        approve's prompt and, on y, writes the `approved` row; its status stays."""
+        f = self.t418(status)
+        self.append_row(event="status", **{"from": "ready", "to": status})
+        self.assertIn("`ergon approve T-001` records", self.ergon("check", check=False).stdout)
+        r = self.approve_t001()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"(ratify: {status}, its approved: stamp has no `approved` row)", r.stdout)
+        self.assertIn("Approve these 1 task(s) as Tester?", r.stdout)
+        self.assertEqual(self.status("T-001"), status)
+        rows = self.approved_rows()
+        self.assertEqual([(x["by"], x.get("ratified")) for x in rows], [("Tester", True)])
+        self.assertRegex(f.read_text(), r"(?m)^approved: Tester \d{4}-\d\d-\d\d$")
+        self.assertEqual(self.ergon("check", check=False).returncode, 0)
+
+    def test_approve_ratifies_a_done_task_whose_stamp_has_no_row(self):
+        self.ratifies("done")
+
+    def test_approve_ratifies_a_dropped_task_whose_stamp_has_no_row(self):
+        self.ratifies("dropped")
+
+    def test_approve_ratify_declined_or_from_an_agent_writes_nothing(self):
+        f = self.t418("done")
+        before = f.read_text()
+        for answer, env, err in (("n", {}, "aborted"), ("y", {"CLAUDECODE": "1"}, "agent shell"),
+                                 ("y", {"AI_AGENT": "1"}, "agent shell")):
+            r = self.approve_t001(answer, **env)
+            self.assertNotEqual(r.returncode, 0, env)
+            self.assertIn(err, r.stderr, env)
+            self.assertEqual((f.read_text(), self.approved_rows()), (before, []), env)
+
+    def test_approve_leaves_out_a_finished_task_with_a_row_or_no_stamp(self):
+        f = self.t418("done")
+        self.append_row(event="approved", by="Tester")
+        before = f.read_text()
+        r = self.approve_t001()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("left out: T-001 is done and its approval is already recorded", r.stdout)
+        self.assertIn("nor a done or dropped task whose approval has no record", r.stderr)
+        self.assertEqual((f.read_text(), len(self.approved_rows())), (before, 1))
+        f.write_text(re.sub(r"(?m)^approved:.*$", "approved:", before))
+        r = self.approve_t001()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("left out: T-001 is done with no `approved:` stamp: nothing to ratify", r.stdout)
+        self.assertEqual(len(self.approved_rows()), 1)
+
     def test_guard(self):
         self.ergon("new", "task", "Fix it", "--tier", "haiku")
         f = str(self.task_file("T-001"))
@@ -9927,6 +9981,22 @@ class TestSignedLocal(DispatchProject):
         msg = folder / "2099-01-01-000000-1-0.txt"
         msg.write_text(f"{tid} sha256:{self.digest(tid)}\n")
         sh("ssh-keygen", "-Y", "sign", "-n", "ergon", "-f", str(self.keys / key), str(msg), cwd=folder)
+
+    def test_ratifying_a_done_task_is_signed_like_any_approval(self):
+        """T-452: a done task stamped by hand with no `approved` row gets a signed approval of its
+        brief and a `ratified` row; it stays done."""
+        f = self.task_file("T-001")
+        stamp(f, record=False)
+        f.write_text(f.read_text().replace("status: ready", "status: done"))
+        r = self.approve("T-001")
+        self.assertIn("approved 1", r.stdout)
+        self.assertEqual(self.status("T-001"), "done")
+        d = self.digest("T-001")
+        self.assertRegex(f.read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256:{d[:8]}\n")
+        msgs = list((self.root / "tasks" / "approvals").glob("*.txt"))
+        self.assertEqual([m.read_text() for m in msgs], [f"T-001 sha256:{d}\n"])
+        rows = [x for x in history(self.root) if x.get("task") == "T-001" and x["event"] == "approved"]
+        self.assertEqual([(x.get("ratified"), x.get("signature")) for x in rows], [(True, msgs[0].name)])
 
     def test_an_approval_signed_with_a_listed_key_is_offered_and_launched(self):
         r = self.approve("T-001")

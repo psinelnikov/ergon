@@ -289,7 +289,7 @@ def approve_ready():
         raise SystemExit(f"refused: {why}")
 
 
-def stamp_approved(todo):
+def stamp_approved(todo, ratify=frozenset()):
     """Approve `todo`: proposed tasks move to ready, and each gets `approved: <name> <date>`. In
     shared mode the stamp also names its brief digest, and the stamps go in one SSH-signed state
     commit with an `Ergon-Approve: <ID> sha256:<digest>` trailer per task, which is what makes
@@ -302,13 +302,18 @@ def stamp_approved(todo):
     stamp names both; with fewer it gets a Note (`approved by Pavel (1 of 2)`), stays (or goes
     back to) proposed, and its approved: is emptied. What verifies decides, never who this clone
     thinks it is, so a second key of the same person still counts once. Returns the IDs of the
-    two-person tasks still waiting for an approval."""
+    two-person tasks still waiting for an approval.
+
+    `ratify`: the IDs of done or dropped tasks approved after the fact (ratify_due). Each is stamped
+    and signed like any other; its status stays and its `approved` row says `ratified: true`."""
+    assert not any(t["id"] in ratify and (t["id"] in two_person_ids(todo) or t["status"] not in ("done", "dropped"))
+                   for t in todo), "ratify_due only lets in done or dropped tasks outside a two-person rule"
     no_choice = [why for t in todo if (why := _tasks.choice_problem(t))]
     if no_choice:  # E-006: a task with options is approved only once a human chose one
         raise SystemExit("refused: " + "; ".join(no_choice))
     shared = _config.SHARED is not None
     signed = _config.signed()
-    two = {t["id"] for t in todo if _tasks.two_person(t)}
+    two = two_person_ids(todo)
     with _gitops.state_lock():
         if shared:
             _shared.commit_pending()  # hand edits go in a commit of their own, not the signed one
@@ -332,7 +337,8 @@ def stamp_approved(todo):
         for t in todo:
             if t["id"] not in two:
                 _history.record("approved", t, by=approver(), tier=t.get("tier") or None, **approved_touches_field(t),
-                                **sig)  # [signing]: the <state>/approvals/ file that signs it
+                                **sig,  # [signing]: the <state>/approvals/ file that signs it
+                                **({"ratified": True} if t["id"] in ratify else {}))
                 continue
             # the files change after the signed commit, from what it verifies as: committed
             # unsigned as the lock is released, like sync's restamp, since they grant nothing
@@ -365,6 +371,34 @@ def stamp_approved(todo):
             elif why:
                 print(f"warning: {t['id']}'s approval doesn't verify: {why}")
     return waiting
+
+
+def two_person_ids(todo):
+    return {t["id"] for t in todo if _tasks.two_person(t)}
+
+
+def ratify_due(named, ids):
+    """T-452: {id: why} for each done or dropped task `ids` names whose `approved:` stamp has no
+    `approved` history row (stamped by hand, as `check` reports): naming it lets a human approve it
+    after the fact. Every other done or dropped task named is left out, saying why.
+    Invariants: a ratified task's status never changes (stamp_approved moves only proposed ones);
+    its approved: is rewritten only once the human says y at approve's prompt; an auto stamp and a
+    task under a [[two_person]] rule are left out, so a short approval count can never empty the
+    stamp of a finished task."""
+    ended = [t for t in named if t["id"] in ids and t["status"] in ("done", "dropped")]
+    have = {r.get("task") for r in _history.read() if r.get("event") == "approved"} if ended else set()
+    out = {}
+    for t in ended:
+        tid, st = t["id"], t["status"]
+        why = (f"{tid} is {st} with no `approved:` stamp: nothing to ratify" if not t.get("approved") else
+               f"{tid} is {st} and its approval is already recorded" if tid in have else
+               f"{tid} is {st} and was approved by inheritance (an auto stamp): nothing to ratify" if _tasks.is_auto(t) else
+               f"{tid} is {st} under a two-person rule, which ratifying doesn't cover" if _tasks.two_person(t) else None)
+        if why:
+            print(f"left out: {why}")
+        else:
+            out[tid] = f"{st}, its approved: stamp has no `approved` row"
+    return out
 
 
 def approved_touches_field(t):
@@ -424,7 +458,8 @@ def approve(args):
                                       ("suppress_ok", _dispatch.unapproved_suppress_ok(t, rows))) if new]
                 if why:
                     again[t["id"]] = "; ".join(why)
-    todo += [t for t in named if t["id"] in again]
+    ratify = ratify_due(named, args.ids)
+    todo += [t for t in named if t["id"] in again or t["id"] in ratify]
     no_choice = [why for t in todo if (why := _tasks.choice_problem(t))]
     todo = [t for t in todo if not _tasks.choice_problem(t)]
     for why in no_choice:
@@ -435,7 +470,8 @@ def approve(args):
     if not todo:
         raise SystemExit("nothing in `proposed` among those ids" + (
             ", nor an approved task or epic whose approval doesn't verify" if apr else
-            ", nor an approved task whose touches:, harden: or suppress_ok: gained an entry since its approval"))
+            ", nor an approved task whose touches:, harden: or suppress_ok: gained an entry since its approval")
+            + ", nor a done or dropped task whose approval has no record")
     # shared mode: an unpublished ID can still be renumbered, so sync first (or refuse)
     _shared.ensure_published([t["id"] for t in todo] + [i for i in args.ids if i in epics])
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
@@ -454,6 +490,7 @@ def approve(args):
             print_brief(t)
             continue
         print(_tasks.line(t, tasks) + (f"  (approve again: {again[t['id']]})" if t["id"] in again else "")
+              + (f"  (ratify: {ratify[t['id']]})" if t["id"] in ratify else "")
               + (f"  (two-person: {apr.tally(t)})" if _tasks.two_person(t) else ""))
         if str(t.get("verify") or "").strip():  # both are signed by the approval, so show them
             print(f"      verify: {str(t['verify']).strip()}  (replaces the runtime gate)")
@@ -466,7 +503,7 @@ def approve(args):
                                     f"{len(todo) - n_epics} task(s)" if len(todo) > n_epics else "") if x)
     if not human_gate(f"Approve these {what} as {approver()}?"):
         raise SystemExit("aborted")
-    waiting = stamp_approved(todo)
+    waiting = stamp_approved(todo, ratify=set(ratify))
     print(f"approved {len(todo) - len(waiting)}"
           + (f"; {len(waiting)} wait for another approver: {', '.join(waiting)}" if waiting else ""))
     tasks = _tasks.load(_config.ITEMS)

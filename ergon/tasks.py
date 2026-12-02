@@ -2541,13 +2541,16 @@ def record_problem(t, trail):
     None. A tripwire for local mode without [signing], not proof: anyone with a shell can append a row
     as easily as write a stamp (signing is the real fix). Invariants: a task with no `created` row
     predates history and is never flagged; an `auto` stamp is checked elsewhere (auto_problem /
-    approval_of), not here. Recording an approval after the fact is T-452."""
+    approval_of), not here. A done or dropped task's approval is recorded after the fact by
+    `ergon approve <ID>` (gates.ratify_due, T-452)."""
     if t.get("status") == "proposed" or not any(r.get("event") == "created" for r in trail):
         return None
     approved = [r for r in trail if r.get("event") == "approved"]
     name = _history.path().name
     if not approved and t.get("approved") and not is_auto(t):
-        return f"its `approved:` stamp has no record: no `approved` row in {name}"
+        return f"its `approved:` stamp has no record: no `approved` row in {name}" + (
+            f"; `ergon approve {t['id']}` records a human's approval of it"
+            if t.get("status") in ("done", "dropped") else "")
     st = t.get("status")
     if st in ("done", "dropped") and not any(
             (r.get("event") == "landed" and st == "done") or (r.get("event") == "closed" and r.get("as") == st)
