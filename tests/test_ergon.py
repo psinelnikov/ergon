@@ -890,7 +890,7 @@ class TestBasics(Project):
         event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git log -1"}, "cwd": str(self.root)})
         r = self.ergon("hook", "guard", "--harness", "nope", inp=event, check=False)
         self.assertEqual((r.returncode, r.stdout), (2, ""))
-        self.assertIn("unknown harness 'nope' (known: claude, codex), so it refuses", r.stderr)
+        self.assertIn("unknown harness 'nope' (known: claude, codex, cursor), so it refuses", r.stderr)
 
     def test_guard_refuses_a_payload_the_edge_cannot_parse(self):
         """T-419: the edge fails closed: a payload it can't read is refused, not let through."""
@@ -1011,6 +1011,44 @@ class TestBasics(Project):
             out = self.ergon("hook", "guard", "--harness", "codex", inp=bad).stdout
             self.assertIn("can't read this codex hook payload", out, bad)
         self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"codex"})
+
+    def test_guard_cursor_edge(self):
+        """T-421: Cursor preToolUse payloads (Shell, Write, Delete, Read) are judged by the same rule and
+        refused in Cursor's {permission: deny} format; a read passes; a payload it can't read is refused."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        path = self.task_file("T-001")
+        rel = str(path.relative_to(self.root))
+
+        def cursor(tool, inp):
+            event = {"tool_name": tool, "tool_input": inp, "cwd": str(self.root)}
+            out = self.ergon("hook", "guard", "--harness", "cursor", inp=json.dumps(event)).stdout
+            if not out.strip():
+                return None
+            d = json.loads(out)
+            self.assertEqual(d["permission"], "deny")
+            self.assertEqual(d["user_message"], d["agent_message"])
+            return d["agent_message"]
+
+        approved = path.read_text().replace("approved:", "approved: Me 2026-01-01", 1)
+        self.assertIn("`approved:` is written by a human only",
+                      cursor("Write", {"file_path": str(path), "contents": approved}))
+        self.assertIn("don't write task files from the shell", cursor("Shell", {"command": f"echo x >> {rel}"}))
+        self.assertIn("human-only", cursor("Shell", {"command": "ergon approve T-001"}))
+        self.assertIn("tracked in the trunk's checkout",
+                      cursor("Write", {"file_path": str(self.root / "README.md"), "contents": "y"}))
+        self.assertIn("tracked in the trunk's checkout", cursor("Delete", {"path": str(self.root / "README.md")}))
+        # passes: a read of a task file, a shell cat, a write of an untracked file
+        self.assertIsNone(cursor("Read", {"file_path": str(path)}))
+        self.assertIsNone(cursor("Shell", {"command": f"cat {rel}"}))
+        self.assertIsNone(cursor("Write", {"file_path": str(self.root / "notes.txt"), "contents": "hi"}))
+        # refused: a tool or Write it can't map, payloads it can't parse
+        self.assertIn("can't map cursor tool", cursor("Write", {"contents": "x"}))
+        self.assertIn("can't map cursor tool", cursor("MCP:fs", {"x": 1}))
+        for bad in ("[]", "{}", "not json", json.dumps({"tool_name": "Shell", "tool_input": []})):
+            out = self.ergon("hook", "guard", "--harness", "cursor", inp=bad).stdout
+            self.assertEqual(json.loads(out)["permission"], "deny", bad)
+            self.assertIn("can't read this cursor hook payload", out, bad)
+        self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"cursor"})
 
     def test_guard_human_cmd_only_real_calls(self):
         """T-044: a human-only verb in a grep pattern or a commit message is data; a real call is

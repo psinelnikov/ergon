@@ -4370,9 +4370,60 @@ def _codex_map(tool, inp):
     return None  # an MCP tool or any other: refused, the hook config sends only Bash and apply_patch
 
 
+# Cursor (T-421). Built against https://docs.grok.com/build/agents-window/hooks, where cursor.com/docs/hooks
+# redirects (308) on 2026-12-02. That page is worded for Grok Build, not Cursor, and names no version
+# (config `"version": 1`): the shapes below are its documented preToolUse ones, not recorded Cursor
+# payloads. preToolUse sends tool_name (Shell, Read, Write, Grep, Delete, Task, MCP:<name>), tool_input
+# (Shell: command, working_directory) and cwd; its refusal is {"permission": "deny", "user_message",
+# "agent_message"}. The page doesn't give Write's input fields, so the map takes the path from file_path
+# or path and the text from contents or content.
+# Invariants: a Write or Delete with no string path, and any tool but Shell/Write/Delete/Read/Grep, maps to
+# None and is refused; a Delete is judged as a Write of empty text; the hook config sends only
+# Shell|Write|Delete, so what Cursor changes through any other tool is not guarded.
+
+
+def _cursor_parse(text):
+    event = json.loads(text)
+    if not isinstance(event, dict):
+        raise ValueError("the payload isn't a JSON object")
+    tool, inp, cwd = event.get("tool_name"), event.get("tool_input"), event.get("cwd")
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("tool_name is missing or isn't a string")
+    if not isinstance(inp, dict):
+        raise ValueError("tool_input is missing or isn't an object")
+    if cwd is not None and not isinstance(cwd, str):
+        raise ValueError("cwd isn't a string")
+    wd = inp.get("working_directory")
+    return GuardEvent(tool, inp, cwd or (wd if isinstance(wd, str) else None) or None, None)
+
+
+def _cursor_map(tool, inp):
+    if tool == "Shell":
+        return [("Bash", {"command": inp["command"]})] if isinstance(inp.get("command"), str) else None
+    if tool in ("Read", "Grep"):
+        return [("Read", {})]
+    if tool in ("Write", "Delete"):
+        path = inp.get("file_path") if inp.get("file_path") is not None else inp.get("path")
+        if not isinstance(path, str) or not path:
+            return None
+        body = inp.get("contents") if inp.get("contents") is not None else inp.get("content")
+        if tool == "Delete" or body is None:
+            body = ""
+        if not isinstance(body, str):
+            return None
+        return [("Write", {"file_path": path, "content": body})]
+    return None
+
+
+def _cursor_deny(why):
+    msg = f"ergon guard: {why}"
+    print(json.dumps({"permission": "deny", "user_message": msg, "agent_message": msg}))
+
+
 # One entry per harness; each adapter task adds its own. The key is what --harness takes.
 EDGES = {DEFAULT_HARNESS: Edge(_claude_parse, _claude_map, _claude_deny),
-         "codex": Edge(_codex_parse, _codex_map, _claude_deny)}
+         "codex": Edge(_codex_parse, _codex_map, _claude_deny),
+         "cursor": Edge(_cursor_parse, _cursor_map, _cursor_deny)}
 
 
 def deny(why):
