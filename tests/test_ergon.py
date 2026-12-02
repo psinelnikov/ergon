@@ -2684,25 +2684,49 @@ class TestEpicQuestions(Project):
                 mock.patch.object(tasks.subprocess, "Popen", side_effect=AssertionError("ran")):
             self.assertIsNone(tasks._claude_json("hi"))
 
-    def test_in_a_real_terminal_it_asks_and_holds_no_lock_meanwhile(self):
-        import pty
+    def pty_until(self, fd, limit=30):
+        """A reader of the pty master `fd`: until(text) waits for `text`, dropping what it read up to it.
+        Invariants: every pass checks the deadline; an empty read or OSError is the child closing the
+        pty (macOS reports it readable with b"", not an error), so it fails with what was seen."""
         import select
-        pid, fd = pty.fork()
-        if pid == 0:
-            os.chdir(self.root)
-            os.execve(sys.executable, [sys.executable, str(ERGON), "new", "epic", "Shorter reviews"], self.base)
         seen = ""
 
         def until(text):
             nonlocal seen
-            end = time.monotonic() + 30
+            end = time.monotonic() + limit
             while text not in seen:
-                self.assertTrue(select.select([fd], [], [], max(0, end - time.monotonic()))[0], seen)
+                left = end - time.monotonic()
+                if left <= 0 or not select.select([fd], [], [], left)[0]:
+                    self.fail(f"timed out waiting for {text!r}; seen: {seen!r}")
                 try:
-                    seen += os.read(fd, 4096).decode(errors="replace")
-                except OSError:  # the other end closed
-                    self.fail(seen)
+                    data = os.read(fd, 4096)
+                except OSError:
+                    data = b""
+                if not data:
+                    self.fail(f"child closed the terminal before {text!r}; seen: {seen!r}")
+                seen += data.decode(errors="replace")
             seen = seen.split(text, 1)[1]
+        return until
+
+    def pty_wait(self, pid, limit=30):
+        """The child's exit code, polling waitpid up to `limit` s; then kill it and fail (never blocks forever).
+        The caller's finally reaps the killed child."""
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                return os.waitstatus_to_exitcode(status)
+            time.sleep(0.05)
+        os.kill(pid, 9)
+        self.fail(f"child {pid} still running after {limit} s")
+
+    def test_in_a_real_terminal_it_asks_and_holds_no_lock_meanwhile(self):
+        import pty
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.root)
+            os.execve(sys.executable, [sys.executable, str(ERGON), "new", "epic", "Shorter reviews"], self.base)
+        until = self.pty_until(fd)
         try:
             until("leave it empty]")
             self.ergon("new", "task", "Meanwhile", "--tier", "haiku")  # would wait for a held lock
@@ -2711,7 +2735,7 @@ class TestEpicQuestions(Project):
             os.write(fd, b"\n")
             until("breakdown will ask for it later")
             until("EPIC.md")
-            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+            self.assertEqual(self.pty_wait(pid), 0)
             pid = None
         finally:
             if pid:
@@ -2722,7 +2746,6 @@ class TestEpicQuestions(Project):
 
     def test_arrow_keys_edit_the_answer_and_never_reach_it(self):  # T-302
         import pty
-        import select
         try:
             import readline  # noqa: F401
         except ImportError:
@@ -2732,18 +2755,7 @@ class TestEpicQuestions(Project):
             os.chdir(self.root)
             os.execve(sys.executable, [sys.executable, str(ERGON), "new", "epic", "Shorter reviews"],
                       dict(self.base, EPIC_OK="OKAY"))
-        seen = ""
-
-        def until(text):
-            nonlocal seen
-            end = time.monotonic() + 30
-            while text not in seen:
-                self.assertTrue(select.select([fd], [], [], max(0, end - time.monotonic()))[0], seen)
-                try:
-                    seen += os.read(fd, 4096).decode(errors="replace")
-                except OSError:
-                    self.fail(seen)
-            seen = seen.split(text, 1)[1]
+        until = self.pty_until(fd)
         try:
             until("leave it empty]")
             # Left, Left, Right, then the missing "to"; Home, then "OKAY"; End, then Left and Right back
@@ -2752,7 +2764,7 @@ class TestEpicQuestions(Project):
             until("leave it empty]")
             os.write(fd, b"\n")
             until("EPIC.md")
-            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+            self.assertEqual(self.pty_wait(pid), 0)
             pid = None
         finally:
             if pid:
