@@ -4276,8 +4276,103 @@ def _claude_deny(why):
         "permissionDecisionReason": f"ergon guard: {why}"}}))
 
 
+# Codex CLI (T-420). Built against the hooks page at developers.openai.com/codex/hooks (now
+# learn.chatgpt.com/docs/hooks), which names no Codex version or date. Its PreToolUse payload has
+# tool_name ("Bash", "apply_patch" or an MCP name), tool_input.command (the shell text, or the patch
+# text, for those two) and cwd; its refusal is the same hookSpecificOutput JSON as Claude Code's.
+# Invariants: a patch the map can't read to the end (no Begin line, an unknown header, a hunk that
+# doesn't match the file as it is) maps to None, so it is refused, never passed; every file a patch
+# names, a move's target too, becomes a pair the rule judges.
+_PATCH_FILE = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+)$")
+
+
+def _codex_parse(text):
+    event = json.loads(text)
+    if not isinstance(event, dict):
+        raise ValueError("the payload isn't a JSON object")
+    tool, inp, cwd = event.get("tool_name"), event.get("tool_input"), event.get("cwd")
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("tool_name is missing or isn't a string")
+    if not isinstance(inp, dict) or not isinstance(inp.get("command"), str):
+        raise ValueError("tool_input.command is missing or isn't a string")
+    if not isinstance(cwd, str) or not cwd:
+        raise ValueError("cwd is missing or isn't a string")
+    return GuardEvent(tool, dict(inp, _cwd=cwd), cwd, None)
+
+
+def _codex_patch_calls(patch, cwd):
+    """An apply_patch body as (tool, input) pairs the rule judges, or None if it can't be read."""
+    lines = patch.split("\n")
+    if lines[0].strip() != "*** Begin Patch":
+        return None
+
+    def absolute(name):
+        return str(Path(cwd, name.strip()))
+
+    calls, i = [], 1
+    while i < len(lines):
+        if lines[i].strip() in ("*** End Patch", ""):
+            i += 1
+            continue
+        m = _PATCH_FILE.match(lines[i])
+        if not m:
+            return None
+        kind, path = m.group(1), absolute(m.group(2))
+        i += 1
+        move = None
+        if kind == "Update" and i < len(lines) and lines[i].startswith("*** Move to: "):
+            move = absolute(lines[i][len("*** Move to: "):])
+            i += 1
+        body = []
+        while i < len(lines) and (not lines[i].startswith("*** ") or lines[i].startswith("*** End of File")):
+            body.append(lines[i])
+            i += 1
+        if kind == "Delete":
+            calls.append(("Write", {"file_path": path, "content": ""}))
+            continue
+        if kind == "Add":
+            if any(b and not b.startswith("+") for b in body):
+                return None
+            content = "\n".join(b[1:] for b in body if b) + "\n"
+            calls.append(("Write", {"file_path": path, "content": content}))
+            continue
+        try:
+            before = Path(path).read_text(errors="replace")
+        except OSError:
+            return None
+        edits, hunk = [], []
+        for b in body + ["@@"]:
+            if b.startswith(("@@", "*** End of File")):
+                if hunk:
+                    old = "\n".join(x[1:] for x in hunk if x[0] in " -")
+                    if old not in before:
+                        return None
+                    edits.append({"old_string": old, "new_string": "\n".join(x[1:] for x in hunk if x[0] in " +")})
+                hunk = []
+            elif b == "" or b[0] in " -+":
+                hunk.append(b or " ")
+            else:
+                return None
+        calls.append(("MultiEdit", {"file_path": path, "edits": edits or [{}]}))
+        if move:
+            after = before
+            for e in edits:
+                after = after.replace(e["old_string"], e["new_string"], 1)
+            calls.append(("Write", {"file_path": move, "content": after}))
+    return calls or None
+
+
+def _codex_map(tool, inp):
+    if tool == "Bash":
+        return [("Bash", {"command": inp["command"]})]
+    if tool == "apply_patch":
+        return _codex_patch_calls(inp["command"], inp["_cwd"])
+    return None  # an MCP tool or any other: refused, the hook config sends only Bash and apply_patch
+
+
 # One entry per harness; each adapter task adds its own. The key is what --harness takes.
-EDGES = {DEFAULT_HARNESS: Edge(_claude_parse, _claude_map, _claude_deny)}
+EDGES = {DEFAULT_HARNESS: Edge(_claude_parse, _claude_map, _claude_deny),
+         "codex": Edge(_codex_parse, _codex_map, _claude_deny)}
 
 
 def deny(why):

@@ -890,7 +890,7 @@ class TestBasics(Project):
         event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git log -1"}, "cwd": str(self.root)})
         r = self.ergon("hook", "guard", "--harness", "nope", inp=event, check=False)
         self.assertEqual((r.returncode, r.stdout), (2, ""))
-        self.assertIn("unknown harness 'nope' (known: claude), so it refuses", r.stderr)
+        self.assertIn("unknown harness 'nope' (known: claude, codex), so it refuses", r.stderr)
 
     def test_guard_refuses_a_payload_the_edge_cannot_parse(self):
         """T-419: the edge fails closed: a payload it can't read is refused, not let through."""
@@ -975,6 +975,42 @@ class TestBasics(Project):
         self.assertEqual(len(rows), 7)
         self.assertEqual({r.get("harness") for r in rows}, {"fake"})
         self.assertEqual([r["tool"] for r in rows][:2], ["shell", "patch"])
+
+    def test_guard_codex_edge(self):
+        """T-420: Codex payloads (Bash and apply_patch, tool_input.command) are judged by the same rule and
+        refused in the hookSpecificOutput deny format; a read passes; a payload or patch it can't read is refused."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        rel = str(self.task_file("T-001").relative_to(self.root))
+
+        def codex(tool, command):
+            event = {"tool_name": tool, "tool_input": {"command": command}, "cwd": str(self.root)}
+            out = self.ergon("hook", "guard", "--harness", "codex", inp=json.dumps(event)).stdout
+            if not out.strip():
+                return None
+            d = json.loads(out)["hookSpecificOutput"]
+            self.assertEqual((d["hookEventName"], d["permissionDecision"]), ("PreToolUse", "deny"))
+            return d["permissionDecisionReason"]
+
+        patch = (f"*** Begin Patch\n*** Update File: {rel}\n@@\n-approved:\n"
+                 "+approved: Me 2026-01-01\n*** End Patch")
+        self.assertIn("`approved:` is written by a human only", codex("apply_patch", patch))
+        self.assertIn("don't write task files from the shell", codex("Bash", f"echo x >> {rel}"))
+        self.assertIn("human-only", codex("Bash", "ergon approve T-001"))
+        self.assertIn("tracked in the trunk's checkout", codex(
+            "apply_patch", "*** Begin Patch\n*** Delete File: README.md\n*** End Patch"))
+        self.assertIn("tracked in the trunk's checkout", codex(
+            "apply_patch", "*** Begin Patch\n*** Add File: README.md\n+y\n*** End Patch"))
+        # passes: a read of a task file, and a patch adding an untracked file
+        self.assertIsNone(codex("Bash", f"cat {rel}"))
+        self.assertIsNone(codex("apply_patch", "*** Begin Patch\n*** Add File: notes.txt\n+hi\n*** End Patch"))
+        # refused: a patch or tool it can't map, payloads it can't parse
+        self.assertIn("can't map codex tool", codex("apply_patch", "not a patch"))
+        self.assertIn("can't map codex tool", codex("mcp__fs__write", "x"))
+        for bad in ("[]", "{}", json.dumps({"tool_name": "Bash", "tool_input": {}, "cwd": str(self.root)}),
+                    json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}})):
+            out = self.ergon("hook", "guard", "--harness", "codex", inp=bad).stdout
+            self.assertIn("can't read this codex hook payload", out, bad)
+        self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"codex"})
 
     def test_guard_human_cmd_only_real_calls(self):
         """T-044: a human-only verb in a grep pattern or a commit message is data; a real call is
