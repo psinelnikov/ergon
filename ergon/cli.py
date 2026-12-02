@@ -332,7 +332,9 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                it out into <state>/ on another clone (which must hold no task
                                files). The state branch is the only thing ergon ever pushes, never
                                code. Never from an agent shell or a task/ branch
-  ergon hook guard|stop        Claude Code hooks (the plugin wires them); not for humans.
+  ergon hook guard|stop        agent hooks (the plugin wires them); not for humans.
+                               guard --harness NAME picks the agent harness whose payload and
+                               refusal format it speaks (default: claude).
                                guard --read-only (the breakdown and diagnose agents') also
                                refuses Edit, Write and any Bash that may write a file or change
                                git state: only
