@@ -433,6 +433,7 @@ def init(args):
             if args.hooks:
                 raise
             print(f"commit-msg hook not installed: {err}")
+    _gates.wire_harnesses(_config.HOME)
     if _config.SIGNING:  # written now, or already there: either way the key and file are the human's
         why = _gitops.approve_problem()
         if why and "user.signingkey isn't set" in why:  # init never makes one: the key is the human's

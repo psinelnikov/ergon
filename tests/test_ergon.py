@@ -607,6 +607,60 @@ class TestBasics(Project):
         self.assertIn("approvals here are unsigned", r.stdout)
         self.assertNotIn("user.signingkey", r.stdout)
 
+    def test_init_wires_each_harness_found(self):
+        # T-424: not found without a binary or folder; wired when found; a second run changes nothing;
+        # a user's existing entries survive the merge, per harness; bad JSON is left byte for byte
+        home = Path(self.tmp.name).resolve() / "home"
+        home.mkdir()
+        env = clean_env(HOME=str(home), PATH="/usr/bin:/bin")
+        root = self.fresh("wire")
+        r = self.ergon("init", "--unsigned", cwd=root, env=env)
+        for h in ("codex", "gemini", "cursor", "devin"):
+            self.assertIn(f"{h}: not found", r.stdout)
+        mine = {"codex": ("PreToolUse", ".codex/hooks.json", None),
+                "gemini": ("BeforeTool", ".gemini/settings.json", "hooks"),
+                "cursor": ("preToolUse", ".cursor/hooks.json", "hooks"),
+                "devin": ("PreToolUse", ".devin/hooks.v1.json", None)}
+        for h, (key, rel, outer) in mine.items():
+            entry = {"matcher": "Mine", "command": "my-own-hook"}
+            user = {key: [entry]} if outer is None else {outer: {key: [entry], "Other": [1]}, "keep": True}
+            (root / rel).parent.mkdir(exist_ok=True)
+            (root / rel).write_text(json.dumps(user))
+        r = self.ergon("init", cwd=root, env=env)
+        for h, (key, rel, outer) in mine.items():
+            self.assertIn(f"{h}: wired", r.stdout)
+            doc = json.loads((root / rel).read_text())
+            lst = doc[key] if outer is None else doc[outer][key]
+            self.assertEqual(lst[0], {"matcher": "Mine", "command": "my-own-hook"})
+            self.assertIn(f"ergon hook guard --harness {h}", json.dumps(lst[1:]))
+            if outer:
+                self.assertEqual((doc["keep"], doc[outer]["Other"]), (True, [1]))
+        before = {rel: (root / rel).read_bytes() for _, rel, _ in mine.values()}
+        r = self.ergon("init", cwd=root, env=env)
+        for h in mine:
+            self.assertIn(f"{h}: already wired", r.stdout)
+        self.assertEqual(before, {rel: (root / rel).read_bytes() for _, rel, _ in mine.values()})
+        (root / ".codex/hooks.json").write_text("{not json")
+        r = self.ergon("init", cwd=root, env=env)
+        self.assertIn("left .codex/hooks.json alone", r.stdout)
+        self.assertEqual((root / ".codex/hooks.json").read_text(), "{not json")
+
+    def test_init_wires_a_harness_with_no_config_yet(self):
+        # T-424: a binary on PATH is enough; the config is created from hooks/
+        home = Path(self.tmp.name).resolve() / "home2"
+        bindir = home / "bin"
+        bindir.mkdir(parents=True)
+        (bindir / "devin").write_text("#!/bin/sh\n")
+        (bindir / "devin").chmod(0o755)
+        env = clean_env(HOME=str(home), PATH=f"{bindir}:/usr/bin:/bin")
+        root = self.fresh("wire2")
+        r = self.ergon("init", "--unsigned", cwd=root, env=env)
+        self.assertIn("devin: wired", r.stdout)
+        self.assertIn("codex: not found", r.stdout)
+        from ergon import config
+        self.assertEqual(json.loads((root / ".devin/hooks.v1.json").read_text()),
+                         json.loads((config.PKG.parent / "hooks/devin-hooks.v1.json").read_text()))
+
     def test_init_refuses_in_an_agent_shell(self):
         # T-426: no config, so no [signing] and no unsigned project either; it says whose step it is
         for flags in ((), ("--unsigned",), ("--hooks",)):

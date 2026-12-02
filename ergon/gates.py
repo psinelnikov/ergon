@@ -4779,3 +4779,67 @@ def install_commit_hook():
                                        script=shlex.quote(str(_config.PKG))))
     dest.chmod(0o755)
     print(f"installed {dest}: git now refuses commits citing a task no human has approved")
+
+
+# T-424: harness -> (binaries, config folder, template in hooks/, project config file, path to the
+# list the guard entry joins). Invariants: init only ever adds the guard entry to that list, never
+# removes or rewrites another entry; a file it can't parse or whose shape it doesn't know is left
+# byte for byte and reported; a guard entry already there (its command string) means no write.
+HARNESS_WIRING = {
+    "codex": (("codex",), ".codex", "codex-hooks.json", ".codex/hooks.json", ("PreToolUse",)),
+    "gemini": (("gemini",), ".gemini", "gemini-settings.json", ".gemini/settings.json", ("hooks", "BeforeTool")),
+    "cursor": (("cursor-agent", "cursor"), ".cursor", "cursor-hooks.json", ".cursor/hooks.json", ("hooks", "preToolUse")),
+    "devin": (("devin",), ".devin", "devin-hooks.v1.json", ".devin/hooks.v1.json", ("PreToolUse",)),
+}
+
+
+def _harness_found(root, binaries, folder):
+    return (any(shutil.which(b) for b in binaries)
+            or (root / folder).is_dir() or (Path.home() / folder).is_dir())
+
+
+def _wire_one(root, name):
+    """One status line for a harness: wired, already wired, not found, no pre-tool hook, or a refusal."""
+    binaries, folder, template, rel, keys = HARNESS_WIRING[name]
+    src = _config.PKG.parent / "hooks" / template
+    if not src.exists():
+        return "no pre-tool hook"
+    if not _harness_found(root, binaries, folder):
+        return "not found"
+    want = json.loads(src.read_text())
+    dest = root / rel
+    try:
+        have = json.loads(dest.read_text()) if dest.exists() else {}
+    except ValueError:
+        return f"left {rel} alone: it isn't valid JSON; merge {src} into it by hand"
+
+    def lists(doc, create):
+        node = doc
+        for k in keys[:-1]:
+            node = node.setdefault(k, {}) if create else node.get(k, {})
+            if not isinstance(node, dict):
+                return None
+        cur = node.setdefault(keys[-1], []) if create else node.get(keys[-1], [])
+        return cur if isinstance(cur, list) else None
+
+    ours = lists(want, False)
+    mine = lists(have, False) if isinstance(have, dict) else None
+    if not isinstance(have, dict) or mine is None:
+        return f"left {rel} alone: its hook list isn't in the shape ergon knows; merge {src} into it by hand"
+    present = json.dumps(mine)
+    new = [e for e in ours if (e["hooks"][0]["command"] if "hooks" in e else e["command"]) not in present]
+    if not new:
+        return "already wired"
+    lists(have, True).extend(new)
+    if name == "cursor":
+        have.setdefault("version", want.get("version", 1))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(have, indent=2) + "\n")
+    return "wired"
+
+
+def wire_harnesses(root):
+    """Print one line per known harness (T-424). A harness is found by its binary on PATH or its
+    config folder in the repo or home; an existing hook config is merged into, never overwritten."""
+    for name in HARNESS_WIRING:
+        print(f"{name}: {_wire_one(root, name)}")
