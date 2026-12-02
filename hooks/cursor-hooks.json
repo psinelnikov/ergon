@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "matcher": "Shell|Write|Delete",
+        "command": "ergon hook guard --harness cursor",
+        "timeout": 10,
+        "failClosed": true
+      }
+    ]
+  }
+}

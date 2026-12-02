@@ -2536,12 +2536,36 @@ def protect_problems(t):
     return out
 
 
+def record_problem(t, trail):
+    """Why history (`trail`: t's own rows, in order) has no record of t's stamp or of its ending, or
+    None. A tripwire for local mode without [signing], not proof: anyone with a shell can append a row
+    as easily as write a stamp (signing is the real fix). Invariants: a task with no `created` row
+    predates history and is never flagged; an `auto` stamp is checked elsewhere (auto_problem /
+    approval_of), not here. Recording an approval after the fact is T-452."""
+    if t.get("status") == "proposed" or not any(r.get("event") == "created" for r in trail):
+        return None
+    approved = [r for r in trail if r.get("event") == "approved"]
+    name = _history.path().name
+    if not approved and t.get("approved") and not is_auto(t):
+        return f"its `approved:` stamp has no record: no `approved` row in {name}"
+    st = t.get("status")
+    if st in ("done", "dropped") and not any(
+            (r.get("event") == "landed" and st == "done") or (r.get("event") == "closed" and r.get("as") == st)
+            or (r.get("event") in ("status", "rejected") and r.get("to") == st) for r in trail):
+        return f"it is {st}, but {name} has no `landed`, `closed` or `status` row to {st}"
+    return None
+
+
 def lint(warns=None):
     """(errors, summary). Warnings that don't fail the check go into `warns`, a list, when given
     (the stop hook passes none: its stdout is JSON)."""
     tasks, epics = load(_config.ITEMS), load(_config.EPICS)
     apr = _gitops.approvals()  # None in local mode without [signing]
     errs = []
+    rows = _history.read() if not apr and any(t.get("status") != "proposed" for t in tasks.values()) else []
+    trails = {}
+    for r in rows:
+        trails.setdefault(r.get("task"), []).append(r)
     for p in _config.EPICS.glob("*.md"):
         errs.append(f"{p.name}: an epic belongs in its own folder; run `ergon tidy`")
     for kind in (_config.ITEMS, _config.EPICS):
@@ -2587,6 +2611,9 @@ def lint(warns=None):
             if why:
                 errs.append(f"{where}: its `approved: auto …` stamp doesn't hold: {why}; a human edits it "
                             f"back to proposed (status and approved:) and approves it, or drops it")
+        if not apr and (why := record_problem(t, trails.get(t["id"], []))):  # T-425
+            errs.append(f"{where}: {why}; a human reviews the work and edits it back to proposed "
+                        f"(status and approved:) and approves it")
         # shared mode: only the clone that holds the branch can tell it's gone
         if (t.get("status") == "review" and not held_elsewhere(t)
                 and not _gitops.branch_exists(_config.TASK_BRANCH + t["id"])):
@@ -2674,6 +2701,11 @@ def lint(warns=None):
     errs += cerrs
     if warns is not None:  # e.g. a missing depend the map suggests: worth a look, not a failure
         warns += cwarns
+        # Invariant: SIGNING is already the committed trunk's [signing] if it has one, else the
+        # working tree's (config.configure), so None here means neither has it.
+        if _config.SHARED is None and _config.SIGNING is None:
+            warns.append("local mode with no [signing]: approvals are unsigned, so anyone can forge one; "
+                         "add [signing] to .ergon.toml (`ergon init` writes it by default)")
     return errs, f"{len(tasks)} tasks, {len(epics)} epics, {len(errs)} problem(s)"
 
 
