@@ -11,7 +11,7 @@ checkout.
 
 ```
 ergon dispatch --dry-run               # what would run
-ergon dispatch                         # up to 6 tasks, 3 at a time
+ergon dispatch                         # up to 6 tasks, 3 at a time (a set-up login service runs it instead — below)
 ergon dispatch --epic E-012 --tier sonnet --jobs 2 --budget 5 --budget-total 20 --budget-pct 80   # $5/worker, stop launching at 80% of $20
 ergon dispatch --ids T-202,T-188
 ergon dispatch --watch --budget-total 20 --interval 30   # keep running; pick up tasks you approve meanwhile
@@ -65,7 +65,11 @@ ergon board / ergon review               # both start with dispatch's state line
   manager detaches and restarts it on failure, not after a `--stop`). It names the absolute `ergon`
   path, the checkout as working directory and the shell's `PATH`; its install steps go to stderr.
   `--write` (human only) saves it to `~/Library/LaunchAgents` or `~/.config/systemd/user`. ergon
-  never loads or starts it; the person does, by hand:
+  never loads or starts it; the person does, by hand. Once it is loaded, a bare `ergon dispatch`
+  in any checkout starts the service instead of running in the terminal (a run with shaping flags
+  is a custom run and still goes in the foreground), and a `--stop` holds it only until the next
+  `ergon dispatch`, which starts it again (`launchctl kickstart` / `systemctl --user start` —
+  never a load: a written-but-never-loaded or unloaded unit still stays off):
   - launchd: `launchctl bootstrap gui/$(id -u)
     ~/Library/LaunchAgents/dev.ergon.dispatch.<name>.plist` (unload: `launchctl bootout gui/$(id -u)
     <same path>`)

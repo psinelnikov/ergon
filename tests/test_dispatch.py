@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
 import forkcli  # noqa: E402
-from test_ergon import DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_DEVICE, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
+from test_ergon import DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
 
 
 class TestDispatchHelp(Project):
@@ -3683,6 +3683,31 @@ class TestStanding(DispatchProject):
         self.assertIn("refused: running inside an agent shell", r.stderr)
 
 
+FAKE_SVC_MGR = r'''#!PYTHON
+# Stands in for launchctl and systemctl alike. Logs argv to $FAKE_SVC_LOG, one line a call.
+# `print`/`is-enabled` exits 0 only while the $FAKE_SVC_LOADED file exists (what a person's
+# bootstrap/enable did); `kickstart`/`start` starts the saved unit's `--standing --foreground`
+# detached, as the service manager would, when $FAKE_SVC_RUN names the file it logs to.
+import os, subprocess, sys
+log = os.environ.get("FAKE_SVC_LOG")
+if log:
+    with open(log, "a") as f:
+        f.write(" ".join(sys.argv) + "\n")
+a = sys.argv[1:]
+if a[:1] == ["print"] or "is-enabled" in a:
+    sys.exit(0 if os.path.exists(os.environ.get("FAKE_SVC_LOADED") or "\0") else 1)
+if a[:1] == ["kickstart"] or "start" in a:
+    run = os.environ.get("FAKE_SVC_RUN")
+    if run:
+        out = open(run, "ab")
+        subprocess.Popen([sys.executable, os.environ["FAKE_SVC_ERGON"], "dispatch", "--standing",
+                          "--foreground"], cwd=os.environ["FAKE_SVC_CWD"], env=os.environ.copy(),
+                         stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                         start_new_session=True)
+sys.exit(0)
+'''
+
+
 class TestUnit(DispatchProject):
     """T-333: `dispatch --unit launchd|systemd` prints a login unit running this checkout's
     `--standing --foreground`; --write saves it to the service folder, never loading it."""
@@ -3762,3 +3787,95 @@ class TestUnit(DispatchProject):
         self.assertIn(f"wrote {saved[0]}", r.stdout)
         self.assertIn("systemctl --user daemon-reload", r.stdout)
         self.assertIn("dispatch: stopped (never ran)", self.ergon("dispatch", "--status").stdout)  # nothing started
+
+    def test_a_bare_dispatch_runs_in_a_set_up_login_service(self):
+        """T-467: with a login unit set up, bare `ergon dispatch` starts the standing dispatch in
+        the service manager (a --stop's clean exit doesn't keep it off), and a run with shaping
+        flags is a custom foreground run that leaves the service on behind it. A saved-but-never-
+        loaded unit doesn't count as set up; loading stays a person's step. A dry run only reads,
+        and an agent's run starts no unattended spend."""
+        kind = "launchd" if sys.platform == "darwin" else "systemd"
+        mark = "kickstart" if kind == "launchd" else " start "
+        bindir = Path(self.tmp.name) / "bin"  # the fake claude's folder, first on self.env's PATH
+        mgr = bindir / ("launchctl" if kind == "launchd" else "systemctl")
+        mgr.write_text(FAKE_SVC_MGR.replace("#!PYTHON", FAKE_SHEBANG))
+        mgr.chmod(0o755)
+        cfg = self.root / ".ergon.toml"  # budget_cap at the top (appended it would land in [[companion]])
+        cfg.write_text("budget_cap = 5\n" + cfg.read_text() + "\n[standing]\ninterval = 0.2\n")
+        svc_log, loaded = Path(self.tmp.name) / "svc.log", Path(self.tmp.name) / "loaded"
+        env = dict(self.env, FAKE_SVC_LOG=str(svc_log), FAKE_SVC_LOADED=str(loaded),
+                   FAKE_SVC_RUN=str(Path(self.tmp.name) / "unit.out"),
+                   FAKE_SVC_ERGON=str(ERGON), FAKE_SVC_CWD=str(self.root))
+
+        def calls():
+            return svc_log.read_text() if svc_log.exists() else ""
+
+        def holder():
+            try:
+                return json.loads((self.root / "tasks" / "runs" / "dispatch" / "standing.lock")
+                                  .read_text() or "{}")
+            except (OSError, ValueError):
+                return {}
+
+        def wait_standing():
+            end = time.time() + 60
+            while time.time() < end:
+                rec = dispatch_json(self.root) or {}
+                if rec.get("mode") == "standing" and rec.get("state") == "running" and rec.get("last_scan"):
+                    return holder()["pid"]
+                time.sleep(0.1)
+            self.fail(f"the revived standing dispatch never came up; service manager got:\n{calls()}")
+
+        def wait_dead(pid):
+            end = time.time() + 60
+            while time.time() < end:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    return
+                time.sleep(0.1)
+            self.fail(f"the standing dispatch (pid {pid}) never exited")
+
+        def cleanup():
+            pid = holder().get("pid")
+            if pid:
+                try:
+                    os.killpg(pid, signal.SIGKILL)  # the service's own session, as under --standing
+                except OSError:
+                    pass
+        self.addCleanup(cleanup)
+
+        out = self.ergon("dispatch", env=env)  # no unit saved: a plain foreground run
+        self.assertEqual(calls(), "")
+        self.assertEqual(dispatch_json(self.root)["mode"], "plain", out.stdout)
+        self.ergon("dispatch", "--unit", kind, "--write", env=env)
+        out = self.ergon("dispatch", env=env)  # saved but never loaded: still a person's step
+        self.assertIn("saved at", out.stdout)
+        self.assertIn("foreground", out.stdout)
+        self.assertNotIn(mark, calls())
+        self.assertEqual(dispatch_json(self.root)["mode"], "plain", out.stdout)
+        loaded.touch()                         # what the person's bootstrap/enable did
+        out = self.ergon("dispatch", env=env)  # set up now: the run goes to the service, not here
+        self.assertIn("started the standing dispatch", out.stdout)
+        sup = wait_standing()
+        self.assertEqual(calls().count(mark), 1)
+        out = self.ergon("dispatch", env=env)  # already on: named, not started twice
+        self.assertIn("already runs under the login service", out.stdout)
+        self.assertIn(f"pid {sup}", out.stdout)
+        self.assertEqual(calls().count(mark), 1)
+        r = self.ergon("dispatch", "--max", "0", check=False, env=env)  # a flagged run still refuses
+        self.assertIn("refused: a standing dispatch runs", r.stderr)
+        self.assertEqual(calls().count(mark), 1)
+        self.assertIn("stopping the standing dispatch", self.ergon("dispatch", "--stop", env=env).stdout)
+        wait_dead(sup)
+        self.ergon("dispatch", "--dry-run", env=env)          # a dry run only reads: still off
+        self.ergon("dispatch", env=dict(env, AI_AGENT="1"))   # an agent's run starts no spend
+        self.assertEqual(calls().count(mark), 1)
+        out = self.ergon("dispatch", "--max", "0", env=env)   # a custom run, in the foreground…
+        self.assertNotIn("started the standing dispatch", out.stdout)
+        self.assertIn("is back on", out.stdout)
+        self.assertEqual(calls().count(mark), 2)              # …that leaves the service on again
+        sup = wait_standing()
+        self.ergon("dispatch", "--stop", env=env)
+        wait_dead(sup)
+        self.assertEqual(calls().count(mark), 2)              # --stop itself starts nothing

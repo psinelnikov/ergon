@@ -173,6 +173,9 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                on failure but not after --stop); --write (HUMAN ONLY) also saves
                                it to ~/Library/LaunchAgents or ~/.config/systemd/user. ergon never
                                loads or starts it: README shows the launchctl/systemctl steps.
+                               Once loaded, a bare `ergon dispatch` in any checkout starts the
+                               service instead of running here, and a --stop holds it only until
+                               the next `ergon dispatch` (T-467).
 
                                `overlap` in .ergon.toml (default 1): how many running tasks may
                                share a touches: path. Above 1, tasks sharing one run side by side,

@@ -108,7 +108,12 @@ def dispatch(args):
             traceback.print_exc()
             sys.stdout.flush()
             raise SystemExit(_standing.STANDING_CRASH)
-    return run_dispatch(args)
+    if _unit.unit_serve(args):  # T-467: a bare `ergon dispatch` runs in a set-up login service
+        return
+    try:
+        return run_dispatch(args)
+    finally:  # T-467: a person's run, wherever it ran, leaves a loaded login service on
+        _unit.unit_revive(args)
 
 
 def run_dispatch(args):

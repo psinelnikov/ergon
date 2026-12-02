@@ -2,7 +2,9 @@
 import os
 import re
 import shlex
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import config as _config
@@ -14,6 +16,7 @@ from . import standing as _standing
 # It prints (or, with --write, saves) a user unit that runs `dispatch --standing --foreground` in this
 # checkout at login; the service manager detaches it and restarts it after a failure. Invariants:
 # - It never loads, enables or starts anything: that stays a person's step (README, SKILL.md).
+#   unit_revive only *starts again* a unit a person already loaded (T-467).
 # - The unit names this checkout (WorkingDirectory) and the absolute ergon being run, and carries
 #   this shell's PATH, since a login service's PATH has no `claude` or `git` from ~/.local or brew.
 # - Its name carries a hash of the checkout's path, so units for two checkouts never overwrite each
@@ -142,3 +145,99 @@ def unit(args):
     print(f"{said} {path} (not loaded: ergon never loads or starts it). To run it:\n"
           + "\n".join(f"  {s}" for s in unit_install_steps(kind, path))
           + ("\n  a loaded unit keeps its old copy until you unload and load it again" if said == "replaced" else ""))
+
+
+def _manager(kind):
+    """The (name, is-it-loaded command, start command) of this platform's service manager for this
+    checkout's unit: launchd's label in the gui domain, or the systemd user unit."""
+    label, service = unit_names()
+    if kind == "launchd":
+        t = f"gui/{os.getuid()}/{label}"
+        return label, ["launchctl", "print", t], ["launchctl", "kickstart", t]
+    return service, ["systemctl", "--user", "is-enabled", "--quiet", service], \
+        ["systemctl", "--user", "start", service]
+
+
+def unit_revive(args):
+    """T-467: a person's `ergon dispatch` run, in any checkout, leaves a set-up login unit on. A
+    --stop or a clean exit is a SuccessfulExit the service manager won't restart, so when the unit
+    is loaded but its standing dispatch is off the run starts it again: --stop holds until the
+    next `ergon dispatch`, not until the next login. Loading still stays a person's step: a
+    written-but-never-loaded (or booted-out) unit stays off. A dry run only reads, and an agent
+    shell never starts unattended spend."""
+    try:
+        if args.dry_run or _gates.in_agent_shell() or _standing.standing_holder() is not None:
+            return
+        kind = "launchd" if sys.platform == "darwin" else "systemd"
+        mgr = _manager(kind) if unit_path(kind).exists() else None
+        if mgr is None:
+            return
+        name, is_loaded, start = mgr
+        if subprocess.run(is_loaded, capture_output=True, timeout=10).returncode:
+            return
+        if subprocess.run(start, capture_output=True, timeout=30).returncode:
+            print(f"  warning: the login service {name} wouldn't start back up", file=sys.stderr,
+                  flush=True)
+        else:
+            print(f"  login service {name} is back on: a standing dispatch starts; `ergon dispatch "
+                  f"--status` says what it does, `ergon dispatch --stop` stops it", flush=True)
+    except Exception:  # noqa: BLE001 - a revive that fails never changes how the run ended
+        pass
+
+
+# The argparse defaults of dispatch's run-shaping flags (cli.py): any of them changed makes the
+# invocation a custom run, which goes in the foreground rather than through the login service.
+_RUN_SHAPING = {"tier": None, "epic": None, "ids": None, "max": None, "jobs": None,
+                "permission_mode": "auto", "timeout": 60, "budget": None, "budget_total": None,
+                "budget_pct": 100, "watch": False, "interval": None, "escalate": False,
+                "until_done": 0, "dry_run": False}
+
+
+def unit_serve(args):
+    """T-467: a bare `ergon dispatch` in a checkout whose login unit is set up starts the standing
+    dispatch in the service manager, not in this terminal: kickstarted when off, named when already
+    running. With run-shaping flags it is a custom run and goes in the foreground instead (the
+    service comes back when it ends, via unit_revive); a dry run only reads, and an agent shell
+    never starts unattended spend. Returns True when the service answered for the run, False to run
+    here. Loading stays a person's step: a saved-but-never-loaded unit doesn't count as set up."""
+    if _gates.in_agent_shell() or any(getattr(args, k, d) != d for k, d in _RUN_SHAPING.items()):
+        return False
+    try:
+        kind = "launchd" if sys.platform == "darwin" else "systemd"
+        path = unit_path(kind)
+        mgr = _manager(kind) if path.exists() else None
+        if mgr is None:
+            return False
+        name, is_loaded, start = mgr
+        held = _standing.standing_holder()
+        if held is not None:
+            print(f"a standing dispatch already runs under the login service {name}: "
+                  f"pid {held.get('pid')}, log {held.get('log')}; `ergon dispatch --status` says "
+                  f"what it does, `ergon dispatch --stop` stops it", flush=True)
+            return True
+        if subprocess.run(is_loaded, capture_output=True, timeout=10).returncode:
+            print(f"  note: a login unit is saved at {path} but not loaded — this run goes in the "
+                  f"foreground; loading it (below) makes `ergon dispatch` start the service\n"
+                  + "\n".join(f"  {s}" for s in unit_install_steps(kind, path)), flush=True)
+            return False
+        if subprocess.run(start, capture_output=True, timeout=30).returncode:
+            print(f"  warning: the login service {name} didn't start; running in the foreground",
+                  file=sys.stderr, flush=True)
+            return False
+        info = {}
+        until = time.time() + 15
+        while time.time() < until:
+            info = _standing.standing_holder() or {}
+            if info.get("pid"):
+                break
+            time.sleep(0.1)
+        if info.get("pid"):
+            print(f"the login service {name} started the standing dispatch: pid {info['pid']}, log "
+                  f"{info.get('log')}", flush=True)
+        else:
+            print(f"the login service {name} is starting the standing dispatch", flush=True)
+        print("  `ergon dispatch --status` says what it does, `ergon dispatch --stop` stops it",
+              flush=True)
+        return True
+    except Exception:  # noqa: BLE001 - a service manager that can't be asked means a foreground run
+        return False
