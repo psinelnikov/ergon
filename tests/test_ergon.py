@@ -3448,6 +3448,46 @@ class TestDispatch(DispatchProject):
         dry = self.ergon("dispatch", "--dry-run").stdout
         self.assertRegex(dry, r"held       T-002 behind T-001: .*different bases")
 
+    def base_tasks(self, *specs, overlap=3):
+        """Two approved epics, then one task per (epic or None, touches) in `specs`, all ready."""
+        for name in ("Big thing", "Other thing"):
+            self.ergon("new", "epic", name)
+        approve_epic(self, "E-001")
+        approve_epic(self, "E-002")
+        for i, (epic, tt) in enumerate(specs, 1):
+            self.ergon("new", "task", f"Job {i}", "--tier", "sonnet", *(["--touches", tt] if tt else []),
+                       *(["--epic", epic] if epic else []))
+            stamp(self.task_file(f"T-{i:03d}"))
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(f"overlap = {overlap}\n" + cfg.read_text())
+
+    def test_different_bases_stay_held_whatever_overlap(self):
+        """T-438 (Chosen: defer): two tasks on different bases that share a path are held even when
+        `overlap` would let them run beside each other, epic against main and epic against epic."""
+        self.base_tasks(("E-001", "x.py"), ("E-002", "x.py"), (None, "x.py"))
+        dry = self.ergon("dispatch", "--dry-run").stdout
+        self.assertIn("held       T-002 behind T-001: different bases (E-002 and E-001)", dry)
+        self.assertIn("held       T-003 behind T-001: different bases (main and E-001)", dry)
+        self.assertNotIn("beside", dry)
+        self.env["FAKE_SLEEP"] = "1"
+        self.ergon("dispatch", "--jobs", "3")
+        held = {r["task"]: r["why"] for r in history(self.root) if r["event"] == "held"}
+        self.assertIn("different bases", held.get("T-002", ""), held)
+        self.assertEqual(sorted(held), ["T-002", "T-003"])
+        self.assertEqual([r.get("beside") for r in history(self.root) if r["event"] == "dispatched"], [None] * 3)
+
+    def test_different_bases_keep_the_other_holds(self):
+        """T-438: across bases a gate file, a reproduction path or a missing touches: still holds, and
+        the held row names that reason, which always_held checks before the bases."""
+        for one, two, word in ((".ergon.toml", ".ergon.toml", "gate file"), ("", "a.py", "no touches"),
+                               ("tests/harden/a.patch", "tests/harden", "reproduction")):
+            with self.subTest(word):
+                self.setUp()
+                self.base_tasks(("E-001", one), (None, two))
+                dry = self.ergon("dispatch", "--dry-run").stdout
+                self.assertRegex(dry, rf"held       T-002 behind T-001: .*{word}")
+                self.assertNotIn("different bases", dry)
+
     def test_check_refuses_a_bad_overlap(self):
         for bad in ("0", "-1", '"two"', "1.5", "true"):
             with self.subTest(bad):

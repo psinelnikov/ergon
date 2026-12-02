@@ -6438,6 +6438,12 @@ def run_dispatch(args):
                 n = min(len(px), len(pg))
                 if px[:n] == pg[:n] or (g in _config.GATE_FILES and gate_file_hit(x)):
                     return f"{x} is a " + ("gate file" if g in _config.GATE_FILES else "reproduction path")
+        # Different bases stay held (T-438, Chosen: defer). Two bases only meet when the epic finishes, and
+        # that is where a collision shows up: a clean merge into a moved trunk is gated (T-435, gate_epic),
+        # but with cold context and no owning worker. Whether to relax this waits on how often those
+        # gated epic merges go red: `verify` rows with `merged: true`, `task` null and the epic set.
+        # Invariant: this check comes after the gate-file/repro/no-touches holds, so a held row names those
+        # first whatever the bases.
         ea, eb = (t.get("epic") if t.get("epic") in epics else None for t in (a, b))
         if ea != eb:
             return f"different bases ({ea or _config.MAIN} and {eb or _config.MAIN})"
