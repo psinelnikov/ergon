@@ -890,7 +890,7 @@ class TestBasics(Project):
         event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git log -1"}, "cwd": str(self.root)})
         r = self.ergon("hook", "guard", "--harness", "nope", inp=event, check=False)
         self.assertEqual((r.returncode, r.stdout), (2, ""))
-        self.assertIn("unknown harness 'nope' (known: claude, codex, gemini), so it refuses", r.stderr)
+        self.assertIn("unknown harness 'nope' (known: claude, codex, devin, gemini), so it refuses", r.stderr)
 
     def test_guard_refuses_a_payload_the_edge_cannot_parse(self):
         """T-419: the edge fails closed: a payload it can't read is refused, not let through."""
@@ -1045,6 +1045,38 @@ class TestBasics(Project):
                     json.dumps({"tool_name": "run_shell_command", "tool_input": {"command": "ls"}})):
             self.assertIn("can't read this gemini hook payload", gemini(None, None, raw=bad), bad)
         self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"gemini"})
+
+    def test_guard_devin_edge(self):
+        """T-423: Devin PreToolUse payloads (the shape recorded in T-449's tasks/devin-payloads.jsonl, no
+        cwd) are judged by the same rule and refused as {"decision": "block"}; a read passes; a payload
+        or tool it can't read (apply_patch included) is refused."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        tf = self.task_file("T-001")
+        rel = str(tf.relative_to(self.root))
+        text = tf.read_text()
+
+        def devin(tool, inp, raw=None):
+            event = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": inp,
+                     "tool_use_id": "x:1#0", "session_id": "s", "prompt_id": "p"}
+            out = self.ergon("hook", "guard", "--harness", "devin", inp=raw or json.dumps(event)).stdout
+            if not out.strip():
+                return None
+            d = json.loads(out)
+            self.assertEqual(d["decision"], "block")
+            return d["reason"]
+        self.assertIn("`approved:` is written by a human only", devin("edit", {
+            "file_path": str(tf), "old_string": "approved:", "new_string": "approved: Me 2026-01-01"}))
+        self.assertIn("`approved:` is written by a human only", devin("write", {
+            "file_path": str(tf), "content": text.replace("approved:", "approved: Me 2026-01-01", 1)}))
+        self.assertIn("don't write task files from the shell", devin("exec", {"command": f"echo x >> {rel}"}))
+        self.assertIn("human-only", devin("exec", {"command": f"cd {self.root} && ergon approve T-001"}))
+        self.assertIsNone(devin("read", {"file_path": str(tf)}))
+        self.assertIsNone(devin("exec", {"command": f"cat {rel}"}))
+        self.assertIn("can't map devin tool", devin("apply_patch", {"input": "*** Begin Patch"}))
+        self.assertIn("can't map devin tool", devin("mcp__x__y", {}))
+        for bad in ("[]", "{}", "not json", json.dumps({"tool_name": "exec", "tool_input": {}})):
+            self.assertIn("can't read this devin hook payload", devin(None, None, raw=bad), bad)
+        self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"devin"})
 
     def test_guard_human_cmd_only_real_calls(self):
         """T-044: a human-only verb in a grep pattern or a commit message is data; a real call is

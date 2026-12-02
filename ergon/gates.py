@@ -4415,10 +4415,55 @@ def _gemini_deny(why):
     print(json.dumps({"decision": "deny", "reason": f"ergon guard: {why}"}))
 
 
+# Devin CLI (T-423). Built against Devin's hooks docs (devin.ai/docs/cli/extensibility/hooks, local copy
+# share/devin/docs/extensibility/hooks/*.mdx in Devin Desktop 3.15.14) and payloads recorded from that
+# version (tasks/devin-payloads.jsonl, T-449). A PreToolUse payload has tool_name and tool_input (the
+# model's raw arguments) and NO cwd; a refusal is `{"decision": "block", "reason": ...}` on stdout, exit 0.
+# Invariants: only exec, write, edit and read map; any other tool, apply_patch included (the recorded
+# Devin offered none, so its input shape is unseen), is refused: the matcher is a speed choice, not the
+# safety. A tool_input missing the fields the rule needs is refused. The cwd is the hook process's own,
+# which Devin runs in the session's working directory (the docs say hooks run from it).
+_DEVIN_STR = {"exec": ("command",), "write": ("file_path", "content"),
+              "edit": ("file_path", "old_string", "new_string"), "read": ("file_path",)}
+
+
+def _devin_parse(text):
+    event = json.loads(text)
+    if not isinstance(event, dict):
+        raise ValueError("the payload isn't a JSON object")
+    tool, inp = event.get("tool_name"), event.get("tool_input")
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("tool_name is missing or isn't a string")
+    if not isinstance(inp, dict):
+        raise ValueError("tool_input is missing or isn't an object")
+    for field in _DEVIN_STR.get(tool, ()):
+        if not isinstance(inp.get(field), str):
+            raise ValueError(f"tool_input.{field} is missing or isn't a string")
+    return GuardEvent(tool, inp, os.getcwd(), None)
+
+
+def _devin_map(tool, inp):
+    if tool == "exec":
+        return [("Bash", {"command": inp["command"]})]
+    if tool == "write":
+        return [("Write", {"file_path": inp["file_path"], "content": inp["content"]})]
+    if tool == "edit":
+        return [("Edit", {"file_path": inp["file_path"], "old_string": inp["old_string"],
+                          "new_string": inp["new_string"], "replace_all": bool(inp.get("replace_all"))})]
+    if tool == "read":
+        return [("Read", {"file_path": inp["file_path"]})]
+    return None
+
+
+def _devin_deny(why):
+    print(json.dumps({"decision": "block", "reason": f"ergon guard: {why}"}))
+
+
 # One entry per harness; each adapter task adds its own. The key is what --harness takes.
 EDGES = {DEFAULT_HARNESS: Edge(_claude_parse, _claude_map, _claude_deny),
          "codex": Edge(_codex_parse, _codex_map, _claude_deny),
-         "gemini": Edge(_gemini_parse, _gemini_map, _gemini_deny)}
+         "gemini": Edge(_gemini_parse, _gemini_map, _gemini_deny),
+         "devin": Edge(_devin_parse, _devin_map, _devin_deny)}
 
 
 def deny(why):
