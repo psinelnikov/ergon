@@ -4370,9 +4370,55 @@ def _codex_map(tool, inp):
     return None  # an MCP tool or any other: refused, the hook config sends only Bash and apply_patch
 
 
+# Gemini CLI (T-422). Built against geminicli.com/docs/hooks/reference (last updated 2026-04-10) and
+# geminicli.com/docs/reference/tools (2026-09-01); the docs name no CLI version. Its BeforeTool payload
+# has tool_name, tool_input (the model's raw arguments) and cwd; a refusal is `{"decision": "deny",
+# "reason": ...}` on stdout with exit 0 (stdout must be only that JSON).
+# Invariants: only run_shell_command, write_file and replace (and read_file) map; any other tool,
+# including every MCP tool, is refused, so the hook config's matcher is a speed choice, not the
+# safety. A tool_input missing the fields the rule needs is refused, never passed.
+_GEMINI_STR = {"run_shell_command": ("command",), "write_file": ("file_path", "content"),
+               "replace": ("file_path", "old_string", "new_string"), "read_file": ("file_path",)}
+
+
+def _gemini_parse(text):
+    event = json.loads(text)
+    if not isinstance(event, dict):
+        raise ValueError("the payload isn't a JSON object")
+    tool, inp, cwd = event.get("tool_name"), event.get("tool_input"), event.get("cwd")
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("tool_name is missing or isn't a string")
+    if not isinstance(inp, dict):
+        raise ValueError("tool_input is missing or isn't an object")
+    if not isinstance(cwd, str) or not cwd:
+        raise ValueError("cwd is missing or isn't a string")
+    for field in _GEMINI_STR.get(tool, ()):
+        if not isinstance(inp.get(field), str):
+            raise ValueError(f"tool_input.{field} is missing or isn't a string")
+    return GuardEvent(tool, inp, cwd, None)
+
+
+def _gemini_map(tool, inp):
+    if tool == "run_shell_command":
+        return [("Bash", {"command": inp["command"]})]
+    if tool == "write_file":
+        return [("Write", {"file_path": inp["file_path"], "content": inp["content"]})]
+    if tool == "replace":
+        return [("Edit", {"file_path": inp["file_path"], "old_string": inp["old_string"],
+                          "new_string": inp["new_string"], "replace_all": bool(inp.get("allow_multiple"))})]
+    if tool == "read_file":
+        return [("Read", {"file_path": inp["file_path"]})]
+    return None
+
+
+def _gemini_deny(why):
+    print(json.dumps({"decision": "deny", "reason": f"ergon guard: {why}"}))
+
+
 # One entry per harness; each adapter task adds its own. The key is what --harness takes.
 EDGES = {DEFAULT_HARNESS: Edge(_claude_parse, _claude_map, _claude_deny),
-         "codex": Edge(_codex_parse, _codex_map, _claude_deny)}
+         "codex": Edge(_codex_parse, _codex_map, _claude_deny),
+         "gemini": Edge(_gemini_parse, _gemini_map, _gemini_deny)}
 
 
 def deny(why):

@@ -890,7 +890,7 @@ class TestBasics(Project):
         event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git log -1"}, "cwd": str(self.root)})
         r = self.ergon("hook", "guard", "--harness", "nope", inp=event, check=False)
         self.assertEqual((r.returncode, r.stdout), (2, ""))
-        self.assertIn("unknown harness 'nope' (known: claude, codex), so it refuses", r.stderr)
+        self.assertIn("unknown harness 'nope' (known: claude, codex, gemini), so it refuses", r.stderr)
 
     def test_guard_refuses_a_payload_the_edge_cannot_parse(self):
         """T-419: the edge fails closed: a payload it can't read is refused, not let through."""
@@ -1011,6 +1011,40 @@ class TestBasics(Project):
             out = self.ergon("hook", "guard", "--harness", "codex", inp=bad).stdout
             self.assertIn("can't read this codex hook payload", out, bad)
         self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"codex"})
+
+    def test_guard_gemini_edge(self):
+        """T-422: Gemini CLI BeforeTool payloads are judged by the same rule and refused as
+        {"decision": "deny"}; a read passes; a payload or tool it can't read is refused."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        tf = self.task_file("T-001")
+        rel = str(tf.relative_to(self.root))
+        text = tf.read_text()
+
+        def gemini(tool, inp, raw=None):
+            event = {"hook_event_name": "BeforeTool", "tool_name": tool, "tool_input": inp, "cwd": str(self.root)}
+            out = self.ergon("hook", "guard", "--harness", "gemini", inp=raw or json.dumps(event)).stdout
+            if not out.strip():
+                return None
+            d = json.loads(out)
+            self.assertEqual(d["decision"], "deny")
+            return d["reason"]
+
+        self.assertIn("`approved:` is written by a human only", gemini("replace", {
+            "file_path": str(tf), "old_string": "approved:", "new_string": "approved: Me 2026-01-01"}))
+        self.assertIn("`approved:` is written by a human only", gemini("write_file", {
+            "file_path": str(tf), "content": text.replace("approved:", "approved: Me 2026-01-01", 1)}))
+        self.assertIn("don't write task files from the shell", gemini("run_shell_command", {"command": f"echo x >> {rel}"}))
+        self.assertIn("human-only", gemini("run_shell_command", {"command": "ergon approve T-001"}))
+        self.assertIn("tracked in the trunk's checkout", gemini("replace", {
+            "file_path": str(self.root / "README.md"), "old_string": "a", "new_string": "b"}))
+        self.assertIsNone(gemini("read_file", {"file_path": str(tf)}))
+        self.assertIsNone(gemini("run_shell_command", {"command": f"cat {rel}"}))
+        self.assertIn("can't map gemini tool", gemini("mcp_fs_write", {}))
+        self.assertIn("can't map gemini tool", gemini("web_fetch", {"prompt": "x"}))
+        for bad in ("[]", "{}", "not json", json.dumps({"tool_name": "run_shell_command", "tool_input": {}, "cwd": str(self.root)}),
+                    json.dumps({"tool_name": "run_shell_command", "tool_input": {"command": "ls"}})):
+            self.assertIn("can't read this gemini hook payload", gemini(None, None, raw=bad), bad)
+        self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"gemini"})
 
     def test_guard_human_cmd_only_real_calls(self):
         """T-044: a human-only verb in a grep pattern or a commit message is data; a real call is
