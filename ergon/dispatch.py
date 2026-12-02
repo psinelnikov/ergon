@@ -4331,21 +4331,116 @@ def resolve_epic(e, args, info=None):
     return True, f"the resolver merged {_config.MAIN} into {branch} ({what}) and the gates passed"
 
 
+EPIC_GATE_PROMPT = """You are fixing a red gate on the merge for epic {id}, {title}. Every task of the epic
+is done and {branch} merges cleanly into the trunk {main}, which moved since the epic started. ergon
+merged {main} into {branch} in your worktree, {wt}, and the trunk's gates failed on that merge:
+
+{failure}
+
+Two sides that merge cleanly can still break each other (a rename and a new caller, two definitions of
+one name). Fix the combination in this worktree, on {branch}, and commit it with a message citing
+{id}. Change only what the failure needs, edit no gate file, add no suppression marker, and don't
+rebase, reset or force-move the branch. ergon runs the gates again on your commit. No one answers
+questions in this run: if you can't fix it, end with `RESULT: blocked - <why>`. Otherwise end with
+`RESULT: done` once the fix is committed.
+
+The epic's Goal:
+{goal}
+{rules}"""
+
+
+def gate_epic(e, args, info=None, agent=False):
+    """T-435: a complete epic whose branch merges cleanly into a trunk that moved: merge the trunk into
+    the epic's branch in its worktree and run the trunk's gates there, outside the state lock, so
+    finish_epic only ever lands a merge the gates saw. Nothing to do (True) when no gates are set, the
+    trunk hasn't moved, the branch has nothing to merge, or the merge conflicts (the resolver's case).
+    A red goes to a fix worker in the worktree, up to conflict_rounds times, when `agent`; then the
+    branch is put back (put_back) and (False, why) names the gate output. Never raises GitError."""
+    eid, branch, info = e["id"], _gitops.epic_branch(e), info if info is not None else {}
+    try:
+        if not _gitops.trunk_gates_set() or not _gitops.branch_exists(branch):
+            return True, ""
+        if (_gitops.is_ancestor(_config.MAIN, branch) or _gitops.is_ancestor(branch, _config.MAIN)
+                or _gitops.merge_tree(_config.MAIN, branch)[0] is None):
+            return True, ""
+        wt = _gitops.open_epic(e)
+        if _gitops.merging(wt) or _gitops.dirty_paths(wt) or _gitops.git("branch", "--show-current", cwd=wt) != branch:
+            return True, ""  # finish_epic says why it can't merge
+        old, trunk = _gitops.git("rev-parse", branch), _gitops.tip(_config.MAIN)
+        _gitops.git("merge", "--no-edit", "-m", f"Merge {_config.MAIN} into {branch} ({eid})", trunk, cwd=wt)
+    except _gitops.GitError as err:
+        return False, str(err)
+    print(f"  merging  {eid}  {_config.MAIN} moved since {branch} branched: merged it in {wt}, running the gates",
+          flush=True)
+    rounds = _config.CONFLICT_ROUNDS if agent else 0
+    for n in range(rounds + 1):
+        failed = None
+        for layer, cmd in gate_cmds({}):  # the trunk's gates: an epic has no verify: of its own
+            failed = _run_gate(e, wt, layer, cmd, n + 1, merged=True)
+            if failed:
+                break
+        if not failed:
+            return True, f"{_config.MAIN} merged into {branch} and the gates passed"
+        if n == rounds:
+            break
+        tt = dict(e, tier=EPIC_AGENT_TIER)
+        rules = worker_rules()
+        prompt = EPIC_GATE_PROMPT.format(
+            id=eid, title=e["title"], branch=branch, main=_config.MAIN, wt=wt, failure=failed,
+            goal=_gitops.epic_section(e, "Goal") or "(none)",
+            rules=f"\nThis project's worker rules:\n\n{rules}\n" if rules else "")
+        print(f"  fixing   {eid}  gates red on the merge, round {n + 1} of {rounds}: a worker ({EPIC_AGENT_TIER}) in {wt}",
+              flush=True)
+        start = time.monotonic()
+        try:
+            verdict, why, finfo = _run_worker(tt, wt, args, worker_agents(), worker_settings(), prompt, logs=resolve_dir())
+        except KeyboardInterrupt:
+            kill_workers()
+            raise SystemExit(f"{eid} not merged: interrupted. {put_back(wt, branch, old)}")
+        except Exception as err:  # noqa: BLE001
+            return False, f"the fix worker crashed: {err}. {put_back(wt, branch, old)}"
+        _history.record("worker_end", e, tier=EPIC_AGENT_TIER, verdict=verdict, reason=why, session=finfo.get("session"),
+                        cost=finfo.get("cost", 0), seconds=round(time.monotonic() - start, 1), log=finfo.get("log"),
+                        after="gate")
+        info["cost"] = info.get("cost", 0) + finfo.get("cost", 0)
+        if verdict != "done":
+            failed = f"the fix worker ended {verdict}: {why}; the gates were red: {failed}"
+            break
+        try:
+            if _gitops.merging(wt) or _gitops.dirty_paths(wt):
+                failed = f"the fix worker left uncommitted changes in {wt}; the gates were red: {failed}"
+                break
+            weak = resolution_weakening(old, trunk, branch)
+        except _gitops.GitError as err:
+            failed = str(err)
+            break
+        if weak:
+            failed = "the weakening check vetoed the fix: " + "; ".join(weak[:WEAKEN_MAX])
+            break
+    return False, f"{failed}. {put_back(wt, branch, old)}"
+
+
 def finish_resolve(args):
-    """`ergon finish E-NNN --resolve`: the resolver, outside the state lock, then finish_epic
-    under it."""
+    """`ergon finish E-NNN [--resolve]`: with --resolve the resolver, then (always) the gates on the
+    trunk's merge when it moved (gate_epic; fix rounds only with --resolve), outside the state lock,
+    then finish_epic under it."""
     e = _tasks.load(_config.EPICS).get(args.id)
     if not e:
         raise SystemExit(f"no such epic: {args.id}")
     if not _gitops.epic_complete(args.id, _tasks.load(_config.ITEMS)):
         raise SystemExit(f"{args.id} still has open tasks")
-    if not shutil.which("claude"):
+    resolve = bool(getattr(args, "resolve", False))
+    if resolve and not shutil.which("claude"):
         raise SystemExit("no `claude` on PATH")
     args.permission_mode = getattr(args, "permission_mode", None) or "auto"
-    ok, why = resolve_epic(e, args)
+    if resolve:
+        ok, why = resolve_epic(e, args)
+        if not ok:
+            raise SystemExit(f"{args.id} not merged: {why}")
+        print(f"  {why}", flush=True)
+    ok, why = gate_epic(e, args, agent=resolve)
     if not ok:
         raise SystemExit(f"{args.id} not merged: {why}")
-    print(f"  {why}", flush=True)
     with _gitops.state_lock():
         try:
             _gitops.finish_epic(args.id)
@@ -5989,12 +6084,17 @@ def run_dispatch(args):
         --budget-total), then finish_epic under the lock."""
         eid = e["id"]
         st = pstate()
-        if st and not st["ok"]:  # the resolver is a call too: none starts past budget_cap
-            print(f"  {eid} is complete but not merged: no resolver, {cap_line(st)}. Merge it by hand, or run "
-                  f"`ergon finish {eid} --resolve`")
-            return
+        capped = bool(st and not st["ok"])  # the resolver and a fix worker are calls too: none starts past budget_cap
         try:
-            ok, why = resolve_epic(e, args, info)
+            if capped and _gitops.branch_exists(_gitops.epic_branch(e)) \
+                    and _gitops.merge_tree(_config.MAIN, _gitops.epic_branch(e))[0] is None:
+                print(f"  {eid} is complete but not merged: no resolver, {cap_line(st)}. Merge it by hand, or run "
+                      f"`ergon finish {eid} --resolve`")
+                return
+            ok, why = (True, "") if capped else resolve_epic(e, args, info)
+            if ok:  # a clean merge into a moved trunk: the gates run on it first (T-435)
+                ok, why2 = gate_epic(e, args, info, agent=bool(_config.CONFLICT_ROUNDS) and not capped)
+                why = why2 or why
         except Exception as err:  # noqa: BLE001 - the task has landed: an epic that won't finish never takes it down
             ok, why = False, f"the resolver crashed: {err}"
         finally:
@@ -6199,6 +6299,8 @@ def run_dispatch(args):
                 if verdict == "done" and e and _gitops.epic_complete(e["id"], _tasks.load(_config.ITEMS)):
                     try:
                         _gitops.finish_epic(e["id"])
+                    except _gitops.StaleGateError:
+                        epic_conflict = e  # clean but the trunk moved: finish_resolved gates the merge first (T-435)
                     except _gitops.ConflictError as err:
                         # the epic's branch conflicts with the trunk: its resolver runs once, outside the lock (T-096)
                         stop = (round_stop(info, info.get("round_cost", info.get("cost", 0)), 2, kind="conflict")

@@ -6798,6 +6798,48 @@ class TestEpicConflict(DispatchProject):
         v = [r for r in rows if r["event"] == "verify"]
         self.assertEqual([r["ok"] for r in v], [True])
 
+    def clean_work_by_hand(self):
+        """T-001 done on the epic branch without touching what the trunk changed: the merge is clean."""
+        self.ergon("set", "T-001", "status=doing", cwd=self.ewt)
+        (self.ewt / "epic.txt").write_text("epic\n")
+        sh("git", "add", "-A", cwd=self.ewt)
+        sh("git", "commit", "-qm", "Add the epic file (T-001)", cwd=self.ewt)
+        return self.ergon("set", "T-001", "status=done", cwd=self.ewt).stdout
+
+    def test_clean_merge_into_a_moved_trunk_runs_the_gates_first(self):
+        # T-435: git calls this merge clean, but the gate sees epic.txt and trunk.txt together
+        self.add_config('verify = "! (test -f epic.txt && test -f trunk.txt)"')
+        sh("git", "merge", "-q", "--no-edit", "main", cwd=self.ewt)  # the epic's checkout reads the gates too
+        self.trunk_commit("trunk.txt", "x\n", "More trunk work")
+        out = self.clean_work_by_hand()
+        self.assertIn("E-001 is complete but not merged", out)  # the auto-finish stops: no gate has seen the merge
+        self.assertIn("no gate has run on that merge", out)
+        main, epic = self.tip("main"), self.tip(self.branch)
+        r = self.ergon("finish", "E-001", check=False)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("E-001 not merged: ", r.stderr)
+        self.assertIn("verify (runtime gate)", r.stderr)
+        self.assertEqual((self.tip("main"), self.tip(self.branch)), (main, epic))  # nothing merged, branch put back
+        self.assertEqual(self.epic_status(), "open")
+        self.assertEqual(self.calls(), [])
+        # green: the gate passes on the merge, a `verify` row marked merged, then it lands
+        cfg = self.root / ".ergon.toml"
+        self.trunk_commit(".ergon.toml", cfg.read_text().replace(
+            'verify = "! (test -f epic.txt && test -f trunk.txt)"', 'verify = "test -f epic.txt && test -f trunk.txt"'), "config")
+        out = self.ergon("finish", "E-001").stdout
+        self.assertEqual(self.epic_status(), "done", out)
+        self.assertTrue((self.root / "epic.txt").exists() and (self.root / "trunk.txt").exists())
+        v = [r for r in self.epic_rows() if r["event"] == "verify" and r["ok"]]
+        self.assertEqual([r.get("merged") for r in v], [True])
+
+    def test_clean_merge_into_an_unmoved_trunk_runs_no_gate(self):
+        self.add_config('verify = "exit 3"')
+        sh("git", "merge", "-q", "--no-edit", "main", cwd=self.ewt)  # trunk unmoved from here on
+        self.clean_work_by_hand()
+        out = self.ergon("finish", "E-001").stdout
+        self.assertEqual(self.epic_status(), "done", out)
+        self.assertEqual([r for r in self.epic_rows() if r["event"] == "verify"], [])
+
     def test_epic_resolver_lists_the_trunk_sides_tasks(self):
         self.ergon("new", "task", "Trunk work", "--tier", "sonnet", "--touches", "shared.txt")
         t2 = self.task_file("T-002")

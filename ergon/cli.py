@@ -64,6 +64,10 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                --resolve: if the branch conflicts with the trunk, a resolver
                                agent merges the trunk in, in the epic's worktree; its merge is
                                checked and the trunk's gates run there before anything merges
+                               A clean merge into a trunk that moved since the epic branched gets
+                               the trunk merged into the branch in its worktree and the gates run
+                               there first (T-435); a red stops the finish with the gate output
+                               (with --resolve, a fix worker gets conflict_rounds tries first)
   ergon approve ID [ID ...]    HUMAN ONLY, real terminal. An epic ID approves its brief when it's
                                proposed, or in shared mode open with no signed approval that
                                verifies (an old epic with no approved: stamp counts as approved
@@ -1011,7 +1015,7 @@ def run(args):
             args.tier = args.epic = None
             args.all = False
         _tasks.board(args)
-    elif args.cmd == "finish" and args.resolve:  # the resolver runs for minutes: it takes the lock only to merge
+    elif args.cmd == "finish":  # the resolver and the gates on the merge run for minutes: the lock is taken only to merge
         _dispatch.finish_resolve(args)
     elif args.cmd in ("set", "start", "finish", "tidy"):  # read, then write state: one at a time
         with _gitops.state_lock():
