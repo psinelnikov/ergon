@@ -494,6 +494,17 @@ From "One branch per epic" in `SKILL.md`:
   exits non-zero. On a pass, the usual finish runs under the lock, so the trunk's history has the
   resolution commit and then `Merge E-00N: <title>`. With no conflict it just finishes. Without
   `--resolve`, `finish` is unchanged; its conflict message suggests `--resolve`.
+- **A clean merge into a moved trunk is gated (T-435).** `finish_epic` refuses a clean merge when
+  gates are set and the trunk has commits the epic branch lacks: git only catches overlapping hunks,
+  so a rename plus a new caller merges cleanly and breaks. `ergon finish E-00N` (and dispatch's
+  auto-finish, and `--resolve` after its resolver) first merges the trunk into `epic/<name>` in the
+  epic's worktree (a commit citing the epic) and runs the trunk's gates there, outside the lock; a
+  pass leaves a `verify` row with `merged: true`, and the finish then lands as usual. A red puts the
+  branch back where it was and stops with the gate output, nothing merges. With `--resolve`, or in
+  dispatch with `conflict_rounds` above 0, a red first goes to a fix worker (`claude -p --agent
+  task-opus` in the epic's worktree, `worker_end` row `after: "gate"`) for up to `conflict_rounds`
+  rounds, its fix checked by the weakening check and the gates rerun. A trunk that hasn't moved
+  lands with no extra gate run, and with no gates set nothing changes.
 - **In dispatch**, when a task's landing completes its epic and the epic's branch conflicts with the
   trunk, the same resolver runs once (outside the lock, after the task's own landing) when
   `conflict_rounds` is above 0, its call capped at `--budget` and counted in the task's cost toward

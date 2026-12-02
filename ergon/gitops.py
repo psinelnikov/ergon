@@ -158,6 +158,16 @@ def merging(tree):
                           capture_output=True).returncode == 0
 
 
+class StaleGateError(GitError):
+    """A clean epic merge into a trunk that moved since the epic branched, which no gate has seen."""
+
+
+def trunk_gates_set():
+    """Are trunk gates configured (`[gates]` or `verify`)? The same keys as dispatch's gate_cmds."""
+    g = _config.CFG.get("gates") or {}
+    return bool(g.get("static") or g.get("runtime") or _config.CFG.get("verify"))
+
+
 def merge_into(base, branch, msg, no_ff=False, repo=None):
     """Land branch on base (in this repo, or `repo`) without touching any checkout that isn't
     on base. Raises GitError."""
@@ -297,6 +307,14 @@ def finish_epic(eid):
     if stray:
         raise GitError(f"uncommitted changes in {where} would miss the merge; commit them, then run "
                        f"`ergon finish {eid}`:\n  " + "\n  ".join(stray))
+    # T-435 invariant: a clean merge lands only if the trunk's gates saw it. The trunk moved (it isn't
+    # in the branch yet) and gates are set: the branch must first get the trunk merged in and gated in
+    # its worktree (epic_conflict.gate_epic); after that the trunk is an ancestor and this check passes.
+    if (trunk_gates_set() and not is_ancestor(_config.MAIN, branch) and not is_ancestor(branch, _config.MAIN)
+            and merge_tree(_config.MAIN, branch)[0] is not None):
+        raise StaleGateError(f"{_config.MAIN} moved since {branch} branched and merges cleanly, but no gate has run on "
+                             f"that merge. Run `ergon finish {eid}`: it merges {_config.MAIN} into {branch} in the epic's "
+                             f"worktree and runs the gates there before anything lands.")
     try:
         merge_into(_config.MAIN, branch, merge_message(e, tasks, branch_commits(branch)), no_ff=True)
     except ConflictError as err:  # `ergon finish E-NNN --resolve` hands this one to an agent (T-096)

@@ -215,7 +215,11 @@ ergon board / ergon review               # both start with dispatch's state line
   on battery still sleeps the Mac; the hold can't stop that. On battery discharging below 20%,
   dispatch launches nothing more and running workers finish. `status.json` then says `paused` with
   `why: battery` (no `until`), and launches resume once the battery charges or reaches 20%. The
-  run's summary says `paused by low battery` and names the threshold.
+  run's summary says `paused by low battery` and names the threshold. And while the hold is up a
+  closed lid sleeps the display (`pmset displaysleepnow` whenever ioreg's `AppleClamshellState`
+  reads closed, every couple of seconds) — the hold would otherwise keep the panel lit behind the
+  lid; nothing dims while an external display is attached, since that's clamshell mode: a screen
+  someone's watching.
 - **The usage limit.** When the plan's limit (5-hour, or weekly) runs out mid-run, a worker or
   reviewer that hits it ends with the limit's message (`claude -p` reports `is_error`, a 429 and
   text like `You've hit your 5-hour limit · resets 10pm (Europe/Lisbon)`, or on older versions
@@ -379,7 +383,12 @@ ergon board / ergon review               # both start with dispatch's state line
     whichever lands second has the moved base merged in and its gates rerun. Held whatever `overlap`
     is: either task has no `touches:`, a shared path falls under a gate file (`[gates] protect`,
     `.ergon.toml`) or the `repros` directory, or the tasks have different bases (different epics, or
-    one in none). The `held` row's `why` says which. `--dry-run` prints `beside  T-2 with T-1: both
+    one in none). The `held` row's `why` says which, the gate-file, reproduction and no-`touches:`
+    reasons first, so they hold across bases too. **Different bases stay held on purpose (T-438):**
+    two bases only meet when the epic finishes, so a collision would show at its gated merge into
+    the trunk (**A clean merge into a moved trunk is gated**, `gates.md`), with cold context and no
+    owning worker. The hold stays until those gated epic merges show how often they go red: count
+    the `verify` rows with `merged: true`, `task` null and the epic set, by `ok`. `--dry-run` prints `beside  T-2 with T-1: both
     touch <paths> (overlap = N)` for tasks that may run together and keeps `held` for the rest. The
     `dispatched` row gets `beside` (the running task ids it shares paths with) and `beside_touches`
     (the shared paths) when it launches beside any.

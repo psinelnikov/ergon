@@ -7,9 +7,11 @@ smallest-thing rule; else it has a `single:` frontmatter line instead). It is a 
 to 4 ways to build the task (`1. <approach>`), which `ergon new task --option` writes unmarked (an
 old `(recommended)` is never shown). Once a human picks, `ergon choose` puts `Chosen: <N> by <name>
 <date>` (or `Chosen: own by <name> <date> — <text>`) above the list; on lens options it is `Chosen:
-<lens>[ + <lens> ...] by <name> <date>`. A worker builds the chosen option: the line is part of its
-brief. A line naming several lenses means build what the named options share and take each one's
-distinct part. Only `ergon choose` writes the `Chosen:` line (see the one rule). `ergon show` and
+<lens> by <name> <date>`, or for a combination `Chosen: <lens> + <lens> [...] by <name> <date> —
+<what the combination builds>` (the human's answer when choosing). A worker builds the chosen
+option: the line is part of its brief. A line naming several lenses means build what its ` — ` text
+says the combination builds. `ergon check` fails a combination with no such text (and one lens
+carrying it), except on a done task. Only `ergon choose` writes the `Chosen:` line (see the one rule). `ergon show` and
 `review -i` print the task file with its options section rendered, none marked recommended and every
 chosen one marked.
 

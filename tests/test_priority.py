@@ -1,0 +1,126 @@
+"""Tests for `ergon priority` (split from test_ergon.py, T-436); shared fixtures live in test_ergon.py.
+
+Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
+"""
+import re
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_ergon import Project, stamp  # noqa: E402
+
+
+class TestPriority(unittest.TestCase):
+    @staticmethod
+    def mk(*specs):
+        return {s["id"]: {"tier": "sonnet", "status": "ready", **s} for s in specs}
+
+    def test_unblocks_chain_and_diamond(self):
+        from ergon.priority import unblocks
+        ts = self.mk({"id": "A"}, {"id": "B", "depends": ["A"]}, {"id": "C", "depends": ["B"]})
+        self.assertEqual(unblocks(ts["A"], ts), 2)
+        ts = self.mk({"id": "A"}, {"id": "B", "depends": ["A"]}, {"id": "C", "depends": ["A"]},
+                     {"id": "D", "depends": ["B", "C"]})
+        self.assertEqual(unblocks(ts["A"], ts), 3)
+
+    def test_unblocks_skips_closed(self):
+        from ergon.priority import unblocks
+        ts = self.mk({"id": "A"}, {"id": "B", "depends": ["A"], "status": "done"},
+                     {"id": "C", "depends": ["A"], "status": "dropped"}, {"id": "D", "depends": ["A"]})
+        self.assertEqual(unblocks(ts["A"], ts), 1)
+
+    def test_unblocks_cycle_terminates(self):
+        from ergon.priority import unblocks
+        ts = self.mk({"id": "A", "depends": ["B"]}, {"id": "B", "depends": ["A"]})
+        self.assertEqual(unblocks(ts["A"], ts), 1)
+
+    def test_cod_neutral_and_clamped(self):
+        from ergon.priority import cod
+        for v in (None, "", "junk", "nan"):
+            self.assertEqual(cod({"cod": v}), 50)
+        self.assertEqual(cod({}), 50)
+        self.assertEqual(cod({"cod": "80"}), 80)
+        self.assertEqual(cod({"cod": 150}), 100)
+        self.assertEqual(cod({"cod": "-5"}), 0)
+
+    def test_score(self):
+        from ergon.priority import score
+        ts = self.mk({"id": "A", "cod": "30"}, {"id": "B", "depends": ["A"]})
+        self.assertEqual(score(ts["A"], ts), (30 + 60) / 3)
+
+    def test_sonnet_with_two_dependents_outranks_haiku_at_mid_cod(self):
+        from ergon.priority import score
+        ts = self.mk({"id": "A", "cod": 50}, {"id": "B", "depends": ["A"]}, {"id": "C", "depends": ["A"]},
+                     {"id": "H", "tier": "haiku", "cod": 50})
+        self.assertGreater(score(ts["A"], ts), score(ts["H"], ts))
+
+    def test_pin_buckets(self):
+        from ergon.priority import sort_key
+        ts = self.mk({"id": "T-1", "pin": "last", "cod": 100}, {"id": "T-2", "cod": 10},
+                     {"id": "T-3", "pin": "first", "cod": 0}, {"id": "T-4", "pin": "bogus", "cod": 40})
+        order = sorted(ts.values(), key=lambda t: sort_key(t, ts))
+        self.assertEqual([t["id"] for t in order], ["T-3", "T-4", "T-2", "T-1"])
+
+    def test_equal_score_tie_breaks_on_tier_then_id(self):
+        from ergon.priority import sort_key
+        # haiku cod 20 -> 20; sonnet cod 60 -> 20
+        ts = self.mk({"id": "T-9", "tier": "haiku", "cod": 20}, {"id": "T-2", "cod": 60},
+                     {"id": "T-1", "cod": 60})
+        order = sorted(ts.values(), key=lambda t: sort_key(t, ts))
+        self.assertEqual([t["id"] for t in order], ["T-9", "T-1", "T-2"])
+
+    def test_digest_ignores_priority_fields(self):
+        from ergon.tasks import brief_digest
+        t = {"id": "T-1", "title": "x", "tier": "sonnet", "touches": ["a"], "_body": "## What\n\nx\n"}
+        base = brief_digest(t)
+        for extra in ({"cod": "90"}, {"cod_why": "because"}, {"graded": "2026-11-17 abc"}, {"pin": "first"}):
+            self.assertEqual(brief_digest({**t, **extra}), base)
+
+
+class TestPriorityOrder(Project):
+    def setcod(self, tid, cod, pin=None):
+        f = self.task_file(tid)
+        extra = f"cod: {cod}\n" + (f"pin: {pin}\n" if pin else "")
+        f.write_text(f.read_text().replace("\ntier:", "\n" + extra + "tier:", 1))
+
+    def order(self, *cmd):
+        out = self.ergon(*cmd).stdout
+        return re.findall(r"(?:would run  |^  )(T-\d+)", out, flags=re.M)
+
+    def test_next_puts_the_task_that_unblocks_others_first(self):
+        self.ergon("new", "task", "Haiku loose", "--tier", "haiku")
+        self.ergon("new", "task", "Sonnet root", "--tier", "sonnet")
+        self.ergon("new", "task", "Dep one", "--tier", "opus")
+        self.ergon("new", "task", "Dep two", "--tier", "opus")
+        for i in (1, 2, 3, 4):
+            stamp(self.task_file(f"T-00{i}"))
+        for i in (3, 4):
+            f = self.task_file(f"T-00{i}")
+            f.write_text(re.sub(r"^depends:.*$", "depends: [T-002]", f.read_text(), flags=re.M))
+        self.setcod("T-001", 10)  # sonnet beats haiku only while cod < 25: (c+2*25)/3 > c
+        self.setcod("T-002", 10)
+        out = self.ergon("next").stdout
+        self.assertEqual(self.order("next")[:2], ["T-002", "T-001"], out)
+        self.assertIn("unblocks 2", out)
+        self.assertIn("p=", out)
+
+    def test_dry_run_uses_sort_key_order(self):
+        self.ergon("new", "task", "Low", "--tier", "haiku")
+        self.ergon("new", "task", "High", "--tier", "haiku")
+        self.ergon("new", "task", "Last", "--tier", "haiku")
+        for i in (1, 2, 3):
+            stamp(self.task_file(f"T-00{i}"))
+        self.setcod("T-001", 10)
+        self.setcod("T-002", 90)
+        self.setcod("T-003", 100, "last")
+        self.assertEqual(self.order("dispatch", "--dry-run"), ["T-002", "T-001", "T-003"])
+        self.assertIn("pinned last", self.ergon("next").stdout)
+
+    def test_ungraded_keeps_old_order_within_tier_and_cheaper_tiers_first(self):
+        for title, tier in (("O", "opus"), ("S1", "sonnet"), ("H1", "haiku"), ("S2", "sonnet"), ("H2", "haiku")):
+            self.ergon("new", "task", title, "--tier", tier)
+        for i in range(1, 6):
+            stamp(self.task_file(f"T-00{i}"))
+        self.assertEqual(self.order("next"), ["T-003", "T-005", "T-002", "T-004", "T-001"])

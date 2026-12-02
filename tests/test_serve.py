@@ -312,6 +312,21 @@ class TestServe(ServeFixture):
         self.assertNotIn("<svg class=depmap", page)
         self.assertIn("<p class=muted>no open task in this epic</p>", page)
 
+    def test_epic_page_shows_epic_file(self):
+        # T-430: status, Frontmatter table and the brief as markdown sit under the h1, before the map
+        f = next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f.write_text(f.read_text() + f"\n## Why\n\n- **bold** see T-001\n\n{HOSTILE}\n")
+        page = self.req("GET", "/e/E-001")[2]
+        top = page.split("<h2>Dependency map</h2>")[0]
+        self.assertRegex(top, r'<span class="status st-\w+">')
+        for k in ("id", "title", "status", "created", "approved"):
+            self.assertIn(f"<th>{k}</th>", top)
+        self.assertIn("<h2>Frontmatter</h2>", top)
+        self.assertIn("<h2>Brief</h2>", top)
+        self.assertIn("<strong>bold</strong>", top)
+        self.assertIn('href="/t/T-001"', top.split("<h2>Brief</h2>")[1])
+        self.assertNotIn(HOSTILE, page)
+
     def test_epic_page_and_review_architecture(self):
         # T-307: the newest arch file drawn before and after on /e/E-001 and in /review's E-001 section
         from ergon import concepts as K

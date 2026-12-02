@@ -131,9 +131,10 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   way, `--crux "<what the choice turns on> | Settled by: <fact>"`. A bugfix, refactor or chore needs
   none, and outside an agent shell plain `--option "<approach>"` text writes an unmarked numbered
   list. A human picks lens options by name, one lens or several to combine them (`ergon choose T-NNN
-  operator minimal` writes `Chosen: minimal + operator by <name> <date>`, lenses in lens order: the
-  worker builds what the named options share and takes each one's distinct part), a numbered list by
-  exactly one number (`ergon choose T-NNN <N>`), or `ergon choose T-NNN --own "<text>"` for an
+  operator minimal` asks what the combination builds and writes `Chosen: minimal + operator by
+  <name> <date> — <what it builds>`, lenses in lens order: the worker builds that text, since the
+  named options can contradict on the crux's own axis; no answer refuses the pick and writes
+  nothing), a numbered list by exactly one number (`ergon choose T-NNN <N>`), or `ergon choose T-NNN --own "<text>"` for an
   approach of their own (`ergon choose T-NNN` alone offers the options and takes lens names, a
   number or their own words, as `c` in `review -i` does). It refuses an unknown or repeated lens, a
   lens on a numbered list and a number on lens options. It is gated like `approve`: it refuses

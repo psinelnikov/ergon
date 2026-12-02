@@ -843,6 +843,21 @@ def epic_dep_map(eid, tasks):
                                                             "components its touches fall in." if cmap else "") + "</p>")
 
 
+def epic_file_block(e, tasks):
+    """Status line, Frontmatter table and Brief of EPIC.md, as task_page renders a task file.
+    Invariant: every value goes through esc() (link_ids/markdown escape first), so nothing raw survives."""
+    st = str(e.get("status") or "")
+    out = [f'<p><span class="status st-{esc(st)}">{esc(st)}</span></p>',
+           "<h2>Frontmatter</h2><div class=table><table><tbody>"]
+    for k in (k for k in e if not k.startswith("_")):
+        v = e[k]
+        v = ", ".join(v) if isinstance(v, list) else str(v)
+        out.append(f"<tr><th>{esc(k)}</th><td class=why>{link_ids(esc(v), tasks)}</td></tr>")
+    out.append("</tbody></table></div>")
+    out.append(f'<h2>Brief</h2><div class=brief>{markdown(e.get("_body") or "", tasks)}</div>')
+    return "".join(out)
+
+
 def epic_page(eid, nonce, now=None):
     epics = _tasks.load(_config.EPICS)
     e = epics.get(eid)
@@ -858,7 +873,7 @@ def epic_page(eid, nonce, now=None):
 
     tl = _timeline.build(rows, tasks, eid, now or time.time(), tokens)
     b = [f'<div class=top><a href="/">← board</a><span class=crumb>{esc(_config.HOME.name)}</span></div>',
-         f'<h1>{esc(eid)} {esc(e.get("title"))}</h1>', epic_dep_map(eid, tasks),
+         f'<h1>{esc(eid)} {esc(e.get("title"))}</h1>', epic_file_block(e, tasks), epic_dep_map(eid, tasks),
          f'<h2>Architecture</h2>{arch_block(eid, e, tasks)}']
     jb = journal_block(eid, tasks) + breakdown_block(eid, e)
     if not tl["lanes"]:

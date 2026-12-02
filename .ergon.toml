@@ -12,7 +12,6 @@ interval = 30
 # map = "map"                   # cards whose "-> task T-NNN" links `check` keeps honest
 # log = "TODO.md"               # the log a task's `source: TODO.md:<line>` cites
 # retired = "tasks/audit-retired.txt"   # `term | gate | note` rows for `audit`
-# worker_rules = "tasks/WORKER.md"      # inlined into every dispatched worker's prompt
 
 # A separate repo checked out inside this one that tasks may change, e.g. a public product
 # repo next to a private install. Each dispatched task touching it gets its own worktree of it.

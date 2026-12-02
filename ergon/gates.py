@@ -53,6 +53,13 @@ def setf(args):
                          "and `RESULT: asking`")
     if not is_task and new_status == "done":
         raise SystemExit(f"close epics with `ergon finish {args.id}` (it merges the epic branch)")
+    setting = {kv.partition("=")[0] for kv in args.pairs}
+    for n, line in item.get("_bad", []):  # a nested list like `depends: [[T-1]]` (T-429) isn't read: name it
+        # unless this set replaces that key
+        key_of = line.partition(":")[0].strip()
+        if re.search(r"\[\s*\[", line) and key_of not in setting:
+            raise SystemExit(f"{item['_path'].name}:{n}: nested list can't be read: {line.strip()!r}; "
+                             f"fix it by hand, e.g. `{key_of}: [T-1, T-2]`")
     for kv in args.pairs:
         key, _, val = kv.partition("=")
         if key == "approved":
@@ -110,8 +117,8 @@ def setf(args):
             why = _tasks.epic_problem(epic, _gitops.approvals())
             if why:
                 raise SystemExit(f"{args.id} can't start: {why}")
-        if key in ("depends", "touches"):
-            val = [v for v in val.split(",") if v]
+        if key in ("depends", "touches"):  # `[T-1, T-2]`, `T-1,T-2` and `[]` alike: the bare items, each stripped
+            val = [v.strip() for v in val.strip().strip("[]").split(",") if v.strip()]
         if is_task and key == "touches":  # function-level entries, `path/::fn` (T-145)
             bad = _concepts.touch_problems({"touches": val})
             if bad:
@@ -119,9 +126,9 @@ def setf(args):
             for note in _concepts.fn_notes({"touches": val}, _concepts.fn_map()):
                 print(f"{args.id}: touches: {note}", file=sys.stderr)
         item[key] = val
-    if epic and new_status:
+    if epic and new_status == "doing":  # only starting work is tied to the branch's checkout (T-451)
         try:
-            _gitops.enter_epic(epic, starting=new_status == "doing")
+            _gitops.enter_epic(epic, starting=True)
         except _gitops.GitError as err:
             raise SystemExit(str(err))
     if is_task and any(kv.partition("=")[0] == "epic" for kv in args.pairs):
@@ -1151,8 +1158,10 @@ def choose_task(t, picks=None, own=None, approves=False):
     on a lens section, exactly one number on a numbered one, or the human's own text; with none,
     ask), print it and confirm; then write or replace the section's `Chosen:` line (lenses in LENSES
     order, joined by ` + `) and record a `chosen` row (`option` and `text`, plus `options`, the
-    lenses, for a lens choice). With `approves` (`ergon choose`) the confirmation covers the
-    approval too, and once the choice is written the task is stamped as `approve` would stamp it;
+    lenses, for a lens choice). Several lenses also ask what the combination builds, written on the
+    line after ` — ` and recorded as `builds` (T-401): no answer refuses the pick, writing nothing.
+    With `approves` (`ergon choose`) the confirmation covers the approval too, and once the choice
+    is written the task is stamped as `approve` would stamp it;
     returns stamp_approved's waiting list, and a stamping failure leaves the choice written.
     Never touches tier, touches: or accept:. Raises SystemExit, writing nothing, if any of that
     fails or isn't confirmed."""
@@ -1181,7 +1190,7 @@ def choose_task(t, picks=None, own=None, approves=False):
             picks = words  # a number or lens names, checked below like the command line's
         else:
             own = got
-    lenses = None
+    lenses, builds = None, ""
     if own is not None:
         text = _questions.note_line(_worker.md_trim(own))
         if not text:
@@ -1199,9 +1208,13 @@ def choose_task(t, picks=None, own=None, approves=False):
         lenses = _tasks.lens_order(named)
         option, text = " + ".join(lenses), " + ".join(by_lens[x] for x in lenses)
         what = option + "".join(f"\n  {by_lens[x]}" for x in lenses)
-        if len(lenses) > 1:
-            what += ("\n(a combination: the worker builds what these options share and takes each one's "
-                     "distinct part)")
+        if len(lenses) > 1:  # the options may contradict on the crux's axis: the human says what the pair builds
+            builds = _questions.note_line(_worker.md_trim(ask(
+                f"\n{option}: a combination. What does it build (the worker builds exactly this)? ")))
+            if not builds:
+                raise SystemExit(f"{tid}: a combination needs what it builds (the worker would otherwise guess "
+                                 f"what the pair means); nothing written")
+            what += f"\n  combined: {builds}"
     else:
         if any(not p.isdigit() for p in picks):
             raise SystemExit(f"{tid}: its options are a numbered list, chosen by number, not lens: pick one "
@@ -1217,13 +1230,13 @@ def choose_task(t, picks=None, own=None, approves=False):
         t = _tasks.load(_config.ITEMS).get(tid)
         if not t or t["status"] != "proposed" or not _tasks.has_options(t):
             raise SystemExit(f"{tid} is now {t['status'] if t else 'gone'}; nothing written")
-        if lenses and _tasks.lens_choice_problems(_tasks.options(t)[0], lenses):
+        if lenses and _tasks.lens_choice_problems(_tasks.options(t)[0], lenses, builds):
             raise SystemExit(f"{tid}'s options changed meanwhile; nothing written")
         t["_body"] = _tasks.set_chosen(t["_body"], _tasks.chosen_line(lenses or option, approver(),
-                                                                      _tasks.today(), text))
+                                                                      _tasks.today(), builds or text))
         _tasks.dump(t, _tasks.TASK_KEYS)
         _history.record("chosen", t, by=approver(), option=option, text=text,
-                        **({"options": lenses} if lenses else {}))
+                        **({"options": lenses} if lenses else {}), **({"builds": builds} if builds else {}))
     if not approves:
         print(f"{tid}: chose {option if lenses else what} — approve it with `ergon approve {tid}` "
               "or [a] in `review -i`")

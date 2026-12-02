@@ -1016,12 +1016,17 @@ def run_dispatch(args):
         --budget-total), then finish_epic under the lock."""
         eid = e["id"]
         st = pstate()
-        if st and not st["ok"]:  # the resolver is a call too: none starts past budget_cap
-            print(f"  {eid} is complete but not merged: no resolver, {_budget.cap_line(st)}. Merge it by hand, or run "
-                  f"`ergon finish {eid} --resolve`")
-            return
+        capped = bool(st and not st["ok"])  # the resolver and a fix worker are calls too: none starts past budget_cap
         try:
-            ok, why = _epic_conflict.resolve_epic(e, args, info)
+            if capped and _gitops.branch_exists(_gitops.epic_branch(e)) \
+                    and _gitops.merge_tree(_config.MAIN, _gitops.epic_branch(e))[0] is None:
+                print(f"  {eid} is complete but not merged: no resolver, {_budget.cap_line(st)}. Merge it by hand, or run "
+                      f"`ergon finish {eid} --resolve`")
+                return
+            ok, why = (True, "") if capped else _epic_conflict.resolve_epic(e, args, info)
+            if ok:  # a clean merge into a moved trunk: the gates run on it first (T-435)
+                ok, why2 = _epic_conflict.gate_epic(e, args, info, agent=bool(_config.CONFLICT_ROUNDS) and not capped)
+                why = why2 or why
         except Exception as err:  # noqa: BLE001 - the task has landed: an epic that won't finish never takes it down
             ok, why = False, f"the resolver crashed: {err}"
         finally:
@@ -1226,6 +1231,8 @@ def run_dispatch(args):
                 if verdict == "done" and e and _gitops.epic_complete(e["id"], _tasks.load(_config.ITEMS)):
                     try:
                         _gitops.finish_epic(e["id"])
+                    except _gitops.StaleGateError:
+                        epic_conflict = e  # clean but the trunk moved: finish_resolved gates the merge first (T-435)
                     except _gitops.ConflictError as err:
                         # the epic's branch conflicts with the trunk: its resolver runs once, outside the lock (T-096)
                         stop = (round_stop(info, info.get("round_cost", info.get("cost", 0)), 2, kind="conflict")
@@ -1332,6 +1339,12 @@ def run_dispatch(args):
                 n = min(len(px), len(pg))
                 if px[:n] == pg[:n] or (g in _config.GATE_FILES and _weakening.gate_file_hit(x)):
                     return f"{x} is a " + ("gate file" if g in _config.GATE_FILES else "reproduction path")
+        # Different bases stay held (T-438, Chosen: defer). Two bases only meet when the epic finishes, and
+        # that is where a collision shows up: a clean merge into a moved trunk is gated (T-435, gate_epic),
+        # but with cold context and no owning worker. Whether to relax this waits on how often those
+        # gated epic merges go red: `verify` rows with `merged: true`, `task` null and the epic set.
+        # Invariant: this check comes after the gate-file/repro/no-touches holds, so a held row names those
+        # first whatever the bases.
         ea, eb = (t.get("epic") if t.get("epic") in epics else None for t in (a, b))
         if ea != eb:
             return f"different bases ({ea or _config.MAIN} and {eb or _config.MAIN})"
@@ -1539,6 +1552,7 @@ def run_dispatch(args):
         fu_launched = 0  # auto-approved follow-ups launched, bounded by follow_ups
         limit_wait = False
         awake = _awake.WakeHold()  # the device stays awake exactly while `running` is non-empty (T-400)
+        next_dim, dim_said = 0.0, False  # T-418: while it is, a closed lid sleeps the display
         probe_limited_said = False  # a scan's probe already reported the limit still holding
         capped_said = set()  # (cap, task id) pairs already reported as held back by a cap
         held_by_cap = held_said = False  # budget_cap holds launches this scan; said so since it began to
@@ -1787,6 +1801,18 @@ def run_dispatch(args):
                         next_beat = time.monotonic() + args.interval
                     scan = False
                     awake.want(bool(running))  # up with the first running slot, down with the last
+                    if running and time.monotonic() >= next_dim:
+                        # T-418: the hold keeps a closed-lid device working and its panel lit; sleep
+                        # it (again each DIM_EVERY, so a spurious wake doesn't leave it on). An
+                        # external display means clamshell mode — a watched screen — so it stays.
+                        next_dim = time.monotonic() + _awake.DIM_EVERY
+                        if _awake.lid_closed() and _awake.external_display() is False:
+                            _awake.display_sleep()
+                            if not dim_said:
+                                print("  lid      closed: the display sleeps while workers run", flush=True)
+                                dim_said = True
+                        else:
+                            dim_said = False
                     # nothing running means no worker can file a follow-up now, and the scan above has launched any ready
                     # budget_cap ends a run that isn't --watch; --watch waits for its spend to free up
                     over = stopping or capped or launched >= args.max or (held_by_cap and not args.watch)

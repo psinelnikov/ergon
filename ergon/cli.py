@@ -64,6 +64,10 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                --resolve: if the branch conflicts with the trunk, a resolver
                                agent merges the trunk in, in the epic's worktree; its merge is
                                checked and the trunk's gates run there before anything merges
+                               A clean merge into a trunk that moved since the epic branched gets
+                               the trunk merged into the branch in its worktree and the gates run
+                               there first (T-435); a red stops the finish with the gate output
+                               (with --resolve, a fix worker gets conflict_rounds tries first)
   ergon approve ID [ID ...]    HUMAN ONLY, real terminal. An epic ID approves its brief when it's
                                proposed, or in shared mode open with no signed approval that
                                verifies (an old epic with no approved: stamp counts as approved
@@ -86,9 +90,10 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
   ergon choose ID LENS [LENS ...] | N | --own "<text>"
                                HUMAN ONLY, real terminal. Pick a proposed task's ## Options (none
                                given offers them): on lens options, one lens or several to combine
-                               them (`ergon choose T-1 operator minimal` writes `Chosen: minimal +
-                               operator by <name> <date>`; the worker builds what they share and
-                               takes each one's distinct part); on a numbered list, one number
+                               them (`ergon choose T-1 operator minimal` asks what the combination
+                               builds and writes `Chosen: minimal + operator by <name> <date> —
+                               <what it builds>`; the worker builds exactly that, and no answer
+                               writes nothing); on a numbered list, one number
                                (`Chosen: N by …`). Written as the section's first line, with a
                                `chosen` history row — and a confirmed choice approves the task
                                (a task with options and no choice can't be approved, and `check`
@@ -783,8 +788,9 @@ def main():
     ch.add_argument("id")
     ch.add_argument("picks", nargs="*", metavar="LENS|N",
                     help="lens options: one or more lens names (minimal, durable, operator, risk, defer); several "
-                         "combine them into `Chosen: <lens> + <lens>`, and the worker builds what they share and "
-                         "takes each one's distinct part. A numbered list: exactly one number. Leave it and --own "
+                         "combine them: it asks what the combination builds and writes `Chosen: <lens> + <lens> "
+                         "by <name> <date> — <what it builds>`, which the worker builds (no answer writes nothing). "
+                         "A numbered list: exactly one number. Leave it and --own "
                          "out to pick")
     ch.add_argument("--own", metavar="TEXT", help="your own approach instead of a listed one")
     r = sub.add_parser("reject")
@@ -1013,7 +1019,7 @@ def run(args):
             args.tier = args.epic = None
             args.all = False
         _tasks.board(args)
-    elif args.cmd == "finish" and args.resolve:  # the resolver runs for minutes: it takes the lock only to merge
+    elif args.cmd == "finish":  # the resolver and the gates on the merge run for minutes: the lock is taken only to merge
         _epic_conflict.finish_resolve(args)
     elif args.cmd in ("set", "start", "finish", "tidy"):  # read, then write state: one at a time
         with _gitops.state_lock():

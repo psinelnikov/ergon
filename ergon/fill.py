@@ -36,6 +36,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config as _config
+from . import found as _found
 from . import gitops as _gitops
 from . import grade as _grade
 from . import history as _history
@@ -324,7 +325,7 @@ def run_batch(batch, tasks, epics, model, budget=None, where=None, folder=None):
                          f"({_grade.reply_verdict(d.get('result'))}); nothing written "
                          f"for {' '.join(batch)}:\n{str(d.get('result'))[:500]}")
     dropped = sorted(k for k in got["tasks"] if k not in batch)
-    written, skipped, notes = {}, [], {}
+    written, skipped, notes, inherited = {}, [], {}, []
     with _gitops.state_lock():
         now = _tasks.load(_config.ITEMS)
         for i, want in batch.items():
@@ -341,10 +342,12 @@ def run_batch(batch, tasks, epics, model, budget=None, where=None, folder=None):
             if wrote:
                 path.write_text(new)
                 written[i] = wrote
+                if "touches" in wrote and _found.inherit_after_fill(i):
+                    inherited.append(i)
                 if note:
                     notes[i] = note
     row = {"tasks": list(batch), "asked": batch, "base": where, "cost": d.get("total_cost_usd"), "written": written,
-           "skipped": skipped, "dropped": dropped, "raised": notes, "prompt": text, "reply": d.get("result")}
+           "skipped": skipped, "dropped": dropped, "raised": notes, "inherited": inherited, "prompt": text, "reply": d.get("result")}
     return row
 
 

@@ -309,8 +309,8 @@ Crux: whether lookups must be fast now or can wait
 ```
 
 Only `ergon choose` writes the `Chosen:` line above the options. A worker builds the chosen option:
-the line is part of its brief. A line naming several lenses means build what the named options share
-and take each one's distinct part. Optional fact fields (`Size:`, `Assumes:`, `Checked:` …),
+the line is part of its brief. A line naming several lenses means build what its ` — ` text says the
+combination builds. Optional fact fields (`Size:`, `Assumes:`, `Checked:` …),
 `Settled by:` and what `check` fails are in `options.md`.
 
 Frontmatter is a small YAML subset: `key: value` lines, quoted scalars (`status: "ready"` reads as
@@ -464,8 +464,10 @@ edits existing ones.
   it again. If the branch is already checked out somewhere, `start` just tells you where.
 - **Work.** Work an epic in the checkout that has its branch. Task files are shared by every
   worktree (they live in the main checkout). Every commit for the epic's tasks goes on that branch,
-  including nested-repo gitlink bumps, and cites the task ID. Once the branch exists, `set` refuses
-  status changes on the epic's tasks from any other branch. Marking a non-`human` task `done` warns
+  including nested-repo gitlink bumps, and cites the task ID. Once the branch exists, `set
+  status=doing` on the epic's tasks is refused from any other branch (it names where the branch is
+  checked out); other status moves (`ready`, `blocked`, `done`, `dropped`) work from any checkout.
+  Marking a non-`human` task `done` warns
   if no commit on the branch cites it.
 - **Several epics at once.** One worktree per epic, one session (or dispatch run) per worktree.
   `new`, `set`, `start`, `finish` and each dispatch step take a lock on `<state>/items/.lock`. Epics
@@ -485,6 +487,11 @@ edits existing ones.
   checks its merge and runs the trunk's gates before it finishes. Dispatch runs the same resolver
   when a task's landing completes an epic whose branch conflicts. Details: `gates.md`, "An epic's
   conflict with the trunk".
+- **A clean merge into a moved trunk is gated (T-435).** When gates are set and the trunk has moved
+  since the epic branched, `ergon finish E-00N` (and dispatch's auto-finish, and `--resolve` after
+  its resolver) first merges the trunk into the epic branch in its worktree and runs the trunk's
+  gates there; a red puts the branch back and stops the finish with the gate output, and nothing
+  merges. Details: `gates.md`, "A clean merge into a moved trunk".
 - Nested repos (gitlinks) aren't branched. Their commits land on their own default branch; the epic
   branch only carries the bumps.
 - **Dispatch needs only the branch, not the worktree.** Dispatch cuts the epic's branch as a ref and
