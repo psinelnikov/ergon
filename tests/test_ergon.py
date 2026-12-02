@@ -3167,6 +3167,57 @@ class TestDispatch(DispatchProject):
         self.assertIn("(cut from main, not checked out; ergon start E-001 opens a worktree)", out)
         self.assertFalse((self.root / ".claude" / "worktrees" / "E-001").exists())
 
+    PREPARE = """
+import sys
+sys.path.insert(0, %r)
+from pathlib import Path
+from ergon import config, dispatch
+config.configure(%r)
+epics = {"E-001": {"id": "E-001", "_path": Path(%r) / "tasks" / "epics" / "E-001-old" / "EPIC.md"}}
+base, wt, branch, pubs = dispatch.prepare({"id": "T-001", "epic": %s}, epics)
+print("BASE", base, wt)
+"""
+
+    def prepare(self, epic, check=True):
+        code = self.PREPARE % (str(ERGON.parent), str(self.root), str(self.root), repr(epic))
+        return sh(sys.executable, "-c", code, cwd=self.root, check=check, env=self.env)
+
+    def test_prepare_recuts_a_leftover_branch_whose_base_changed(self):
+        self.prepare("E-001")  # cuts epic/E-001-old and task/T-001 from it
+        sh("git", "commit", "--allow-empty", "-qm", "main moves on", cwd=self.root)
+        out = self.prepare(None).stdout  # the epic: was cleared; base is main now
+        self.assertIn("re-cut it from main", out)
+        self.assertIn("BASE main", out)
+        self.assertEqual(sh("git", "rev-parse", "task/T-001", cwd=self.root).stdout,
+                         sh("git", "rev-parse", "main", cwd=self.root).stdout)
+        sh("git", "merge-base", "--is-ancestor", "main", "task/T-001", cwd=self.root)
+        # a branch whose base is unchanged is reused as it is, work and all
+        sh("git", "commit", "--allow-empty", "-qm", "w (T-001)", cwd=self.root / ".claude" / "worktrees" / "T-001")
+        tip = sh("git", "rev-parse", "task/T-001", cwd=self.root).stdout
+        self.assertNotIn("re-cut", self.prepare(None).stdout)
+        self.assertEqual(sh("git", "rev-parse", "task/T-001", cwd=self.root).stdout, tip)
+
+    def test_prepare_refuses_a_stale_branch_with_work_of_its_own(self):
+        for dirty in (False, True):
+            with self.subTest(dirty=dirty):
+                wt = self.root / ".claude" / "worktrees" / "T-001"
+                sh("git", "worktree", "remove", "--force", str(wt), cwd=self.root, check=False)
+                sh("git", "branch", "-D", "task/T-001", cwd=self.root, check=False)
+                self.prepare("E-001")
+                sh("git", "commit", "--allow-empty", "-qm", "main moves on", cwd=self.root)
+                if dirty:
+                    (wt / "scratch.txt").write_text("x")
+                else:
+                    sh("git", "commit", "--allow-empty", "-qm", "work (T-001)", cwd=wt)
+                tip = sh("git", "rev-parse", "task/T-001", cwd=self.root).stdout
+                r = self.prepare(None, check=False)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("task/T-001", r.stderr)
+                self.assertIn("old base: epic/E-001-old", r.stderr)
+                self.assertIn("new base: main", r.stderr)
+                self.assertEqual(sh("git", "rev-parse", "task/T-001", cwd=self.root).stdout, tip)
+                self.assertTrue(wt.exists())
+
     def test_board_and_show_say_where_an_open_epic_is_checked_out(self):
         home = self.root / "tasks" / "epics" / "E-001-old"
         home.mkdir(parents=True)

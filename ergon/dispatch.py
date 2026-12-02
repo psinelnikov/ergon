@@ -836,10 +836,63 @@ def base_branch(t, epics):
     return b
 
 
+def _cut_from(branch):
+    """The ref name `branch` was created from, per its reflog ("branch: Created from X"), or None
+    when the reflog is gone or says something else (then the base is taken as unchanged)."""
+    try:
+        lines = _gitops.git("reflog", "show", "--format=%gs", f"refs/heads/{branch}").splitlines()
+    except _gitops.GitError:
+        return None
+    m = re.fullmatch(r"branch: Created from (\S+)", lines[-1]) if lines else None
+    return m.group(1) if m else None
+
+
+def _stale_base(t, base, branch):
+    """True if an existing `branch` was cut from a different base than `base` and may be re-cut
+    (clean worktree, no commit of its own citing t's ID). False if there's no branch, it was cut
+    from `base`, or it contains `base`. Raises GitError when the base changed but the branch holds
+    work, so the worker never gets the wrong base.
+    Invariant: "changed" means the reflog's creation ref differs from `base`; a base that merely
+    advanced (main moved on since the cut) is a rework of the same branch and is left alone."""
+    if not _gitops.branch_exists(branch):
+        return False
+    old = _cut_from(branch)
+    if old is None or old == base:
+        return False
+    try:
+        _gitops.git("merge-base", "--is-ancestor", base, branch)
+        return False
+    except _gitops.GitError:
+        pass
+    held = _gitops.worktrees().get(branch)
+    dirty = bool(held and _gitops.git("status", "--porcelain", "--untracked-files=all", raw=True, cwd=held).strip())
+    cited = f"({t['id']})"
+    own = [s for s in _gitops.git("log", "--format=%s", f"{base}..{branch}").splitlines() if cited in s]
+    if dirty or own:
+        raise _gitops.GitError(
+            f"{branch} was cut from an old base (old base: {old}; new base: {base}); "
+            f"{base} is not an ancestor of it, and "
+            f"{'its worktree has uncommitted changes' if dirty else 'it holds a commit citing ' + t['id']}. "
+            f"Fix by hand: move the work onto {base} (`git rebase {base} {branch}`), or discard it "
+            f"(`git worktree remove --force {held or '<worktree>'}` if one exists, then `git branch -D {branch}`) "
+            f"and dispatch again")
+    return True
+
+
 def prepare(t, epics):
     """Worktree + branch for t, reusing both if an earlier run left them, and the same in each
     companion t touches. Returns (base, wt, branch, pubs); pubs is [(companion, its worktree)]."""
     base, branch, wt = base_branch(t, epics), _config.TASK_BRANCH + t["id"], _config.WORKTREES / t["id"]
+    recut = _stale_base(t, base, branch)
+    if recut:
+        # Invariant: the branch holds none of this task's work and its worktree is clean, so
+        # nothing is lost by cutting both again from the current base.
+        held = _gitops.worktrees().get(branch)
+        if held:
+            _gitops.git("worktree", "remove", "--force", held)
+        _gitops.git("branch", "-D", branch)
+        print(f"{branch} was cut from a base that is no longer {base} and holds no work of {t['id']}; "
+              f"re-cut it from {base}")
     if _gitops.worktrees().get(branch):
         wt = Path(_gitops.worktrees()[branch])
     elif _gitops.branch_exists(branch):
