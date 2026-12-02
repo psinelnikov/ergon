@@ -9,6 +9,14 @@ worker_rules = ".ergon/WORKER.md" # inlined into every dispatched worker's promp
 jobs = 3
 interval = 30
 # budget = <usd per call>
+
+# An approval counts only if `ergon approve` signed it and the signature verifies
+# against the approvers file as committed on the trunk. The key needs a touch:
+# it lives in the Secure Enclave via Secretive, so `user.signingkey` is a
+# `key::` literal and `ergon approve` is run with
+# SSH_AUTH_SOCK=~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
+[signing]
+approvers = ".ergon/approvers"
 # map = "map"                   # cards whose "-> task T-NNN" links `check` keeps honest
 # log = "TODO.md"               # the log a task's `source: TODO.md:<line>` cites
 # retired = "tasks/audit-retired.txt"   # `term | gate | note` rows for `audit`
