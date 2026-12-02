@@ -13167,7 +13167,7 @@ class TestOptions(Project):
         self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 2)
         self.ergon("new", "task", "Human's", "--tier", "sonnet", "--single", why)  # a human may give it too
         r = self.ergon("check")
-        self.assertNotIn("warning:", r.stdout)
+        self.assertNotIn("warning: T-", r.stdout)  # the unsigned local-mode warning (T-446) is expected
         self.ergon("approve", "T-001", inp="y\n", env=self.human())  # no options: approved as usual
         self.assertEqual(self.status("T-001"), "ready")
 
