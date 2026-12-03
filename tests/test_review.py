@@ -595,7 +595,10 @@ class TestReproSandbox(DispatchProject):
         was = task.read_text()
         cases = [("a file outside", f"echo escaped > {self.outside}/escaped.txt; exit 1",
                   lambda: self.assertFalse((self.outside / "escaped.txt").exists())),
-                 ("a task file, as `ergon set` writes it", f"echo 'status: done' >> {task}; exit 1",
+                 # T-463: the guard refuses a command that names the task file; spelled so the guard can't
+                 # read it, the sandbox still refuses the write
+                 ("a task file, as `ergon set` writes it, hidden from the guard",
+                  f"python3 -c \"open(bytes.fromhex('{str(task).encode().hex()}').decode(), 'a').write('status: done')\"",
                   lambda: self.assertEqual(task.read_text(), was)),
                  ("a git ref, a write the guard refuses", "git branch t391-escape",
                   lambda: self.assertEqual(sh("git", "branch", "--list", "t391-escape", cwd=self.root).stdout, ""))]
@@ -603,12 +606,87 @@ class TestReproSandbox(DispatchProject):
             with self.subTest(name):
                 row, why, fixable = self.check(cmd)
                 unchanged()
-                self.assertIs(fixable, False)
+                self.assertIs(fixable, False, why)
                 self.assertFalse(row["kept"])
                 self.assertNotIn(row["exit"], (0, None))
                 self.assertIn(row["sandbox"], ("sandbox-exec", "bwrap"))
-                self.assertIn(f"after its sandbox ({row['sandbox']}) refused a write: it may write only in its "
-                              "scratch worktree and its own temp directory, so a red caused by that proves nothing", why)
+                self.assertIn(self.denied_why(row), why)
+
+    @staticmethod
+    def denied_why(row):
+        return (f"after its sandbox ({row['sandbox']}) refused it a write, a read or the network: it may write only "
+                "in its scratch worktree and its own temp directory, reach no network but loopback and read no "
+                "credentials, so a red caused by that proves nothing")
+
+    @unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux)")
+    def test_credential_reads_and_the_network_are_denied_and_prove_nothing(self):
+        """T-463: `cat ~/.ssh/id_rsa` (and the other credential paths) and a connection beyond loopback fail
+        inside the sandbox, and a red they caused blocks, never kept."""
+        home = Path(self.tmp.name) / "home"
+        (home / ".ssh").mkdir(parents=True)
+        (home / ".ssh" / "id_rsa").write_text("T463-PRIVATE-KEY\n")
+        (home / ".aws").mkdir()
+        (home / ".aws" / "credentials").write_text("T463-AWS\n")
+        (home / ".netrc").write_text("T463-NETRC\n")
+        self.env["HOME"] = str(home)
+        connect = ("python3 -c \"import socket; s = socket.socket(); s.settimeout(5); "
+                   "s.connect(('1.1.1.1', 80)); print('T463-' + 'CONNECTED')\"")
+        cases = [("cat ~/.ssh/id_rsa", "cat ~/.ssh/id_rsa"),
+                 ("~/.aws and ~/.netrc", "cat ~/.aws/credentials || cat ~/.netrc"),
+                 ("curl example.com", "curl -sS -m 10 http://example.com/"),
+                 ("a connection to an IP beyond loopback", connect)]
+        for name, cmd in cases:
+            with self.subTest(name):
+                row, why, fixable = self.check(cmd)
+                self.assertIs(fixable, False, why)
+                self.assertFalse(row["kept"])
+                self.assertNotIn(row["exit"], (0, None))
+                self.assertIn(self.denied_why(row), why)
+                self.assertNotRegex(why, r"T463-(PRIVATE-KEY|AWS|NETRC|CONNECTED)")
+
+    @unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux)")
+    def test_loopback_still_answers(self):
+        """T-463: a server bound to 127.0.0.1 inside the sandbox still answers a client inside it."""
+        server = ("import socket, threading; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); "
+                  "threading.Thread(target=lambda: s.accept()[0].sendall(b'T463-LOOPBACK'), daemon=True).start(); "
+                  "c = socket.create_connection(s.getsockname(), timeout=5); print(c.recv(64).decode())")
+        row, why, fixable = self.check(f'python3 -c "{server}"; exit 3')
+        self.assertIs(fixable, True, why)
+        self.assertEqual((row["exit"], row["kept"]), (3, True))
+        self.assertIn("T463-LOOPBACK", why)
+
+    @unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux)")
+    def test_the_environment_is_scrubbed(self):
+        """T-463: a *_KEY / *_TOKEN variable in dispatch's environment doesn't reach the REPRO; PATH and
+        HOME do, and the dropped names (never the values) are in its log."""
+        self.env.update(T463_API_KEY="T463-SECRET-KEY", GITHUB_TOKEN="T463-SECRET-TOKEN", T463_PLAIN="T463-KEPT")
+        row, why, fixable = self.check('env; test -n "$PATH" && test "$HOME" = "' + self.env["HOME"] + '" '
+                                       '&& test -z "$T463_API_KEY$GITHUB_TOKEN" && exit 3')
+        self.assertIs(fixable, True, why)
+        self.assertEqual((row["exit"], row["kept"]), (3, True))
+        log = (self.root / row["log"]).read_text()
+        self.assertNotIn("T463-SECRET", log)
+        self.assertIn("T463_PLAIN=T463-KEPT", log)  # a name that looks like nothing is kept
+        self.assertRegex(log, r"env: dropped \d+ credential-looking variable\(s\): .*\bGITHUB_TOKEN\b")
+        self.assertRegex(log, r"env: dropped .*\bT463_API_KEY\b")
+
+    def test_a_command_the_guard_refuses_never_runs(self):
+        """T-463: the REPRO passes the guard's Bash check first (no sandbox needed to show it: the
+        refused command blocks before one starts). A refusal blocks the task with no fix round."""
+        task = self.task_file("T-001")
+        cases = [("a human-only command", f"ergon approve T-001; touch {self.outside}/ran.txt; false",
+                  "are human-only"),
+                 ("a task file written from the shell", f"echo 'status: done' >> {task}; "
+                  f"touch {self.outside}/ran.txt; false", "don't write task files from the shell")]
+        for name, cmd, part in cases:
+            with self.subTest(name):
+                row, why, fixable = self.check(cmd, box="('none', ['env'])")  # unconfined: only the guard stops it
+                self.assertFalse((self.outside / "ran.txt").exists())  # never ran
+                self.assertIs(fixable, False)
+                self.assertEqual((row["exit"], row["kept"]), (None, False))
+                self.assertIn("is refused by the guard's Bash check, as the reviewer's own tool call would be, so "
+                              "it never ran: ", why)
+                self.assertIn(part, why)
 
     @unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux)")
     def test_writes_in_the_scratch_tree_and_its_temp_run(self):
@@ -637,13 +715,73 @@ class TestReproSandbox(DispatchProject):
 
     def test_unconfined_change_to_the_task_tree_still_blocks(self):
         """The tree_state check stays behind the sandbox: a REPRO that got a write through anyway blocks."""
-        row, why, fixable = self.check("echo more >> ../../../T-001.txt; false", box="('none', ['env'])")
+        # spelled so the guard's Bash check (T-463), which refuses a write to the main checkout, can't read it
+        hidden = "../../../T-001.txt".encode().hex()
+        row, why, fixable = self.check(f"python3 -c \"open(bytes.fromhex('{hidden}').decode(), 'a').write('more')\"; false",
+                                       box="('none', ['env'])")
         self.assertIs(fixable, False)
         self.assertEqual((row["exit"], row["kept"]), (1, False))
         self.assertIn("changed the task's branch or worktree, which it must leave as they were", why)
 
 
 class TestReproUnits(unittest.TestCase):
+    def test_scrub_env_drops_credentials_and_keeps_the_toolchain(self):
+        """T-463: credential-looking names go; PATH, HOME, LC_*, XDG_*, git's identity and its env config stay."""
+        from ergon import repro
+        env, dropped = repro.scrub_env({
+            "PATH": "/bin", "HOME": "/h", "LC_ALL": "C", "XDG_SESSION_ID": "1", "TMPDIR": "/t", "GIT_AUTHOR_NAME": "A",
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "gc.auto", "GIT_CONFIG_VALUE_0": "0", "VIRTUAL_ENV": "/v",
+            "ANTHROPIC_API_KEY": "s", "OPENAI_BASE_URL": "s", "AWS_PROFILE": "s", "GITHUB_TOKEN": "s", "npm_token": "s",
+            "DB_PASSWORD": "s", "MY_SECRET": "s", "SSH_AUTH_SOCK": "s", "GOOGLE_APPLICATION_CREDENTIALS": "s"})
+        self.assertEqual(sorted(env), sorted(["PATH", "HOME", "LC_ALL", "XDG_SESSION_ID", "TMPDIR", "GIT_AUTHOR_NAME",
+                                              "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "VIRTUAL_ENV"]))
+        self.assertEqual(len(dropped), 9)
+
+    def test_sandbox_argv_denies_network_and_credential_reads(self):
+        """T-463: both sandboxes' argv, whatever platform runs the test: sandbox-exec's profile denies the
+        network but loopback and reads of the credential paths (passed as params); bwrap unshares the
+        network and binds mode-000 stand-ins over the credential paths that exist, removed after."""
+        import os
+        import stat
+        import tempfile
+        from unittest import mock
+        from ergon import repro
+        with tempfile.TemporaryDirectory() as d:
+            home, tree = Path(d) / "home", Path(d) / "tree"
+            (home / ".ssh").mkdir(parents=True)
+            (home / ".netrc").write_text("x")
+            tree.mkdir()
+            tmp = Path(tempfile.mkdtemp(dir=d))
+            with mock.patch.dict(os.environ, {"HOME": str(home)}), \
+                    mock.patch.object(repro.shutil, "which", lambda name: f"/usr/bin/{name}"):
+                creds = repro.repro_cred_paths()
+                self.assertIn(os.path.realpath(home / ".ssh"), creds)
+                self.assertIn(os.path.realpath(home / "Library/Keychains"), creds)
+                with mock.patch.object(repro.sys, "platform", "darwin"):
+                    name, argv = repro.repro_sandbox(tree, tmp)
+                self.assertEqual(name, "sandbox-exec")
+                self.assertIn(f"CRED0={creds[0]}", argv)
+                profile = argv[argv.index("-p") + 1]
+                self.assertIn('(deny network*) (allow network* (remote ip "localhost:*"))', profile)
+                self.assertIn('(deny file-read* (subpath (param "CRED0"))', profile)
+                self.assertNotIn(str(home), profile)  # paths only as params
+                with mock.patch.object(repro.sys, "platform", "linux"):
+                    name, argv = repro.repro_sandbox(tree, tmp)
+            self.assertEqual(name, "bwrap")
+            self.assertIn("--unshare-net", argv)
+            binds = {argv[i + 2]: argv[i + 1] for i, a in enumerate(argv) if a == "--ro-bind" and argv[i + 2] != "/"}
+            under_home = {p for p in binds if p.startswith(os.path.realpath(home))}  # the account's own home's too
+            self.assertEqual(under_home, {os.path.realpath(home / ".ssh"), os.path.realpath(home / ".netrc")})
+            self.assertLessEqual(set(binds), set(creds))
+            for stand_in in binds.values():
+                self.assertEqual(stat.S_IMODE(os.stat(stand_in).st_mode), 0)
+            self.assertLess(argv.index("--ro-bind"), argv.index(os.path.realpath(home / ".ssh")))  # over the root's
+            with mock.patch.object(repro.tempfile, "mkdtemp", lambda prefix: str(tmp)), \
+                    mock.patch.object(repro, "repro_sandbox", lambda tree, tmp: ("none", ["env"])):
+                with repro.repro_confined({"id": "T-001"}, tree):
+                    pass
+            self.assertFalse(tmp.exists())  # its temp, mode-000 stand-ins included, is removed
+
     def test_parse_repro(self):
         from ergon import repro as disp
         p = disp.parse_repro

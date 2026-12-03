@@ -41,12 +41,24 @@ from . import worker as _worker
 #      files, run logs and history, the refs approvals are checked against, the human-only commands,
 #      which all write there) fail inside it too. No sandbox tool, or one that won't start (a probe
 #      runs `exit 0` under it first), refuses the REPRO: it blocks like a command that can't run and
-#      never runs unconfined. A red run whose output shows a denied write (REPRO_DENIED) proves
-#      nothing either: it blocks, so a fix round never chases a sandbox's refusal. The sandbox limits
-#      writes only; reads and the network stay open, as for a gate command. After the run dispatch
-#      still checks the task's worktrees and branch are as they were (tree_state) and blocks if not.
-#   2. The environment the gates get (dispatch's own, inherited, like _run_gate), but for the temp
-#      variables in 1.
+#      never runs unconfined. A red run whose output shows a denial (REPRO_DENIED: a refused write,
+#      read or connection) proves nothing either: it blocks, so a fix round never chases a sandbox's
+#      refusal. After the run dispatch still checks the task's worktrees and branch are as they were
+#      (tree_state) and blocks if not.
+#   1a. (T-463) The sandbox also denies the network but loopback, both ways: sandbox-exec allows only
+#      a localhost peer and a localhost bind (and unix sockets under the scratch tree and its temp),
+#      bwrap runs it in a network namespace of its own (--unshare-net: only `lo`, up). It denies
+#      reads of the credential paths (repro_cred_paths: ~/.ssh, ~/.aws, ~/.gnupg, ~/.netrc, … and
+#      the keychain files; sandbox-exec also denies the keychain's securityd lookup). Other reads stay
+#      open: toolchains read wide. These cost nothing a REPRO may need, since the reviewer's contract
+#      (agents/task-review.md) already says it must not need network, secrets or production.
+#   1b. (T-463) Before anything runs, the command passes the guard's Bash check (gates.guard_reason,
+#      cwd the scratch tree), as the reviewer's own tool call would: a refused one (a human-only
+#      ergon command, a write naming runs/ or a task directory) never runs and blocks the task.
+#   2. The environment the gates get (dispatch's own, like _run_gate), but scrubbed (scrub_env, T-463):
+#      credential-looking names (CRED_NAME) are dropped, PATH, HOME, LANG/LC_*, the temp variables,
+#      XDG_* and other toolchain variables kept, and the temp variables in 1 set. The dropped names
+#      (never values) go to its log, so a REPRO that needed one is diagnosable.
 #   3. Under the gate timeout (VERIFY_TIMEOUT); a timeout proves nothing, so it never keeps a fail.
 #   4. Its output reaches Notes and any later prompt (a fix round's, a retry's via review_retry) only
 #      as one line between random fence markers labelled as data (fence_output); the full output
@@ -57,33 +69,122 @@ EXPECT_LINE = re.compile(r"^\W*EXPECT:[\s*]*(.*)$")
 REPRO_NONE = re.compile(r"none\b[\s—:–-]*(.*)$", re.I)
 REPRO_CANT_RUN = (126, 127)  # the shell's "not executable" and "not found": a broken command, not a red one
 REPRO_TAIL = 600  # characters of the rerun's output quoted in Notes and prompts
-# A write the sandbox refused, as sandbox-exec (EPERM) and bwrap's read-only binds (EROFS) report it.
-REPRO_DENIED = re.compile(r"Operation not permitted|Read-only file system")
-# sandbox-exec's profile: everything a plain run may do, but writes only under the two params.
+# A denial the sandbox caused: a refused write or read (sandbox-exec's EPERM, bwrap's read-only binds'
+# EROFS), a network the sandbox took away (no route, no name lookup: the reviewer's contract forbids
+# needing either, so a red that shows one proves nothing wherever it came from), the keychain's
+# refused lookup (sandbox-exec), or a credential path's mode-000 stand-in (bwrap's EACCES; only bwrap's,
+# since sandbox-exec's own refusals are all EPERM and a plain "Permission denied" may be a real red).
+REPRO_DENIED = re.compile(r"Operation not permitted|Read-only file system|Network is unreachable|"
+                          r"Could not resolve host|Temporary failure in name resolution|Name or service not known|"
+                          r"nodename nor servname provided|SecKeychain\w*: ")
+REPRO_DENIED_BY = {"bwrap": re.compile(r"Permission denied")}
+# sandbox-exec's profile: everything a plain run may do, but writes only under the two params, no
+# network but loopback (1a), no securityd (the keychain's service) and, appended by repro_sandbox, no
+# reads of the credential paths.
 REPRO_PROFILE = ('(version 1) (allow default) (deny file-write*) '
-                 '(allow file-write* (subpath (param "TREE")) (subpath (param "TMP")) (subpath "/dev"))')
+                 '(allow file-write* (subpath (param "TREE")) (subpath (param "TMP")) (subpath "/dev")) '
+                 '(deny network*) (allow network* (remote ip "localhost:*")) '
+                 '(allow network-bind network-inbound (local ip "localhost:*")) '
+                 '(allow network* (local unix-socket (subpath (param "TREE")) (subpath (param "TMP"))) '
+                 '(remote unix-socket (subpath (param "TREE")) (subpath (param "TMP")))) '
+                 '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))')
+# Credential files and directories, under each home (repro_cred_paths), whose reads are denied (1a).
+REPRO_CRED_HOME = (".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".config/git/credentials", ".config/gh",
+                   ".config/gcloud", ".azure", ".kube", ".docker/config.json", ".pypirc", ".claude/.credentials.json",
+                   "Library/Keychains", ".local/share/keyrings")
+REPRO_CRED_ABS = ("/Library/Keychains",)
+# Environment names dropped from the REPRO's (invariant 2): anything that looks like a credential, and
+# the known credential carriers. KEEP wins over both: the toolchain variables a gate needs.
+CRED_NAME = re.compile(r"(?i:KEY|TOKEN|SECRET|PASSWD|PASSWORD|CREDENTIAL|AUTH(?!OR)|COOKIE|SESSION_ID|PRIVATE)|"
+                       r"^(ANTHROPIC|OPENAI|AWS|AZURE|GCP|GOOGLE|GH|GITHUB|GITLAB|HF|HUGGING_FACE|NPM|PYPI|"
+                       r"DOCKER|CLAUDE_CODE_OAUTH|SLACK|STRIPE|TWILIO|SENTRY|DATADOG|DD)_|"
+                       r"^(DATABASE_URL|SSH_AUTH_SOCK|GPG_AGENT_INFO|NETRC|KRB5CCNAME)$")
+# GIT_CONFIG_KEY_<n> names a config key, not a secret, and dropping it alone breaks every git call
+# (GIT_CONFIG_COUNT still counts it: "missing config key GIT_CONFIG_KEY_0").
+KEEP_NAME = re.compile(r"^(PATH|HOME|USER|LOGNAME|SHELL|TERM|LANG|LANGUAGE|TZ|PWD|TMPDIR|TMP|TEMP)$|^(LC|XDG)_|"
+                       r"^GIT_CONFIG_KEY_\d+$")
 
 
 class NoSandbox(Exception):
     """The REPRO can't run confined here, so it doesn't run (invariant 1)."""
 
 
+class Refused(Exception):
+    """The guard's Bash check refuses the REPRO, so it doesn't run (invariant 1b)."""
+
+
+def repro_cred_paths():
+    """The credential paths whose reads the sandbox denies (1a): REPRO_CRED_HOME under $HOME and the
+    account's home (they differ when HOME is overridden), REPRO_CRED_ABS, each also as its realpath
+    (a symlinked ~/.ssh is denied where it points). Ordered, no repeats."""
+    homes = [os.path.expanduser("~")]
+    try:
+        import pwd
+        homes.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError):
+        pass
+    paths = [os.path.join(h, rel) for h in homes if h for rel in REPRO_CRED_HOME] + list(REPRO_CRED_ABS)
+    return list(dict.fromkeys(q for p in paths for q in (os.path.abspath(p), os.path.realpath(p))))
+
+
+def bwrap_stand_ins(tmp):
+    """A mode-000 empty directory and file under `tmp` that bwrap binds over the credential paths, so a
+    read of one fails (EACCES): bwrap drops every capability, so its uid can't pass mode 000. A REPRO that
+    chmods them reads only these empty stand-ins, never what they cover."""
+    d, f = os.path.join(tmp, ".denied", "d"), os.path.join(tmp, ".denied", "f")
+    os.makedirs(d, exist_ok=True)
+    if not os.path.lexists(f):
+        open(f, "w").close()
+    os.chmod(d, 0)
+    os.chmod(f, 0)
+    return d, f
+
+
 def repro_sandbox(tree, tmp):
     """(name, argv prefix) that runs a command with writes allowed only under `tree`, `tmp` and /dev
-    (invariant 1), or None when this platform has no sandbox tool."""
+    (invariant 1), no network but loopback and no reads of the credential paths (1a), or None when
+    this platform has no sandbox tool."""
     tree, tmp = os.path.realpath(tree), os.path.realpath(tmp)  # macOS's /var is /private/var
+    creds = repro_cred_paths()
     if sys.platform == "darwin" and shutil.which("sandbox-exec"):
-        return "sandbox-exec", ["sandbox-exec", "-D", f"TREE={tree}", "-D", f"TMP={tmp}", "-p", REPRO_PROFILE]
+        # Paths go in as -D params, never into the profile's text: a quote in one can't change the rules.
+        params = [a for i, p in enumerate(creds) for a in ("-D", f"CRED{i}={p}")]
+        deny = " ".join(f'(subpath (param "CRED{i}"))' for i in range(len(creds)))
+        return "sandbox-exec", ["sandbox-exec", "-D", f"TREE={tree}", "-D", f"TMP={tmp}", *params,
+                                "-p", f"{REPRO_PROFILE} (deny file-read* {deny})"]
     bwrap = shutil.which("bwrap")
     if sys.platform.startswith("linux") and bwrap:
-        return "bwrap", [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-                         "--bind", tree, tree, "--bind", tmp, tmp, "--die-with-parent", "--"]
+        # Only paths that exist: bwrap can't make a mount point on the read-only root. A missing one
+        # has nothing to read anyway.
+        d, f = bwrap_stand_ins(tmp)
+        hide = [a for p in creds if os.path.lexists(p) and os.path.realpath(p) == p
+                for a in ("--ro-bind", d if os.path.isdir(p) else f, p)]
+        return "bwrap", [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net",
+                         "--bind", tree, tree, "--bind", tmp, tmp, *hide, "--die-with-parent", "--"]
     return None
 
 
+def scrub_env(environ):
+    """(env, dropped names): `environ` without its credential-looking names (CRED_NAME), KEEP_NAME's
+    kept whatever they look like (invariant 2)."""
+    dropped = sorted(n for n in environ if CRED_NAME.search(n) and not KEEP_NAME.search(n))
+    return {k: v for k, v in environ.items() if k not in dropped}, dropped
+
+
 def repro_env(tmp):
-    """The gates' environment with the temp and cache variables pointing at the REPRO's own temp."""
-    return {**os.environ, "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp, "XDG_CACHE_HOME": tmp}
+    """The gates' environment, scrubbed of credentials (scrub_env), with the temp and cache variables
+    pointing at the REPRO's own temp."""
+    return {**scrub_env(os.environ)[0], "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp, "XDG_CACHE_HOME": tmp}
+
+
+def repro_guard(cmd, tree):
+    """Why the guard's Bash check refuses `cmd` run in `tree` (invariant 1b), or None. A guard that
+    crashes refuses it too: the REPRO never runs unchecked."""
+    from . import gates as _gates  # gates imports half of ergon: load it only when a REPRO runs
+    try:
+        return _gates.guard_reason("Bash", {"command": cmd}, cwd=str(tree))
+    except Exception as e:  # noqa: BLE001 - fail closed on any guard bug
+        return f"the guard's check failed ({type(e).__name__}: {str(e)[:150]}), so it isn't run unchecked"
 
 
 @contextmanager
@@ -107,6 +208,11 @@ def repro_confined(t, tree):
             raise NoSandbox(f"its sandbox ({box[0]}) won't start ({err}), and it never runs unconfined")
         yield box[0], box[1], env
     finally:
+        for p in (os.path.join(tmp, ".denied", "d"), os.path.join(tmp, ".denied", "f")):  # bwrap's stand-ins
+            try:
+                os.chmod(p, 0o700)
+            except OSError:
+                pass
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -157,13 +263,19 @@ def check_repro(t, branch, wt, pubs, spec, failed, rnd=None):
     log = _config.RUNS / (f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}-repro"
                           + (str(rnd) if rnd and rnd > 1 else "") + ".log")
     trees, repos = [wt] + [pub for _, pub in pubs], [None] + [c["path"] for c, _ in pubs]
-    code, changed, out, broke, sandbox = None, False, "", None, None
+    code, changed, out, broke, refused, sandbox = None, False, "", None, None, None
     try:
         before = _review.tree_state(trees, branch, repos)
         tip = _gitops.git("rev-parse", branch)
+        dropped = scrub_env(os.environ)[1]  # invariant 2: names only, never a value
         log.write_text(f"the reviewer's REPRO for {t['id']} on {branch} at {tip}\nREPRO: {cmd}\n"
-                       f"EXPECT: {spec.get('expect') or '-'}\n")
+                       f"EXPECT: {spec.get('expect') or '-'}\n"
+                       f"env: dropped {len(dropped)} credential-looking variable(s){': ' if dropped else ''}"
+                       f"{', '.join(dropped)}\n")
         with _harden.scratch_tree(t, tip, "repro") as tree:  # invariant 1: never wt, never the main checkout
+            why = repro_guard(cmd, tree)  # invariant 1b: the guard's Bash check before anything runs
+            if why:
+                raise Refused(why)
             with repro_confined(t, tree) as (sandbox, wrap, env):  # invariant 1: writes only in tree and its temp
                 code = _harden.proof_run(tree, cmd, log, "REPRO on the branch tip", wrap, env)  # invariants 2 and 3
         out = log.read_text().split("\n===== REPRO on the branch tip: ", 1)[-1].partition("\n")[2]
@@ -171,14 +283,20 @@ def check_repro(t, branch, wt, pubs, spec, failed, rnd=None):
             changed = _review.tree_state(trees, branch, repos) != before
         except _gitops.GitError:
             changed = True
-    except (_gitops.GitError, OSError, ValueError, NoSandbox) as err:
+    except (_gitops.GitError, OSError, ValueError, NoSandbox, Refused) as err:
         # no scratch tree, or output that isn't text, say: it blocks like a command that can't run
-        code, broke = None, str(err)[:300]
-        out = f"couldn't run it: {broke}"
+        code = None
+        if isinstance(err, Refused):
+            refused = str(err)[:300]
+            out = f"not run: the guard refuses it: {refused}"
+        else:
+            broke = str(err)[:300]
+            out = f"couldn't run it: {broke}"
         if log.exists():
             with open(log, "a") as f:
                 f.write(out + "\n")
-    denied = bool(code) and code not in REPRO_CANT_RUN and bool(REPRO_DENIED.search(out))
+    by = REPRO_DENIED_BY.get(sandbox)
+    denied = bool(code) and code not in REPRO_CANT_RUN and bool(REPRO_DENIED.search(out) or by and by.search(out))
     kept = code is not None and code != 0 and code not in REPRO_CANT_RUN and not changed and not denied
     rel = log.relative_to(_config.HOME).as_posix() if log.exists() else None
     row = {"cmd": cmd, "exit": code, "seconds": round(time.monotonic() - start, 1), "log": rel, "kept": kept,
@@ -193,9 +311,12 @@ def check_repro(t, branch, wt, pubs, spec, failed, rnd=None):
                      + (f": {shown_out}" if shown_out != "(no output)" else "") + f" ({where})"), True
     expect = f" (EXPECT: {spec['expect'][:200]})" if spec.get("expect") else ""
     how = ("changed the task's branch or worktree, which it must leave as they were" if changed
+           else (f"is refused by the guard's Bash check, as the reviewer's own tool call would be, so it never "
+                 f"ran: {refused}") if refused
            else f"couldn't be run: {broke}" if broke
-           else (f"exits {code} on the branch tip after its sandbox ({sandbox}) refused a write: it may write only in "
-                 "its scratch worktree and its own temp directory, so a red caused by that proves nothing") if denied
+           else (f"exits {code} on the branch tip after its sandbox ({sandbox}) refused it a write, a read or the "
+                 "network: it may write only in its scratch worktree and its own temp directory, reach no network "
+                 "but loopback and read no credentials, so a red caused by that proves nothing") if denied
            else f"timed out after {_worker.VERIFY_TIMEOUT // 60} min on the branch tip, which proves nothing" if code is None
            else f"couldn't run on the branch tip (exit {code}: not executable or not found)" if code in REPRO_CANT_RUN
            else f"exits 0 on the branch tip{expect}, so no run proves the fail")

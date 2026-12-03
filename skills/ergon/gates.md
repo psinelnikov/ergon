@@ -240,10 +240,11 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     mislabelled FOUND line) carries `REPRO: none — <which out-of-bounds rule>`. After a fail with a
     command, dispatch makes a scratch worktree at the branch tip (`<worktrees>/<ID>-repro`, always
     removed, timeouts included), runs the command there with `sh` under an OS sandbox, the gates'
-    environment and the gate timeout, and keeps the fail only when it exits non-zero: that fail goes
-    to a fix round, its reason followed by the exit and the rerun's output. A command that exits 0,
-    times out, can't run (exit 126 or 127), went red after the sandbox refused it a write, or that
-    changed the task's worktree or branch, and a fail with no `REPRO:` line, prove nothing: the task
+    environment scrubbed of credentials and the gate timeout, and keeps the fail only when it exits
+    non-zero: that fail goes to a fix round, its reason followed by the exit and the rerun's output.
+    A command that exits 0, times out, can't run (exit 126 or 127), the guard refuses, went red after
+    the sandbox refused it a write, a read or the network, or that changed the task's worktree or
+    branch, and a fail with no `REPRO:` line, prove nothing: the task
     blocks with no fix round used, and Notes hold the reviewer's reason, why the rerun didn't prove
     it (with `EXPECT`) and the rerun's output, for you to read. `REPRO: none` goes to a fix round
     with no rerun. The command is the reviewer's text, so it runs only in the scratch worktree,
@@ -255,12 +256,27 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     worktrees, the main checkout and its `.git` (refs, objects, even the scratch tree's index), the
     state directory and `$HOME` are read-only to it, so the writes the guard hook refuses at the
     reviewer's own tool calls (task files, run logs and history, the refs approvals are checked
-    against, the human-only commands) fail in it too. A red run whose output shows a refused write
-    (`Operation not permitted`, `Read-only file system`) blocks like a green one, so a fix round
-    never chases the sandbox; a test that writes a cache under `$HOME` goes the same way. With no
-    sandbox tool, or one that won't start (a probe runs `exit 0` under it first), the REPRO never
-    runs: the task blocks as for a command that can't run. The sandbox limits writes only: reads and
-    the network stay open, as for a gate command. A project's own `.claude/agents/task-review.md`
+    against, the human-only commands) fail in it too. It also has no network but loopback, both ways
+    (`sandbox-exec` allows only a localhost peer or bind, and unix sockets under the scratch tree and
+    its temp; `bwrap` runs it in a network namespace of its own, `--unshare-net`), so a test that
+    binds `127.0.0.1` still works and `curl example.com` fails; and it can't read the credential
+    paths (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh`,
+    `~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.docker/config.json`, `~/.pypirc`,
+    `~/.claude/.credentials.json`, the keychain files, and on macOS the keychain's `securityd`). Other
+    reads stay open: toolchains read wide. Its environment is dispatch's minus every name that looks
+    like a credential (`KEY`, `TOKEN`, `SECRET`, `PASSWD`, `PASSWORD`, `CREDENTIAL`, `AUTH`, … anywhere
+    in it, and `ANTHROPIC_*`, `OPENAI_*`, `AWS_*`, `GITHUB_*`, `GH_*`, `SSH_AUTH_SOCK`, …); `PATH`,
+    `HOME`, `LANG`/`LC_*`, the temp variables, `XDG_*` and other toolchain variables stay. Its log
+    names what it dropped (names, never values), so a REPRO that needed one is diagnosable. Before
+    any of that, the command passes the guard's Bash check, as the reviewer's own tool call would:
+    a refused one (`ergon approve …`, a shell write naming `runs/` or a task file) never runs and
+    blocks the task with no fix round. A red run whose output shows a denial (a refused write or
+    read, `Operation not permitted`, `Read-only file system`, bwrap's `Permission denied`; a network
+    it doesn't have, `Network is unreachable`, `Could not resolve host`; the keychain's refusal)
+    blocks like a green one, so a fix round never chases the sandbox; a test that writes a cache
+    under `$HOME` goes the same way. With no sandbox tool, or one that won't start (a probe runs
+    `exit 0` under it first), the REPRO never runs: the task blocks as for a command that can't
+    run. A project's own `.claude/agents/task-review.md`
     should ask for the same lines (the review prompt reminds the reviewer too); without them every
     fail blocks for a human.
   - **Fix rounds.** A `REVIEW: fail — <why>` whose REPRO holds (above) goes back to the worker,
