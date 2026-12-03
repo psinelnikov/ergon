@@ -186,6 +186,10 @@ def run_dispatch(args):
     learns, learn_asked = [], set()  # this run's learn runs (their info), and the incidents they sent
     diags, diag_asked = [], set()  # this run's diagnoses (their info), and the blocks (diag_key) sent to one
     preps, prep_asked = [], set()  # this run's prep runs (their info), and the (step, id, brief digest) they saw stale
+    finishes = []  # this run's epic-finish jobs ({"epic", "cost"}): the cost counts in --budget-total
+    fattempt = {}  # epic id -> finish_sig() of its last finish try this run: retried once the world moves
+    factive = set()  # epic ids with a finish in flight: a `finish` job queued or running, or a landing task's resolver
+    flock = threading.Lock()  # add-if-absent claims on factive: one finish per epic at a time
     first_ready = None  # ids ready at the run's first scan; a launch of any other says it was approved meanwhile
     cap = args.budget_total * args.budget_pct / 100 if args.budget_total else None
     limited_until = {}  # task id -> reset time of a task the usage limit still holds (this scan)
@@ -197,7 +201,7 @@ def run_dispatch(args):
     def spent():
         return (sum(r[3].get("cost", 0) for r in results) + sum(b.get("cost", 0) for b in breaks)
                 + sum(x.get("cost", 0) for x in learns) + sum(x.get("cost", 0) for x in preps)
-                + sum(x.get("cost", 0) for x in diags))
+                + sum(x.get("cost", 0) for x in diags) + sum(f.get("cost", 0) for f in finishes))
     need = args.budget or 0  # what one more call may cost: a launch under budget_cap must find it left
 
     def pstate():
@@ -351,7 +355,8 @@ def run_dispatch(args):
         ends; then its reviews move to `reviews`."""
         with live_lock:
             rev = sum(r[3].get("review_cost", 0) for r in results)
-            return {"workers": sum(r[3].get("cost", 0) for r in results) - rev + sum(live.values()),
+            return {"workers": sum(r[3].get("cost", 0) for r in results) - rev + sum(live.values())
+                    + sum(f.get("cost", 0) for f in finishes),
                     "reviews": rev, "breakdowns": sum(b.get("cost", 0) for b in breaks),
                     "learn": sum(x.get("cost", 0) for x in learns), "prep": sum(x.get("cost", 0) for x in preps),
                     "diagnose": sum(x.get("cost", 0) for x in diags)}
@@ -1015,10 +1020,12 @@ def run_dispatch(args):
         print(f"  conflict {t['id']}  round {n}, after {after}: merged; checking again", flush=True)
         return "done", ""
 
-    def finish_resolved(e, t, info):
-        """The epic e is complete but its branch conflicts with the trunk: its resolver
-        (resolve_epic), outside the state lock, its cost counted in the task's `info` (so in
-        --budget-total), then finish_epic under the lock."""
+    def finish_resolved(e, info, live_key=None):
+        """The epic e is complete but its branch can't merge as cut: its resolver (resolve_epic),
+        then the gates on a clean merge into a moved trunk (gate_epic), outside the state lock, the
+        calls' cost counted in `info` (so in --budget-total), then finish_epic under it. `live_key`
+        (a task's or a finish job's) keeps the cost in live spend while it runs. Returns True when
+        the epic merged."""
         eid = e["id"]
         st = pstate()
         capped = bool(st and not st["ok"])  # the resolver and a fix worker are calls too: none starts past budget_cap
@@ -1027,7 +1034,7 @@ def run_dispatch(args):
                     and _gitops.merge_tree(_config.MAIN, _gitops.epic_branch(e))[0] is None:
                 print(f"  {eid} is complete but not merged: no resolver, {_budget.cap_line(st)}. Merge it by hand, or run "
                       f"`ergon finish {eid} --resolve`")
-                return
+                return False
             ok, why = (True, "") if capped else _epic_conflict.resolve_epic(e, args, info)
             if ok:  # a clean merge into a moved trunk: the gates run on it first (T-435)
                 ok, why2 = _epic_conflict.gate_epic(e, args, info, agent=bool(_config.CONFLICT_ROUNDS) and not capped)
@@ -1035,17 +1042,50 @@ def run_dispatch(args):
         except Exception as err:  # noqa: BLE001 - the task has landed: an epic that won't finish never takes it down
             ok, why = False, f"the resolver crashed: {err}"
         finally:
-            with live_lock:
-                live[t["id"]] = info.get("cost", 0)
+            if live_key is not None:
+                with live_lock:
+                    live[live_key] = info.get("cost", 0)
         if not ok:
             print(f"  {eid} is complete but not merged: {why}. Merge it by hand, or run `ergon finish {eid} --resolve`")
-            return
+            return False
         print(f"  conflict {eid}  {why}", flush=True)
         with _gitops.state_lock():
             try:
                 _gitops.finish_epic(eid)
+                return True
             except _gitops.GitError as err:
                 print(f"  {eid} is complete but not merged: {err}")
+        return False
+
+    def finish_due(tasks):
+        """Open epics every task of which is closed — complete but unmerged, e.g. the last task
+        closed outside this run, or an earlier finish failed: their merge goes ahead of more task
+        launches, each landing on the trunk in between only widening what it must cross. --ids or
+        --tier scope the run to tasks; --epic to that epic."""
+        if ids or args.tier:
+            return []
+        epics.update(_tasks.load(_config.EPICS))
+        return [e for e in sorted(epics.values(), key=lambda e: e["id"])
+                if e["status"] == "open" and (not args.epic or e["id"] == args.epic)
+                and _gitops.epic_complete(e["id"], tasks)]
+
+    def finish_sig(e):
+        """What an epic's finish depends on: its branch's tip, the trunk's, and the dirty files in
+        its worktree. A failed try repeats only once one of them moved — a resolver's miss or an
+        uncommitted-change refusal won't go away on its own, and a moved base is a different merge."""
+        branch = _gitops.epic_branch(e)
+        where = _gitops.worktrees().get(branch)
+        return (_gitops.tip(branch), _gitops.tip(_config.MAIN),
+                tuple(_gitops.dirty_paths(where)) if where else ())
+
+    def finish_job(e):
+        """A pool job: finish an epic the scan found complete but unmerged (finish_resolved's
+        resolve, gate and merge; the cost counts in --budget-total through `finishes`)."""
+        eid, info = e["id"], {"cost": 0}
+        cur = _tasks.load(_config.EPICS).get(eid)  # it may have merged or reopened since the scan queued this
+        if cur and cur["status"] == "open" and _gitops.epic_complete(eid, _tasks.load(_config.ITEMS)):
+            finish_resolved(cur, info, live_key=f"finish {eid}")
+        return {"epic": eid, "cost": info.get("cost", 0)}
 
     def one(t, base, wt, branch, pubs, answered=None, lim=None):
         up = first = why1 = None
@@ -1261,7 +1301,19 @@ def run_dispatch(args):
             break
         line.leave(t["id"])
         if epic_conflict:
-            finish_resolved(epic_conflict, t, info)
+            eid = epic_conflict["id"]
+            with flock:
+                free = eid not in factive  # a finish already in flight (the scan's job, say) says how it ends
+                if free:
+                    factive.add(eid)
+            if free:
+                try:
+                    ok = finish_resolved(epic_conflict, info, live_key=t["id"])
+                finally:
+                    with flock:
+                        factive.discard(eid)
+                if not ok:
+                    fattempt[eid] = finish_sig(epic_conflict)  # the scan retries it once the world moves
         if claims:  # publish where it stopped (and what it filed) now, not at the next scan
             failed = _claims.sync_state()
             if failed:
@@ -1391,6 +1443,11 @@ def run_dispatch(args):
         rounds = f"up to {rr} fix round{'s' if rr != 1 else ''}" if rr else "no fix rounds"
         cr = _config.CONFLICT_ROUNDS
         crounds = f"up to {cr} conflict round{'s' if cr != 1 else ''}"
+        fplan = finish_due(tasks)
+        for e in fplan:
+            print(f"  would run  finish   {e['id']}  every task closed: merge {_gitops.epic_branch(e)} into "
+                  f"{_config.MAIN} ahead of queued tasks (the resolver, or the gates on its merge with a "
+                  f"moved trunk, first if it can't land as cut)  {e['title']}")
         for t in plan:
             e = epics.get(t.get("epic"))
             print(f"  would run  {t['id']}  {t['tier']:<6}  on {_gitops.epic_branch(e) if e else _config.MAIN}"
@@ -1434,7 +1491,7 @@ def run_dispatch(args):
             print("  would run  prep  " + prep_text(pstale)
                   + ", one prep job in a --jobs slot, each call capped at --budget and at what's left of "
                   "--budget-total")
-        if not plan and not bplan and not pstale and not dplan:
+        if not plan and not bplan and not pstale and not dplan and not fplan:
             print("nothing to dispatch")
         _breakdown.obsidian_write_back(dry=True)
         if args.drain:
@@ -1651,6 +1708,35 @@ def run_dispatch(args):
                                 list(eligible(_tasks.load(_config.ITEMS), limit_free))
                             if first_ready is None and not unsynced and not limit_wait and not battery_wait:
                                 first_ready = {t["id"] for t in queue}
+                            # a complete epic merges ahead of more task launches: a clean finish lands
+                            # here under the lock; a conflicted or stale-gated one claims the next free
+                            # slot for finish_job before the queue's tasks take it. With conflict_rounds
+                            # = 0 a conflicting branch is reported, not resolved (as at a task's landing).
+                            if not (capped or held_by_cap or unsynced or limit_wait or battery_wait):
+                                for e in finish_due(_tasks.load(_config.ITEMS)):
+                                    eid = e["id"]
+                                    with flock:
+                                        if eid in factive or fattempt.get(eid) == finish_sig(e):
+                                            continue
+                                        try:
+                                            _gitops.finish_epic(eid)
+                                            continue
+                                        except (_gitops.StaleGateError, _gitops.ConflictError) as err:
+                                            if len(running) >= args.jobs:
+                                                continue  # a free slot takes it first next scan
+                                            if isinstance(err, _gitops.ConflictError) and not _config.CONFLICT_ROUNDS:
+                                                fattempt[eid] = finish_sig(e)
+                                                print(f"  {eid} is complete but not merged: {err}")
+                                                continue
+                                            sig = finish_sig(e)
+                                            fattempt[eid] = sig
+                                            factive.add(eid)
+                                            print(f"  finish   {eid}  every task closed: its merge into {_config.MAIN} "
+                                                  "takes a slot ahead of queued tasks", flush=True)
+                                            running[pool.submit(finish_job, e)] = f"finish {eid}"
+                                        except _gitops.GitError as err:
+                                            fattempt[eid] = finish_sig(e)
+                                            print(f"  {eid} is complete but not merged: {err}")
                             cap_held = {}
                             while queue and len(running) < args.jobs:
                                 t = queue.pop(0)
@@ -1840,6 +1926,14 @@ def run_dispatch(args):
                         if tid == "prep":
                             with live_lock:
                                 preps.append(f.result())
+                            continue
+                        if tid.startswith("finish "):
+                            res = f.result()
+                            with live_lock:
+                                finishes.append(res)
+                                live.pop(tid, None)
+                            with flock:
+                                factive.discard(tid[7:])
                             continue
                         if tid.startswith("diagnose "):
                             res = f.result()

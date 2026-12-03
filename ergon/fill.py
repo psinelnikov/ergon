@@ -23,6 +23,8 @@ An approved brief is what a human approved (in shared mode its digest is signed)
 edits one. The briefs are someone else's text, so they're fenced with a random marker and labelled
 as data; the reply is trusted only for the tasks and parts that were asked, and each value is
 cleaned before it is written (`clean`). A tier below a matching [[protect]] minimum is raised to it.
+A filled touches: entry that is a directory the What names files under is reported as a warning
+(`tasks.wide_touches`, which `ergon check` also runs): the prompt asks for files, this catches a miss.
 
 claude is asked outside the state lock; the writes happen under it, after each task is read again,
 and a task whose brief or status changed in between is skipped. Each filled task gets a Notes line
@@ -69,9 +71,14 @@ After each task brief a line `fill: ...` lists the parts to write for it. Write 
 where it lives.
 - done_when: one to five checks, one line each, that a reviewer can verify: a behaviour, a test \
 that passes, a grep, a line in a doc. Name the test or the file where you can.
-- touches: the repo paths (files, or a directory when the change spreads across it, relative to \
-the checkout) the change will edit, plus the name of any host or outside system it changes. No \
-globs. A function the concept map lists may be named as `<path>/::<fn>` (with the `/`). Include the test and doc files the change has to update.
+- touches: the repo paths (relative to the checkout) the change will edit, plus the name of any \
+host or outside system it changes. No globs. A function the concept map lists may be named as \
+`<path>/::<fn>` (with the `/`). Include the test and doc files the change has to update. Each \
+entry is a lock while the task runs, and a directory locks every file under it, so give the \
+narrowest honest list: name the files. A task that lands, merges or finishes another task's or \
+branch's work names the files that work changes (the files its What names, or the source task's \
+touches: when they are files), not their parent directory. Give a bare directory only \
+when the What says the change spans that whole directory.
 - category: one of feature (new behaviour a user would notice), bugfix (existing behaviour is \
 wrong, security holes included), refactor (same behaviour, better code), chore (docs, help text, \
 tests, config, tooling). When in doubt, feature.
@@ -325,7 +332,7 @@ def run_batch(batch, tasks, epics, model, budget=None, where=None, folder=None):
                          f"({_grade.reply_verdict(d.get('result'))}); nothing written "
                          f"for {' '.join(batch)}:\n{str(d.get('result'))[:500]}")
     dropped = sorted(k for k in got["tasks"] if k not in batch)
-    written, skipped, notes, inherited = {}, [], {}, []
+    written, skipped, notes, inherited, wide = {}, [], {}, [], {}
     with _gitops.state_lock():
         now = _tasks.load(_config.ITEMS)
         for i, want in batch.items():
@@ -344,10 +351,13 @@ def run_batch(batch, tasks, epics, model, budget=None, where=None, folder=None):
                 written[i] = wrote
                 if "touches" in wrote and _found.inherit_after_fill(i):
                     inherited.append(i)
+                if "touches" in wrote:  # T-437: a directory the What itself narrows, said before approving
+                    wide[i] = _tasks.wide_touches_warnings(_tasks.parse_text(new))
                 if note:
                     notes[i] = note
     row = {"tasks": list(batch), "asked": batch, "base": where, "cost": d.get("total_cost_usd"), "written": written,
-           "skipped": skipped, "dropped": dropped, "raised": notes, "inherited": inherited, "prompt": text, "reply": d.get("result")}
+           "skipped": skipped, "dropped": dropped, "raised": notes, "inherited": inherited,
+           "wide": {i: w for i, w in wide.items() if w}, "prompt": text, "reply": d.get("result")}
     return row
 
 
@@ -386,6 +396,8 @@ def run(model="sonnet", budget=None, todo=None):
                     for i, wrote in row["written"].items():
                         print(f"  {i}  filled {', '.join(wrote)}"
                               + (f"  ({row['raised'][i]})" if i in row["raised"] else ""))
+                        for w in row["wide"].get(i, []):
+                            print(f"    warning: {w}")
     finally:
         info["ran"] = [i for r in rows for i in r["tasks"]]
         info["cost"] = info["raw_cost"] = cost

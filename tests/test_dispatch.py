@@ -2342,6 +2342,60 @@ class TestEpicConflict(DispatchProject):
         self.assertEqual(self.epic_status(), "open")
         self.assertEqual([r["event"] for r in self.epic_rows() if r["event"] == "conflict"], [])
 
+    def test_dispatch_finishes_an_epic_completed_outside_it_ahead_of_tasks(self):
+        # work_by_hand's `set` closes the epic's last task: the epic is complete but its merge
+        # conflicts, so it stays unmerged. The next dispatch merges it ahead of launching T-002.
+        out = self.work_by_hand()
+        self.assertIn("E-001 is complete but not merged", out)
+        self.ergon("new", "task", "Other work", "--tier", "sonnet", "--touches", "other.txt")
+        stamp(self.task_file("T-002"))
+        dry = self.ergon("dispatch", "--dry-run").stdout
+        self.assertIn("would run  finish   E-001", dry)
+        out = self.ergon("dispatch").stdout
+        self.assertIn("finish   E-001", out)
+        self.assertLess(out.index("finish   E-001"), out.index("doing    T-002"), out)
+        self.assertEqual(self.status("T-002"), "done", out)
+        self.assertEqual(self.epic_status(), "done", out)
+        self.assertEqual(sh("git", "branch", "--list", "epic/*", cwd=self.root).stdout.strip(), "")
+        self.assertEqual((self.root / "shared.txt").read_text(), "epic\ntrunk\n")
+        self.assertEqual(len(self.calls()), 1)  # the one resolver call
+        self.assertEqual([r["event"] for r in self.epic_rows() if r["event"] != "verify"],
+                         ["conflict", "worker_end", "epic_finished"])
+
+    def test_dispatch_gates_a_stranded_clean_merge_into_a_moved_trunk(self):
+        # The clean merge's gate run goes red: nothing lands, no fix worker, the branch is put
+        # back; once the gate passes the next dispatch's finish lands it.
+        self.add_config('conflict_rounds = 0\nverify = "exit 3"')
+        sh("git", "merge", "-q", "--no-edit", "main", cwd=self.ewt)  # the epic's checkout reads the gates too
+        self.trunk_commit("trunk.txt", "x\n", "More trunk work")
+        out = self.clean_work_by_hand()
+        self.assertIn("no gate has run on that merge", out)
+        epic = self.tip(self.branch)
+        out = self.ergon("dispatch").stdout
+        self.assertIn("finish   E-001", out)
+        self.assertIn("verify (runtime gate) `exit 3` failed", out)
+        self.assertEqual(self.epic_status(), "open")
+        self.assertEqual(self.tip(self.branch), epic)
+        self.assertEqual(self.calls(), [])
+        cfg = self.root / ".ergon.toml"
+        self.trunk_commit(".ergon.toml", cfg.read_text().replace(
+            'verify = "exit 3"', 'verify = "test -f epic.txt && test -f trunk.txt"'), "config")
+        out = self.ergon("dispatch").stdout  # the trunk moved: the finish is tried again, and lands
+        self.assertEqual(self.epic_status(), "done", out)
+        self.assertTrue((self.root / "epic.txt").exists() and (self.root / "trunk.txt").exists())
+        v = [r for r in self.epic_rows() if r["event"] == "verify"]
+        self.assertEqual([(r["ok"], r.get("merged")) for r in v], [(False, True), (True, True)])
+
+    def test_dispatch_reports_a_stranded_conflict_when_conflict_rounds_is_0(self):
+        self.add_config("conflict_rounds = 0")
+        out = self.work_by_hand()
+        self.assertIn("E-001 is complete but not merged", out)
+        out = self.ergon("dispatch").stdout
+        self.assertIn("E-001 is complete but not merged", out)
+        self.assertNotIn("finish   E-001", out)  # no slot spent: with no resolver it can't merge
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.epic_status(), "open")
+
 
 class TestAccept(DispatchProject):
     """Human acceptance of output: dispatch holds a marked task at `review` instead of landing it."""

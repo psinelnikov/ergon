@@ -485,8 +485,10 @@ edits existing ones.
 - **A conflict with the trunk, resolved by an agent.** `ergon finish E-00N --resolve [--budget USD]
   [--timeout MIN]` hands the conflict to one `claude -p --agent task-opus` in the epic's worktree,
   checks its merge and runs the trunk's gates before it finishes. Dispatch runs the same resolver
-  when a task's landing completes an epic whose branch conflicts. Details: `gates.md`, "An epic's
-  conflict with the trunk".
+  when a task's landing completes an epic whose branch conflicts, and finishes an epic left complete
+  but unmerged ahead of launching more work: a clean merge lands inline, a conflicted or stale-gated
+  one takes the next free slot, retried once the branch, the trunk or the worktree's dirty files
+  change. Details: `gates.md`, "An epic's conflict with the trunk".
 - **A clean merge into a moved trunk is gated (T-435).** When gates are set and the trunk has moved
   since the epic branched, `ergon finish E-00N` (and dispatch's auto-finish, and `--resolve` after
   its resolver) first merges the trunk into the epic branch in its worktree and runs the trunk's
