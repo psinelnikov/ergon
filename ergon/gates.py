@@ -297,8 +297,9 @@ def approve_ready():
 def stamp_approved(todo, me=None, ratify=frozenset()):
     """Approve `todo`: proposed tasks move to ready, and each gets `approved: <name> <date>`. In
     shared mode the stamp also names its brief digest, and the stamps go in one SSH-signed state
-    commit with an `Ergon-Approve: <ID> sha256:<digest>` trailer per task, which is what makes
-    them count. If signing fails, nothing is approved (SystemExit). Takes the state lock. With
+    commit with an `Ergon-Approve: <ID> sha256:<digest>` trailer per task (`sha256v2:` for a v2
+    digest, T-071), which is what makes them count. If signing fails, nothing is approved
+    (SystemExit). Takes the state lock. With
     [signing] in local mode the stamp names its digest too, and one detached signature over every
     `<ID> sha256:<digest>` goes to <state>/approvals/ before any stamp is written (T-210).
 
@@ -325,17 +326,16 @@ def stamp_approved(todo, me=None, ratify=frozenset()):
             _shared.commit_pending()  # hand edits go in a commit of their own, not the signed one
         sig = {}
         if signed and not shared:  # local [signing]: sign first, so a failure leaves every file as it was
-            sig = {"signature": _gitops.sign_approvals([(t["id"], _tasks.brief_digest(t)) for t in todo]).name}
+            sig = {"signature": _gitops.sign_approvals(todo).name}
         trailers, stamp = [], f"{me} {_tasks.today()}"
         for t in todo:
-            digest = _tasks.brief_digest(t)
-            trailers.append(f"{_gitops.APPROVE_TRAILER}: {t['id']} sha256:{digest}")
+            trailers.append(f"{_gitops.APPROVE_TRAILER}: {_gitops.approve_value(t)}")  # sha256v2: for v2 (T-071)
             if t["id"] in two:
                 continue
             epic = _tasks.is_epic(t)  # an epic's brief: proposed -> open
             if t["status"] == "proposed":
                 t["status"] = "open" if epic else "ready"
-            t["approved"] = f"{stamp} sha256:{digest[:8]}" if signed else stamp
+            t["approved"] = f"{stamp} {_gitops.shown(_gitops.brief_key(t))}" if signed else stamp
             _tasks.dump(t, _tasks.EPIC_KEYS if epic else _tasks.TASK_KEYS)
         if shared:
             _gitops.sign_state("approve", trailers, [t["_path"] for t in todo if t["id"] not in two])

@@ -219,7 +219,7 @@ def approver_signals(tasks, rows, since=None, epic=None, until=None):
         by.setdefault(r.get("task"), []).append(r)
     has_row = {r.get("task") for r in rows if r.get("event") == "approved"}
     def stamp_names(text):
-        m = _STAMP.match(re.sub(r"\s*sha256:\S+\s*$", "", str(text or "")).strip())
+        m = _STAMP.match(re.sub(r"\s*sha256(?:v2)?:\S+\s*$", "", str(text or "")).strip())
         return [n.strip() for n in m["who"].split(" and ") if n.strip()] if m else []
 
     def root_names(root):
@@ -245,7 +245,7 @@ def approver_signals(tasks, rows, since=None, epic=None, until=None):
             continue
         if epic and t.get("epic") != epic:
             continue
-        m = _STAMP.match(re.sub(r"\s*sha256:\S+\s*$", "", str(t["approved"])).strip())
+        m = _STAMP.match(re.sub(r"\s*sha256(?:v2)?:\S+\s*$", "", str(t["approved"])).strip())
         if m and ((since and m["day"] < since) or (until and m["day"] > until)):
             continue
         names = stamp_names(t["approved"])
