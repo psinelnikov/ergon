@@ -2728,6 +2728,102 @@ REMOTE_VALUED = {"-t", "-m", "--track", "--master"}
 CONFIG_WRITE_WORDS = {"--unset", "--unset-all", "--add", "--replace-all", "--remove-section", "--rename-section",
                       "set", "unset", "remove-section", "rename-section"}
 CONFIG_READ_WORDS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list", "get", "list"}
+# T-479: which remote and branch the trunk tracks are approvals' input too: an agent that adds a remote
+# and points branch.<trunk>.remote (or .merge) at it sends the human's next `git pull` of the trunk
+# there, so the trusted names above would no longer be the ones fetched from. A branch's tracking key,
+# group 1 the branch name (section and key case-blind, the name not), and its whole section.
+TRACK_KEY = re.compile(r"(?i:branch)\.(.+)\.(?i:remote|merge)", re.S)
+BRANCH_SECTION = re.compile(r"(?i:branch)\.(.+)", re.S)
+# A command that may run git somewhere other than the guard's cwd, so "the current branch" is unknown.
+MOVES_GIT = re.compile(r"\b(cd|pushd)\b|(^|\s)-C\b|--git-dir|--work-tree|\bGIT_(DIR|WORK_TREE)\b")
+# The short options of these subcommands that take a value (the rest of the word or the next one), and
+# the long options of `git branch` that list or delete rather than set a branch's upstream.
+TRACK_VALUED = {"branch": "u", "checkout": "bB", "switch": "cC", "worktree": "bB", "push": "o"}
+BRANCH_NOT_SETTING = {"--delete", "--list", "--all", "--remotes", "--verbose", "--contains", "--no-contains",
+                      "--merged", "--no-merged", "--points-at", "--show-current", "--edit-description"}
+
+
+def tracking_targets(sub, rest):
+    """The local branches whose tracking config (branch.<name>.remote / merge) a git call may write, as
+    written (a name, `refs/heads/<name>`, HEAD; "" is the current branch, "*" many): `branch
+    -u/--set-upstream-to/--unset-upstream [<branch>]`, the new name of `branch -m/-M/-c/-C` (which move
+    or copy the old one's tracking), the name `branch [-f] [-t] <name> [<start>]` creates or resets (a
+    start on a remote sets its upstream, by --track or branch.autoSetupMerge), `checkout -b/-B`, `switch
+    -c/-C` and `worktree add -b/-B`'s name, `checkout/switch --track <remote>/<name>`'s <name>, and the
+    source of each refspec of `push -u/--set-upstream` (every branch with --all, --branches, --mirror).
+    It errs toward naming a branch: a long option it doesn't know is read as a flag, so its value may
+    be taken for one."""
+    opts, pos, dashed = [], [], False
+    for k, a in enumerate(rest):
+        if not dashed and a == "--":
+            dashed = True
+        elif not dashed and len(a) > 1 and a.startswith("-"):
+            opts.append((k, a))
+        else:
+            pos.append(k)
+    valued = TRACK_VALUED.get(sub, "")
+    names = {a.partition("=")[0] for _, a in opts if a.startswith("--")}
+    short = "".join(re.match(r"-[^%s]*[%s]?" % (valued, valued) if valued else "-.*", a).group(0)[1:]
+                    for _, a in opts if not a.startswith("--"))
+
+    def value(longs):
+        """The value of the first of longs (or an abbreviation of one) or of the valued short letters,
+        or None; a value in the next word is taken out of the positionals."""
+        for k, a in opts:
+            if a.startswith("--"):
+                word, eq, val = a.partition("=")
+                hit = len(word) > 3 and any(f.startswith(word) for f in longs)
+            else:
+                m = re.match(r"-[^%s]*[%s](.*)" % (valued, valued), a, re.S) if valued else None
+                hit, val = bool(m), m.group(1) if m else ""
+                eq = bool(val)
+            if hit:
+                if not eq and k + 1 in pos:
+                    pos.remove(k + 1)
+                    return rest[k + 1]
+                return val
+        return None
+
+    def first():
+        return [rest[pos[0]] if pos else ""]
+
+    if sub == "branch":
+        if value({"--set-upstream-to"}) is not None or "--unset-upstream" in names:
+            return first()
+        if set("mMcC") & set(short) or names & {"--move", "--copy"}:
+            return [rest[pos[-1]]] if pos else []
+        if set("dDlarv") & set(short) or names & BRANCH_NOT_SETTING:
+            return []
+        return first() if pos else []
+    if sub in ("checkout", "switch") or (sub == "worktree" and pos and rest[pos[0]] == "add"):
+        new = value({"--create", "--force-create"} if sub == "switch" else set())
+        if new is not None:
+            return [new]
+        if sub != "worktree" and ("--track" in names or "t" in short):
+            start = first()[0]
+            return [start.partition("/")[2] or start]
+        return []
+    if sub == "push" and ("u" in short or any(len(n) > 6 and "--set-upstream".startswith(n) for n in names)):
+        if names & {"--all", "--branches", "--mirror"}:
+            return ["*"]
+        repo_and_refs = [rest[k] for k in pos if not (k and rest[k - 1] in
+                                                       ("--repo", "--receive-pack", "--exec", "-o", "--push-option"))]
+        srcs = [r.lstrip("+").partition(":")[0] for r in repo_and_refs[1:]]
+        return ["*" if "*" in s else s for s in srcs if s] if srcs else [""]
+    return []
+
+
+def _current_may_be_trunk(cmd, cwd):
+    """Whether the branch checked out where cmd's git runs may be the trunk: yes when cmd may move
+    (cd, -C, --git-dir, GIT_DIR) or git can't be asked, else whether cwd's HEAD is the trunk."""
+    if MOVES_GIT.search(cmd):
+        return True
+    try:
+        r = subprocess.run(["git", "-C", cwd or str(_config.HOME), "symbolic-ref", "-q", "--short", "HEAD"],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return r.stdout.strip() == _config.MAIN
 
 
 def trusted_remotes():
@@ -2747,27 +2843,49 @@ def trusted_remotes():
     return out
 
 
-def remote_url_reason(cmd, _trusted=None):
+def remote_url_reason(cmd, _trusted=None, cwd=None, _top=None):
     """Why a shell command must not run because it changes where a trusted remote (trusted_remotes)
-    fetches from, or None: `git remote set-url | rename | remove | add` naming one, `git config` setting,
-    adding, replacing or unsetting `remote.<name>.url` / `pushurl` or removing its section, any
-    `url.<base>.insteadOf` / `pushInsteadOf` write (it may rewrite any remote's URL), and the same keys
-    set with `git -c`, `--config-env`, GIT_CONFIG_PARAMETERS or GIT_CONFIG_KEY_<n>. A name or key with
+    fetches from, or which remote and branch the trunk tracks (T-479), or None: `git remote set-url |
+    rename | remove | add` naming one, `git config` setting, adding, replacing or unsetting
+    `remote.<name>.url` / `pushurl` or `branch.<trunk>.remote` / `merge`, or removing or renaming onto
+    their section, any `url.<base>.insteadOf` / `pushInsteadOf` write (it may rewrite any remote's
+    URL), a git call that sets or moves the trunk's upstream (tracking_targets: `branch -u <up> <trunk>`,
+    `push -u <remote> <trunk>`, ...; one naming the current branch counts when cwd's checkout is on the
+    trunk or the command may run git elsewhere), and the same keys set with `git -c`, `--config-env`,
+    GIT_CONFIG_PARAMETERS or GIT_CONFIG_KEY_<n>. A name or key with
     a `$` or backtick expansion counts as a trusted one, but as the new name of `remote add` or
     `rename`, which can't take an existing remote's. Reads (`git remote -v`, `get-url`, `git config
     --get`, `-l`) pass. Strings run as code, and the commands git runs from an alias or the environment
     a command sets (git_commands, env_commands), are checked too; text it can't split is refused if
     it looks like one of these."""
     trusted = _trusted if _trusted is not None else [None]  # computed once, on the first candidate
+    top = _top or cmd  # the whole command, for whether it may run git outside cwd
 
     def is_trusted(name):
         if trusted[0] is None:
             trusted[0] = trusted_remotes() or "*"
         return _unseen(name) or trusted[0] == "*" or name in trusted[0]
 
-    def key_hit(key):  # a remote URL key of a trusted remote, or an insteadOf key
-        m = REMOTE_URL_KEY.fullmatch(key)
-        return bool((m and is_trusted(m.group(1))) or GIT_INSTEADOF_KEY.fullmatch(key))
+    def is_trunk(name):  # a branch name as written: "" or HEAD is the current branch, "*" any
+        name = name[len("refs/heads/"):] if name.startswith("refs/heads/") else name
+        if name in ("", "HEAD", "@"):
+            return _current_may_be_trunk(top, cwd)
+        return name == "*" or _unseen(name) or name == _config.MAIN
+
+    def key_reason(key, what):  # the refusal for writing key, or None
+        m, b = REMOTE_URL_KEY.fullmatch(key), TRACK_KEY.fullmatch(key)
+        if b and b.group(1) and is_trunk(b.group(1)):
+            return refuse_track(what)
+        if (m and is_trusted(m.group(1))) or GIT_INSTEADOF_KEY.fullmatch(key):
+            return refuse(what, m.group(1) if m else None)
+        return None
+
+    def refuse_track(what):
+        return (f"`{what}` changes which remote or branch the trunk `{_config.MAIN}` tracks "
+                f"(branch.{_config.MAIN}.remote / merge). A human's `git pull` of the trunk fetches from there, "
+                "and approvals verify against the trunk and approvers file it brings, so a remote an agent "
+                "added could bring a forged one that verifies; it's refused. Ask the user to change "
+                "what the trunk tracks")
 
     def refuse(what, name=None):
         where = (f"where the remote `{name}` fetches from (or which remote that name means)" if name else
@@ -2780,14 +2898,15 @@ def remote_url_reason(cmd, _trusted=None):
     try:
         cmds = shell_commands(cmd)[0]
     except (ValueError, RecursionError):
-        if re.search(r"\bremote\s.*\b(set-url|rename|remove|rm|add)\b|insteadof|remote\.\S*\.(push)?url", cmd, re.I):
-            return ("this command may change a git remote's URL and the guard can't split it to see which, "
-                    "so it's refused; ask the user")
+        if re.search(r"\bremote\s.*\b(set-url|rename|remove|rm|add)\b|insteadof|remote\.\S*\.(push)?url|"
+                     r"set-upstream|\bbranch\.\S*\.(remote|merge)\b|\b(branch|push)\b.*\s-\w*u", cmd, re.I):
+            return ("this command may change a git remote's URL, or what the trunk tracks, and the guard can't "
+                    "split it to see which, so it's refused; ask the user")
         return None
     for words, docs in cmds:
         if any(CODE_RUNNER.fullmatch(_program(w)) for w in words):  # bash -c '...', a heredoc fed to sh
             for t in words + [d for d, _ in docs]:
-                if t != cmd and (why := remote_url_reason(t, trusted)):
+                if t != cmd and (why := remote_url_reason(t, trusted, cwd, top)):
                     return why
         for name, _, val in _env_assignments(words):
             if name == "GIT_CONFIG_PARAMETERS":
@@ -2798,12 +2917,15 @@ def remote_url_reason(cmd, _trusted=None):
             else:
                 keys = [val] if name.startswith("GIT_CONFIG_KEY_") else []
             for key in keys:
-                if key_hit(key):
-                    return refuse(f"{name}={key}", (REMOTE_URL_KEY.fullmatch(key) or [None, None])[1])
+                if why := key_reason(key, f"{name}={key}"):
+                    return why
         for sets, sub, rest in _git_calls(words):
             for key, _, _ in sets:  # -c key=value, --config-env key=VAR
-                if key_hit(key):
-                    return refuse(f"git -c {key}=…", (REMOTE_URL_KEY.fullmatch(key) or [None, None])[1])
+                if why := key_reason(key, f"git -c {key}=…"):
+                    return why
+            for name in tracking_targets(sub, rest):
+                if is_trunk(name):
+                    return refuse_track(" ".join(["git", sub] + rest))
             if sub == "remote":
                 j = next((m for m, a in enumerate(rest) if not a.startswith("-")), len(rest))
                 verb, pos, skip, dashed = (rest[j] if j < len(rest) else ""), [], False, False
@@ -2830,16 +2952,22 @@ def remote_url_reason(cmd, _trusted=None):
                 sections = any(a in ("--remove-section", "--rename-section", "remove-section", "rename-section")
                                for a in rest)
                 for k, a in enumerate(rest):
-                    m = (REMOTE_SECTION if sections else REMOTE_URL_KEY).fullmatch(a)
-                    hit = (m and is_trusted(m.group(1))) or (URL_SECTION if sections else GIT_INSTEADOF_KEY).fullmatch(a)
                     valued = k + 1 < len(rest) and not rest[k + 1].startswith("-")
-                    if hit and (writes or (valued and not reads)):
-                        return refuse(f"git config {a}", m.group(1) if m else None)
+                    if not (writes or (valued and not reads)):
+                        continue
+                    if sections:  # --remove-section / --rename-section: either name counts
+                        m, b = REMOTE_SECTION.fullmatch(a), BRANCH_SECTION.fullmatch(a)
+                        if b and is_trunk(b.group(1)):
+                            return refuse_track(f"git config {a}")
+                        if (m and is_trusted(m.group(1))) or URL_SECTION.fullmatch(a):
+                            return refuse(f"git config {a}", m.group(1) if m else None)
+                    elif why := key_reason(a, f"git config {a}"):
+                        return why
         for t in git_commands(words):  # an alias's expansion (`git -c alias.x='remote set-url ...' x`)
-            if t != cmd and (why := remote_url_reason(t, trusted)):
+            if t != cmd and (why := remote_url_reason(t, trusted, cwd, top)):
                 return why
     for t in env_commands(cmds):
-        if t != cmd and (why := remote_url_reason(t, trusted)):
+        if t != cmd and (why := remote_url_reason(t, trusted, cwd, top)):
             return why
     return None
 
@@ -4299,7 +4427,7 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
         why = git_env_reason(cmd)
         if why:
             return why
-        why = remote_url_reason(cmd)
+        why = remote_url_reason(cmd, cwd=cwd)
         if why:
             return why
         why = config_source_reason(cmd, cwd or str(_config.HOME))
