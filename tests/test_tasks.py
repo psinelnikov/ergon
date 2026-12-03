@@ -7,13 +7,14 @@ import os
 import re
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
-from test_ergon import ERGON, FAKE_GH, Project, approve_epic, clean_env, git_init, history, sh, stamp  # noqa: E402
+from test_ergon import ERGON, FAKE_GH, Project, approve_epic, clean_env, end, git_init, hist_row, history, sh, stamp  # noqa: E402
 
 
 class TestBasics(Project):
@@ -22,8 +23,133 @@ class TestBasics(Project):
         gi = (self.root / ".gitignore").read_text()
         for line in ("tasks/items/", "tasks/epics/", "tasks/runs/", ".claude/worktrees/"):
             self.assertIn(line, gi)
-        self.ergon("init")  # idempotent
+        cfg = (self.root / ".ergon.toml").read_text()
+        r = self.ergon("init")  # idempotent
         self.assertEqual((self.root / ".gitignore").read_text(), gi)
+        # T-426: an existing config without [signing] is left as it is, and init says what that means
+        self.assertEqual((self.root / ".ergon.toml").read_text(), cfg)
+        self.assertIn("approvals here are unsigned", r.stdout)
+
+    def fresh(self, name="fresh"):
+        root = Path(self.tmp.name).resolve() / name
+        git_init(root)
+        return root
+
+    def test_init_signs_a_new_project_by_default(self):
+        # T-426: a human's init writes [signing] and the commit-msg hook, and prints the key and
+        # approvers-file steps; it makes no key and writes no approvers file itself
+        root = self.fresh()
+        r = self.ergon("init", cwd=root)
+        cfg = (root / ".ergon.toml").read_text()
+        self.assertIn('\n[signing]\napprovers = ".ergon/approvers"\n', cfg)
+        hook = root / ".git" / "hooks" / "commit-msg"
+        self.assertIn("ergon hook commit-msg", hook.read_text())
+        self.assertIn("git config user.signingkey", r.stdout)
+        self.assertIn("Then add your key to .ergon/approvers", r.stdout)
+        self.assertIn("commit it to main yourself", r.stdout)
+        self.assertIn("Commit .ergon.toml to main too", r.stdout)
+        self.assertFalse((root / ".ergon").exists())
+        self.assertEqual(sh("git", "config", "--get", "user.signingkey", cwd=root, check=False).stdout, "")
+        self.assertEqual(sh("git", "status", "--porcelain", "--", ".ergon", cwd=root).stdout, "")
+        # and it holds: a hand-written stamp counts for nothing, and approving fails closed until set up
+        self.ergon("new", "task", "Sneak", "--tier", "haiku", cwd=root)
+        stamp(next((root / "tasks").rglob("T-001-*.md")))
+        r = self.ergon("check", cwd=root, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("T-001: ready, but its approval doesn't verify", r.stdout)
+        r = self.ergon("next", cwd=root)
+        self.assertIn("left out because their approval doesn't verify: T-001", r.stdout)
+
+    def test_init_unsigned_leaves_signing_out(self):
+        root = self.fresh()
+        r = self.ergon("init", "--unsigned", cwd=root)
+        cfg = (root / ".ergon.toml").read_text()
+        self.assertNotIn("\n[signing]", cfg)
+        from ergon import config
+        self.assertEqual(cfg, config.CONFIG_TEMPLATE)  # the template, nothing added
+        self.assertFalse((root / ".git" / "hooks" / "commit-msg").exists())
+        self.assertIn("approvals here are unsigned", r.stdout)
+        self.assertNotIn("user.signingkey", r.stdout)
+
+    def test_init_wires_each_harness_found(self):
+        # T-424: not found without a binary or folder; wired when found; a second run changes nothing;
+        # a user's existing entries survive the merge, per harness; bad JSON is left byte for byte
+        home = Path(self.tmp.name).resolve() / "home"
+        home.mkdir()
+        env = clean_env(HOME=str(home), PATH="/usr/bin:/bin")
+        root = self.fresh("wire")
+        r = self.ergon("init", "--unsigned", cwd=root, env=env)
+        for h in ("codex", "gemini", "cursor", "devin"):
+            self.assertIn(f"{h}: not found", r.stdout)
+        mine = {"codex": ("PreToolUse", ".codex/hooks.json", None),
+                "gemini": ("BeforeTool", ".gemini/settings.json", "hooks"),
+                "cursor": ("preToolUse", ".cursor/hooks.json", "hooks"),
+                "devin": ("PreToolUse", ".devin/hooks.v1.json", None)}
+        for h, (key, rel, outer) in mine.items():
+            entry = {"matcher": "Mine", "command": "my-own-hook"}
+            user = {key: [entry]} if outer is None else {outer: {key: [entry], "Other": [1]}, "keep": True}
+            (root / rel).parent.mkdir(exist_ok=True)
+            (root / rel).write_text(json.dumps(user))
+        r = self.ergon("init", cwd=root, env=env)
+        for h, (key, rel, outer) in mine.items():
+            self.assertIn(f"{h}: wired", r.stdout)
+            doc = json.loads((root / rel).read_text())
+            lst = doc[key] if outer is None else doc[outer][key]
+            self.assertEqual(lst[0], {"matcher": "Mine", "command": "my-own-hook"})
+            self.assertIn(f"ergon hook guard --harness {h}", json.dumps(lst[1:]))
+            if outer:
+                self.assertEqual((doc["keep"], doc[outer]["Other"]), (True, [1]))
+        before = {rel: (root / rel).read_bytes() for _, rel, _ in mine.values()}
+        r = self.ergon("init", cwd=root, env=env)
+        for h in mine:
+            self.assertIn(f"{h}: already wired", r.stdout)
+        self.assertEqual(before, {rel: (root / rel).read_bytes() for _, rel, _ in mine.values()})
+        (root / ".codex/hooks.json").write_text("{not json")
+        r = self.ergon("init", cwd=root, env=env)
+        self.assertIn("left .codex/hooks.json alone", r.stdout)
+        self.assertEqual((root / ".codex/hooks.json").read_text(), "{not json")
+
+    def test_init_wires_a_harness_with_no_config_yet(self):
+        # T-424: a binary on PATH is enough; the config is created from hooks/
+        home = Path(self.tmp.name).resolve() / "home2"
+        bindir = home / "bin"
+        bindir.mkdir(parents=True)
+        (bindir / "devin").write_text("#!/bin/sh\n")
+        (bindir / "devin").chmod(0o755)
+        env = clean_env(HOME=str(home), PATH=f"{bindir}:/usr/bin:/bin")
+        root = self.fresh("wire2")
+        r = self.ergon("init", "--unsigned", cwd=root, env=env)
+        self.assertIn("devin: wired", r.stdout)
+        self.assertIn("codex: not found", r.stdout)
+        from ergon import config
+        self.assertEqual(json.loads((root / ".devin/hooks.v1.json").read_text()),
+                         json.loads((config.PKG.parent / "hooks/devin-hooks.v1.json").read_text()))
+
+    def test_init_refuses_in_an_agent_shell(self):
+        # T-426: no config, so no [signing] and no unsigned project either; it says whose step it is
+        for flags in ((), ("--unsigned",), ("--hooks",)):
+            for var in ("CLAUDECODE", "AI_AGENT"):
+                root = self.fresh(f"agent-{var}-{len(flags) and flags[0][2:]}")
+                r = self.ergon("init", *flags, cwd=root, check=False, env=clean_env(**{var: "1"}))
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("refused: running inside an agent shell", r.stderr)
+                self.assertIn("is a human's step", r.stderr)
+                self.assertFalse((root / ".ergon.toml").exists())
+                self.assertFalse((root / ".git" / "hooks" / "commit-msg").exists())
+                self.assertFalse((root / ".gitignore").exists())
+
+    def test_init_leaves_existing_signing_untouched(self):
+        # T-426: a project that already has [signing] keeps its config byte for byte (its own path too)
+        root = self.fresh()
+        text = 'trunk = "main"\nstate = "tasks"\n\n[signing]\napprovers = "keys/allowed"   # ours\n'
+        (root / ".ergon.toml").write_text(text)
+        r = self.ergon("init", cwd=root)
+        self.assertEqual((root / ".ergon.toml").read_text(), text)
+        self.assertIn("already exists; leaving it", r.stdout)
+        self.assertIn("Then add your key to keys/allowed", r.stdout)  # its path, not the default
+        self.assertFalse((root / ".git" / "hooks" / "commit-msg").exists())  # not ours to add unasked
+        r = self.ergon("init", "--unsigned", cwd=root)  # --unsigned is for a new config only
+        self.assertEqual((root / ".ergon.toml").read_text(), text)
 
     def test_unconfigured_repo(self):
         other = Path(self.tmp.name).resolve() / "other"
@@ -56,7 +182,7 @@ class TestBasics(Project):
         r = self.ergon("approve", "T-001", check=False, env=clean_env(CLAUDECODE="1"))
         self.assertIn("agent shell", r.stderr)
         self.assertEqual(self.status("T-001"), "proposed")
-        stamp(self.task_file("T-001"))
+        stamp(self.task_file("T-001"), record=True)
         self.ergon("check")
         self.ergon("set", "T-001", "status=doing")
         self.assertEqual(self.status("T-001"), "doing")
@@ -81,8 +207,22 @@ class TestBasics(Project):
         self.assertIsNone(self.guard("Edit", {"file_path": p, "old_string": "## What", "new_string": "## What\nmore"}))
         # a pin left on a closed task is a warning, not a failure
         f.write_text(f.read_text().replace("status: proposed", "status: dropped\npin: last"))
+        hist_row(f, event="status", to="dropped")
         r = self.ergon("check", check=False)
         self.assertIn("warning: T-001: pin: last", r.stdout)
+        self.assertEqual(r.returncode, 0)
+
+    def test_check_warns_on_unsigned_local_mode(self):
+        # T-446: local mode without [signing] (here: `init --unsigned`) warns and still exits 0
+        r = self.ergon("check", check=False)
+        self.assertIn("warning: local mode with no [signing]", r.stdout)
+        self.assertIn("`ergon init`", r.stdout)
+        self.assertEqual(r.returncode, 0)
+        # [signing] in the working tree: no warning
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + '\n[signing]\napprovers = ".ergon/approvers"\n')
+        r = self.ergon("check", check=False)
+        self.assertNotIn("no [signing]", r.stdout)
         self.assertEqual(r.returncode, 0)
 
     def test_check_names_a_dropped_dependency(self):
@@ -90,8 +230,7 @@ class TestBasics(Project):
         for title in ("Base", "Other", "Waits"):
             self.ergon("new", "task", title, "--tier", "sonnet")
         self.ergon("set", "T-003", "depends=T-001,T-002")
-        f = self.task_file("T-001")
-        f.write_text(f.read_text().replace("status: proposed", "status: dropped"))
+        end(self.task_file("T-001"), "dropped")
         r = self.ergon("check", check=False)
         self.assertIn("warning: T-003", r.stdout)
         self.assertIn("depends on dropped T-001", r.stdout)
@@ -210,6 +349,95 @@ class TestBasics(Project):
         r = self.ergon("check", check=False)
         self.assertEqual(r.returncode, 1)
         self.assertIn("without a human `approved:` stamp", r.stdout)
+
+    def t418(self, status="done"):
+        """T-418's shape (T-425): a `created` row, a human stamp, the status set by hand, no `approved` row."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        f = self.task_file("T-001")
+        stamp(f, record=False)
+        f.write_text(f.read_text().replace("status: ready", f"status: {status}"))
+        return f
+
+    def append_row(self, **row):
+        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as h:
+            h.write(json.dumps(dict(task="T-001", epic=None, at="2026-12-01T00:00:00+00:00", **row)) + "\n")
+
+    def test_check_fails_a_stamp_history_has_no_record_of(self):
+        self.t418("ready")
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("T-001: its `approved:` stamp has no record", r.stdout)
+        self.append_row(event="approved", by="Tester")  # a row since: recorded
+        self.assertEqual(self.ergon("check", check=False).returncode, 0)
+
+    def test_check_fails_a_done_task_with_no_ending_row(self):
+        self.t418("done")
+        self.append_row(event="approved", by="Tester")
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("T-001: it is done, but history.jsonl has no `landed`, `closed` or `status` row to done", r.stdout)
+        self.append_row(event="landed", by="dispatch")
+        self.assertEqual(self.ergon("check", check=False).returncode, 0)
+
+    def test_check_leaves_a_task_filed_before_history_alone(self):
+        f = self.t418("done")
+        (self.root / "tasks" / "runs" / "history.jsonl").unlink()
+        self.assertEqual(self.ergon("check", check=False).returncode, 0)
+        self.assertTrue(f.exists())
+
+    def approve_t001(self, answer="y", **env):
+        return self.ergon("approve", "T-001", check=False, inp=answer + "\n",
+                          env=dict(self.env, ERGON_ASK_STDIN="1", **env))
+
+    def approved_rows(self):
+        return [r for r in history(self.root) if r.get("task") == "T-001" and r["event"] == "approved"]
+
+    def ratifies(self, status):
+        """T-452: naming a finished task whose stamp history has no record of asks the human at
+        approve's prompt and, on y, writes the `approved` row; its status stays."""
+        f = self.t418(status)
+        self.append_row(event="status", **{"from": "ready", "to": status})
+        self.assertIn("`ergon approve T-001` records", self.ergon("check", check=False).stdout)
+        r = self.approve_t001()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"(ratify: {status}, its approved: stamp has no `approved` row)", r.stdout)
+        self.assertIn("Approve these 1 task(s) as Tester?", r.stdout)
+        self.assertEqual(self.status("T-001"), status)
+        rows = self.approved_rows()
+        self.assertEqual([(x["by"], x.get("ratified")) for x in rows], [("Tester", True)])
+        self.assertRegex(f.read_text(), r"(?m)^approved: Tester \d{4}-\d\d-\d\d$")
+        self.assertEqual(self.ergon("check", check=False).returncode, 0)
+
+    def test_approve_ratifies_a_done_task_whose_stamp_has_no_row(self):
+        self.ratifies("done")
+
+    def test_approve_ratifies_a_dropped_task_whose_stamp_has_no_row(self):
+        self.ratifies("dropped")
+
+    def test_approve_ratify_declined_or_from_an_agent_writes_nothing(self):
+        f = self.t418("done")
+        before = f.read_text()
+        for answer, env, err in (("n", {}, "aborted"), ("y", {"CLAUDECODE": "1"}, "agent shell"),
+                                 ("y", {"AI_AGENT": "1"}, "agent shell")):
+            r = self.approve_t001(answer, **env)
+            self.assertNotEqual(r.returncode, 0, env)
+            self.assertIn(err, r.stderr, env)
+            self.assertEqual((f.read_text(), self.approved_rows()), (before, []), env)
+
+    def test_approve_leaves_out_a_finished_task_with_a_row_or_no_stamp(self):
+        f = self.t418("done")
+        self.append_row(event="approved", by="Tester")
+        before = f.read_text()
+        r = self.approve_t001()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("left out: T-001 is done and its approval is already recorded", r.stdout)
+        self.assertIn("nor a done or dropped task whose approval has no record", r.stderr)
+        self.assertEqual((f.read_text(), len(self.approved_rows())), (before, 1))
+        f.write_text(re.sub(r"(?m)^approved:.*$", "approved:", before))
+        r = self.approve_t001()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("left out: T-001 is done with no `approved:` stamp: nothing to ratify", r.stdout)
+        self.assertEqual(len(self.approved_rows()), 1)
 
     def test_guard(self):
         self.ergon("new", "task", "Fix it", "--tier", "haiku")
@@ -368,6 +596,299 @@ class TestBasics(Project):
         f = str(self.task_file("T-001"))
         why =self.guard("Edit", {"file_path": f, "old_string": "status: proposed", "new_string": "status: ready"})
         self.assertIn("ergon set", why)
+
+    def guard_rows(self):
+        from ergon import history
+        return [r for r in history.read(self.root / "tasks" / "runs" / "history.jsonl") if r["event"] == "guard"]
+
+    def test_guard_harness_default_is_claude(self):
+        """T-419: `--harness claude` is what `hook guard` with no --harness runs, refusal and silence alike."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        f = str(self.task_file("T-001"))
+        calls = [("Bash", {"command": "ergon approve T-001"}), ("Bash", {"command": "git log -1"}),
+                 ("Edit", {"file_path": f, "old_string": "status: proposed", "new_string": "status: ready"}),
+                 ("Write", {"file_path": str(self.root / "notes.txt"), "content": "x"})]
+        for tool, inp in calls:
+            event = json.dumps({"tool_name": tool, "tool_input": inp, "cwd": str(self.root)})
+            plain = self.ergon("hook", "guard", inp=event)
+            named = self.ergon("hook", "guard", "--harness", "claude", inp=event)
+            self.assertEqual((plain.stdout, plain.returncode), (named.stdout, named.returncode), (tool, inp))
+        self.assertIn("human-only", self.guard("Bash", {"command": "ergon approve T-001"}, "--harness", "claude"))
+        # a refusal through the default edge records no harness: a row without one is Claude Code's
+        rows = self.guard_rows()
+        self.assertEqual(len(rows), 5)
+        self.assertFalse(any("harness" in r for r in rows), rows)
+
+    def test_guard_unknown_harness_refuses(self):
+        """T-419: there's no edge to write the refusal in, so it's exit status 2 and the reason on stderr,
+        which Claude Code, Codex and Gemini CLI each read as a block."""
+        event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git log -1"}, "cwd": str(self.root)})
+        r = self.ergon("hook", "guard", "--harness", "nope", inp=event, check=False)
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("unknown harness 'nope' (known: claude, codex, cursor, devin, gemini), so it refuses", r.stderr)
+
+    def test_guard_refuses_a_payload_the_edge_cannot_parse(self):
+        """T-419: the edge fails closed: a payload it can't read is refused, not let through."""
+        bad = ["not json", "[1, 2]", "null", json.dumps({"tool_input": {"command": "ls"}}),
+               json.dumps({"tool_name": 7, "tool_input": {}}),
+               json.dumps({"tool_name": "Bash", "tool_input": ["ergon approve T-001"]}),
+               json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": 5})]
+        for text in bad:
+            out = self.ergon("hook", "guard", inp=text).stdout
+            why = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] if out.strip() else ""
+            self.assertIn("ergon guard: the guard can't read this claude hook payload", why, text)
+        rows = self.guard_rows()
+        self.assertEqual([r["tool"] for r in rows], [None] * len(bad))
+        # outside an ergon project it stays silent, as the guard always has; the read-only guard refuses
+        bare = Path(self.tmp.name) / "bare"
+        bare.mkdir()
+        self.assertEqual(sh(sys.executable, str(ERGON), "hook", "guard", cwd=bare, env=self.env, inp="x").stdout, "")
+        out = sh(sys.executable, str(ERGON), "hook", "guard", "--read-only", cwd=bare, env=self.env, inp="x").stdout
+        self.assertIn('"deny"', out)
+
+    def test_guard_claude_edge_refuses_a_tool_it_cannot_map(self):
+        """T-419: only Claude Code's own shell, edit and read tools reach the rule; any other is refused."""
+        for tool in ("WebFetch", "mcp__fs__write_file"):
+            why = self.guard(tool, {"path": str(self.root / "README.md"), "content": "x"})
+            self.assertIn(f"the guard can't map claude tool `{tool}`", why or "", tool)
+        # the read-only guard words it as it did before edges existed
+        self.assertIn("this agent is read-only: WebFetch isn't a read-only tool",
+                      self.guard("WebFetch", {"url": "https://example.com"}, "--read-only"))
+
+    def test_guard_harness_registry_and_edge_contract(self):
+        """T-419: `--harness NAME` picks EDGES[NAME]. A tool the edge maps reaches guard_reason in the rule's
+        vocabulary, each pair checked; one it can't map, a pair outside the rule's tools and a map that
+        raises are refused; only a tool mapped READ passes unmapped, in the read-only guard too. The
+        refusal is the edge's own, and its history row names the harness."""
+        code = textwrap.dedent(f"""
+            import json, sys
+            sys.path.insert(0, {str(ERGON.parent)!r})
+            from ergon import gates as G, cli
+            def parse(text):
+                d = json.loads(text)
+                return G.GuardEvent(d["tool"], d["args"], d["dir"], None)
+            def mapping(tool, inp):
+                if tool == "shell":
+                    return [("Bash", {{"command": inp["cmd"]}})]
+                if tool == "patch":  # one call that writes two files: a pair each
+                    return [("Write", {{"file_path": p, "content": "x"}}) for p in inp["paths"]]
+                if tool == "look":
+                    return G.READ
+                if tool == "odd":
+                    return [("Shell", {{"command": "ls"}})]
+                if tool == "boom":
+                    raise KeyError(tool)
+                return None  # write_file: a tool that writes, which this edge can't map
+            G.EDGES["fake"] = G.Edge(parse, mapping, lambda why: print("FAKE-DENY " + why))
+            sys.argv = ["ergon", "hook", "guard", "--harness", "fake", *sys.argv[1:]]
+            cli.main()
+        """)
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+
+        def run(payload, *extra):
+            return sh(sys.executable, "-c", code, *extra, cwd=self.root, env=self.env, inp=payload).stdout
+
+        def call(tool, args, *extra):
+            return run(json.dumps({"tool": tool, "args": args, "dir": str(self.root)}), *extra)
+
+        out = call("shell", {"cmd": "ergon approve T-001"})
+        self.assertTrue(out.startswith("FAKE-DENY ") and "human-only" in out, out)
+        self.assertEqual(call("shell", {"cmd": "git log -1"}), "")
+        self.assertEqual(call("patch", {"paths": [str(self.root / "a.txt"), str(self.root / "b.txt")]}), "")
+        # the patch's second file is tracked in the trunk's checkout, so the whole call is refused
+        self.assertIn("is tracked in the trunk's checkout",
+                      call("patch", {"paths": [str(self.root / "a.txt"), str(self.root / "README.md")]}))
+        self.assertEqual(call("look", {}), "")
+        self.assertEqual(call("look", {}, "--read-only"), "")
+        for tool in ("write_file", "odd", "boom"):
+            self.assertEqual(call(tool, {}), f"FAKE-DENY the guard can't map fake tool `{tool}` onto a shell "
+                                             f"command, a file edit or a read, so it refuses it\n", tool)
+        self.assertIn("FAKE-DENY this agent is read-only: write_file isn't a read-only tool",
+                      call("write_file", {}, "--read-only"))
+        self.assertIn("FAKE-DENY the guard can't read this fake hook payload", run("{}"))
+        rows = self.guard_rows()
+        self.assertEqual(len(rows), 7)
+        self.assertEqual({r.get("harness") for r in rows}, {"fake"})
+        self.assertEqual([r["tool"] for r in rows][:2], ["shell", "patch"])
+
+    def test_guard_codex_edge(self):
+        """T-420: Codex payloads (Bash and apply_patch, tool_input.command) are judged by the same rule and
+        refused in the hookSpecificOutput deny format; a read passes; a payload or patch it can't read is refused."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        rel = str(self.task_file("T-001").relative_to(self.root))
+
+        def codex(tool, command):
+            event = {"tool_name": tool, "tool_input": {"command": command}, "cwd": str(self.root)}
+            out = self.ergon("hook", "guard", "--harness", "codex", inp=json.dumps(event)).stdout
+            if not out.strip():
+                return None
+            d = json.loads(out)["hookSpecificOutput"]
+            self.assertEqual((d["hookEventName"], d["permissionDecision"]), ("PreToolUse", "deny"))
+            return d["permissionDecisionReason"]
+
+        patch = (f"*** Begin Patch\n*** Update File: {rel}\n@@\n-approved:\n"
+                 "+approved: Me 2026-01-01\n*** End Patch")
+        self.assertIn("`approved:` is written by a human only", codex("apply_patch", patch))
+        self.assertIn("don't write task files from the shell", codex("Bash", f"echo x >> {rel}"))
+        self.assertIn("human-only", codex("Bash", "ergon approve T-001"))
+        self.assertIn("tracked in the trunk's checkout", codex(
+            "apply_patch", "*** Begin Patch\n*** Delete File: README.md\n*** End Patch"))
+        self.assertIn("tracked in the trunk's checkout", codex(
+            "apply_patch", "*** Begin Patch\n*** Add File: README.md\n+y\n*** End Patch"))
+        # passes: a read of a task file, and a patch adding an untracked file
+        self.assertIsNone(codex("Bash", f"cat {rel}"))
+        self.assertIsNone(codex("apply_patch", "*** Begin Patch\n*** Add File: notes.txt\n+hi\n*** End Patch"))
+        # refused: a patch or tool it can't map, payloads it can't parse
+        self.assertIn("can't map codex tool", codex("apply_patch", "not a patch"))
+        self.assertIn("can't map codex tool", codex("mcp__fs__write", "x"))
+        for bad in ("[]", "{}", json.dumps({"tool_name": "Bash", "tool_input": {}, "cwd": str(self.root)}),
+                    json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}})):
+            out = self.ergon("hook", "guard", "--harness", "codex", inp=bad).stdout
+            self.assertIn("can't read this codex hook payload", out, bad)
+        self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"codex"})
+
+    def test_guard_cursor_edge(self):
+        """T-421: Cursor preToolUse payloads (Shell, Write, Delete, Read) are judged by the same rule and
+        refused in Cursor's {permission: deny} format; a read passes; a payload it can't read is refused."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        path = self.task_file("T-001")
+        rel = str(path.relative_to(self.root))
+
+        def cursor(tool, inp):
+            event = {"tool_name": tool, "tool_input": inp, "cwd": str(self.root)}
+            out = self.ergon("hook", "guard", "--harness", "cursor", inp=json.dumps(event)).stdout
+            if not out.strip():
+                return None
+            d = json.loads(out)
+            self.assertEqual(d["permission"], "deny")
+            self.assertEqual(d["user_message"], d["agent_message"])
+            return d["agent_message"]
+
+        approved = path.read_text().replace("approved:", "approved: Me 2026-01-01", 1)
+        self.assertIn("`approved:` is written by a human only",
+                      cursor("Write", {"file_path": str(path), "contents": approved}))
+        self.assertIn("don't write task files from the shell", cursor("Shell", {"command": f"echo x >> {rel}"}))
+        self.assertIn("human-only", cursor("Shell", {"command": "ergon approve T-001"}))
+        self.assertIn("tracked in the trunk's checkout",
+                      cursor("Write", {"file_path": str(self.root / "README.md"), "contents": "y"}))
+        self.assertIn("tracked in the trunk's checkout", cursor("Delete", {"path": str(self.root / "README.md")}))
+        # passes: a read of a task file, a shell cat, a write of an untracked file
+        self.assertIsNone(cursor("Read", {"file_path": str(path)}))
+        self.assertIsNone(cursor("Shell", {"command": f"cat {rel}"}))
+        self.assertIsNone(cursor("Write", {"file_path": str(self.root / "notes.txt"), "contents": "hi"}))
+        # refused: a tool or Write it can't map, payloads it can't parse
+        self.assertIn("can't map cursor tool", cursor("Write", {"contents": "x"}))
+        self.assertIn("can't map cursor tool", cursor("MCP:fs", {"x": 1}))
+        for bad in ("[]", "{}", "not json", json.dumps({"tool_name": "Shell", "tool_input": []})):
+            out = self.ergon("hook", "guard", "--harness", "cursor", inp=bad).stdout
+            self.assertEqual(json.loads(out)["permission"], "deny", bad)
+            self.assertIn("can't read this cursor hook payload", out, bad)
+        self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"cursor"})
+
+    def test_guard_gemini_edge(self):
+        """T-422: Gemini CLI BeforeTool payloads are judged by the same rule and refused as
+        {"decision": "deny"}; a read passes; a payload or tool it can't read is refused."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        tf = self.task_file("T-001")
+        rel = str(tf.relative_to(self.root))
+        text = tf.read_text()
+
+        def gemini(tool, inp, raw=None):
+            event = {"hook_event_name": "BeforeTool", "tool_name": tool, "tool_input": inp, "cwd": str(self.root)}
+            out = self.ergon("hook", "guard", "--harness", "gemini", inp=raw or json.dumps(event)).stdout
+            if not out.strip():
+                return None
+            d = json.loads(out)
+            self.assertEqual(d["decision"], "deny")
+            return d["reason"]
+
+        self.assertIn("`approved:` is written by a human only", gemini("replace", {
+            "file_path": str(tf), "old_string": "approved:", "new_string": "approved: Me 2026-01-01"}))
+        self.assertIn("`approved:` is written by a human only", gemini("write_file", {
+            "file_path": str(tf), "content": text.replace("approved:", "approved: Me 2026-01-01", 1)}))
+        self.assertIn("don't write task files from the shell", gemini("run_shell_command", {"command": f"echo x >> {rel}"}))
+        self.assertIn("human-only", gemini("run_shell_command", {"command": "ergon approve T-001"}))
+        self.assertIn("tracked in the trunk's checkout", gemini("replace", {
+            "file_path": str(self.root / "README.md"), "old_string": "a", "new_string": "b"}))
+        self.assertIsNone(gemini("read_file", {"file_path": str(tf)}))
+        self.assertIsNone(gemini("run_shell_command", {"command": f"cat {rel}"}))
+        self.assertIn("can't map gemini tool", gemini("mcp_fs_write", {}))
+        self.assertIn("can't map gemini tool", gemini("web_fetch", {"prompt": "x"}))
+        for bad in ("[]", "{}", "not json", json.dumps({"tool_name": "run_shell_command", "tool_input": {}, "cwd": str(self.root)}),
+                    json.dumps({"tool_name": "run_shell_command", "tool_input": {"command": "ls"}})):
+            self.assertIn("can't read this gemini hook payload", gemini(None, None, raw=bad), bad)
+        self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"gemini"})
+
+    def test_guard_devin_edge(self):
+        """T-423: Devin PreToolUse payloads (the shape recorded in T-449's tasks/devin-payloads.jsonl, no
+        cwd) are judged by the same rule and refused as {"decision": "block"}; a read passes; a payload
+        or tool it can't read (apply_patch included) is refused."""
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        tf = self.task_file("T-001")
+        rel = str(tf.relative_to(self.root))
+        text = tf.read_text()
+
+        def devin(tool, inp, raw=None):
+            event = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": inp,
+                     "tool_use_id": "x:1#0", "session_id": "s", "prompt_id": "p"}
+            out = self.ergon("hook", "guard", "--harness", "devin", inp=raw or json.dumps(event)).stdout
+            if not out.strip():
+                return None
+            d = json.loads(out)
+            self.assertEqual(d["decision"], "block")
+            return d["reason"]
+        self.assertIn("`approved:` is written by a human only", devin("edit", {
+            "file_path": str(tf), "old_string": "approved:", "new_string": "approved: Me 2026-01-01"}))
+        self.assertIn("`approved:` is written by a human only", devin("write", {
+            "file_path": str(tf), "content": text.replace("approved:", "approved: Me 2026-01-01", 1)}))
+        self.assertIn("don't write task files from the shell", devin("exec", {"command": f"echo x >> {rel}"}))
+        self.assertIn("human-only", devin("exec", {"command": f"cd {self.root} && ergon approve T-001"}))
+        self.assertIsNone(devin("read", {"file_path": str(tf)}))
+        self.assertIsNone(devin("exec", {"command": f"cat {rel}"}))
+        self.assertIn("can't map devin tool", devin("apply_patch", {"input": "*** Begin Patch"}))
+        self.assertIn("can't map devin tool", devin("mcp__x__y", {}))
+        for bad in ("[]", "{}", "not json", json.dumps({"tool_name": "exec", "tool_input": {}})):
+            self.assertIn("can't read this devin hook payload", devin(None, None, raw=bad), bad)
+        self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"devin"})
+
+    def test_guard_refuses_init_in_every_harness(self):
+        """T-447: `ergon init` (any flags) is human-only at the guard, so it holds in a harness that sets
+        neither CLAUDECODE nor AI_AGENT. `init` counts only after a program named as ergon: git's init,
+        sync's --init flag and a program still an expansion (`$GIT init`) aren't read as it."""
+        import unittest.mock
+        from ergon import gates as G
+        from ergon.gates import human_cmd
+        shell = {"claude": "Bash", "codex": "Bash", "gemini": "run_shell_command", "cursor": "Shell", "devin": "exec"}
+        self.assertEqual(set(G.EDGES), set(shell))  # a new harness needs its shell tool named here
+
+        def guard(harness, command):
+            event = {"tool_name": shell[harness], "tool_input": {"command": command}, "cwd": str(self.root)}
+            if harness == "gemini":
+                event["hook_event_name"] = "BeforeTool"
+            return self.ergon("hook", "guard", "--harness", harness, inp=json.dumps(event)).stdout
+
+        self.assertFalse({"CLAUDECODE", "AI_AGENT"} & set(self.env))  # a harness that sets neither
+        refused = ["ergon init", "ergon init --unsigned", "ergon init --hooks --unsigned", "ergon --x init",
+                   "cd x && ergon init --unsigned", "python3 ergon.py init", "bash -c 'ergon init --unsigned'",
+                   "git -c alias.x='!ergon init --unsigned' x"]
+        allowed = ["git init", "git init --bare x", "git -C x init", "GIT=git; $GIT init", "$GIT init",
+                   "git commit -m 'ergon init'", "grep -n 'ergon init' README.md"]
+        for harness in shell:
+            for cmd in refused:
+                self.assertIn(G.HUMAN_MSG, guard(harness, cmd), (harness, cmd))
+            for cmd in allowed:
+                self.assertEqual(guard(harness, cmd).strip(), "", (harness, cmd))
+        for cmd in refused:
+            self.assertTrue(human_cmd(cmd), cmd)
+        for cmd in allowed:
+            self.assertFalse(human_cmd(cmd), cmd)
+        # `ergon sync --init` is refused as sync (human-only already), never as init: without sync
+        # among the human-only verbs, its --init flag alone doesn't count
+        self.assertTrue(human_cmd("ergon sync --init"))
+        with unittest.mock.patch.object(G, "HUMAN_VERBS", G.HUMAN_VERBS - {"sync"}):
+            self.assertFalse(human_cmd("ergon sync --init"))
+            self.assertFalse(human_cmd("ergon sync --init --join"))
+            self.assertTrue(human_cmd("ergon init --unsigned"))
 
     def test_guard_human_cmd_only_real_calls(self):
         """T-044: a human-only verb in a grep pattern or a commit message is data; a real call is
@@ -1683,6 +2204,7 @@ class TestCategory(Project):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("category 'nope'", r.stdout + r.stderr)
         f.write_text(f.read_text().replace("category: nope", "category: chore").replace("status: proposed", "status: done"))
+        hist_row(f, event="status", to="done")
         self.assertIn("chore 1", self.ergon("stats").stdout)
         self.assertIn("CATEGORY  chore", self.ergon("show", "T-001").stdout)
 

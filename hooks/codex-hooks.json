@@ -1,0 +1,10 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "^(Bash|apply_patch)$",
+      "hooks": [
+        { "type": "command", "command": "ergon hook guard --harness codex", "timeout": 10, "statusMessage": "ergon guard" }
+      ]
+    }
+  ]
+}

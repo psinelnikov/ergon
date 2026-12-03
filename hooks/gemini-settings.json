@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "^(write_file|replace|run_shell_command)$",
+        "hooks": [
+          { "name": "ergon-guard", "type": "command", "command": "ergon hook guard --harness gemini", "timeout": 10000 }
+        ]
+      }
+    ]
+  }
+}

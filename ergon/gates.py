@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import namedtuple
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
@@ -293,7 +294,7 @@ def approve_ready():
         raise SystemExit(f"refused: {why}")
 
 
-def stamp_approved(todo, me=None):
+def stamp_approved(todo, me=None, ratify=frozenset()):
     """Approve `todo`: proposed tasks move to ready, and each gets `approved: <name> <date>`. In
     shared mode the stamp also names its brief digest, and the stamps go in one SSH-signed state
     commit with an `Ergon-Approve: <ID> sha256:<digest>` trailer per task, which is what makes
@@ -306,14 +307,19 @@ def stamp_approved(todo, me=None):
     stamp names both; with fewer it gets a Note (`approved by Pavel (1 of 2)`), stays (or goes
     back to) proposed, and its approved: is emptied. What verifies decides, never who this clone
     thinks it is, so a second key of the same person still counts once. Returns the IDs of the
-    two-person tasks still waiting for an approval."""
+    two-person tasks still waiting for an approval.
+
+    `ratify`: the IDs of done or dropped tasks approved after the fact (ratify_due). Each is stamped
+    and signed like any other; its status stays and its `approved` row says `ratified: true`."""
+    assert not any(t["id"] in ratify and (t["id"] in two_person_ids(todo) or t["status"] not in ("done", "dropped"))
+                   for t in todo), "ratify_due only lets in done or dropped tasks outside a two-person rule"
     me = approver() if me is None else me  # one git config read per approve, passed down (T-459)
     no_choice = [why for t in todo if (why := _tasks.choice_problem(t))]
     if no_choice:  # E-006: a task with options is approved only once a human chose one
         raise SystemExit("refused: " + "; ".join(no_choice))
     shared = _config.SHARED is not None
     signed = _config.signed()
-    two = {t["id"] for t in todo if _tasks.two_person(t)}
+    two = two_person_ids(todo)
     with _gitops.state_lock():
         if shared:
             _shared.commit_pending()  # hand edits go in a commit of their own, not the signed one
@@ -337,7 +343,8 @@ def stamp_approved(todo, me=None):
         for t in todo:
             if t["id"] not in two:
                 _history.record("approved", t, by=me, tier=t.get("tier") or None, **approved_touches_field(t),
-                                **sig)  # [signing]: the <state>/approvals/ file that signs it
+                                **sig,  # [signing]: the <state>/approvals/ file that signs it
+                                **({"ratified": True} if t["id"] in ratify else {}))
                 continue
             # the files change after the signed commit, from what it verifies as: committed
             # unsigned as the lock is released, like sync's restamp, since they grant nothing
@@ -370,6 +377,34 @@ def stamp_approved(todo, me=None):
             elif why:
                 print(f"warning: {t['id']}'s approval doesn't verify: {why}")
     return waiting
+
+
+def two_person_ids(todo):
+    return {t["id"] for t in todo if _tasks.two_person(t)}
+
+
+def ratify_due(named, ids):
+    """T-452: {id: why} for each done or dropped task `ids` names whose `approved:` stamp has no
+    `approved` history row (stamped by hand, as `check` reports): naming it lets a human approve it
+    after the fact. Every other done or dropped task named is left out, saying why.
+    Invariants: a ratified task's status never changes (stamp_approved moves only proposed ones);
+    its approved: is rewritten only once the human says y at approve's prompt; an auto stamp and a
+    task under a [[two_person]] rule are left out, so a short approval count can never empty the
+    stamp of a finished task."""
+    ended = [t for t in named if t["id"] in ids and t["status"] in ("done", "dropped")]
+    have = {r.get("task") for r in _history.read() if r.get("event") == "approved"} if ended else set()
+    out = {}
+    for t in ended:
+        tid, st = t["id"], t["status"]
+        why = (f"{tid} is {st} with no `approved:` stamp: nothing to ratify" if not t.get("approved") else
+               f"{tid} is {st} and its approval is already recorded" if tid in have else
+               f"{tid} is {st} and was approved by inheritance (an auto stamp): nothing to ratify" if _tasks.is_auto(t) else
+               f"{tid} is {st} under a two-person rule, which ratifying doesn't cover" if _tasks.two_person(t) else None)
+        if why:
+            print(f"left out: {why}")
+        else:
+            out[tid] = f"{st}, its approved: stamp has no `approved` row"
+    return out
 
 
 def approved_touches_field(t):
@@ -429,7 +464,8 @@ def approve(args):
                                       ("suppress_ok", _weakening.unapproved_suppress_ok(t, rows))) if new]
                 if why:
                     again[t["id"]] = "; ".join(why)
-    todo += [t for t in named if t["id"] in again]
+    ratify = ratify_due(named, args.ids)
+    todo += [t for t in named if t["id"] in again or t["id"] in ratify]
     no_choice = [why for t in todo if (why := _tasks.choice_problem(t))]
     todo = [t for t in todo if not _tasks.choice_problem(t)]
     for why in no_choice:
@@ -440,7 +476,8 @@ def approve(args):
     if not todo:
         raise SystemExit("nothing in `proposed` among those ids" + (
             ", nor an approved task or epic whose approval doesn't verify" if apr else
-            ", nor an approved task whose touches:, harden: or suppress_ok: gained an entry since its approval"))
+            ", nor an approved task whose touches:, harden: or suppress_ok: gained an entry since its approval")
+            + ", nor a done or dropped task whose approval has no record")
     # shared mode: an unpublished ID can still be renumbered, so sync first (or refuse)
     _shared.ensure_published([t["id"] for t in todo] + [i for i in args.ids if i in epics])
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
@@ -459,6 +496,7 @@ def approve(args):
             print_brief(t)
             continue
         print(_tasks.line(t, tasks) + (f"  (approve again: {again[t['id']]})" if t["id"] in again else "")
+              + (f"  (ratify: {ratify[t['id']]})" if t["id"] in ratify else "")
               + (f"  (two-person: {apr.tally(t)})" if _tasks.two_person(t) else ""))
         if str(t.get("verify") or "").strip():  # both are signed by the approval, so show them
             print(f"      verify: {str(t['verify']).strip()}  (replaces the runtime gate)")
@@ -472,7 +510,7 @@ def approve(args):
     me = approver()  # read once: the prompt, the stamps and the history rows all name this one (T-459)
     if not human_gate(f"Approve these {what} as {me}?"):
         raise SystemExit("aborted")
-    waiting = stamp_approved(todo, me)
+    waiting = stamp_approved(todo, me, ratify=set(ratify))
     print(f"approved {len(todo) - len(waiting)}"
           + (f"; {len(waiting)} wait for another approver: {', '.join(waiting)}" if waiting else ""))
     tasks = _tasks.load(_config.ITEMS)
@@ -1348,8 +1386,14 @@ SHELL_WRITE = re.compile(r"\bsed\s+(-\w+\s+)*-i|\bperl\s+-\w*i|(?<![0-9&>])>(?!\
 TAR_WRITE = re.compile(r"\btar\s+[xcru]|\btar\s[^;&|]*(\s-\w*[xcru]|--(extract|create|append|update|get))")
 # The human-only commands as plain text. human_cmd falls back to it for text it can't split into
 # words and for strings handed to a program that runs them as code (bash -c, python -c, ssh, ...).
-HUMAN_CMD = re.compile(r"\bergon(?:\.py)?[\"']?\s+(approve|reject|close|accept|answer|sync|pin|choose)\b|\breview\s+(-i|--interactive)\b")
+HUMAN_CMD = re.compile(r"\bergon(?:\.py)?[\"']?\s+(approve|reject|close|accept|answer|sync|pin|choose|init)\b|"
+                       r"\breview\s+(-i|--interactive)\b")
 HUMAN_VERBS = {"approve", "reject", "close", "accept", "answer", "sync", "pin", "choose"}
+# Human-only verbs that count only after a program the text names as ergon (T-447). `init` is git's
+# verb too (and many tools'), so a program that's still an expansion ahead of it (`$GIT init`) is let
+# through, unlike one ahead of a HUMAN_VERBS verb (`$E approve`, T-249). The CLI's own refusal
+# (in_agent_shell) sees only CLAUDECODE / AI_AGENT; this holds in every harness in EDGES.
+ERGON_ONLY_VERBS = {"init"}
 # Programs that run a string argument or their stdin as code: what's quoted for them is a command.
 CODE_RUNNER = re.compile(r"(?:ba|da|z|k|mk|c|tc|fi|a)?sh|busybox|eval|env|ssh|su|watch|script|tmux|screen|"
                          r"parallel|flock|expect|osascript|python[0-9.]*|pypy[0-9.]*|perl|ruby|node|nodejs|"
@@ -2425,7 +2469,7 @@ def _runs_human(cmd, cmds):
             at = next((m for m, a in enumerate(rest) if not a.startswith("-")), None)
             if at is None:
                 continue
-            if rest[at] in HUMAN_VERBS or (ergon and _unseen(rest[at])):
+            if rest[at] in HUMAN_VERBS or (ergon and (rest[at] in ERGON_ONLY_VERBS or _unseen(rest[at]))):
                 return True
             if rest[at] == "review" and any(a == "-i" or (a.startswith("--i") and "--interactive".startswith(a))
                                             for a in rest[at + 1:]):
@@ -2433,7 +2477,7 @@ def _runs_human(cmd, cmds):
     return False
 
 
-HUMAN_MSG = ("approve / reject / close / accept / answer / sync / pin / choose / review -i are human-only; ask the "
+HUMAN_MSG = ("approve / reject / close / accept / answer / sync / pin / choose / init / review -i are human-only; ask the "
              "user to run them in their own terminal")
 # The sections GIT_COMMAND_KEYS names keys in: `git config --rename-section user alias` turns keys the
 # guard never read as commands (user.name) into ones git runs. The include sections too: renaming one
@@ -4239,24 +4283,366 @@ def replan_reason(key, status):
             f"edit it and run `ergon approve <ID>` again")
 
 
-def deny(why):
+# ---------- harness edges (T-419) ----------
+# The edge contract an adapter follows is guard_event's docstring.
+
+GuardEvent = namedtuple("GuardEvent", "tool inp cwd project")
+Edge = namedtuple("Edge", "parse map deny")
+READ = object()  # map's answer for a read-only tool the rule has no name for: only this object, by identity
+# The rule's vocabulary: what guard_reason knows how to judge. The shell, the file edits, the reads.
+RULE_SHELL = {"Bash"}
+RULE_EDITS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+RULE_TOOLS = RULE_SHELL | RULE_EDITS | READ_ONLY_TOOLS
+UNMAPPED_MSG = ("the guard can't map {harness} tool `{tool}` onto a shell command, a file edit or a read, "
+                "so it refuses it")
+DEFAULT_HARNESS = "claude"
+
+
+def _claude_parse(text):
+    """Claude Code's PreToolUse payload: tool_name, tool_input, cwd; $CLAUDE_PROJECT_DIR."""
+    event = json.loads(text)
+    if not isinstance(event, dict):
+        raise ValueError("the payload isn't a JSON object")
+    tool, inp, cwd = event.get("tool_name"), event.get("tool_input") or {}, event.get("cwd")
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("tool_name is missing or isn't a string")
+    if not isinstance(inp, dict):
+        raise ValueError("tool_input isn't an object")
+    if cwd is not None and not isinstance(cwd, str):
+        raise ValueError("cwd isn't a string")
+    return GuardEvent(tool, inp, cwd or None, os.environ.get("CLAUDE_PROJECT_DIR"))
+
+
+def _claude_map(tool, inp):
+    """Claude Code's names are the rule's own, so a known one maps to itself. Any other (WebFetch,
+    Task, an MCP tool) is refused: the plugin's matcher (GUARD_TOOLS) never sends one to the plain
+    guard, and the read-only guard (matcher `*`) refused each before edges existed."""
+    return [(tool, inp)] if tool in RULE_TOOLS else None
+
+
+def _claude_deny(why):
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny",
         "permissionDecisionReason": f"ergon guard: {why}"}}))
 
 
-def record_refusal(event, why, worker):
-    """Append a `guard` history row for a refused tool call. Never raises: a failed write only warns."""
+# Codex CLI (T-420). Built against the hooks page at developers.openai.com/codex/hooks (now
+# learn.chatgpt.com/docs/hooks), which names no Codex version or date. Its PreToolUse payload has
+# tool_name ("Bash", "apply_patch" or an MCP name), tool_input.command (the shell text, or the patch
+# text, for those two) and cwd; its refusal is the same hookSpecificOutput JSON as Claude Code's.
+# Invariants: a patch the map can't read to the end (no Begin line, an unknown header, a hunk that
+# doesn't match the file as it is) maps to None, so it is refused, never passed; every file a patch
+# names, a move's target too, becomes a pair the rule judges.
+_PATCH_FILE = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+)$")
+
+
+def _codex_parse(text):
+    event = json.loads(text)
+    if not isinstance(event, dict):
+        raise ValueError("the payload isn't a JSON object")
+    tool, inp, cwd = event.get("tool_name"), event.get("tool_input"), event.get("cwd")
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("tool_name is missing or isn't a string")
+    if not isinstance(inp, dict) or not isinstance(inp.get("command"), str):
+        raise ValueError("tool_input.command is missing or isn't a string")
+    if not isinstance(cwd, str) or not cwd:
+        raise ValueError("cwd is missing or isn't a string")
+    return GuardEvent(tool, dict(inp, _cwd=cwd), cwd, None)
+
+
+def _codex_patch_calls(patch, cwd):
+    """An apply_patch body as (tool, input) pairs the rule judges, or None if it can't be read."""
+    lines = patch.split("\n")
+    if lines[0].strip() != "*** Begin Patch":
+        return None
+
+    def absolute(name):
+        return str(Path(cwd, name.strip()))
+
+    calls, i = [], 1
+    while i < len(lines):
+        if lines[i].strip() in ("*** End Patch", ""):
+            i += 1
+            continue
+        m = _PATCH_FILE.match(lines[i])
+        if not m:
+            return None
+        kind, path = m.group(1), absolute(m.group(2))
+        i += 1
+        move = None
+        if kind == "Update" and i < len(lines) and lines[i].startswith("*** Move to: "):
+            move = absolute(lines[i][len("*** Move to: "):])
+            i += 1
+        body = []
+        while i < len(lines) and (not lines[i].startswith("*** ") or lines[i].startswith("*** End of File")):
+            body.append(lines[i])
+            i += 1
+        if kind == "Delete":
+            calls.append(("Write", {"file_path": path, "content": ""}))
+            continue
+        if kind == "Add":
+            if any(b and not b.startswith("+") for b in body):
+                return None
+            content = "\n".join(b[1:] for b in body if b) + "\n"
+            calls.append(("Write", {"file_path": path, "content": content}))
+            continue
+        try:
+            before = Path(path).read_text(errors="replace")
+        except OSError:
+            return None
+        edits, hunk = [], []
+        for b in body + ["@@"]:
+            if b.startswith(("@@", "*** End of File")):
+                if hunk:
+                    old = "\n".join(x[1:] for x in hunk if x[0] in " -")
+                    if old not in before:
+                        return None
+                    edits.append({"old_string": old, "new_string": "\n".join(x[1:] for x in hunk if x[0] in " +")})
+                hunk = []
+            elif b == "" or b[0] in " -+":
+                hunk.append(b or " ")
+            else:
+                return None
+        calls.append(("MultiEdit", {"file_path": path, "edits": edits or [{}]}))
+        if move:
+            after = before
+            for e in edits:
+                after = after.replace(e["old_string"], e["new_string"], 1)
+            calls.append(("Write", {"file_path": move, "content": after}))
+    return calls or None
+
+
+def _codex_map(tool, inp):
+    if tool == "Bash":
+        return [("Bash", {"command": inp["command"]})]
+    if tool == "apply_patch":
+        return _codex_patch_calls(inp["command"], inp["_cwd"])
+    return None  # an MCP tool or any other: refused, the hook config sends only Bash and apply_patch
+
+
+# Cursor (T-421). Built against https://docs.grok.com/build/agents-window/hooks, where cursor.com/docs/hooks
+# redirects (308) on 2026-12-02. That page is worded for Grok Build, not Cursor, and names no version
+# (config `"version": 1`): the shapes below are its documented preToolUse ones, not recorded Cursor
+# payloads. preToolUse sends tool_name (Shell, Read, Write, Grep, Delete, Task, MCP:<name>), tool_input
+# (Shell: command, working_directory) and cwd; its refusal is {"permission": "deny", "user_message",
+# "agent_message"}. The page doesn't give Write's input fields, so the map takes the path from file_path
+# or path and the text from contents or content.
+# Invariants: a Write or Delete with no string path, and any tool but Shell/Write/Delete/Read/Grep, maps to
+# None and is refused; a Delete is judged as a Write of empty text; the hook config sends only
+# Shell|Write|Delete, so what Cursor changes through any other tool is not guarded.
+
+
+def _cursor_parse(text):
+    event = json.loads(text)
+    if not isinstance(event, dict):
+        raise ValueError("the payload isn't a JSON object")
+    tool, inp, cwd = event.get("tool_name"), event.get("tool_input"), event.get("cwd")
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("tool_name is missing or isn't a string")
+    if not isinstance(inp, dict):
+        raise ValueError("tool_input is missing or isn't an object")
+    if cwd is not None and not isinstance(cwd, str):
+        raise ValueError("cwd isn't a string")
+    wd = inp.get("working_directory")
+    return GuardEvent(tool, inp, cwd or (wd if isinstance(wd, str) else None) or None, None)
+
+
+def _cursor_map(tool, inp):
+    if tool == "Shell":
+        return [("Bash", {"command": inp["command"]})] if isinstance(inp.get("command"), str) else None
+    if tool in ("Read", "Grep"):
+        return [("Read", {})]
+    if tool in ("Write", "Delete"):
+        path = inp.get("file_path") if inp.get("file_path") is not None else inp.get("path")
+        if not isinstance(path, str) or not path:
+            return None
+        body = inp.get("contents") if inp.get("contents") is not None else inp.get("content")
+        if tool == "Delete" or body is None:
+            body = ""
+        if not isinstance(body, str):
+            return None
+        return [("Write", {"file_path": path, "content": body})]
+    return None
+
+
+def _cursor_deny(why):
+    msg = f"ergon guard: {why}"
+    print(json.dumps({"permission": "deny", "user_message": msg, "agent_message": msg}))
+
+
+# Gemini CLI (T-422). Built against geminicli.com/docs/hooks/reference (last updated 2026-04-10) and
+# geminicli.com/docs/reference/tools (2026-09-01); the docs name no CLI version. Its BeforeTool payload
+# has tool_name, tool_input (the model's raw arguments) and cwd; a refusal is `{"decision": "deny",
+# "reason": ...}` on stdout with exit 0 (stdout must be only that JSON).
+# Invariants: only run_shell_command, write_file and replace (and read_file) map; any other tool,
+# including every MCP tool, is refused, so the hook config's matcher is a speed choice, not the
+# safety. A tool_input missing the fields the rule needs is refused, never passed.
+_GEMINI_STR = {"run_shell_command": ("command",), "write_file": ("file_path", "content"),
+               "replace": ("file_path", "old_string", "new_string"), "read_file": ("file_path",)}
+
+
+def _gemini_parse(text):
+    event = json.loads(text)
+    if not isinstance(event, dict):
+        raise ValueError("the payload isn't a JSON object")
+    tool, inp, cwd = event.get("tool_name"), event.get("tool_input"), event.get("cwd")
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("tool_name is missing or isn't a string")
+    if not isinstance(inp, dict):
+        raise ValueError("tool_input is missing or isn't an object")
+    if not isinstance(cwd, str) or not cwd:
+        raise ValueError("cwd is missing or isn't a string")
+    for field in _GEMINI_STR.get(tool, ()):
+        if not isinstance(inp.get(field), str):
+            raise ValueError(f"tool_input.{field} is missing or isn't a string")
+    return GuardEvent(tool, inp, cwd, None)
+
+
+def _gemini_map(tool, inp):
+    if tool == "run_shell_command":
+        return [("Bash", {"command": inp["command"]})]
+    if tool == "write_file":
+        return [("Write", {"file_path": inp["file_path"], "content": inp["content"]})]
+    if tool == "replace":
+        return [("Edit", {"file_path": inp["file_path"], "old_string": inp["old_string"],
+                          "new_string": inp["new_string"], "replace_all": bool(inp.get("allow_multiple"))})]
+    if tool == "read_file":
+        return [("Read", {"file_path": inp["file_path"]})]
+    return None
+
+
+def _gemini_deny(why):
+    print(json.dumps({"decision": "deny", "reason": f"ergon guard: {why}"}))
+
+
+# Devin CLI (T-423). Built against Devin's hooks docs (devin.ai/docs/cli/extensibility/hooks, local copy
+# share/devin/docs/extensibility/hooks/*.mdx in Devin Desktop 3.15.14) and payloads recorded from that
+# version (tasks/devin-payloads.jsonl, T-449). A PreToolUse payload has tool_name and tool_input (the
+# model's raw arguments) and NO cwd; a refusal is `{"decision": "block", "reason": ...}` on stdout, exit 0.
+# Invariants: only exec, write, edit and read map; any other tool, apply_patch included (the recorded
+# Devin offered none, so its input shape is unseen), is refused: the matcher is a speed choice, not the
+# safety. A tool_input missing the fields the rule needs is refused. The cwd is the hook process's own,
+# which Devin runs in the session's working directory (the docs say hooks run from it).
+_DEVIN_STR = {"exec": ("command",), "write": ("file_path", "content"),
+              "edit": ("file_path", "old_string", "new_string"), "read": ("file_path",)}
+
+
+def _devin_parse(text):
+    event = json.loads(text)
+    if not isinstance(event, dict):
+        raise ValueError("the payload isn't a JSON object")
+    tool, inp = event.get("tool_name"), event.get("tool_input")
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("tool_name is missing or isn't a string")
+    if not isinstance(inp, dict):
+        raise ValueError("tool_input is missing or isn't an object")
+    for field in _DEVIN_STR.get(tool, ()):
+        if not isinstance(inp.get(field), str):
+            raise ValueError(f"tool_input.{field} is missing or isn't a string")
+    return GuardEvent(tool, inp, os.getcwd(), None)
+
+
+def _devin_map(tool, inp):
+    if tool == "exec":
+        return [("Bash", {"command": inp["command"]})]
+    if tool == "write":
+        return [("Write", {"file_path": inp["file_path"], "content": inp["content"]})]
+    if tool == "edit":
+        return [("Edit", {"file_path": inp["file_path"], "old_string": inp["old_string"],
+                          "new_string": inp["new_string"], "replace_all": bool(inp.get("replace_all"))})]
+    if tool == "read":
+        return [("Read", {"file_path": inp["file_path"]})]
+    return None
+
+
+def _devin_deny(why):
+    print(json.dumps({"decision": "block", "reason": f"ergon guard: {why}"}))
+
+
+# One entry per harness; each adapter task adds its own. The key is what --harness takes.
+EDGES = {DEFAULT_HARNESS: Edge(_claude_parse, _claude_map, _claude_deny),
+         "codex": Edge(_codex_parse, _codex_map, _claude_deny),
+         "cursor": Edge(_cursor_parse, _cursor_map, _cursor_deny),
+         "devin": Edge(_devin_parse, _devin_map, _devin_deny),
+         "gemini": Edge(_gemini_parse, _gemini_map, _gemini_deny)}
+
+
+def deny(why):
+    """Claude Code's refusal (the default edge's), for callers that speak only Claude Code."""
+    _claude_deny(why)
+
+
+def guard_event(harness, ev, worker=False, read_only=False):
+    """Why the harness's call ev (a GuardEvent its edge parsed) must not run, or None. It maps ev
+    through the edge and refuses what the edge can't map.
+
+    guard_reason is the rule, and it speaks one vocabulary: Claude Code's tool names and inputs
+    (RULE_TOOLS). Every harness reaches it through this function, the one harness-neutral entry, by way of
+    an edge: what an adapter for a harness (Codex, Gemini CLI, Cursor, ...) supplies, one entry in EDGES,
+    picked by `ergon hook guard --harness <name>` (default `claude`). The contract an edge follows:
+
+    - parse(text) -> GuardEvent. text is the raw payload the harness wrote to the hook's stdin. tool is
+      the harness's own name for the tool (it's what a `guard` history row records), inp its input as
+      the harness sent it, cwd where the call runs (None if the payload doesn't say), project a
+      harness-specific hint at the project root (Claude Code's $CLAUDE_PROJECT_DIR), or None. Raise
+      (anything) on a payload it can't read: missing or ill-typed fields included. Never guess.
+    - map(tool, inp) -> the call(s) in the rule's vocabulary. One of:
+        * a list of (rule_tool, rule_inp) pairs, rule_tool in RULE_TOOLS and rule_inp a dict shaped as
+          that Claude Code tool's input: "Bash" {"command"}; "Write" {"file_path", "content"}; "Edit"
+          {"file_path", "old_string", "new_string", "replace_all"}; "MultiEdit" {"file_path", "edits"};
+          "NotebookEdit" {"notebook_path", ...}; a read tool ("Read", "Grep", ...) as Claude Code sends it.
+          Each pair is checked and the first refusal wins, so one harness call that writes several files
+          (a patch) maps to one pair per file;
+        * READ: a tool that only reads and has no counterpart in RULE_TOOLS. It passes unchecked, in the
+          read-only guard too, so mark a tool READ only if it can't write a file or run a program;
+        * None: a tool it can't map (one that writes, or one it doesn't know). Refused.
+      Raising counts as None.
+    - deny(why) writes the harness's refusal of the call to stdout. Silence (exit 0, no output) is the
+      allow every harness here reads.
+
+    Fails closed at the edge: a payload parse can't read, a tool map can't map, a pair outside
+    RULE_TOOLS or not a dict, and an unknown --harness are all refused (the unknown harness with exit
+    status 2 and the reason on stderr, which Claude Code, Codex and Gemini CLI read as a block, since
+    there's no edge to write its refusal). Only a tool mapped as READ passes unmapped. The rule itself
+    keeps the hook's fail-open on a crash (but for the read-only guard), as before.
+    A `guard` history row records the harness's tool name as `tool` and, for any harness but Claude
+    Code's, the edge's name as `harness`: a row without `harness` is Claude Code's, as every row from
+    before edges existed is.
+    """
+    try:
+        calls = EDGES[harness].map(ev.tool, ev.inp)
+    except Exception:  # noqa: BLE001 - an edge that can't map a tool refuses it
+        calls = None
+    if calls is READ:
+        return None
+    if calls is None or not isinstance(calls, list) or not calls:
+        if read_only:  # the read-only guard's own words, as it refused an unmapped tool before edges
+            return READ_ONLY_MSG.format(what=f"{ev.tool} isn't a read-only tool")
+        return UNMAPPED_MSG.format(harness=harness, tool=ev.tool)
+    for call in calls:
+        if not (isinstance(call, tuple) and len(call) == 2 and call[0] in RULE_TOOLS and isinstance(call[1], dict)):
+            return UNMAPPED_MSG.format(harness=harness, tool=ev.tool)
+    for tool, inp in calls:
+        why = guard_reason(tool, inp, worker, ev.cwd, read_only)
+        if why:
+            return why
+    return None
+
+
+def record_refusal(ev, why, worker, harness=DEFAULT_HARNESS):
+    """Append a `guard` history row for a refused tool call (ev a GuardEvent, or None for a payload
+    the edge couldn't parse). Never raises: a failed write only warns."""
     try:
         item = None
         try:
-            br = _gitops.git("branch", "--show-current", cwd=event.get("cwd") or None)
+            br = _gitops.git("branch", "--show-current", cwd=(ev and ev.cwd) or None)
         except Exception:  # noqa: BLE001 - not a git folder: no task
             br = ""
         if br.startswith(_config.TASK_BRANCH):
             tid = br[len(_config.TASK_BRANCH):]
             item = _tasks.load(_config.ITEMS).get(tid) or {"id": tid}
-        _history.record("guard", item, tool=event.get("tool_name"), reason=str(why)[:200], worker=bool(worker))
+        extra = {} if harness == DEFAULT_HARNESS else {"harness": harness}
+        _history.record("guard", item, tool=ev and ev.tool, reason=str(why)[:200], worker=bool(worker), **extra)
     except Exception as err:  # noqa: BLE001 - history never turns a deny into an error
         print(f"ergon: couldn't record guard refusal: {err}", file=sys.stderr)
 
@@ -4264,32 +4650,60 @@ def record_refusal(event, why, worker):
 def hook(args):
     if args.event == "commit-msg":
         return commit_msg_hook(args)
-    # The read-only guard (the breakdown agent's) fails closed: with no project, or on a crash, it refuses.
-    read_only = args.event == "guard" and getattr(args, "read_only", False)
+    if args.event == "guard":
+        return guard_hook(args)
     try:
         event = json.load(sys.stdin)
         try:
             _config.configure(args.project or os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd"))
         except _config.NotConfigured:
-            if read_only:
-                deny("the read-only guard found no ergon project, so it refuses everything")
             sys.exit(0)  # not an ergon project
-        if args.event == "guard":
-            why = guard_reason(event.get("tool_name"), event.get("tool_input") or {}, args.worker,
-                               event.get("cwd"), read_only)
-            if why:
-                record_refusal(event, why, args.worker)
-                deny(why)
-        elif args.event == "stop" and not event.get("stop_hook_active"):
+        if args.event == "stop" and not event.get("stop_hook_active"):
             errs, summary = _tasks.lint()
             if errs:
                 print(json.dumps({"decision": "block", "reason": (
                     "`ergon check` fails:\n" + "\n".join(errs[:20]) + f"\n{summary}\n"
                     "Fix what your change caused (e.g. a card's `→ task` link to a task you closed). "
                     "If it isn't yours, say so to the user and stop.")}))
+    except Exception as err:  # fail open
+        print(f"ergon hook error (ignored): {err}", file=sys.stderr)
+    sys.exit(0)
+
+
+def guard_hook(args):
+    """`ergon hook guard [--harness NAME]`: read the payload through the harness's edge, configure
+    the project, judge the call (guard_event) and write the edge's refusal. Outside an ergon project
+    it stays silent, but for the read-only guard (the breakdown and diagnose agents'), which fails
+    closed: with no project, or on a crash, it refuses."""
+    harness = getattr(args, "harness", None) or DEFAULT_HARNESS
+    edge = EDGES.get(harness)
+    if edge is None:
+        print(f"ergon guard: unknown harness {harness!r} (known: {', '.join(sorted(EDGES))}), so it refuses",
+              file=sys.stderr)
+        sys.exit(2)
+    read_only = getattr(args, "read_only", False)
+    try:
+        text = sys.stdin.read()
+        try:
+            ev, bad = edge.parse(text), None
+        except Exception as err:  # noqa: BLE001 - a payload the edge can't read is refused, below
+            ev, bad = None, err
+        try:
+            _config.configure(args.project or (ev and (ev.project or ev.cwd)) or None)
+        except _config.NotConfigured:
+            if read_only:
+                edge.deny("the read-only guard found no ergon project, so it refuses everything")
+            sys.exit(0)  # not an ergon project
+        if ev is None:
+            why = f"the guard can't read this {harness} hook payload ({bad}), so it refuses the call"
+        else:
+            why = guard_event(harness, ev, args.worker, read_only)
+        if why:
+            record_refusal(ev, why, args.worker, harness)
+            edge.deny(why)
     except Exception as err:  # fail open, but for the read-only guard
         if read_only:
-            deny(f"the read-only guard failed ({err}), so it refuses")
+            edge.deny(f"the read-only guard failed ({err}), so it refuses")
         else:
             print(f"ergon hook error (ignored): {err}", file=sys.stderr)
     sys.exit(0)
@@ -4409,3 +4823,67 @@ def install_commit_hook():
                                        script=shlex.quote(str(_config.PKG))))
     dest.chmod(0o755)
     print(f"installed {dest}: git now refuses commits citing a task no human has approved")
+
+
+# T-424: harness -> (binaries, config folder, template in hooks/, project config file, path to the
+# list the guard entry joins). Invariants: init only ever adds the guard entry to that list, never
+# removes or rewrites another entry; a file it can't parse or whose shape it doesn't know is left
+# byte for byte and reported; a guard entry already there (its command string) means no write.
+HARNESS_WIRING = {
+    "codex": (("codex",), ".codex", "codex-hooks.json", ".codex/hooks.json", ("PreToolUse",)),
+    "gemini": (("gemini",), ".gemini", "gemini-settings.json", ".gemini/settings.json", ("hooks", "BeforeTool")),
+    "cursor": (("cursor-agent", "cursor"), ".cursor", "cursor-hooks.json", ".cursor/hooks.json", ("hooks", "preToolUse")),
+    "devin": (("devin",), ".devin", "devin-hooks.v1.json", ".devin/hooks.v1.json", ("PreToolUse",)),
+}
+
+
+def _harness_found(root, binaries, folder):
+    return (any(shutil.which(b) for b in binaries)
+            or (root / folder).is_dir() or (Path.home() / folder).is_dir())
+
+
+def _wire_one(root, name):
+    """One status line for a harness: wired, already wired, not found, no pre-tool hook, or a refusal."""
+    binaries, folder, template, rel, keys = HARNESS_WIRING[name]
+    src = _config.PKG.parent / "hooks" / template
+    if not src.exists():
+        return "no pre-tool hook"
+    if not _harness_found(root, binaries, folder):
+        return "not found"
+    want = json.loads(src.read_text())
+    dest = root / rel
+    try:
+        have = json.loads(dest.read_text()) if dest.exists() else {}
+    except ValueError:
+        return f"left {rel} alone: it isn't valid JSON; merge {src} into it by hand"
+
+    def lists(doc, create):
+        node = doc
+        for k in keys[:-1]:
+            node = node.setdefault(k, {}) if create else node.get(k, {})
+            if not isinstance(node, dict):
+                return None
+        cur = node.setdefault(keys[-1], []) if create else node.get(keys[-1], [])
+        return cur if isinstance(cur, list) else None
+
+    ours = lists(want, False)
+    mine = lists(have, False) if isinstance(have, dict) else None
+    if not isinstance(have, dict) or mine is None:
+        return f"left {rel} alone: its hook list isn't in the shape ergon knows; merge {src} into it by hand"
+    present = json.dumps(mine)
+    new = [e for e in ours if (e["hooks"][0]["command"] if "hooks" in e else e["command"]) not in present]
+    if not new:
+        return "already wired"
+    lists(have, True).extend(new)
+    if name == "cursor":
+        have.setdefault("version", want.get("version", 1))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(have, indent=2) + "\n")
+    return "wired"
+
+
+def wire_harnesses(root):
+    """Print one line per known harness (T-424). A harness is found by its binary on PATH or its
+    config folder in the repo or home; an existing hook config is merged into, never overwritten."""
+    for name in HARNESS_WIRING:
+        print(f"{name}: {_wire_one(root, name)}")

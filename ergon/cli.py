@@ -6,9 +6,16 @@ workflow and the approval rule: `ergon guide`. Per-project settings: .ergon.toml
 repo's main checkout (`ergon init` writes one). No dependencies beyond the standard library.
 
   ergon                        board: open work grouped by status, then tier
-  ergon init [--hooks]         write .ergon.toml, the state folders and .gitignore lines here.
-                               --hooks also installs a git commit-msg hook that refuses commits
-                               citing a task no human approved, or one whose epic isn't (covers agents other than Claude Code)
+  ergon init [--hooks] [--unsigned]
+                               HUMAN ONLY (refuses in an agent shell): write .ergon.toml, the state
+                               folders and .gitignore lines here. A new .ergon.toml gets [signing]
+                               (an approval counts only if signed with your SSH key and that key is
+                               in the committed approvers file) and the commit-msg hook; init prints
+                               the key and approvers-file steps and does neither itself. --unsigned
+                               leaves [signing] out (hand-written stamps count). An existing
+                               .ergon.toml is left as it is. --hooks installs the git commit-msg
+                               hook that refuses commits citing a task no human approved, or one
+                               whose epic isn't (covers agents other than Claude Code)
   ergon guide                  print the workflow guide (also the plugin's `ergon` skill)
   ergon rules                  print this project's worker rules (worker_rules in .ergon.toml)
   ergon next [--tier T]        approved, unblocked tasks an agent of tier T may take
@@ -339,7 +346,9 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                it out into <state>/ on another clone (which must hold no task
                                files). The state branch is the only thing ergon ever pushes, never
                                code. Never from an agent shell or a task/ branch
-  ergon hook guard|stop        Claude Code hooks (the plugin wires them); not for humans.
+  ergon hook guard|stop        agent hooks (the plugin wires them); not for humans.
+                               guard --harness NAME picks the agent harness whose payload and
+                               refusal format it speaks (default: claude).
                                guard --read-only (the breakdown and diagnose agents') also
                                refuses Edit, Write and any Bash that may write a file or change
                                git state: only
@@ -393,15 +402,26 @@ GITIGNORE = ["{state}/items/", "{state}/epics/", "{state}/runs/", "{worktrees}/"
 
 
 def init(args):
-    """Write .ergon.toml (if missing), the state folders, and the .gitignore lines."""
+    """HUMAN ONLY. Write .ergon.toml (if missing), the state folders, and the .gitignore lines.
+
+    A new config gets [signing] (signed approvals in local mode) and the commit-msg hook, unless
+    --unsigned (T-426). Invariants: init refuses in an agent shell before writing anything, so an
+    agent can't make a project unsigned (or signed against a file it controls); an existing
+    .ergon.toml is never rewritten, [signing] or not; init never makes a key or writes or commits
+    the approvers file: it prints those steps, which are the human's."""
+    if _gates.in_agent_shell():
+        raise SystemExit("refused: running inside an agent shell. Setting up a project, signed approvals "
+                         "included, is a human's step: run `ergon init` from your own terminal.")
     if _config.REPO != _config.HOME:
         raise SystemExit(f"run init from the main checkout ({_config.HOME})")
     path = _config.HOME / _config.CONFIG_FILE
-    if path.exists():
+    fresh = not path.exists()
+    if not fresh:
         print(f"{_config.CONFIG_FILE} already exists; leaving it")
     else:
-        path.write_text(_config.CONFIG_TEMPLATE)
-        print(f"wrote {_config.CONFIG_FILE}")
+        path.write_text(_config.CONFIG_TEMPLATE + ("" if args.unsigned else _config.SIGNING_TABLE))
+        print(f"wrote {_config.CONFIG_FILE}" + (" (unsigned approvals: --unsigned)" if args.unsigned
+                                                else " with [signing]: approvals count only when signed"))
     _config.configure(_config.HOME)
     for d in (_config.ITEMS, _config.EPICS):
         d.mkdir(parents=True, exist_ok=True)
@@ -416,8 +436,28 @@ def init(args):
                     + "# ergon: task state is local; commits that cite task IDs are the record\n"
                     + "\n".join(add) + "\n")
         print(f"added to .gitignore: {' '.join(add)}")
-    if args.hooks:
-        _gates.install_commit_hook()
+    signed_here = fresh and not args.unsigned  # this run wrote [signing]
+    if args.hooks or signed_here:
+        try:
+            _gates.install_commit_hook()
+        except SystemExit as err:  # a hook that isn't ergon's, or core.hooksPath: asked for, so fail
+            if args.hooks:
+                raise
+            print(f"commit-msg hook not installed: {err}")
+    _gates.wire_harnesses(_config.HOME)
+    if _config.SIGNING:  # written now, or already there: either way the key and file are the human's
+        why = _gitops.approve_problem()
+        if why and "user.signingkey isn't set" in why:  # init never makes one: the key is the human's
+            why += ("\nNo SSH key yet? `ssh-keygen -t ed25519-sk` makes one on a hardware key, which "
+                    "needs a touch to sign.")
+        print(f"\nbefore your first `ergon approve` here: {why}" if why else
+              f"signed approvals: your key is in {_gitops.approvers_path()} on {_config.MAIN}, so approving here counts")
+        if signed_here:  # config.configure reads [signing] from the trunk once it's there, never before
+            print(f"Commit {_config.CONFIG_FILE} to {_config.MAIN} too: until [signing] is committed there, "
+                  f"an edit of this working copy can turn it off.")
+    elif not _config.SHARED:
+        print(f"approvals here are unsigned: a hand-written `approved:` stamp counts. To sign them, "
+              f"add [signing] to {_config.CONFIG_FILE} (README, \"Signed approvals in local mode\")")
     print("next: enable the ergon plugin for this project (README), then `ergon new epic \"...\"`")
 
 
@@ -709,9 +749,14 @@ def main():
     sub = ap.add_subparsers(dest="cmd")
     for name in ("guide", "rules"):
         sub.add_parser(name)
-    sub.add_parser("init").add_argument(
+    ini = sub.add_parser("init")
+    ini.add_argument(
         "--hooks", action="store_true",
-        help="also install a git commit-msg hook refusing commits that cite an unapproved task")
+        help="also install a git commit-msg hook refusing commits that cite an unapproved task "
+             "(a new config with [signing] gets it anyway)")
+    ini.add_argument(
+        "--unsigned", action="store_true",
+        help="write a new config without [signing]: hand-written approved: stamps count (no hook unless --hooks)")
     b = sub.add_parser("board")
     b.add_argument("--tier", choices=_tasks.TIERS)
     b.add_argument("--epic")
@@ -983,6 +1028,8 @@ def main():
                     help="guard: refuse every tool but Read/Grep/Glob and read-only Bash, and fail closed "
                          "(dispatch sets it for the breakdown and diagnose agents)")
     hk.add_argument("--project", help="the project to guard (default: $CLAUDE_PROJECT_DIR, then the event's cwd)")
+    hk.add_argument("--harness", help="guard: the agent harness whose payload and refusal format to speak, "
+                                      "one of gates.EDGES (default: claude); an unknown one refuses")
     args = ap.parse_args()
     if args.cmd == "hook":
         return _gates.hook(args)  # configures itself, and stays silent outside an ergon project

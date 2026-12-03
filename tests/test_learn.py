@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
-from test_ergon import ERGON, FAKE_LEARN_CLAUDE, Project, clean_env, history, sh, stamp, stamped, today  # noqa: E402
+from test_ergon import ERGON, FAKE_LEARN_CLAUDE, Project, clean_env, hist_row, history, sh, stamp, stamped, today  # noqa: E402
 
 
 class TestLearn(Project):
@@ -657,7 +657,7 @@ class TestOptions(Project):
         self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 2)
         self.ergon("new", "task", "Human's", "--tier", "sonnet", "--single", why)  # a human may give it too
         r = self.ergon("check")
-        self.assertNotIn("warning:", r.stdout)
+        self.assertNotIn("warning: T-", r.stdout)  # the unsigned local-mode warning (T-446) is expected
         self.ergon("approve", "T-001", inp="y\n", env=self.human())  # no options: approved as usual
         self.assertEqual(self.status("T-001"), "ready")
 
@@ -1107,6 +1107,9 @@ class TestPrecedentCheck(Project):
                 text = re.sub(r"^approved:.*$", "approved: Tester 2026-01-01", text, flags=re.M).replace(
                     "## Options\n", "## Options\nChosen: minimal by Tester 2026-01-01\n")
             f.write_text(text)
+            if status != "proposed":
+                hist_row(f, event="approved")
+                hist_row(f, event="status", to=status)
         r = self.ergon("check", check=False)
         self.assertEqual(r.returncode, 0, r.stdout)  # a warning: code moving on after filing fails nothing
         self.assertIn("warning: T-001", r.stdout)

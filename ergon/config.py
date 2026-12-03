@@ -178,6 +178,18 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 """
 
 
+# What a human's `ergon init` appends to a new project's config unless given --unsigned (T-426):
+# signed approvals are the default, so a hand-written stamp counts for nothing in any harness.
+# The approvers path is SIGNING_DEFAULT_APPROVERS; init never writes that file or a key.
+SIGNING_DEFAULT_APPROVERS = ".ergon/approvers"
+SIGNING_TABLE = f"""
+# Signed approvals, on by default for a new project (`ergon init --unsigned` leaves this out).
+# Turning it off once committed takes a commit to the trunk: see the commented [signing] above.
+[signing]
+approvers = "{SIGNING_DEFAULT_APPROVERS}"
+"""
+
+
 SHARED = None  # [shared]: {remote, branch}, or None for local-only state
 SIGNING = None  # [signing], local mode: {approvers}, or None for unsigned local approvals
 GATE_FILES = [CONFIG_FILE]  # [gates] protect, plus the config itself

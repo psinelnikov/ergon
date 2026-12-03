@@ -31,6 +31,14 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   refuses inside agent shells and asks for confirmation), or by hand-editing `status: ready` +
   `approved: <name> <date>` (which counts for nothing in shared mode or with `[signing]`, where only
   a signed approval does).
+  **Ratifying a finished task (T-452).** `ergon approve <ID>` on a `done` or `dropped` task whose
+  `approved:` stamp has no `approved` history row (stamped by hand, as `check` reports) lists it
+  marked `(ratify: …)` and asks at the same prompt; on `y` it stamps and records the approval as any
+  approval does (signed in shared mode or with `[signing]`), the row carrying `ratified: true`, and
+  the task's status stays. A decline writes nothing, an agent shell is refused, and a finished task
+  that already has an `approved` row, has no stamp, has an `auto` stamp or falls under a
+  `[[two_person]]` rule is left out with a line saying why. Only a task named by its own ID is
+  ratified, never one an epic ID names.
 - **One exception: follow-ups that aren't features.** A FOUND line from a dispatched worker
   (Dispatch below) is approved by inheritance from the task that found it, and dispatch files it
   straight to `ready`, only if all six of these hold when it is filed:
@@ -62,6 +70,13 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   auto-approved task, so a follow-up can't be relabelled or widened after it was approved. To take
   such a task over, a human edits it back to `proposed` (its `status:` and `approved:`) and approves
   it, or drops it.
+- **`check` compares stamps against history (local mode without `[signing]`, T-425).** A tripwire,
+  not proof: an agent with a shell can append a row as easily as write a stamp, and signing is the
+  real fix. For a task past `proposed` that has a `created` row in `history.jsonl` (older tasks are
+  left alone), `check` fails a human `approved:` stamp with no `approved` row, and a `done` or
+  `dropped` task with no `landed`, `closed` or `status` row to that status (`auto` stamps are
+  checked as before). For a `done` or `dropped` task the first message names `ergon approve <ID>`,
+  which ratifies it (above).
 - **Agents never write `approved:`, never set `status: ready` on a proposed task, and never work a
   task that isn't `ready`.** `ergon set` enforces this, and `ergon check` fails on any task past
   `proposed` that has no stamp. The plugin's PreToolUse hook (`ergon hook guard`) also refuses agent

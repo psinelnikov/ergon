@@ -535,12 +535,33 @@ def git_init(path):
     sh("git", "commit", "-qm", "init", cwd=path)
 
 
-def stamp(path):
-    """What a human does by hand: status ready + an approved: stamp."""
+def hist_row(path, **row):
+    """Append a history row for the task file `path`, as the command a human would have run does (T-425:
+    `check` compares hand-written stamps and endings against history). No row if the task has no history."""
+    hist = next((p / "runs" / "history.jsonl" for p in path.parents if (p / "runs").is_dir()), None)
+    tid = re.match(r"T-\d+", path.name)
+    if hist and tid and hist.exists() and f'"task": "{tid[0]}"' in hist.read_text():
+        with open(hist, "a") as h:
+            h.write(json.dumps({"at": "2026-01-01T00:00:00+00:00", "task": tid[0], "epic": None, "by": "Tester",
+                                "hand": True, **row}) + "\n")
+
+
+def stamp(path, record=True):
+    """What a human does by hand: status ready + an approved: stamp. `record`: also the `approved` row."""
     text = path.read_text()
     text = re.sub(r"^status: proposed$", "status: ready", text, flags=re.M)
     text = re.sub(r"^approved:.*$", "approved: Tester 2026-01-01", text, flags=re.M)
     path.write_text(text)
+    if record:
+        hist_row(path, event="approved")
+
+
+def end(path, status):
+    """Close a task file by hand, with the `status` row `ergon set` or `close` would have left."""
+    text = path.read_text()
+    old = re.search(r"^status: (\w+)$", text, flags=re.M)[1]
+    path.write_text(re.sub(r"^status: \w+$", f"status: {status}", text, count=1, flags=re.M))
+    hist_row(path, event="status", **{"from": old, "to": status})
 
 
 _TEMPLATES = {}  # (config, journal, prep) -> the freshly set-up project Project.setUp copies
@@ -586,7 +607,7 @@ class Project(unittest.TestCase):
         if key not in _TEMPLATES:
             root = Path(tempfile.mkdtemp(prefix="ergon-template-", dir=_TEMPLATE_DIR)) / "proj"
             git_init(root)
-            self.ergon("init", cwd=root)
+            self.ergon("init", "--unsigned", cwd=root)  # T-426: a new config is signed by default
             if self.config:
                 (root / ".ergon.toml").write_text(textwrap.dedent(self.config))
             if not self.journal:
@@ -884,6 +905,8 @@ def history(root):
     rows = []
     for n, line in enumerate(path.read_text().splitlines(), 1) if path.exists() else ():
         row = json.loads(line)  # raises on a torn or interleaved line
+        if row.get("hand"):  # a row hist_row() wrote for a stamp or ending made by hand (T-425), not an event
+            continue
         assert isinstance(row, dict) and {"at", "task", "epic", "event"} <= row.keys(), (n, line)
         rows.append(row)
     return rows

@@ -1535,6 +1535,22 @@ class TestSignedLocal(DispatchProject):
         msg.write_text(f"{tid} sha256:{self.digest(tid)}\n")
         sh("ssh-keygen", "-Y", "sign", "-n", "ergon", "-f", str(self.keys / key), str(msg), cwd=folder)
 
+    def test_ratifying_a_done_task_is_signed_like_any_approval(self):
+        """T-452: a done task stamped by hand with no `approved` row gets a signed approval of its
+        brief and a `ratified` row; it stays done."""
+        f = self.task_file("T-001")
+        stamp(f, record=False)
+        f.write_text(f.read_text().replace("status: ready", "status: done"))
+        r = self.approve("T-001")
+        self.assertIn("approved 1", r.stdout)
+        self.assertEqual(self.status("T-001"), "done")
+        d = self.digest("T-001")
+        self.assertRegex(f.read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256:{d[:8]}\n")
+        msgs = list((self.root / "tasks" / "approvals").glob("*.txt"))
+        self.assertEqual([m.read_text() for m in msgs], [f"T-001 sha256:{d}\n"])
+        rows = [x for x in history(self.root) if x.get("task") == "T-001" and x["event"] == "approved"]
+        self.assertEqual([(x.get("ratified"), x.get("signature")) for x in rows], [(True, msgs[0].name)])
+
     def test_an_approval_signed_with_a_listed_key_is_offered_and_launched(self):
         r = self.approve("T-001")
         self.assertIn("approved 1", r.stdout)

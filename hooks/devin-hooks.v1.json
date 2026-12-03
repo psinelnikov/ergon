@@ -1,0 +1,10 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "^(exec|write|edit|apply_patch|notebook_edit)$",
+      "hooks": [
+        { "type": "command", "command": "ergon hook guard --harness devin", "timeout": 10 }
+      ]
+    }
+  ]
+}

@@ -30,19 +30,28 @@ code). Rules for agents:
   minutes). Never write or remove `breakdown:` yourself. A task dispatch holds at `review` is
   accepted only from the clone that holds its branch (`held: user@host`).
 
-**Signed approvals in local mode (`[signing]`).** A project can opt in to shared mode's signed
-approvals without sharing anything. With `[signing]` in `.ergon.toml`, a human's `ergon approve`
-(and `a` in `review -i`) signs `<ID> sha256:<digest>` for each task or epic brief it approves with
-`ssh-keygen -Y sign` and their `user.signingkey`, into `<state>/approvals/`. A task or an open epic
-counts as approved only if a signature from a key in the approvers file (`[signing] approvers`,
-default `.ergon/approvers`, an `allowed_signers` file read from the trunk as committed, never the
-working tree) covers its current brief digest. So, as in shared mode: writing `status: ready` or an
-`approved:` stamp yourself does nothing, editing an approved brief un-approves it, and a signature
-by an unlisted key doesn't count. `next` leaves such a task out, dispatch skips it, the commit-msg
-hook refuses a commit citing it, and `check` says why. Follow-ups stay `proposed` (no approval by
-inheritance). It fails closed: no `ssh-keygen`, no approvers file, or a bad signature means nothing
-is approved. The approvers file is a gate file: never change it, never write in
-`<state>/approvals/`, and never touch `[signing]` in `.ergon.toml` (once committed to the trunk, the
-trunk's copy is the one read anyway). The human's key must need a touch or a confirmation (a
+**Signed approvals in local mode (`[signing]`).** A project can have shared mode's signed approvals
+without sharing anything, and a new one does: a human's `ergon init` writes `[signing]` into a new
+`.ergon.toml` and installs the commit-msg hook unless given `--unsigned`, then prints the key and
+approvers-file steps (it makes no key and commits no approvers file: those are the human's).
+`ergon init` is human only: it refuses in an agent shell and writes nothing, so never run it; if a
+repo has no `.ergon.toml`, ask the human to run it. An existing `.ergon.toml` is never rewritten.
+Init also wires the approval guard into each of Codex, Gemini, Cursor and Devin it finds (binary on
+PATH or config folder), merging into the project's `.codex/hooks.json`, `.gemini/settings.json`,
+`.cursor/hooks.json` or `.devin/hooks.v1.json` without dropping existing entries, and prints
+`wired`, `already wired`, `not found` or `no pre-tool hook` per harness; undo by deleting the
+`ergon hook guard --harness <name>` entry from that file. With `[signing]` in `.ergon.toml`, a
+human's `ergon approve` (and `a` in `review -i`) signs `<ID> sha256:<digest>` for each task or epic
+brief it approves with `ssh-keygen -Y sign` and their `user.signingkey`, into `<state>/approvals/`.
+A task or an open epic counts as approved only if a signature from a key in the approvers file
+(`[signing] approvers`, default `.ergon/approvers`, an `allowed_signers` file read from the trunk as
+committed, never the working tree) covers its current brief digest. So, as in shared mode: writing
+`status: ready` or an `approved:` stamp yourself does nothing, editing an approved brief un-approves
+it, and a signature by an unlisted key doesn't count. `next` leaves such a task out, dispatch skips
+it, the commit-msg hook refuses a commit citing it, and `check` says why. Follow-ups stay `proposed`
+(no approval by inheritance). It fails closed: no `ssh-keygen`, no approvers file, or a bad
+signature means nothing is approved. The approvers file is a gate file: never change it, never write
+in `<state>/approvals/`, and never touch `[signing]` in `.ergon.toml` (once committed to the trunk,
+the trunk's copy is the one read anyway). The human's key must need a touch or a confirmation (a
 hardware key, `ssh-add -c`), so that an agent in their shell can't sign; a key unlocked in an agent
 with no prompt makes the signature prove nothing.

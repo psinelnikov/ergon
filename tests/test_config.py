@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
-from test_ergon import ERGON, Project, clean_env, git_init, sh  # noqa: E402
+from test_ergon import ERGON, Project, clean_env, end, git_init, sh  # noqa: E402
 
 
 class TestConfig(unittest.TestCase):
@@ -83,8 +83,7 @@ class TestProtect(Project):
         self.assertNotIn("T-002", r.stdout)
         self.assertNotIn("T-004", r.stdout)
         for tid in ("T-001", "T-003"):
-            f = self.task_file(tid)
-            f.write_text(f.read_text().replace("status: proposed", "status: dropped"))
+            end(self.task_file(tid), "dropped")
         self.ergon("check")
 
 

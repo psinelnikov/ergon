@@ -31,7 +31,8 @@ commits are).
   is `auto`, plus `category`, `parent` (the task that found it), `root` (the human-approved task its
   chain starts from) and `depth` (1 for a follow-up of `root`); a task's `touches`, `harden` and
   `suppress_ok` as approved (what the weakening check counts), and its brief `digest` (what a
-  diagnosis's retry checks)
+  diagnosis's retry checks); `ratified: true` when a human approved a done or dropped task after
+  the fact
 - **`rejected`**: when `reject`, `review -i`. Fields beyond at / task / epic: `by`, `reason`, `from`
   → `to`: `proposed` → `dropped` (a task, or an epic's brief: the row's `task` is null) or `review`
   → `ready`; `released` (the retried tasks whose `depends:` dropped this question, T-361)
