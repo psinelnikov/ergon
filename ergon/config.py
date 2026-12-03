@@ -420,22 +420,63 @@ def git_toplevels(start):
     return Path(r.stdout.strip()), Path(main)
 
 
-def configure(start=None, need_config=True):
+# The commands a worker's Bash runs outside its sandbox (worker.SANDBOX_EXCLUDED, T-472): in an agent
+# shell they take config and state from enclosing_main's checkout, never the cwd's (T-475).
+AGENT_PINNED = ("set", "new")
+
+
+def enclosing_main(start):
+    """The main checkout of the outermost git checkout around `start` (T-475): where an agent shell's
+    `ergon set`/`new` read config and state, since a worker can write any file in its worktree (its
+    .ergon.toml, its `.git` file, a repo it nests there) but nothing above it.
+
+    Invariants: the walk goes up through the real parent directories, so from a task worktree inside
+    the main checkout (the default .claude/worktrees) or a repo nested in one it ends at the main
+    checkout itself, whose path no file in the worktree can change. Not covered: a worktree outside
+    its main checkout (`worktrees = "../x"`) is its own top, and its main checkout is found from its
+    `.git` file, which the worker can rewrite; a project inside another git checkout (a git-tracked
+    home) takes that outer checkout's config, so a set/new there needs one or a human shell."""
+    repo, home = git_toplevels(start)
+    while repo.parent != repo:
+        up = subprocess.run(["git", "-C", str(repo.parent), "rev-parse", "--show-toplevel"],
+                            capture_output=True, text=True)
+        if up.returncode:
+            break
+        repo, home = git_toplevels(repo.parent)
+    return home
+
+
+def configure(start=None, need_config=True, pin=False):
     """Point every module-level path at the project around `start` (default: the cwd).
 
     REPO is the checkout we're in (an epic or task worktree, possibly): repo content (map
     cards, the log, worker rules) is read there, and its branch is what `set` checks. HOME is
     the main checkout: task state, worktrees, run logs and companion checkouts live there, so
-    every worktree shares one set of task files. Config paths resolve the same way."""
+    every worktree shares one set of task files. Config paths resolve the same way.
+
+    pin (an agent shell's AGENT_PINNED command, T-475): HOME is enclosing_main's and only its config
+    counts, so a worktree's or a nested repo's .ergon.toml can't send the command's writes elsewhere.
+    With no config there (an epic branch still adopting ergon) it refuses: a human runs it."""
     global REPO, HOME, CFG, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
         FOLLOW_UP_DEPTH, FOLLOW_UPS, BUDGET_CAP, BUDGET_CALL, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
-    REPO, HOME = git_toplevels(Path(start or os.getcwd()).resolve())
-    # This checkout's config wins: it's tracked, so an epic branch that adds or changes it
-    # (adopting ergon, say) works before it merges. A worktree cut from a base that predates
-    # the config falls back to the main checkout's.
-    path = next((p for p in (REPO / CONFIG_FILE, HOME / CONFIG_FILE) if p.exists()), HOME / CONFIG_FILE)
+    start = Path(start or os.getcwd()).resolve()
+    REPO, HOME = git_toplevels(start)
+    if pin:
+        HOME = enclosing_main(start)
+        path = HOME / CONFIG_FILE
+        if not path.exists():
+            raise NotConfigured(f"refused: in an agent shell `ergon set`/`ergon new` read their config only from the "
+                                f"main checkout ({HOME}), which has no {CONFIG_FILE}; a worktree's own config is one "
+                                f"a worker can write. Run it from a human shell")
+        if (REPO / CONFIG_FILE).exists() and (REPO / CONFIG_FILE).read_bytes() != path.read_bytes():
+            warn_once(f"in an agent shell this command reads {path}, not {REPO / CONFIG_FILE}")
+    else:
+        # This checkout's config wins: it's tracked, so an epic branch that adds or changes it
+        # (adopting ergon, say) works before it merges. A worktree cut from a base that predates
+        # the config falls back to the main checkout's.
+        path = next((p for p in (REPO / CONFIG_FILE, HOME / CONFIG_FILE) if p.exists()), HOME / CONFIG_FILE)
     if not path.exists():
         if need_config:
             raise NotConfigured(f"no {CONFIG_FILE} in {HOME}: run `ergon init` there")

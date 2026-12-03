@@ -51,7 +51,14 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
      follow-up of a human-approved task is depth 1, a follow-up of that one depth 2;
   5. approvals aren't signed. In shared mode, or with `[signing]`, an approval is a signature over
      one task's brief, and a parent's signature can't vouch for a task that didn't exist when it was
-     signed, so follow-ups stay `proposed` there;
+     signed, so follow-ups stay `proposed` there, unless the signed brief delegates (T-486): a
+     task's `follow_ups: [bugfix, chore]` is in its digest, so its approval also signs "direct
+     follow-ups in these categories may inherit". Then the follow-up's category must be listed,
+     the parent must be human-approved with its own approval verifying (`[[two_person]]` included),
+     and the follow-up must match no `[[two_person]]` rule. `follow_ups:` on an auto-approved task
+     delegates nothing (`check` flags it); a human writes the field (`set` and the guard refuse it),
+     approving prints it with the brief, and the stamp (`…, delegated bugfix by follow_ups: of
+     sha256:1a2b3c4d)`) and its history row name the category and the parent's signed digest;
   6. its `## Done when` isn't empty: a follow-up with nothing to work or review against waits for a
      human (its Notes line says `ergon fill <ID>` writes one).
 

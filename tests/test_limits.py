@@ -682,10 +682,15 @@ class TestUsageLimit(DispatchProject):
         self.assertIn("dispatch only", self.guard("Edit", {"file_path": f, "old_string": f"limited: {mark}",
                                                            "new_string": "limited: 2026-01-01T00:00:00Z worker"}))
         self.assertIn("dispatch only", self.ergon("set", "T-001", "limited=x", check=False).stderr)
-        r = self.ergon("set", "T-001", "status=ready", check=False)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("parked by the usage limit", r.stderr)
+        # a worker must not un-park itself (T-379): inside an agent shell set refuses, naming the human escape
+        for st in ("ready", "doing"):
+            r = self.ergon("set", "T-001", f"status={st}", check=False, env=dict(self.env, CLAUDECODE="1"))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("parked by the usage limit", r.stderr)
+            self.assertIn("a human's `ergon set T-001 status=ready`, run in their own terminal, un-parks it now",
+                          r.stderr)
         self.assertEqual(self.status("T-001"), "blocked")
+        self.assertEqual(self.mark(), mark)
         # a mark on a task that isn't blocked fails check
         text = self.text()
         self.task_file("T-001").write_text(text.replace("status: blocked", "status: ready"))
@@ -697,4 +702,38 @@ class TestUsageLimit(DispatchProject):
         code, out = test_dispatch.TestAccept.human(self, "close", "T-001", "--as", "dropped", "--reason", "re-plan")
         self.assertEqual(code, 0, out)
         self.assertIsNone(self.mark())
+        self.ergon("check")
+
+    def test_a_humans_set_unparks_a_limited_task(self):  # T-379
+        self.limit_at(3600)
+        self.env["FAKE_STOPS"] = "limit"
+        self.ergon("dispatch", "--max", "6")
+        mark = self.mark()
+        self.assertTrue(mark)
+        self.assertIn("dispatch only", self.ergon("set", "T-001", "limited=x", check=False).stderr)
+        self.assertIn("dispatch only", self.ergon("set", "T-001", "status=ready", "limited=x", check=False).stderr)
+        self.assertEqual((self.status("T-001"), self.mark()), ("blocked", mark))
+        r = self.ergon("set", "T-001", "status=ready")  # outside an agent shell: a human
+        self.assertIn(f"T-001: un-parked from the usage limit (dropped `limited: {mark}`); now ready", r.stdout)
+        self.assertEqual(self.status("T-001"), "ready")
+        self.assertIsNone(self.mark())
+        notes = self.text().partition("## Notes")[2]
+        self.assertIn(f"un-parked from the usage limit (`limited: {mark}`), now ready", notes)
+        row = self.rows("status")[-1]
+        self.assertEqual((row["from"], row["to"], row["agent"]), ("blocked", "ready", False))
+        self.ergon("check")
+
+    def test_unpark_needs_no_epic_checkout(self):  # T-379
+        self.ergon("new", "epic", "Big thing")
+        approve_epic(self)
+        self.ergon("new", "task", "Part", "--tier", "sonnet", "--epic", "E-001")
+        f = self.task_file("T-002")
+        stamp(f)
+        f.write_text(re.sub(r"(?m)^status: \w+$", "status: blocked\nlimited: 2099-01-01T00:00:00Z worker",
+                            f.read_text(), count=1))
+        self.assertEqual(self.mark("T-002"), "2099-01-01T00:00:00Z worker")
+        r = self.ergon("set", "T-002", "status=doing")  # from the main checkout, no `ergon start E-001`
+        self.assertIn("un-parked", r.stdout)
+        self.assertEqual((self.status("T-002"), self.mark("T-002")), ("doing", None))
+        self.assertFalse((self.root / ".claude" / "worktrees" / "E-001").exists())
         self.ergon("check")

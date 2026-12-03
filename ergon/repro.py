@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from . import config as _config
 from . import gitops as _gitops
 from . import harden as _harden
+from . import history as _history
 from . import report as _report
 from . import review as _review
 from . import worker as _worker
@@ -395,20 +396,76 @@ def check_repro(t, branch, wt, pubs, spec, failed, rnd=None):
 
 def review_retry(t):
     """Retry-prompt lines for a task whose last attempt the reviewer vetoed or a human rejected
-    in review, or ''."""
+    in review, and for one whose last block an agent diagnosed, or ''.
+
+    Trust (T-478): Notes are outside every brief digest, so anyone who can write the task file (in
+    shared mode, any clone pushing the state branch) can add one. So only a human's send-back is
+    read from a note, and only because it is already verified: under [signing] or shared mode
+    dispatch runs a ready task whose last note is `review: rejected by …` only when its signed
+    `ergon reject` verifies (decision_problem, over sent_back_digest, which covers that note). In
+    unsigned local mode there is nothing to verify, as for approvals. A reviewer's veto and a
+    diagnosis come from this clone's history rows (last_attempt), which ergon writes and an agent
+    can't; with no row, nothing is quoted, and never the note instead."""
     note = _report.last_note(t)
     human = re.search(r"\breview: rejected by (.*)", note)
     if human:
         return (f"A human reviewed the last attempt's branch and sent it back, not merged: rejected by {human[1]}\n"
                 "Fix what they raised on this branch; it waits for their acceptance again before it lands.\n")
-    m = re.search(r"\bdispatch: (review \(\w+\) failed: .*)", note)
-    return veto_lines(m[1]) if m else ""
+    review, diagnosed = last_attempt(t["id"])
+    out = ""
+    if review and review.get("verdict") == "fail" and review.get("reason"):
+        out += veto_lines(str(review["reason"]), review.get("log"))
+    if diagnosed and diagnosed.get("diagnosis"):
+        out += diagnosis_lines(diagnosed)
+    return out
 
 
-def veto_lines(failed):
-    """Prompt lines quoting a reviewer's veto (run_review's failure reason) and its log. The
-    first review log named is the latest: a block after fix rounds names the earlier ones after."""
-    log = re.search(r"\(review log (\S+?\.json)\)", failed)
+# The history rows that end what last_attempt reads: a new worker run (a fix round's or a retry's)
+# starts a new attempt, and a new approval a new brief, so a veto or diagnosis before either is
+# about work or a brief that is gone.
+ATTEMPT_RESETS = ("worker_end", "approved")
+
+
+def last_attempt(tid):
+    """(the `review` row, the `diagnosed` row) of task tid's last attempt, each None when there is
+    none: the newest of each written since the task's last ATTEMPT_RESETS row. Invariant: history
+    rows are in the order they were written (history.record appends under a lock), and a review
+    is recorded after its worker's worker_end, a diagnosis after the block it diagnoses."""
+    review = diagnosed = None
+    for r in _history.read():
+        if r.get("task") != tid:
+            continue
+        ev = r.get("event")
+        if ev in ATTEMPT_RESETS:
+            review = diagnosed = None
+        elif ev == "review":
+            review = r
+        elif ev == "diagnosed":
+            diagnosed = r
+    return review, diagnosed
+
+
+def diagnosis_lines(row):
+    """Prompt lines quoting a `diagnosed` history row (diagnose.record_diagnosed)."""
+    nxt = row.get("next") or "none"
+    block = row.get("task_block") if isinstance(row.get("task_block"), dict) else {}
+    step = (f"fix — filed as its own task: {block.get('title')}" if nxt == "fix" and block.get("title")
+            else f"{nxt} — {row['note']}" if row.get("note")
+            else f"{nxt}" + (f" ({row['warning']})" if row.get("warning") else ""))
+    log = row.get("log")
+    return (f"An agent diagnosed why the last attempt blocked: {row['diagnosis']}\n"
+            f"Its next step: {step}\n"
+            + (f"Its full diagnosis is in {_config.HOME / log}.\n" if log else "")
+            + "Take it into account on this branch; where it conflicts with the task, the task wins.\n")
+
+
+def veto_lines(failed, log=None):
+    """Prompt lines quoting a reviewer's veto (run_review's failure reason) and its log: `log`
+    (a `review` row's), else the first review log `failed` names, the latest: a block after fix
+    rounds names the earlier ones after."""
+    if not log:
+        m = re.search(r"\(review log (\S+?\.json)\)", failed)
+        log = m[1] if m else None
     return (f"The reviewer vetoed the last attempt: {failed}\n"
-            + (f"Its full review is in {_config.HOME / log[1]}.\n" if log else "")
+            + (f"Its full review is in {_config.HOME / log}.\n" if log else "")
             + "Fix what it raised on this branch; it reviews again before this lands.\n")

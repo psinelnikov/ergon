@@ -79,6 +79,10 @@ def setf(args):
             raise SystemExit("`suppress_ok:` names the files the weakening check lets a task add a suppression "
                              "marker to, so set won't write it: a human edits the task file (it's in the brief "
                              "digest, so an approved task needs approving again)")
+        if key == _tasks.FOLLOW_UPS_KEY:  # T-486: delegates approval of follow-ups in a signed mode
+            raise SystemExit("`follow_ups:` delegates approval of a task's follow-ups to its signature, so set "
+                             "won't write it: a human edits the task file (it's in the brief digest, so an "
+                             "approved task needs approving again)")
         if is_task and key == "pin":
             raise SystemExit("`pin:` is human-only: use `ergon pin ID first|last|clear` from a real terminal")
         if is_task and key in ("asking", "answered"):
@@ -86,9 +90,12 @@ def setf(args):
         if is_task and key == "limited":
             raise SystemExit("`limited:` is written by dispatch only: it parks a task the usage limit stopped and "
                              "resumes it after the reset")
-        if is_task and key == "status" and item.get("limited"):
+        if is_task and key == "status" and item.get("limited") and in_agent_shell():
+            # T-379: un-parking is a human's call. A worker must not un-park itself, so inside an
+            # agent shell the refusal stays and names the human escape.
             raise SystemExit(f"{args.id} is parked by the usage limit (`limited: {item['limited']}`): the next "
-                             f"dispatch at or after the reset resumes it (a human's `close` gives it up)")
+                             f"dispatch at or after the reset resumes it; a human's `ergon set {args.id} "
+                             f"status=ready`, run in their own terminal, un-parks it now (`close` gives it up)")
         if is_task and key == "status" and _tasks.is_asking(item):
             raise SystemExit(f"{args.id} waits on an answer to its worker's question: a human runs "
                              f"`ergon answer {args.id}` in their own terminal (or `ergon close` to give it up)")
@@ -127,7 +134,17 @@ def setf(args):
             for note in _concepts.fn_notes({"touches": val}, _concepts.fn_map()):
                 print(f"{args.id}: touches: {note}", file=sys.stderr)
         item[key] = val
-    if epic and new_status == "doing":  # only starting work is tied to the branch's checkout (T-451)
+    # T-379: a human's status move on a task the usage limit parked un-parks it. Invariants: only a
+    # status move gets here with a mark (the loop refused it in an agent shell and on a task branch,
+    # and `limited=` is refused outright), so the mark is only ever dropped, never written, by set;
+    # the move itself passed AGENT_MOVES (blocked -> ready|doing).
+    unparked = item.pop("limited", None) if is_task and new_status else None
+    if unparked:
+        _worker.add_note(item, f"un-parked from the usage limit (`limited: {unparked}`), now {new_status}",
+                         who=f"set by {approver()}")
+    # only starting work is tied to the branch's checkout (T-451); un-parking is queue bookkeeping,
+    # like `close`, and dispatch's own resume needs no checkout either (T-379)
+    if epic and new_status == "doing" and not unparked:
         try:
             _gitops.enter_epic(epic, starting=True)
         except _gitops.GitError as err:
@@ -142,6 +159,8 @@ def setf(args):
     if new_status and new_status != old_status:  # work moved outside dispatch leaves a row too
         _history.record("status", item, by=approver(), agent=in_agent_shell(),
                         **{"from": old_status, "to": new_status})
+    if unparked:
+        print(f"{args.id}: un-parked from the usage limit (dropped `limited: {unparked}`); now {new_status}")
     if (epic and new_status == "done" and item["tier"] != "human"
             and _gitops.branch_exists(_gitops.epic_branch(epic))
             and not any(_gitops.cites(c, args.id) for c in _gitops.branch_commits(_gitops.epic_branch(epic)))):
@@ -502,6 +521,9 @@ def approve(args):
             print(f"      verify: {str(t['verify']).strip()}  (replaces the runtime gate)")
         if _tasks.prove_off(t):
             print("      prove: no  (skips the red-on-base proof)")
+        if _tasks.delegated(t):  # T-486: the delegation is signed with the brief, so show it
+            print(f"      follow_ups: {', '.join(_tasks.delegated(t))}  (its follow-ups in these categories "
+                  f"inherit this approval)")
         if _tasks.choice_text(t):  # the choice is part of what the approval approves
             print(f"      chosen {_tasks.choice_text(t)}")
     n_epics = sum(map(_tasks.is_epic, todo))
@@ -4455,7 +4477,8 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
         return POLICY_MSG
     if is_runs(path):
         return RUNS_MSG
-    why = trunk_edit_reason(path)
+    # Invariant: trunk_edit_reason is for edit tools only; a Read of a tracked file is no edit (T-480).
+    why = None if tool == "Read" else trunk_edit_reason(path)
     if why:
         return why
     why = config_edit_reason(path, tool, inp)
@@ -4503,6 +4526,11 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     if fm_value(fb, "suppress_ok") != fm_value(fa, "suppress_ok"):
         return ("`suppress_ok:` names the files the weakening check lets a task add a suppression marker to, "
                 "so a human writes, changes or removes it by editing the task file")
+    # follow_ups: delegates approval of a task's follow-ups to its signed approval (T-486): refused
+    # by `set` whatever the value, and the same edit by hand here, a new file arriving with one included.
+    if fm_value(fb, _tasks.FOLLOW_UPS_KEY) != fm_value(fa, _tasks.FOLLOW_UPS_KEY):
+        return ("`follow_ups:` delegates approval of a task's follow-ups (by category) to its signed approval, "
+                "so a human writes, changes or removes it by editing the task file")
     # A new task or epic file starts proposed: in local mode an open epic with no stamp counts as
     # approved (nothing verifies one), so an agent's new EPIC.md can't be open.
     if fb.get("status", "") != fa.get("status", "") and not (not before and fa.get("status") == "proposed"):
@@ -4519,6 +4547,9 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     if _tasks.chosen_lines(before) != _tasks.chosen_lines(after):
         return ("a `Chosen:` line under `## Options` is the human's choice: it is written by a human's "
                 "`ergon choose` only (ask the user to run it in their own terminal)")
+    why = notes_reason(before, after)
+    if why:
+        return why
     for key in ("asking", "answered"):
         if fb.get(key, "") != fa.get(key, ""):
             return f"`{key}:` is written by dispatch and a human's `ergon answer` only"
@@ -4530,11 +4561,100 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     return None
 
 
+# The authors ergon's own commands write Notes lines as (`- <date> <who>: <text>`), in one place:
+# every `who` passed to worker.add_note / worker.put_status (its default `dispatch` included), the
+# prefix of the f-string ones (`answer by <name>`, `set by <name>`), fill's `- fill:` line and
+# sync's `- <date> sync:` line. TestNotesGuard.test_every_note_writer_is_reserved (tests/test_tasks.py)
+# walks ergon/'s source for those writers and fails when one uses an author this list doesn't name.
+NOTE_AUTHORS = ("dispatch", "worker", "question", "diagnose", "review", "approve", "accept", "fill", "sync",
+                "answer by", "set by")
+NOTE_AUTHOR_WORDS = tuple(tuple(a.split()) for a in NOTE_AUTHORS)
+NOTES_MSG = ("{what}: `## Notes` lines are written by ergon's commands and by humans, and the next worker, "
+             "reviewer and `ergon answer` read them back, so an agent may only add a note of its own, under "
+             "its own name, as one new line `- <date> <name>: <text>` (e.g. `- 2026-12-03 audit: …`), never as "
+             "one of ergon's authors ({authors}) and never by changing or removing a line already there")
+
+
+def note_author_reserved(line):
+    """The reserved author (NOTE_AUTHORS entry) a Notes line claims, or None. Any text in the line
+    that ends in a colon is read as a possible author, since readers match `review: rejected by …`
+    anywhere in a note (repro.review_retry) and `<date> answer by …:` after any first word
+    (questions.asked): a reserved author's words anywhere in such a text count, case-insensitively
+    and whatever the punctuation or markdown around them (`**Dispatch (opus)**:` claims dispatch).
+    Any other character splits words, as a regex word boundary does for the readers (`task-review:`
+    and `x.review:` claim review), but a word with `.<letter or digit>` right after it is a file
+    name's stem and never `<author>:`, so `ergon/worker.py:344` claims nothing. It over-refuses a
+    little (`- 2026-12-03 audit: the review: …`): the agent rewords it."""
+    for piece in line.lower().split(":")[:-1]:
+        words = [m.group(0) for m in re.finditer(r"[a-z0-9]+", piece)
+                 if not re.match(r"\.[a-z0-9]", piece[m.end():])]
+        for author, aw in zip(NOTE_AUTHORS, NOTE_AUTHOR_WORDS):
+            if any(tuple(words[i:i + len(aw)]) == aw for i in range(len(words) - len(aw) + 1)):
+                return author
+    return None
+
+
+def note_entries_of(text):
+    """The Notes of a task or epic file as entries: each a tuple of its non-blank lines, a `- `
+    bullet (as every Notes reader splits them) and the lines under it, the lines before the first
+    bullet one entry of their own. The Notes run from the first `# Notes`/`## Notes` heading to the
+    end of the file: readers take everything after `## Notes` (report.last_note, questions.asked),
+    and the digest leaves out every Notes section (tasks.without_notes), so all of it counts."""
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    start = next((i for i, l in enumerate(lines)
+                  if (m := _tasks.HEADING.match(l)) and m.group(1).strip().lower() == _tasks.NOTES), None)
+    if start is None:
+        return []
+    out, cur = [], []
+    for l in lines[start + 1:]:
+        l = l.rstrip()
+        if not l.strip():
+            continue
+        if l.startswith("- ") and cur:
+            out.append(tuple(cur))
+            cur = []
+        cur.append(l)
+    return out + [tuple(cur)] if cur else out
+
+
+def notes_reason(before, after):
+    """Why an agent's edit of a task or epic file's Notes must not run, or None (T-477). Notes are
+    outside every brief digest (T-071), so ergon's commands append to them after approval and the
+    next worker, reviewer and `ergon answer` read them; an agent forging `- <date> dispatch: …` or
+    `- <date> answer by <human>: …`, or rewriting a note already there, would pass as ergon or a
+    human. Invariants: every entry before the edit is still there, unchanged and in order (a
+    continuation line added under an existing note changes that note); every entry the edit adds
+    claims no NOTE_AUTHORS author on any of its lines. A speed bump, like the rest of the guard: it
+    only sees an agent's Edit/Write/MultiEdit here (shell writes to task files are refused
+    elsewhere), and does nothing for a clone in shared mode pushing notes on the state branch; what
+    a worker trusts there is T-478's (repro.review_retry)."""
+    old, new = note_entries_of(before), note_entries_of(after)
+    i = 0
+    added = []
+    for e in new:
+        if i < len(old) and e == old[i]:
+            i += 1
+        else:
+            added.append(e)
+    if i < len(old):
+        return NOTES_MSG.format(what=f"this changes or removes the Notes line `{old[i][0][:80]}`",
+                                authors=", ".join(NOTE_AUTHORS))
+    for e in added:
+        for line in e:
+            author = note_author_reserved(line)
+            if author:
+                return NOTES_MSG.format(what=f"this adds a Notes line as `{author}`: `{line[:80]}`",
+                                        authors=", ".join(NOTE_AUTHORS))
+    return None
+
+
 def fm_value(fm, key):
     """A frontmatter value as the guard compares it: touches: and suppress_ok: as their set of
     entries (weakening.touch_key), so reordering or re-spacing the list changes nothing; anything
     else stripped."""
     val = fm.get(key, "")
+    if key == _tasks.FOLLOW_UPS_KEY:  # category names: a set, as the digest reads them
+        return frozenset(_tasks.delegated({key: val}))
     if key not in ("touches", "suppress_ok"):
         return ", ".join(val) if isinstance(val, list) else val.strip()
     if not isinstance(val, list):

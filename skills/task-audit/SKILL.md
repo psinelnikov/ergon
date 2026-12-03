@@ -51,7 +51,7 @@ For a big tracker, fan out by epic to parallel agents (read-only triage), then v
 
 ## 3. Apply
 
-- **Briefs:** Edit tool only (the guard hook refuses shell writes to task files). Append `YYYY-MM-DD audit: <what changed>` to `## Notes`. Editing an approved (`ready`) task's brief is allowed when the user asked for the audit, but say which ones you changed: the human approved the old text.
+- **Briefs:** Edit tool only (the guard hook refuses shell writes to task files). Append `- YYYY-MM-DD audit: <what changed>` to `## Notes` as a new line; never change or remove a line already there, and never write one as ergon's authors (`dispatch`, `review`, `answer by …` and the rest: the guard refuses those, T-477). A file path in the text is fine (`ergon/worker.py:344`), but an author word before a colon (`the review: …`) is refused: reword it. Editing an approved (`ready`) task's brief is allowed when the user asked for the audit, but say which ones you changed: the human approved the old text.
 - **Dependencies:** remove deps on dropped tasks; if a dep is being closed as done in this audit, leave it.
 - **Epics:** edit Goal / Out of scope / Constraints to match what's left; never change an epic's `status:` yourself.
 - **Close/drop commands:** write them to `<state>/runs/audit-YYYY-MM-DD.sh` (gitignored) for the human to run. Each `reject` / `close` asks for confirmation on the terminal:

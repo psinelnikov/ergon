@@ -78,7 +78,11 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
   ergon approve ID [ID ...]    HUMAN ONLY, real terminal. An epic ID approves its brief when it's
                                proposed, or in shared mode open with no signed approval that
                                verifies (an old epic with no approved: stamp counts as approved
-                               in local mode only); otherwise it approves its proposed tasks
+                               in local mode only); otherwise it approves its proposed tasks.
+                               A task's `follow_ups: [bugfix, chore]` (shown with its brief) is
+                               signed with it: in shared mode or with [signing], its FOUND
+                               follow-ups in those categories inherit the approval (direct
+                               ones only; a human writes the field, set and the guard refuse it)
   ergon reject ID --reason R   HUMAN ONLY. proposed -> dropped; review -> ready (the reason is
                                what the next worker is shown; branch and worktree are kept).
                                An epic ID drops its brief when it's proposed (its tasks stay
@@ -201,7 +205,8 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                run ends `paused by the 5-hour limit until HH:MM: T-…`), and the
                                first scan after it restarts that step: the worker or round
                                (session resumed, or a fresh worker), or just the review. The
-                               board and --dry-run show `limited until HH:MM`
+                               board and --dry-run show `limited until HH:MM`; a human's
+                               `ergon set T-NNN status=ready` un-parks it early
                                An approved open epic with no tasks is broken down first, once
                                (as `breakdown` below; not with --ids or --tier). With [shared],
                                each task is claimed by pushing ready -> doing, and each breakdown
@@ -954,7 +959,9 @@ def main():
         "— the login changed, the limit lifted early — so while anything waits on it each scan re-checks the "
         "limit with one probe (limit_probe = false keeps the plain wait): a live window resumes the parked "
         "work at once, a limit reply waits out the fresher reset it names. --dry-run and the board show "
-        "`limited until HH:MM`; only dispatch writes the mark, and a human's close clears it."))
+        "`limited until HH:MM`; only dispatch writes the mark. A human's close clears it, and a human's "
+        "`ergon set T-NNN status=ready` (or doing) un-parks the task early, dropping the mark (refused inside "
+        "an agent shell)."))
     d.add_argument("--tier", choices=_config.WORKER_TIERS)
     d.add_argument("--epic")
     d.add_argument("--ids", help="comma-separated task IDs (still only ready ones)")
@@ -1036,7 +1043,8 @@ def main():
     if args.cmd == "guide":
         return guide(args)
     try:
-        _config.configure(args.path if args.cmd == "serve" else None, need_config=args.cmd != "init")
+        _config.configure(args.path if args.cmd == "serve" else None, need_config=args.cmd != "init",
+                          pin=args.cmd in _config.AGENT_PINNED and _gates.in_agent_shell())
     except _config.NotConfigured as err:
         raise SystemExit(f"ergon: {err}")
     if args.cmd == "init":

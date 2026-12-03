@@ -29,7 +29,9 @@ commits are).
 - **`approved`**: when `approve`, `review -i`; dispatch filing a FOUND follow-up, or diagnose filing
   a fix, approved by inheritance. Fields beyond at / task / epic: `by`, `tier`; for a follow-up `by`
   is `auto`, plus `category`, `parent` (the task that found it), `root` (the human-approved task its
-  chain starts from) and `depth` (1 for a follow-up of `root`); a task's `touches`, `harden` and
+  chain starts from) and `depth` (1 for a follow-up of `root`), and in a signed mode `delegated` (the
+  category the parent's `follow_ups:` delegated) and `parent_digest` (the parent's signed brief
+  digest); a task's `touches`, `harden` and
   `suppress_ok` as approved (what the weakening check counts), and its brief `digest` (what a
   diagnosis's retry checks); `ratified: true` when a human approved a done or dropped task after
   the fact

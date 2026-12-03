@@ -81,7 +81,7 @@ BREAKDOWN_PROMPT = """Break down epic {eid} into tasks.
 You run in the main checkout, {home}, and you are read-only. The dispatcher files your TASK blocks
 as `proposed` tasks in {eid} with `source: breakdown {eid}`. A human approves each one before it runs.
 {again}
-The epic's brief ({path}):
+The epic's brief ({path}), without its `## Notes`:
 
 {brief}
 {rules}{policies}{protect}{companions}
@@ -206,8 +206,10 @@ def breakdown_prompt(e, tasks):
     rules, pol = _worker.worker_rules(), _policies.policies_text()
     comps = "".join(f"- {c['name']}: name it in touches: for a change to that repo\n" for c in _config.COMPANIONS)
     again = breakdown_rows(e["id"])
+    brief, notes = _worker.brief_and_notes(e["_path"].read_text())  # Notes are context, not the brief (T-478)
     return BREAKDOWN_PROMPT.format(
-        eid=e["id"], home=_config.HOME, path=e["_path"].relative_to(_config.HOME), brief=e["_path"].read_text().strip(),
+        eid=e["id"], home=_config.HOME, path=e["_path"].relative_to(_config.HOME),
+        brief=(brief + "\n" + _worker.notes_block(notes, "epic")) if notes else brief,  # its Notes after, as context
         again=(f"\nThis epic was broken down {len(again)} time(s) before. Only add tasks it still needs.\n" if again else ""),
         rules=f"\nThe project's worker rules, which every task's worker follows:\n\n{rules}\n" if rules else "",
         policies=_prompts.REVIEW_POLICIES.format(policies=pol).replace("Do not raise a finding one of them settles",

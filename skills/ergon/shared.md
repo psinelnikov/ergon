@@ -49,7 +49,8 @@ committed, never the working tree) covers its current brief digest. So, as in sh
 `status: ready` or an `approved:` stamp yourself does nothing, editing an approved brief un-approves
 it, and a signature by an unlisted key doesn't count. `next` leaves such a task out, dispatch skips
 it, the commit-msg hook refuses a commit citing it, and `check` says why. Follow-ups stay `proposed`
-(no approval by inheritance). It fails closed: no `ssh-keygen`, no approvers file, or a bad
+(no approval by inheritance), unless the finding task's signed brief lists their category in
+`follow_ups:` (T-486, `approval.md` condition 5). It fails closed: no `ssh-keygen`, no approvers file, or a bad
 signature means nothing is approved. The approvers file is a gate file: never change it, never write
 in `<state>/approvals/`, and never touch `[signing]` in `.ergon.toml` (once committed to the trunk,
 the trunk's copy is the one read anyway). The human's key must need a touch or a confirmation (a

@@ -762,14 +762,40 @@ def has_repro_sandbox():
 def has_pty():
     """Can this process open a pseudo-terminal? T-464: a dispatched worker's sandboxed Bash can't (its
     seatbelt profile refuses it), so the tests that play a human at a terminal skip there; the
-    dispatcher's gates run them."""
+    dispatcher's gates run them. T-487: openpty() alone wasn't enough: in a worker's sandbox it
+    worked, yet the pty tests' fork/exec/reap path failed on os.waitpid. So probe what the tests do:
+    pty.fork() a child that exits at once, reap it (time-bounded, killed on timeout), close the fd.
+    Cached: the probe runs once per process."""
+    import pty
+    pid = fd = None
     try:
-        a, b = os.openpty()
-    except OSError:
+        pid, fd = pty.fork()
+        if pid == 0:
+            os._exit(0)
+        deadline = time.monotonic() + 5
+        while True:
+            done, _ = os.waitpid(pid, os.WNOHANG)
+            if done:
+                pid = None
+                return True
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.01)
+    except OSError:  # includes ChildProcessError
+        pid = None
         return False
-    os.close(a)
-    os.close(b)
-    return True
+    finally:
+        if pid:
+            try:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 BREAKDOWN_REPLY = """Read the code.
