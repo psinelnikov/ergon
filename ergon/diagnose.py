@@ -691,7 +691,7 @@ def file_fix(t, b, epics, tasks):
     _history.record("created", meta, tier=meta["tier"], title=meta["title"], source=t["id"], by="diagnose")
     if auto:
         _history.record("approved", meta, by="auto", tier=meta["tier"], category=meta["category"],
-                        parent=t["id"], root=auto[1], depth=auto[2], **_weakening.approval_record(meta))
+                        parent=t["id"], root=auto[1], depth=auto[2], **auto[3], **_weakening.approval_record(meta))
     cur = _tasks.load(_config.ITEMS)[t["id"]]
     cur["depends"] = list(cur.get("depends") or []) + [tid]
     _tasks.dump(cur, _tasks.TASK_KEYS)
