@@ -179,21 +179,13 @@ grading never un-approves a task and a signed approval still holds.
 
 Every task has a `category:` (feature, bugfix, refactor or chore; `ergon new --category`, `ergon set
 T-NNN category=…` on any status). It is outside the brief digest, so setting it never un-approves a
-task. The two fields that weaken a gate are the other way round: a task's `verify:` (it replaces the
-runtime gate, and `verify: true` passes anything) and `prove: no` (it skips the red-on-base proof).
-`ergon set` refuses `verify=` and `prove=no`, and the guard hook refuses an agent's file edit that
-adds, changes or removes `verify:` or sets `prove: no` (local mode has no digest to catch it), so a
-human writes them by editing the file, and both are in the brief digest, so writing one on an
-approved task un-approves it until a human approves it again. A harden task's `harden:` and
-`harden_layer:` are the same kind: a harden task skips the red-on-base proof and the layer picks the
-gate its own proof runs, so `set` refuses both (any value, clearing included), the guard hook
-refuses an agent's file edit that adds, changes or removes either, and both are in the digest (only
-when it names incidents). `suppress_ok:` (the files a task may add a suppression marker to, see the
-weakening check) is the same kind again: `set` refuses it, the guard refuses an agent's edit that
-adds, changes or removes it, and it is in the digest as a set (only when it names a file). A task
-with none of these keeps the digest it had before they counted, so existing signed approvals still
-verify. `ergon fill` writes a blank category on a task of any status, so one run backfills old
-tasks; `ergon stats` counts done tasks per category.
+task. `ergon fill` writes a blank category on a task of any status; `ergon stats` counts done tasks
+per category.
+
+Some fields weaken a gate: `verify:`, `prove: no`, `harden:`, `harden_layer:`, `suppress_ok:`. `ergon
+set` refuses them, the guard hook refuses an agent's file edit that touches them, and a human
+writes them in the file. They are in the brief digest, so writing one un-approves the task. Details:
+`shared.md`, "Fields that weaken a gate".
 
 `ergon fill [ID|E-ID ...] [--epic E] [--model sonnet] [--budget USD] [--dry-run]` writes the parts a
 proposed brief left blank: What, Done when, `touches:`, and `tier` with `tier_why:` when nobody
@@ -201,8 +193,7 @@ sized it (empty, or the placeholder a FOUND line or an import leaves). It runs o
 batch of up to 8 tasks in the main checkout with Read, Grep and Glob only, so it can cite
 `file:line` and name real paths. It never replaces what's written and never edits a task past
 `proposed`. A tier below a matching `[[protect]]` minimum is raised to it. Each filled task gets a
-Notes line naming what was machine-written: read it before approving. Agents may run it, since it
-only proposes. The record goes to `<state>/runs/fill/`.
+Notes line naming what was machine-written: read it before approving. Agents may run it.
 
 ## Concept map (optional)
 
@@ -466,46 +457,36 @@ edits existing ones.
   `.ergon.toml`, default `main`) and checks it out in its own worktree, `<worktrees>/E-00N` (default
   `.claude/worktrees`). Your checkout stays on whatever branch it's on. Moving an epic's first task
   to `doing` with `set` does the same, then refuses and tells you to `cd` into that worktree and run
-  it again. If the branch is already checked out somewhere, `start` just tells you where.
+  it again.
 - **Work.** Work an epic in the checkout that has its branch. Task files are shared by every
   worktree (they live in the main checkout). Every commit for the epic's tasks goes on that branch,
   including nested-repo gitlink bumps, and cites the task ID. Once the branch exists, `set
   status=doing` on the epic's tasks is refused from any other branch (it names where the branch is
   checked out); other status moves (`ready`, `blocked`, `done`, `dropped`) work from any checkout.
-  Marking a non-`human` task `done` warns
-  if no commit on the branch cites it.
 - **Several epics at once.** One worktree per epic, one session (or dispatch run) per worktree.
-  `new`, `set`, `start`, `finish` and each dispatch step take a lock on `<state>/items/.lock`. Epics
-  that touch the same files will conflict when the second one merges; `dispatch --dry-run` lists
-  tasks whose `touches:` overlap.
+  `new`, `set`, `start`, `finish` and each dispatch step lock `<state>/items/.lock`. `dispatch
+  --dry-run` lists tasks whose `touches:` overlap (epics touching the same files conflict on merge).
 - **Finish.** When `set` marks the epic's last open task `done` or `dropped`, it merges the epic
   branch into the trunk with `--no-ff` without switching any checkout. The merge message is `Merge
   E-00N: <title>`, followed by the epic's Goal and each task with the commits that cite it. Then it
   removes the epic's worktree (or detaches it if you're inside it or it holds untracked files),
-  deletes the branch, and sets the epic `done`. It merges locally and **never pushes**.
+  deletes the branch, and sets the epic `done`. It **never pushes**.
 - **If the merge can't run** (uncommitted changes in the epic's checkout, a conflict, or local
   changes where the trunk is checked out), nothing changes and `set` says why. Fix it (for a
   conflict, merge the trunk into the epic branch), then run `ergon finish E-00N`. `set E-00N
   status=done` is refused, so an epic can't close with its branch unmerged.
 - **A conflict with the trunk, resolved by an agent.** `ergon finish E-00N --resolve [--budget USD]
-  [--timeout MIN]` hands the conflict to one `claude -p --agent task-opus` in the epic's worktree,
-  checks its merge and runs the trunk's gates before it finishes. Dispatch runs the same resolver
-  when a task's landing completes an epic whose branch conflicts, and finishes an epic left complete
-  but unmerged ahead of launching more work: a clean merge lands inline, a conflicted or stale-gated
-  one takes the next free slot, retried once the branch, the trunk or the worktree's dirty files
-  change. Details: `gates.md`, "An epic's conflict with the trunk".
-- **A clean merge into a moved trunk is gated (T-435).** When gates are set and the trunk has moved
-  since the epic branched, `ergon finish E-00N` (and dispatch's auto-finish, and `--resolve` after
-  its resolver) first merges the trunk into the epic branch in its worktree and runs the trunk's
-  gates there; a red puts the branch back and stops the finish with the gate output, and nothing
-  merges. Details: `gates.md`, "A clean merge into a moved trunk".
+  [--timeout MIN]` hands the conflict to one `claude -p --agent task-opus` in the epic's worktree;
+  dispatch runs the same resolver when a landing completes a conflicting epic. Details: `gates.md`,
+  "An epic's conflict with the trunk".
+- **A clean merge into a moved trunk is gated (T-435).** With gates set and the trunk moved, `ergon
+  finish` runs the trunk's gates on the merged result first; a red stops the finish. Details:
+  `gates.md`, "A clean merge into a moved trunk".
 - Nested repos (gitlinks) aren't branched. Their commits land on their own default branch; the epic
   branch only carries the bumps.
-- **Dispatch needs only the branch, not the worktree.** Dispatch cuts the epic's branch as a ref and
-  never checks it out, so it works with no epic worktree. The epic worktree (`<worktrees>/E-00N`) is
-  for humans and exists only after `ergon start E-00N` (or an epic resolver run). Once a worktree
-  holds the epic branch, task landings merge inside it (`merge_into`, `ergon/gitops.py:149`), so
-  uncommitted edits left there can block a task from landing: commit or discard them.
+- **Dispatch needs only the branch, not the worktree.** It cuts the epic's branch as a ref and never
+  checks it out. Once a worktree holds the branch, task landings merge inside it, so uncommitted
+  edits there can block a landing: commit or discard them.
 
 ## Dispatch: headless workers, one worktree each
 

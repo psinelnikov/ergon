@@ -56,3 +56,21 @@ in `<state>/approvals/`, and never touch `[signing]` in `.ergon.toml` (once comm
 the trunk's copy is the one read anyway). The human's key must need a touch or a confirmation (a
 hardware key, `ssh-add -c`), so that an agent in their shell can't sign; a key unlocked in an agent
 with no prompt makes the signature prove nothing.
+
+## Fields that weaken a gate
+
+The two fields that weaken a gate are the other way round: a task's `verify:` (it replaces the
+runtime gate, and `verify: true` passes anything) and `prove: no` (it skips the red-on-base proof).
+`ergon set` refuses `verify=` and `prove=no`, and the guard hook refuses an agent's file edit that
+adds, changes or removes `verify:` or sets `prove: no` (local mode has no digest to catch it), so a
+human writes them by editing the file, and both are in the brief digest, so writing one on an
+approved task un-approves it until a human approves it again. A harden task's `harden:` and
+`harden_layer:` are the same kind: a harden task skips the red-on-base proof and the layer picks the
+gate its own proof runs, so `set` refuses both (any value, clearing included), the guard hook
+refuses an agent's file edit that adds, changes or removes either, and both are in the digest (only
+when it names incidents). `suppress_ok:` (the files a task may add a suppression marker to, see the
+weakening check) is the same kind again: `set` refuses it, the guard refuses an agent's edit that
+adds, changes or removes it, and it is in the digest as a set (only when it names a file). A task
+with none of these keeps the digest it had before they counted, so existing signed approvals still
+verify. `ergon fill` writes a blank category on a task of any status, so one run backfills old
+tasks; `ergon stats` counts done tasks per category.
