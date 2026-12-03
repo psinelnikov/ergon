@@ -254,12 +254,12 @@ def inherit_after_fill(tid):
     return True
 
 
-def file_human(t, why, epics, by="blocked"):
+def file_human(t, why, epics, by="blocked", title=None):
     """A worker reported `RESULT: blocked` (or a diagnosis said `NEXT: replan`, by="diagnose"):
     file a proposed human-tier task for what it asked for and make the blocked task depend on it.
     Caller holds the state lock."""
     tid = _tasks.next_id(_config.ITEMS, "T")
-    title = why if len(why) <= 100 else why[:97].rstrip() + "..."
+    title = title or (why if len(why) <= 100 else why[:97].rstrip() + "...")
     body = _tasks.TASK_BODY.replace("## What\n", f"## What\n{why}\n", 1)
     meta = {"id": tid, "title": title, "tier": "human", "status": "proposed",
             "epic": t.get("epic") or "", "depends": [], "touches": [],
