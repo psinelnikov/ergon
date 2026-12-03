@@ -2542,6 +2542,40 @@ def protect_problems(t):
     return out
 
 
+# T-437: a touches: entry is a lock. Dispatch compares entries by their `/`-separated parts, so a
+# directory holds every path under it while the task runs and blocks every other task touching one
+# (T-416's `touches: [tests]` held all of tests/). When the task's What names files under such an
+# entry, listing those files would lock less. Invariants: an entry counts as directory-wide only when
+# the What names a path strictly under it (so it needs no filesystem: a file entry never prefixes a
+# named path); function-level entries (`<path>/::<fn>`) are already narrow and never count; this
+# is a warning only, since a What may name examples of a change that genuinely spans the directory.
+# `check` runs it on open tasks only: a done task's lock is gone.
+_PATH_UNDER = r"(?<![\w./-]){}/([\w.-]+(?:/[\w.-]+)*/?)(?![\w.*?\[{{/-])"  # a glob (`dir/task-*.md`) names no file
+
+
+def wide_touches(t):
+    """[(entry, [paths])]: each touches: entry of t that its What names paths under, with those
+    paths (in the order the What first names them, trailing dots and slashes dropped)."""
+    what = sections(t.get("_body") or "", "what")
+    out = []
+    for x in t.get("touches") or []:
+        e = str(x).strip().strip("/")
+        if not e or "::" in e:
+            continue
+        named = [f"{e}/{m.rstrip('./')}" for m in re.findall(_PATH_UNDER.format(re.escape(e)), what)
+                 if m.rstrip("./")]
+        if named:
+            out.append((e, list(dict.fromkeys(named))))
+    return out
+
+
+def wide_touches_warnings(t):
+    """One line per directory-wide touches: entry of t that a narrower listing would cover."""
+    return [f"touches: {e} locks all of {e}/ while it runs, but its What names only "
+            f"{', '.join(paths)}; list those files instead, unless the change spans all of {e}/"
+            for e, paths in wide_touches(t)]
+
+
 def lint(warns=None):
     """(errors, summary). Warnings that don't fail the check go into `warns`, a list, when given
     (the stop hook passes none: its stdout is JSON)."""
@@ -2657,6 +2691,8 @@ def lint(warns=None):
                          f"clear it with `ergon set {t['id']} depends={keep}` (or drop {t['id']} too)")
         if t.get("status") not in ("done", "dropped"):
             errs += [f"{where}: {why}" for why in protect_problems(t)]
+            if warns is not None:  # T-437: whoever wrote the touches:, the approver sees the lock
+                warns += [f"{where}: {why}" for why in wide_touches_warnings(t)]
     for e in epics.values():
         if e.get("status") not in EPIC_STATUSES:
             errs.append(f"{e['id']}: status {e.get('status')!r} not in {EPIC_STATUSES}")

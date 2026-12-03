@@ -100,6 +100,30 @@ class TestBasics(Project):
         self.ergon("set", "T-003", "depends=T-002")
         self.assertNotIn("dropped T-001", self.ergon("check", check=False).stdout)
 
+    def test_wide_touches_names_a_directory_the_what_narrows(self):
+        # T-437: a directory entry is a lock on every file under it; when the What names files under
+        # it, those files would do. A glob, a function entry or a file entry never counts.
+        from ergon.tasks import wide_touches
+        what = ("\n## What\nLand `tests/forkcli.py`, tests/test_x.py:12 and tests/run.py. Also tests/forkcli.py, "
+                "every `agents/task-*.md`, ergon/fill.py and docs/.\n\n## Done when\n- tests/other.py passes\n")
+        t = {"_body": what, "touches": ["tests/", "agents", "ergon/fill.py", "ergon/x.py/::f", "docs", "mytests"]}
+        self.assertEqual(wide_touches(t), [("tests", ["tests/forkcli.py", "tests/test_x.py", "tests/run.py"])])
+        self.assertEqual(wide_touches(dict(t, touches=["tests/forkcli.py", "tests/test_x.py"])), [])
+        self.assertEqual(wide_touches({"_body": "\n## What\nSpeed up the whole suite.\n", "touches": ["tests"]}), [])
+
+    def test_check_warns_on_a_directory_wide_touches_the_what_narrows(self):
+        # T-437: T-416's `touches: tests` held every tests/ task while it ran, though its What named
+        # four files; check warns whoever wrote it, on open tasks only (a done task holds no lock)
+        self.ergon("new", "task", "Land the speedup", "--tier", "sonnet", "--touches", "tests")
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("## What\n", "## What\nLand tests/forkcli.py and tests/run.py.\n", 1))
+        r = self.ergon("check", check=False)
+        self.assertIn("warning: T-001: touches: tests locks all of tests/ while it runs, but its What names only "
+                      "tests/forkcli.py, tests/run.py; list those files instead", r.stdout)
+        self.assertEqual(r.returncode, 0)
+        f.write_text(f.read_text().replace("status: proposed", "status: dropped"))
+        self.assertNotIn("locks all of", self.ergon("check", check=False).stdout)
+
     def test_set_writes_a_flat_depends_or_touches_list(self):
         # T-429: `depends=[T-1]` wrote `depends: [[T-1]]` (and `depends=[]` wrote `[[]]`), which the next set
         # crashed reading back; every spelling of the list writes a flat one

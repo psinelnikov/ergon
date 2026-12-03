@@ -166,6 +166,22 @@ class TestFill(Project):
         self.assertIn("no proposed task is missing anything", self.ergon("fill").stdout)
         self.assertEqual(self.snapshot(), before)
 
+    def test_asks_for_narrow_touches_and_warns_on_a_directory_the_what_narrows(self):
+        # T-437: the prompt asks a landing task for its files, not their directory; a reply that names
+        # the directory anyway is written (fill doesn't second-guess it) but reported before approval
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("It breaks.", "Land tests/forkcli.py and tests/run.py from task/T-9.", 1))
+        reply = {"T-001": {"touches": ["tests"]}}
+        out = self.ergon("fill", "T-001", env=dict(self.env, FILL_REPLY=json.dumps(reply))).stdout
+        prompt = (Path(self.tmp.name) / "fill-prompt-0.txt").read_text()
+        self.assertIn("a directory locks every file under it, so give the narrowest honest list", prompt)
+        self.assertIn("lands, merges or finishes another task's or branch's work names the files", prompt)
+        self.assertIn("touches: [tests]\n", self.task_file("T-001").read_text())
+        self.assertIn("T-001  filled touches\n    warning: touches: tests locks all of tests/ while it runs, but its "
+                      "What names only tests/forkcli.py, tests/run.py", out)
+        rec = json.loads(next((self.runs / "fill").glob("fill-*.json")).read_text())
+        self.assertEqual(list(rec["batches"][0]["wide"]), ["T-001"])
+
     def test_category_on_done_and_proposed_never_overwritten(self):
         self.ergon("new", "task", "Done one", "--tier", "sonnet", "--category", "feature")
         self.ergon("new", "task", "Done blank", "--tier", "sonnet")
