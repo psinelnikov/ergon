@@ -87,6 +87,73 @@ class TestProtect(Project):
         self.ergon("check")
 
 
+class TestAgentPinnedConfig(unittest.TestCase):
+    """T-475: an agent shell's `ergon set`/`new` (run outside the worker's sandbox) take config and state
+    from the main checkout around the task worktree, never from a .ergon.toml the worker can write."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name).resolve()
+        self.root, self.elsewhere = d / "proj", d / "elsewhere"
+        git_init(self.root)
+        self.wt = self.root / ".claude" / "worktrees" / "T-001"
+        sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(self.wt), cwd=self.root)
+        self.evil = f'state = "{self.elsewhere}"\n'
+        self.agent = clean_env(CLAUDECODE="1")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def new(self, cwd, env, check=True):
+        return sh(sys.executable, str(ERGON), "new", "task", "Hi", "--tier", "haiku", "--category", "chore",
+                  cwd=cwd, env=env, check=check)
+
+    def made(self, state):
+        return sorted(p.name for p in (state / "items").glob("T-*.md")) if (state / "items").is_dir() else []
+
+    def test_worktree_config_doesnt_redirect_agent_new(self):
+        (self.root / ".ergon.toml").write_text('state = "tasks"\n')
+        (self.wt / ".ergon.toml").write_text(self.evil)
+        r = self.new(self.wt, self.agent)
+        self.assertEqual(self.made(self.root / "tasks"), ["T-001-hi.md"], r.stdout)
+        self.assertFalse(self.elsewhere.exists())
+        self.assertIn("reads", r.stderr)  # says the worktree's differing config was ignored
+        # A relative path out of the project (an absolute one fails the config) redirects a human
+        # shell, which still reads the worktree's config (an epic branch's change works before it
+        # merges), and not an agent's.
+        (self.wt / ".ergon.toml").write_text('state = "../elsewhere"\n')
+        self.new(self.wt, self.agent)
+        self.assertEqual(self.made(self.root / "tasks"), ["T-001-hi.md", "T-002-hi.md"])
+        self.assertFalse(self.elsewhere.exists())
+        self.new(self.wt, clean_env())
+        self.assertEqual(self.made(self.elsewhere), ["T-001-hi.md"])
+
+    def test_nested_repo_config_doesnt_redirect_agent_new_or_set(self):
+        (self.root / ".ergon.toml").write_text('state = "tasks"\n')
+        nested = self.wt / "sub"
+        git_init(nested)
+        (nested / ".ergon.toml").write_text(self.evil)
+        self.new(nested, self.agent)
+        self.assertEqual(self.made(self.root / "tasks"), ["T-001-hi.md"])
+        r = sh(sys.executable, str(ERGON), "set", "T-001", "title=Renamed", cwd=nested, env=self.agent)
+        self.assertIn("Renamed", (self.root / "tasks" / "items" / "T-001-hi.md").read_text(), r.stdout)
+        self.assertFalse(self.elsewhere.exists())
+
+    def test_agent_refused_when_main_checkout_has_no_config(self):
+        # Adopting ergon on a branch: only the worktree has a config, so an agent can't tell it from a
+        # worker's; it refuses and writes nothing, and a human shell still runs it (TestConfigOnABranch).
+        (self.wt / ".ergon.toml").write_text(self.evil)
+        r = self.new(self.wt, self.agent, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refused", r.stderr)
+        self.assertFalse(self.elsewhere.exists())
+        self.assertFalse((self.root / "tasks").exists())
+
+    def test_pinned_commands_are_the_sandbox_exempt_ones(self):
+        from ergon import config, worker
+        self.assertEqual(sorted(c.split()[1] for c in worker.SANDBOX_EXCLUDED), sorted(config.AGENT_PINNED))
+
+
 class TestConfigOnABranch(unittest.TestCase):
     def test_worktree_config_before_it_merges(self):
         """Adopting ergon on a branch: the config exists only in that worktree, state is shared."""

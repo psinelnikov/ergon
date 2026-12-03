@@ -566,6 +566,9 @@ class TestBasics(Project):
             self.assertIsNone(self.guard("Bash", {"command": cmd}), cmd)
         for path in (self.root / "notes.txt", self.root / ".claude" / "settings.json", self.root / ".claude" / "x.md"):
             self.assertIsNone(self.guard("Write", {"file_path": str(path), "content": "x"}), path)
+        # T-480: a Read of a tracked trunk file is not an edit
+        self.assertIsNone(self.guard("Read", {"file_path": cli}))
+        self.assertIsNone(self.guard("Read", {"file_path": readme}))
         self.ergon("new", "task", "Fix it", "--tier", "haiku")
         f = str(self.task_file("T-001"))
         self.assertIsNone(self.guard("Edit", {"file_path": f, "old_string": "## What", "new_string": "## What\nmore"}))
