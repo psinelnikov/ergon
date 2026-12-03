@@ -652,8 +652,12 @@ def retry_problem(t, tasks, gate):
     if not rec:
         return "no digest of its approved brief is recorded, so an edit since approval can't be ruled out"
     if rec != _tasks.brief_digest(t):
-        return (f"its brief changed since it was approved (approved sha256:{rec[:8]}, now "
-                f"sha256:{_tasks.brief_digest(t)[:8]})")
+        # The approval record keeps only the hex, so both sides take the label of t's current
+        # brief (sha256v2 for a v2 brief). A brief that moved from v1 to v2 shows the approved
+        # side under the new label too; see the FOUND line on storing the label.
+        label = _tasks.digest_label(t)
+        return (f"its brief changed since it was approved (approved {label}:{rec[:8]}, now "
+                f"{label}:{_tasks.brief_digest(t)[:8]})")
     if gate and gate[1]:
         return gate[1]
     return None

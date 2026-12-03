@@ -42,7 +42,8 @@ PATH or config folder), merging into the project's `.codex/hooks.json`, `.gemini
 `wired`, `already wired`, `not found` or `no pre-tool hook` per harness; undo by deleting the
 `ergon hook guard --harness <name>` entry from that file. With `[signing]` in `.ergon.toml`, a
 human's `ergon approve` (and `a` in `review -i`) signs `<ID> sha256:<digest>` for each task or epic
-brief it approves with `ssh-keygen -Y sign` and their `user.signingkey`, into `<state>/approvals/`.
+brief it approves (`<ID> sha256v2:<digest>` for a v2 brief, which covers the whole body except Notes)
+with `ssh-keygen -Y sign` and their `user.signingkey`, into `<state>/approvals/`.
 A task or an open epic counts as approved only if a signature from a key in the approvers file
 (`[signing] approvers`, default `.ergon/approvers`, an `allowed_signers` file read from the trunk as
 committed, never the working tree) covers its current brief digest. So, as in shared mode: writing
