@@ -1010,8 +1010,8 @@ def ended_digests(verb, t):
 
 def last_note(t):
     """The last bullet under t's ## Notes, or ''."""
-    _, _, notes = (t.get("_body") or "").partition("## Notes")
-    bullets = [l[2:].strip() for l in notes.splitlines() if l.startswith("- ")]
+    notes = _shared.split_notes(t.get("_body") or "")[1]
+    bullets = [l[2:].strip() for l in notes if l.startswith("- ")]
     return bullets[-1] if bullets else ""
 
 

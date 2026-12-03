@@ -271,8 +271,8 @@ def approver_section(tasks, args):
 
 def last_note(t):
     """The last bullet under the task's ## Notes, or ''."""
-    _, _, notes = t["_body"].partition("## Notes")
-    bullets = [l[2:].strip() for l in notes.splitlines() if l.startswith("- ")]
+    notes = _shared.split_notes(t.get("_body") or "")[1]
+    bullets = [l[2:].strip() for l in notes if l.startswith("- ")]
     return bullets[-1] if bullets else ""
 
 
