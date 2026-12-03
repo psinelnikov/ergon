@@ -513,6 +513,37 @@ class TestEpicApproval(Project):
         self.assertIn("approved", [e["event"] for e in history(self.root) if e.get("epic") == "E-001" and not e.get("task")])
         self.ergon("check")
 
+    def test_print_brief_shows_every_non_notes_section(self):
+        """T-481: what approving an epic prints covers text above the first heading and any extra
+        section (`## Approach`), but not Notes."""
+        import contextlib
+        import io
+        from ergon import gates
+        body = "Preamble text.\n\n## Goal\nG.\n\n## Approach\nDo it this way.\n\n## Notes\n- secret note\n"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gates.print_brief({"_body": body})
+        out = buf.getvalue()
+        self.assertIn("Preamble text.", out)
+        self.assertIn("Approach: Do it this way.", out)
+        self.assertIn("Goal: G.", out)
+        self.assertNotIn("secret note", out)
+
+    def test_review_card_shows_extra_task_sections(self):
+        """T-481: the /review card shows a task's other sections (`## Approach`), not Notes."""
+        from unittest import mock
+        from ergon import config as C, serve
+        for k in ("CONCEPTS", "RUNS"):  # no concept map or runs: the card draws no touch map
+            p = mock.patch.object(C, k, Path("/nonexistent") / k, create=True)
+            p.start()
+            self.addCleanup(p.stop)
+        t = {"id": "T-009", "tier": "sonnet", "title": "x", "status": "proposed", "touches": [],
+             "_body": "## What\nx\n\n## Done when\ny\n\n## Approach\nDo it this way.\n\n## Notes\n- secret note\n"}
+        card = serve.review_card(t, {t["id"]: t}, [])
+        self.assertIn("<h3>Approach</h3>", card)
+        self.assertIn("Do it this way.", card)
+        self.assertNotIn("secret note", card)
+
     def test_review_interactive_approves_an_epic_brief(self):
         """T-125: the interactive review walks a proposed epic's brief before its tasks; `a`
         approves the brief alone, as `ergon approve E-NNN` does."""

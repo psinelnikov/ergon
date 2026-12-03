@@ -444,10 +444,27 @@ def brief_due(e, apr):
 
 def print_brief(e):
     """Print what approving epic e approves: its Why, When it's done, Goal, Out of scope and
-    Constraints sections."""
+    Constraints sections, then any text above the first heading and any other section but Notes
+    (the digest covers them all, so none may be signed unseen)."""
+    body = e.get("_body") or ""
+    show = lambda label, text: print(f"      {label}: " + ("\n        ".join(text.split("\n")) if text else "(empty)"))
     for name in _tasks.EPIC_ANSWER_SECTIONS + _tasks.EPIC_DIGEST_SECTIONS:
-        text = _tasks.normalised(_tasks.sections(e.get("_body") or "", name))
-        print(f"      {name.capitalize()}: " + ("\n        ".join(text.split("\n")) if text else "(empty)"))
+        show(name.capitalize(), _tasks.normalised(_tasks.sections(body, name)))
+    lines = _tasks._body_lines(body)
+    top = []
+    for l in lines:
+        if _tasks.HEADING.match(l):
+            break
+        top.append(l)
+    if "".join(top).strip():
+        show("Above the first heading", _tasks.normalised("\n".join(top)))
+    shown = set(_tasks.EPIC_V1_SECTIONS)
+    for l in lines:
+        m = _tasks.HEADING.match(l)
+        name = m.group(1).strip() if m else ""
+        if m and name.lower() not in shown:
+            shown.add(name.lower())
+            show(name, _tasks.normalised(_tasks.sections(body, name.lower())))
 
 
 def approve(args):
