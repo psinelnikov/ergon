@@ -5,6 +5,7 @@ from . import config as _config
 from . import conflicts as _conflicts
 from . import history as _history
 from . import prompts as _prompts
+from . import shared as _shared
 from . import tasks as _tasks
 from . import worker as _worker
 
@@ -72,8 +73,8 @@ def question_note(q, opts):
 def asked(t):
     """(questions [(text, [options])], the human's answer or None) of t's last question round,
     read back from its Notes."""
-    _, _, notes = t["_body"].partition("## Notes")
-    bullets = [l[2:].strip() for l in notes.splitlines() if l.startswith("- ")]
+    notes = _shared.split_notes(t.get("_body") or "")[1]
+    bullets = [l[2:].strip() for l in notes if l.startswith("- ")]
     start = max((i for i, b in enumerate(bullets) if ASKING_MARK in b), default=None)
     if start is None:
         return [], None

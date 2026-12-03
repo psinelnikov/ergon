@@ -2570,3 +2570,23 @@ class TestWorkerSandbox(Project):
         s = self.settings(read_only=True)
         self.assertNotIn("sandbox", s)
         self.assertIn("--read-only", s["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+
+
+class TestNotesHeadingOnly(unittest.TestCase):
+    """last_note and asked read the lines under the `## Notes` heading, not text after a mention of it (T-492)."""
+    BODY = ("## What\nThe readers split at `## Notes` text.\n- brief bullet\n\n"
+            "## Notes\n- 2026-01-01 real note\n")
+
+    def test_last_note_ignores_a_mention_in_the_brief(self):
+        from ergon import gitops, report
+        t = {"_body": self.BODY.replace("\n## Notes\n- 2026", "\n## Notes\n- 2026")}
+        for f in (gitops.last_note, report.last_note):
+            self.assertEqual(f(t), "2026-01-01 real note")
+        t = {"_body": "## What\nmentions ## Notes here\n- brief bullet\n\n## Done when\n- x\n"}
+        for f in (gitops.last_note, report.last_note):
+            self.assertEqual(f(t), "")
+
+    def test_asked_ignores_a_mention_in_the_brief(self):
+        from ergon import questions
+        t = {"_body": "## What\nsee `## Notes`\n- brief bullet\n\n## Notes\n- 2026-01-01 real note\n"}
+        self.assertEqual(questions.asked(t), ([], None))
