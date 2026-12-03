@@ -38,6 +38,7 @@ title, tier, touches, accept, the gate-weakening fields and the whole body excep
 section, and text above the first heading): writing `status: ready` or an `approved:` stamp yourself
 does nothing, editing an approved brief (adding a section included) un-approves it, and follow-ups
 stay `proposed`. Never touch the approvers file, `<state>/approvals/` or `[signing]`.
+`[shared]` and `[[two_person]]` are read from the fetched remote trunk, not the working tree.
 Read `shared.md` when the project has `[shared]` or `[signing]`.
 
 The project's own rules (tier signals that are specific to it, hosts that need a human, what workers

@@ -273,6 +273,8 @@ branch = "ergon-state"       # orphan branch holding items/ and epics/
 
 **Two-person rule.** `[[two_person]]` rules (`tiers` and/or `touches`, matched like `[[accept]]`) need signed approvals of the current brief from two different people in the approvers file before a task leaves `proposed`. One person with two keys counts once. The first approval adds a Note (`approved by Pavel (1 of 2)`) and the task stays `proposed`; `ergon review` shows who is still needed. It needs `[shared]`.
 
+**Read from the remote trunk.** Three things that switch approval checks on are read from the trunk as last fetched from the `[shared]` remote (`refs/ergon/trunk`, which `sync` and `approve` refresh), never from your working tree: the approvers file, and `.ergon.toml`'s `[shared]` and `[[two_person]]` tables. The working tree's `[shared]` only names the remote for the first fetch; once the fetched trunk has a `[shared]` table, the fetched `[shared]` and `[[two_person]]` are used, and any command prints one warning when the working tree's differ. So a rule counts once it is merged upstream and synced, and deleting one locally does nothing. A clone whose `<state>/` is joined to the state branch stays in shared mode even if its working tree loses `[shared]`, and says why; leaving shared mode takes removing `[shared]` from the trunk upstream.
+
 Epic branches are code and still move through your normal git flow, so `set`'s check that an epic's status changes only from its branch can only see local branches.
 
 ## Working with Obsidian
