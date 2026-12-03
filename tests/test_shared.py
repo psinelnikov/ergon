@@ -1505,6 +1505,99 @@ class TestSignedApprovals(Shared):
         self.assertIn("no signed approval", r.stderr)
 
 
+class TestApprovalVerdictCache(Shared):
+    """T-072: each Ergon-Approve commit's verdict is cached on disk, in <state>/'s git common dir,
+    keyed on its SHA and the approvers file, so a fresh process verifies only the commits the cache
+    lacks. ssh-keygen is wrapped to log its calls: git runs `-Y find-principals` once per signed
+    commit it verifies, so the count of those is the count of commits verified."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+        bin_ = Path(self.tmp.name) / "bin"
+        bin_.mkdir()
+        self.calls = Path(self.tmp.name) / "keygen.log"
+        keygen = bin_ / "ssh-keygen"
+        keygen.write_text(f'#!/bin/sh\necho "$*" >> "{self.calls}"\nexec "{shutil.which("ssh-keygen")}" "$@"\n')
+        keygen.chmod(0o755)
+        self.wrapped = dict(self.env, PATH=f"{bin_}{os.pathsep}{self.env.get('PATH', '')}")
+        self.n = 0
+
+    def approve_commit(self, key=None):
+        """An empty commit on the state branch whose trailer approves a new ID, signed with `key`
+        (unsigned without one); the ID."""
+        self.n += 1
+        tid = f"T-{100 + self.n:03d}"
+        sign = ["-c", "gpg.format=ssh", "-c", f"user.signingkey={self.keys / key}", "commit", "-S"] if key else ["commit"]
+        sh("git", "-C", "tasks", *sign, "-q", "--allow-empty", "--no-verify", "-m",
+           f"approve {tid}\n\nErgon-Approve: {tid} sha256:{'0' * 63}{self.n % 10}", cwd=self.a)
+        return tid
+
+    def approvals(self):
+        """(what approvals() in a fresh process found, how many commits it verified)."""
+        self.calls.write_text("")
+        code = ("import json, sys; sys.path.insert(0, sys.argv[1]); from ergon import config, gitops; "
+                "config.configure(sys.argv[2]); a = gitops.approvals(); "
+                "print(json.dumps({'error': a.error, 'good': sorted(a.good), 'seen': sorted(a.seen)}))")
+        r = sh(sys.executable, "-c", code, str(ERGON.parent), str(self.a), cwd=self.a, env=self.wrapped)
+        found = json.loads(r.stdout)
+        self.assertIsNone(found["error"])
+        return found, sum("find-principals" in line for line in self.calls.read_text().splitlines())
+
+    def cache(self):
+        common = sh("git", "-C", "tasks", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=self.a).stdout.strip()
+        return Path(common) / "ergon-approval-verdicts.json"
+
+    def test_a_fresh_process_verifies_only_the_commits_not_yet_cached(self):
+        good = [self.approve_commit("a"), self.approve_commit("b")]
+        unsigned, stranger = self.approve_commit(), self.approve_commit("x")
+        first, verified = self.approvals()
+        self.assertEqual(first["good"], good)
+        self.assertEqual(first["seen"], sorted(good + [unsigned, stranger]))
+        self.assertEqual(verified, 3)
+        self.assertTrue(self.cache().exists())  # in the git common dir, which no sync carries
+        # Nothing new: only the unlisted key's commit (no good verdict, so not cached) is checked again.
+        self.assertEqual(self.approvals(), (first, 1))
+        good.append(self.approve_commit("a"))
+        again, verified = self.approvals()
+        self.assertEqual(again["good"], good)
+        self.assertEqual(verified, 2)  # the new commit, and the unlisted key's again
+
+    def test_changing_the_approvers_file_verifies_everything_again(self):
+        by_a, by_b = self.approve_commit("a"), self.approve_commit("b")
+        self.assertEqual(self.approvals(), ({"error": None, "good": [by_a, by_b], "seen": [by_a, by_b]}, 2))
+        self.assertEqual(self.approvals()[1], 0)
+        # b is no longer an approver once the trunk's file drops it: a cached "good" for b's commit
+        # would still count it.
+        (self.b / ".ergon" / "approvers").write_text(
+            f'a@example.com namespaces="git" {(self.keys / "a.pub").read_text().strip()}\n')
+        sh("git", "commit", "-qam", "only a approves", cwd=self.b)
+        sh("git", "push", "-q", str(self.remote), "main", cwd=self.b)
+        sh("git", "fetch", "-q", "--no-tags", str(self.remote), "+refs/heads/main:refs/ergon/trunk", cwd=self.a)
+        found, verified = self.approvals()
+        self.assertEqual(found["good"], [by_a])
+        self.assertEqual(verified, 2)
+
+    def test_a_missing_or_corrupt_cache_gives_the_verdicts_no_cache_gives(self):
+        good = [self.approve_commit("a"), self.approve_commit("b")]
+        others = [self.approve_commit(), self.approve_commit("x")]
+        first, verified = self.approvals()
+        self.assertEqual((first["good"], verified), (good, 3))
+        valid = self.cache().read_text()
+        sha = json.loads(valid)["verdicts"]
+        one = next(s for s, v in sha.items() if v[0] == "G")
+        for text in ("", "{not json", "[]", json.dumps({"against": 1}),
+                     valid.replace(f'"{one}": ["G"', f'"{one}": ["E"'),  # a verdict it never caches
+                     valid.replace(f'"{one}": [', f'"{one}": ["G", ')):  # the wrong shape
+            with self.subTest(text=text[:60]):
+                self.cache().write_text(text)
+                self.assertEqual(self.approvals(), (first, 3))
+                self.assertEqual(json.loads(self.cache().read_text())["verdicts"], sha)  # rewritten whole
+        self.cache().unlink()
+        self.assertEqual(self.approvals(), (first, 3))
+        self.assertEqual(sorted(first["seen"]), sorted(good + others))
+
+
 class TestTwoPerson(Shared):
     """[[two_person]] (T-021): a matching task needs verified approvals of its current brief from
     two different principals in the approvers file before it leaves `proposed`."""

@@ -753,7 +753,111 @@ class Approvals:
         return f"{names} {max(d for _, _, d in who)} sha256:{_tasks.brief_digest(t)[:8]}"
 
 
-_APPROVALS_LOG = [None]  # (key, the git log run) of the last approvals() that read the log
+_APPROVALS_LOG = [None]  # (key, the records) of the last approvals() that read the log
+
+# T-072: each commit's verdict, kept on disk between processes. T-453's memo above lasts one process
+# and misses whenever the state branch's tip moves, which every approval does, so every fresh
+# process (the Stop hook's `check` among them) re-verified every Ergon-Approve commit ever made:
+# 8-24s at 1,000 of them. A signed commit never changes, so its verdict against one approvers file
+# and one verifier holds for good: the cache is keyed on the commit SHA and VERDICTS_FILE's
+# "against", a hash of the approvers text and the ssh-keygen path, and only commits it lacks are
+# verified. It lives in the state worktree's git common dir, never in <state>/, so no sync ever
+# carries it. A missing, unreadable or malformed cache, or one for another "against", counts as
+# empty: everything is verified again, as before. Like the guard's other speed bumps, it is no
+# boundary: an agent able to write the git dir can write a "G" verdict for a commit nobody signed,
+# and so forge an approval (it could as well rewrite the state branch or the hooks there).
+VERDICTS_FILE = "ergon-approval-verdicts.json"
+CACHED_VERDICTS = frozenset("GN")  # good (only a verification that worked says so) and no signature
+# (keygen never runs): nothing passing makes either. Any other verdict (B, U, E) might come from a
+# keygen that failed this once, so it is verified again in each process; they are rare.
+_COMMIT_SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+
+
+def verdicts_path():
+    """The verdict cache in <state>/'s git common dir, or None if git can't say where that is."""
+    dirs = _shared.git_dirs(_config.STATE)
+    if dirs:
+        return Path(dirs[1]) / VERDICTS_FILE
+    r = subprocess.run(["git", "-C", str(_config.STATE), "rev-parse", "--path-format=absolute",
+                        "--git-common-dir"], capture_output=True, text=True)
+    return Path(r.stdout.strip()) / VERDICTS_FILE if r.returncode == 0 and r.stdout.strip() else None
+
+
+def _read_verdicts(path, against):
+    """{sha: (status, principal, key)} cached against `against`; {} for anything else."""
+    try:
+        data = json.loads(path.read_text())
+        if data.get("against") != against:
+            return {}
+        out = {}
+        for sha, v in data["verdicts"].items():
+            if (not _COMMIT_SHA.match(sha) or not isinstance(v, list) or len(v) != 3
+                    or not all(isinstance(x, str) for x in v) or v[0] not in CACHED_VERDICTS):
+                return {}  # one bad entry and none is trusted
+            out[sha] = tuple(v)
+        return out
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return {}
+
+
+def _write_verdicts(path, against, verdicts):
+    """Replace the cache with `verdicts`, atomically; a failure only costs the next process time."""
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".ergon-verdicts-", dir=str(path.parent))
+        with os.fdopen(fd, "w") as f:
+            json.dump({"against": against, "verdicts": {s: list(v) for s, v in verdicts.items()}}, f)
+        os.replace(tmp, path)
+    except OSError:
+        if tmp:
+            Path(tmp).unlink(missing_ok=True)
+
+
+def _approve_records(text, keygen, tip, ref):
+    """[(status, principal, key, name, date, trailer values)] for each Ergon-Approve commit on the
+    state branch, newest first, or a failed git run. Two runs: one lists the commits without
+    checking a signature, one verifies those the verdict cache lacks (T-072)."""
+    log = ["git", "-C", str(_config.STATE)]
+    r = subprocess.run(log + ["log", f"--grep=^{APPROVE_TRAILER}:", tip or ref,
+                              f"--format=%H%x1f%an%x1f%as%x1f%(trailers:key={APPROVE_TRAILER},valueonly,separator=%x1e)%x1d"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        return r
+    commits = []
+    for rec in r.stdout.split("\x1d"):
+        fields = rec.strip("\n").split("\x1f")
+        if len(fields) == 4:
+            commits.append(fields)
+    against = hashlib.sha256(f"{keygen}\0{text}".encode()).hexdigest()
+    path = verdicts_path()
+    cached = _read_verdicts(path, against) if path else {}
+    verdicts = {c[0]: cached[c[0]] for c in commits if c[0] in cached}
+    todo = [c[0] for c in commits if c[0] not in verdicts]
+    if todo:
+        with tempfile.TemporaryDirectory(prefix="ergon-approvers-") as d:
+            allowed = Path(d) / "allowed_signers"
+            allowed.write_text(text)
+            # Every setting that decides a verdict is given here, so no config (a repo's, say) can
+            # swap the verifier or the signers list.
+            v = subprocess.run(
+                log + ["-c", f"gpg.ssh.allowedSignersFile={allowed}", "-c", f"gpg.ssh.program={keygen}",
+                       "-c", "log.showSignature=false", "log", "--no-walk=unsorted", "--stdin",
+                       "--format=%H%x1f%G?%x1f%GS%x1f%GK%x1d"],
+                input="".join(s + "\n" for s in todo), capture_output=True, text=True)
+        if v.returncode:
+            return v
+        fresh = {}
+        for rec in v.stdout.split("\x1d"):
+            fields = rec.strip("\n").split("\x1f")
+            if len(fields) == 4:
+                fresh[fields[0]] = tuple(fields[1:])
+        verdicts.update(fresh)
+        # Only the commits still on the branch are kept, so the file never outgrows the log.
+        keep = {s: v for s, v in verdicts.items() if v[0] in CACHED_VERDICTS}
+        if path and keep != cached:
+            _write_verdicts(path, against, keep)
+    # A commit git didn't answer for (none should be) counts as unsigned: fail closed.
+    return [verdicts.get(sha, ("N", "", "")) + (name, date, values) for sha, name, date, values in commits]
 
 
 def approvals():
@@ -782,29 +886,15 @@ def approvals():
     key = (str(_config.STATE), tip, text, keygen) if tip else None
     last = _APPROVALS_LOG[0]
     if key and last and last[0] == key:
-        r = last[1]
+        records = last[1]
     else:
-        with tempfile.TemporaryDirectory(prefix="ergon-approvers-") as d:
-            allowed = Path(d) / "allowed_signers"
-            allowed.write_text(text)
-            # Every setting that decides a verdict is given here, so no config (a repo's, say) can
-            # swap the verifier or the signers list.
-            r = subprocess.run(
-                ["git", "-C", str(_config.STATE), "-c", f"gpg.ssh.allowedSignersFile={allowed}",
-                 "-c", f"gpg.ssh.program={keygen}", "-c", "log.showSignature=false",
-                 "log", f"--grep=^{APPROVE_TRAILER}:", tip or ref,
-                 f"--format=%G?%x1f%GS%x1f%GK%x1f%an%x1f%as%x1f%(trailers:key={APPROVE_TRAILER},valueonly,separator=%x1e)%x1d"],
-                capture_output=True, text=True)
-        if key and not r.returncode:
-            _APPROVALS_LOG[0] = (key, r)
-    if r.returncode:
-        return Approvals(error=f"reading approvals failed: {(r.stderr or r.stdout).strip()[:300]}")
+        records = _approve_records(text, keygen, tip, ref)
+        if isinstance(records, subprocess.CompletedProcess):
+            return Approvals(error=f"reading approvals failed: {(records.stderr or records.stdout).strip()[:300]}")
+        if key:
+            _APPROVALS_LOG[0] = (key, records)
     good, seen = {}, set()
-    for rec in r.stdout.split("\x1d"):
-        fields = rec.strip("\n").split("\x1f")
-        if len(fields) != 6:
-            continue
-        status, principal, key, name, date, values = fields
+    for status, principal, key, name, date, values in records:
         principal = principal.strip() or key.strip()  # who the approvers file says signed it
         for v in values.split("\x1e"):
             m = APPROVE_VALUE.match(v.strip())
