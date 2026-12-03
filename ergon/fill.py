@@ -73,7 +73,8 @@ where it lives.
 that passes, a grep, a line in a doc. Name the test or the file where you can.
 - touches: the repo paths (relative to the checkout) the change will edit, plus the name of any \
 host or outside system it changes. No globs. A function the concept map lists may be named as \
-`<path>/::<fn>` (with the `/`). Include the test and doc files the change has to update. Each \
+`<path>/::<fn>` (with the `/`). Include the test and doc files the change has to update; tests live in \
+tests/test_<module>.py (tests/test_ergon.py holds only fixtures). Each \
 entry is a lock while the task runs, and a directory locks every file under it, so give the \
 narrowest honest list: name the files. A task that lands, merges or finishes another task's or \
 branch's work names the files that work changes (the files its What names, or the source task's \

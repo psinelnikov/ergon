@@ -239,6 +239,14 @@ class TestBasics(Project):
         self.ergon("set", "T-003", "depends=T-002")
         self.assertNotIn("dropped T-001", self.ergon("check", check=False).stdout)
 
+    def test_stale_test_touch_warns(self):
+        # T-469: tests/test_ergon.py alone is the wrong lock after the per-module split
+        from ergon.tasks import stale_test_touch_warnings as w
+        self.assertEqual(len(w({"touches": ["ergon/x.py", "tests/test_ergon.py"]})), 1)
+        self.assertIn("tests/test_<module>.py", w({"touches": ["tests/test_ergon.py"]})[0])
+        self.assertEqual(w({"touches": ["tests/test_ergon.py", "tests/test_tasks.py"]}), [])
+        self.assertEqual(w({"touches": ["ergon/x.py"]}), [])
+
     def test_wide_touches_names_a_directory_the_what_narrows(self):
         # T-437: a directory entry is a lock on every file under it; when the What names files under
         # it, those files would do. A glob, a function entry or a file entry never counts.

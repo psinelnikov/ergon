@@ -2599,6 +2599,17 @@ def wide_touches_warnings(t):
             for e, paths in wide_touches(t)]
 
 
+def stale_test_touch_warnings(t):
+    """T-469: tests/test_ergon.py now holds only fixtures; a touches: that names it and no other
+    tests/ file locks the wrong file, since new tests go in tests/test_<module>.py."""
+    touches = [str(x).strip().strip("/") for x in t.get("touches") or []]
+    if "tests/test_ergon.py" in touches and not any(
+            x.startswith("tests/") and x != "tests/test_ergon.py" for x in touches):
+        return ["touches: names tests/test_ergon.py and no other tests/ file, but tests live in "
+                "tests/test_<module>.py; name the module's test file instead"]
+    return []
+
+
 def lint(warns=None):
     """(errors, summary). Warnings that don't fail the check go into `warns`, a list, when given
     (the stop hook passes none: its stdout is JSON)."""
@@ -2722,7 +2733,7 @@ def lint(warns=None):
         if t.get("status") not in ("done", "dropped"):
             errs += [f"{where}: {why}" for why in protect_problems(t)]
             if warns is not None:  # T-437: whoever wrote the touches:, the approver sees the lock
-                warns += [f"{where}: {why}" for why in wide_touches_warnings(t)]
+                warns += [f"{where}: {why}" for why in wide_touches_warnings(t) + stale_test_touch_warnings(t)]
     for e in epics.values():
         if e.get("status") not in EPIC_STATUSES:
             errs.append(f"{e['id']}: status {e.get('status')!r} not in {EPIC_STATUSES}")
