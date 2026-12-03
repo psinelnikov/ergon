@@ -525,8 +525,8 @@ What a dispatched worker must know:
   on macOS, bwrap on Linux). Writes reach only its worktree (companion worktrees sit inside it),
   temp (`$TMPDIR`, `/tmp`, the dispatcher's temp dir), tool caches (`~/.cache`, `~/Library/Caches`,
   `~/.npm`, cargo, go and gradle caches), the git dirs a commit writes (never their `hooks/` or
-  `config`) and what `ergon set`/`new` write (`items/`, `epics/`, `runs/history.jsonl`): so a write
-  to `~/.zshrc` or `.git/hooks` is refused. Credentials can't be read: `~/.ssh`, `~/.aws`,
+  `config`). `ergon set`/`new` run outside it; state (`items/`, `runs/`) is out of
+  reach, and writes to `~/.zshrc` or `.git/hooks` are refused. Credentials can't be read: `~/.ssh`, `~/.aws`,
   `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh` and the registries' publish tokens
   (`~/.npmrc`, `~/.pypirc`, cargo's). The network reaches package registries (PyPI, npm, crates, Go
   proxy) and loopback only; no forge, so no push. It fails closed: no sandbox on the host (no

@@ -104,8 +104,9 @@ def worker_sandbox():
       `VAR=… ergon set x` run sandboxed whole, so their ergon part can't write either:
       tests/sandbox_check.py), and the guard still reads the exempt command's text, as it reads
       every Bash call. Assumed, not enforced: no directory on the worker shell's PATH is one the
-      sandbox lets it write (else its own `ergon` would run unsandboxed). Not covered: an exempt
-      ergon reads the .ergon.toml of the checkout it runs in, which the worker can write;
+      sandbox lets it write (else its own `ergon` would run unsandboxed). Not covered: which config
+      an exempt `set`/`new` reads is config.enclosing_main's pick (the outermost checkout around the
+      cwd, T-475), not the cwd's .ergon.toml, which the worker can write;
     - failIfUnavailable: a host where the sandbox can't start (no bwrap) fails the worker at
       startup instead of running its shell open: it fails closed;
     - allowUnsandboxedCommands is off, so `dangerouslyDisableSandbox` can't retry a refused command
