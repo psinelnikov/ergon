@@ -94,7 +94,7 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   agent shell or a `task/` branch too), shell writes to task files, any write to `<state>/runs/`
   (`history.jsonl` and the run logs), git commands that change where the `[shared]` remote or the
   remote the trunk tracks fetches from (`git remote set-url|rename|remove`, `remote.<name>.url` /
-  `pushurl`, `url.<base>.insteadOf`, by `git config`, `-c`, `--config-env` or `GIT_CONFIG_*`),
+  `pushurl`, `url.<base>.insteadOf`, by `git config`, `-c`, `--config-env` or `GIT_CONFIG_*`), or change `branch.<trunk>.remote` / `merge` (`git branch -u`, `git push -u`, `git config`, `-c` / `GIT_CONFIG_*`),
   `approve`/`reject`/`close`/`accept`/`answer`/`pin`/`choose`/`review -i`, and touching
   `CLAUDECODE`/`AI_AGENT`.
   Its Stop hook runs `check` once before a session ends. All of it is a speed bump, not security.

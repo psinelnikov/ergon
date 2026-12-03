@@ -104,8 +104,7 @@ The full rule, every case included, is in `approval.md`. In short:
   file's `status:`, `approved:`, `asking:`, `answered:`, `pin:` or `Chosen:` line or an
   existing Notes line, of `touches:` or `tier:` past `proposed` (a re-plan: a worker ends `RESULT: blocked — re-plan: <why>`), shell
   writes to task files, writes to `<state>/runs/`, git commands that repoint the `[shared]` remote
-  or the remote the trunk tracks (`git remote set-url`, `remote.<name>.url`, `url.<base>.insteadOf`;
-  approvals verify against the trunk fetched from it), and
+  or the trunk's remote (`branch.<trunk>.remote` / `merge`; `git remote set-url`, `git branch -u`, `git push -u`, `git config`, `-c`; in `approval.md`), and
   `approve`/`reject`/`close`/`accept`/`answer`/`pin`/`choose`/`review -i`. Its Stop hook runs
   `check`. All of it is a speed bump, not security. Bypassing it breaks this rule.
 - **An agent never edits code outside an approved task's worktree.** File it with `ergon new task`,

@@ -242,7 +242,7 @@ tiers = ["opus"]                 # and/or touches = [...]; both given means both
 | `check`, Stop hook | also: approvals verify, no unresolved renumbering, review-branch check only in the holding clone |
 | `dispatch` | claims via push; `--watch` syncs per scan; refuses inside agent shells |
 | commit-msg hook | unchanged rule, except a stamped `proposed` task is unapproved |
-| guard | refuses `ergon sync`, git writes in the state worktree, and git commands that repoint the `[shared]` remote or the remote the trunk tracks (`git remote set-url`, `remote.<name>.url`, `url.<base>.insteadOf`, also by `-c`, `--config-env` or `GIT_CONFIG_*`) from agents. A speed bump: the approvers file is read from the trunk fetched from that remote, and a write straight into `.git/config` still gets past it |
+| guard | refuses `ergon sync`, git writes in the state worktree, and git commands that repoint the `[shared]` remote or the remote the trunk tracks (`git remote set-url`, `remote.<name>.url`, `url.<base>.insteadOf`, also by `-c`, `--config-env` or `GIT_CONFIG_*`), or change `branch.<trunk>.remote` / `merge` (`git branch -u`, `git push -u`, `git config`, `-c` / `GIT_CONFIG_*`), from agents. A speed bump: the approvers file is read from the trunk fetched from that remote, and a write straight into `.git/config` still gets past it |
 
 ### Rollout
 
