@@ -1789,6 +1789,13 @@ def review_card(t, tasks, found, mapstate=None, store=None):
     else:
         brief = (f"<h3>What</h3>{markdown(what or '', tasks) if not blank(what) else '<p class=muted>empty</p>'}"
                  f"<h3>Done when</h3>{markdown(done or '', tasks) if not blank(done) else '<p class=muted>empty</p>'}")
+        # the digest covers every section but Notes, so show the others too (T-481)
+        seen = {"what", "done when", "notes"}
+        for name in re.findall(r"^##[ \t]+(.*?)[ \t]*$", body, re.M):
+            if name.lower() not in seen:
+                seen.add(name.lower())
+                text = section(body, name)
+                brief += f"<h3>{esc(name)}</h3>{markdown(text, tasks) if not blank(text) else '<p class=muted>empty</p>'}"
     flag = (f' <a class=nfind href="#find-{esc(t["id"])}">{len(found)} finding(s)</a>' if found else "")
     sc = prio_score(t, tasks)
     prio = ""
