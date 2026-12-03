@@ -1730,11 +1730,12 @@ class TestTwoPerson(Shared):
         sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "a2@example.com", "-f", str(self.keys / "a2"), cwd=self.a)
         with open(self.a / ".ergon" / "approvers", "a") as f:
             f.write(f'a@example.com namespaces="git" {(self.keys / "a2.pub").read_text().strip()}\n')
-        sh("git", "commit", "-qam", "a's second key", "--no-verify", cwd=self.a)  # cites no task: no hook python3 to start (T-417)
-        sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
+        # the rules count from the remote's trunk (T-073), so they are pushed there; B has them too
         for where in (self.a, self.b):
             with open(where / ".ergon.toml", "a") as f:
                 f.write(self.RULES)
+        sh("git", "commit", "-qam", "a's second key", "--no-verify", cwd=self.a)  # cites no task: no hook python3 to start (T-417)
+        sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
         sh("git", "config", "user.name", "Dana", cwd=self.b)
         self.env_b = clean_env(ERGON_ASK_STDIN="1", GIT_AUTHOR_NAME="Dana", GIT_COMMITTER_NAME="Dana")
 
@@ -1830,6 +1831,73 @@ class TestTwoPerson(Shared):
         f = self.task(self.a, "T-002")
         f.write_text(f.read_text().replace("status: proposed", "status: ready"))
         self.doesnt_count(self.a, "T-002", "two-person rule: 1 of 2 approvals of this brief (Tester)")
+
+    def test_deleting_the_rules_locally_still_needs_two_approvers(self):
+        """T-073: [[two_person]] is read from the trunk as fetched, not from the working tree."""
+        self.start()
+        (self.a / ".ergon.toml").write_text((self.a / ".ergon.toml").read_text().replace(self.RULES, ""))
+        self.assertNotIn("two_person", (self.a / ".ergon.toml").read_text())
+        self.ergon(self.a, "set", "T-001", "tier=opus")
+        r = self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.assertIn("T-001: two-person rule, 1 of 2: Tester; needs another approver (not Tester)", r.stdout)
+        self.assertEqual(r.stderr.count("warning: [[two_person]] in .ergon.toml differs from main on"), 1, r.stderr)
+        self.waits(self.a, "T-001", "Tester")
+
+
+class TestTrunkConfig(Shared):
+    """T-073: once the trunk fetched from the remote (refs/ergon/trunk) has [shared], its [shared] and
+    [[two_person]] are the ones that count, not the working tree's."""
+
+    counts, doesnt_count = TestSignedApprovals.counts, TestSignedApprovals.doesnt_count
+    RULE = '\n[[two_person]]\ntiers = ["opus"]\n'
+
+    def test_a_rule_merged_upstream_applies_after_the_next_sync(self):
+        self.start()
+        # merged to the remote's trunk from A; B's working tree never gets it
+        with open(self.a / ".ergon.toml", "a") as f:
+            f.write(self.RULE)
+        sh("git", "commit", "-qam", "two-person rule", "--no-verify", cwd=self.a)
+        sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
+        self.assertNotIn("two_person", (self.b / ".ergon.toml").read_text())
+        self.ergon(self.b, "sync")  # fetches the trunk: the rule counts from the next command on
+        self.ergon(self.b, "set", "T-001", "tier=opus")
+        r = self.ergon(self.b, "approve", "T-001", inp="y\n")
+        self.assertEqual(r.stderr.count("warning: [[two_person]] in .ergon.toml differs from main on"), 1, r.stderr)
+        self.assertIn("T-001: two-person rule, 1 of 2: Tester; needs another approver (not Tester)", r.stdout)
+        self.assertIn("status: proposed", self.task(self.b, "T-001").read_text())
+
+    def test_deleting_shared_locally_in_a_joined_clone_keeps_shared_mode(self):
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.ergon(self.a, "new", "task", "Two", "--tier", "haiku")
+        cfg = (self.a / ".ergon.toml").read_text()
+        self.assertIn("[shared]", cfg)
+        (self.a / ".ergon.toml").write_text(cfg[:cfg.index("[shared]")])
+        r = self.ergon(self.a, "board")
+        self.assertEqual(r.stderr.count("warning:"), 1, r.stderr)
+        self.assertIn("warning: .ergon.toml has no [shared], but tasks/ is joined to ergon-state: "
+                      "staying in shared mode", r.stderr)
+        self.counts(self.a, "T-001")  # its signed approval still verifies
+        # an unsigned ready task isn't approved: no drop to unsigned local mode
+        stamp(self.task(self.a, "T-002"))
+        self.doesnt_count(self.a, "T-002", "no signed approval")
+
+    def test_a_local_shared_that_differs_is_warned_about_once_and_not_used(self):
+        self.start()
+        cfg = (self.a / ".ergon.toml").read_text()
+        (self.a / ".ergon.toml").write_text(cfg.replace('branch = "ergon-state"', 'branch = "elsewhere"')
+                                            + self.RULE)
+        self.ergon(self.a, "new", "task", "Two", "--tier", "haiku")
+        r = self.ergon(self.a, "sync")
+        self.assertEqual(r.stderr.count("warning:"), 1, r.stderr)
+        self.assertIn("warning: [shared] and [[two_person]] in .ergon.toml differ from main on", r.stderr)
+        self.assertIn("pushed ergon-state", r.stdout)  # the fetched [shared]'s branch
+        self.assertEqual(sh("git", "ls-remote", "--heads", str(self.remote), "elsewhere", cwd=self.a).stdout, "")
+        # the local [[two_person]] isn't used either: one approval makes an opus task ready
+        self.ergon(self.a, "set", "T-002", "tier=opus")
+        r = self.ergon(self.a, "approve", "T-002", inp="y\n")
+        self.assertNotIn("two-person", r.stdout)
+        self.assertIn("status: ready", self.task(self.a, "T-002").read_text())
 
 
 class TestTwoPersonConfig(unittest.TestCase):

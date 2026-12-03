@@ -521,7 +521,8 @@ def flush_journals(budget=None):
 # (refs/ergon/trunk, which `ergon sync` and `approve` refresh), never from the working tree, so a
 # change to it counts only once it is merged upstream. The `approved:` field is a display copy: sync rewrites it from what verifies, and editing it does
 # nothing. Every failure here fails closed: no approvers file, no state worktree, no ssh-keygen,
-# a git error all mean nothing verifies. Nothing turns verification off but removing [shared].
+# a git error all mean nothing verifies. Nothing turns verification off but removing [shared] from the
+# trunk upstream: once the fetched trunk has [shared], it and [[two_person]] are read from there (T-073).
 
 APPROVE_TRAILER = "Ergon-Approve"
 ACCEPT_TRAILER, REJECT_TRAILER, CLOSE_TRAILER = "Ergon-Accept", "Ergon-Reject", "Ergon-Close"
@@ -560,7 +561,8 @@ def approvers_path():
     local mode; default .ergon/approvers)."""
     if _config.SIGNING:
         return _config.SIGNING["approvers"]  # checked by config.configure
-    p = str(((_config.CFG.get("shared") or {}).get("approvers")) or ".ergon/approvers").strip().strip("/")
+    # SHARED's, so the fetched trunk's [shared] once it has one (config.configure, T-073)
+    p = str(((_config.SHARED or {}).get("approvers")) or ".ergon/approvers").strip().strip("/")
     if not p or p.startswith(".git/") or ".." in p.split("/"):
         raise SystemExit(f"{_config.CONFIG_FILE}: [shared] approvers must be a path inside the repo, like .ergon/approvers")
     return p

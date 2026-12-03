@@ -44,6 +44,7 @@ This note designs an **opt-in** shared mode. A project that doesn't turn it on b
 - **Dispatch claims** a task by pushing `ready → doing` before launching a worker, and an epic's breakdown by pushing a `breakdown:` claim on the epic, so two dispatchers never run the same task or break down the same epic.
 - **Approvals are signed commits.** In shared mode `approve` makes an SSH-signed commit with an `Ergon-Approve: T-NNN <digest>` trailer. The digest covers the brief, so editing an approved brief needs a new approval. A task counts as approved only if a commit signed by a key listed in `.ergon/approvers`, read from the remote trunk, approves its current digest. Dispatch, `next` and `check` verify that. The `approved:` field becomes a display copy.
 - **Two-person rule:** `[[two_person]]` rules, matched like `[[accept]]`, require approvals from two different signers before a task leaves `proposed`.
+- **Config from the remote trunk (T-073):** `[shared]` and `[[two_person]]` are read from `.ergon.toml` as it stands on the trunk last fetched from the remote (`refs/ergon/trunk`), like the approvers file, not from the working tree. See "Layout and config".
 - **No approval by inheritance.** In local mode a worker's non-feature FOUND follow-up (a bugfix, refactor or chore with declared, unprotected touches, within `follow_up_depth`) goes straight to `ready`, approved by inheritance from the task that found it (SKILL.md, "The one rule"). In shared mode it stays `proposed`. An approval here is a signed commit over one task's digest, and a parent's signature can't vouch for a task that didn't exist when it was signed. An `approved: auto …` stamp has no signed commit behind it, so dispatch, `next` and `check` treat it like any unsigned stamp.
 
 ## Design
@@ -60,6 +61,14 @@ branch = "ergon-state"       # orphan branch holding items/ and epics/
 tiers = ["opus"]
 touches = ["server/auth/**"]
 ```
+
+**Which copy counts (T-073).** Both tables turn approval checks on, so anyone who could edit the working tree's `.ergon.toml` could turn them off. They are read where the approvers file is: from `.ergon.toml` on the trunk as last fetched from the remote (`refs/ergon/trunk`, refreshed by `sync` and `approve`). The working tree's `[shared]` is the bootstrap: it names the remote for the first fetch, and it is used while the fetched trunk has no `[shared]` (a project turning shared mode on, before the config is merged upstream). Once the fetched trunk has `[shared]`:
+
+- its `[shared]` (remote, branch, approvers) and its `[[two_person]]` rules are the ones used. If the working tree's differ, each command prints one warning and goes on with the fetched ones. A rule merged upstream applies from the command after the next sync, even in a clone whose working tree lacks it.
+- a clone whose `<state>/` is joined to the state branch stays in shared mode if its working tree loses `[shared]`, and prints why. It doesn't drop to unsigned local mode, where a `ready` task with no signature would count as approved. A clone that never joined reads its working tree as before.
+- leaving shared mode takes removing `[shared]` from the trunk upstream, then a sync.
+
+`[signing]` (local mode, below) is read from the committed local trunk in the same spirit.
 
 - `<state>/` (default `tasks/`) stays gitignored on the trunk and becomes a git worktree of `ergon-state`, so `ITEMS`, `EPICS` and `parse`/`dump` don't change. It sits inside the main checkout the way `.claude/worktrees/` already does.
 - The state branch has its own `.gitignore` for `runs/`, `items/.lock` and `conflicts/`. Run logs hold transcripts and costs per machine, so they stay local. `stats` and `report` stay per machine.

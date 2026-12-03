@@ -190,7 +190,7 @@ approvers = "{SIGNING_DEFAULT_APPROVERS}"
 """
 
 
-SHARED = None  # [shared]: {remote, branch}, or None for local-only state
+SHARED = None  # [shared]: {remote, branch, approvers}, or None for local-only state; see configure (T-073)
 SIGNING = None  # [signing], local mode: {approvers}, or None for unsigned local approvals
 GATE_FILES = [CONFIG_FILE]  # [gates] protect, plus the config itself
 SUPPRESS = []  # [gates] suppress, compiled
@@ -218,13 +218,13 @@ def signed():
     return SHARED is not None or SIGNING is not None
 
 
-def committed_signing():
-    """The [signing] table of the config as committed on the trunk (refs/heads/<trunk> in the main
-    checkout), or None if it has none or can't be read. configure() sets HOME and MAIN first."""
-    r = subprocess.run(["git", "-C", str(HOME), "show", f"refs/heads/{MAIN}:{CONFIG_FILE}"],
+def committed_config(ref):
+    """The config as committed at `ref` in the main checkout's repo, parsed; {} if there is none
+    there or it can't be read. configure() sets HOME first."""
+    r = subprocess.run(["git", "-C", str(HOME), "show", f"{ref}:{CONFIG_FILE}"],
                        capture_output=True, text=True)
     if r.returncode:
-        return None
+        return {}
     try:
         import tomllib
         cfg = tomllib.loads(r.stdout)
@@ -232,10 +232,54 @@ def committed_signing():
         try:
             cfg = mini_toml(r.stdout)
         except NotConfigured:
-            return None
+            return {}
     except ValueError:  # TOMLDecodeError
-        return None
-    return cfg.get("signing") if isinstance(cfg, dict) else None
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def committed_signing():
+    """The [signing] table of the config as committed on the trunk (refs/heads/<trunk> in the main
+    checkout), or None if it has none or can't be read. configure() sets HOME and MAIN first."""
+    return committed_config(f"refs/heads/{MAIN}").get("signing")
+
+
+_FETCHED = [None]  # (key, config) of the last fetched_config() read, keyed on the commit (T-453's rule)
+_WARNED = set()  # configure()'s warnings already printed by this process: each is said once
+
+
+def fetched_config():
+    """The config as on the trunk last fetched from the [shared] remote (refs/ergon/trunk, which
+    `ergon sync` and `approve` refresh; T-073), parsed; {} if that ref or the file isn't there.
+    Cached on the commit the ref points at, like gitops.approvers_text."""
+    from . import gitops as _gitops, shared as _shared
+    sha = _shared.ref_sha(HOME, _gitops.TRUNK_REF)
+    key = (str(HOME), sha) if sha else None
+    last = _FETCHED[0]
+    if key and last and last[0] == key:
+        return last[1]
+    cfg = committed_config(sha or _gitops.TRUNK_REF)
+    if key:
+        _FETCHED[0] = (key, cfg)
+    return cfg
+
+
+def warn_once(msg):
+    if msg not in _WARNED:
+        _WARNED.add(msg)
+        print(f"warning: {msg}", file=sys.stderr)
+
+
+def shared_table(sh, where):
+    """[shared] as SHARED holds it: {remote, branch, approvers}. `where` labels the errors."""
+    if not isinstance(sh, dict) or not isinstance(sh.get("remote"), str) or not sh["remote"].strip():
+        raise NotConfigured(f"{where}: [shared] needs remote, a remote name or URL")
+    branch = sh.get("branch", "ergon-state")
+    if (not isinstance(branch, str) or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", branch)
+            or branch == MAIN or branch.startswith((TASK_BRANCH, "epic/"))):
+        raise NotConfigured(f"{where}: [shared] branch must be a plain branch name of its own, "
+                            f"not the trunk, task/… or epic/…")
+    return {"remote": sh["remote"].strip(), "branch": branch, "approvers": sh.get("approvers")}
 
 
 def gitlink_paths(repo):
@@ -376,22 +420,63 @@ def git_toplevels(start):
     return Path(r.stdout.strip()), Path(main)
 
 
-def configure(start=None, need_config=True):
+# The commands a worker's Bash runs outside its sandbox (worker.SANDBOX_EXCLUDED, T-472): in an agent
+# shell they take config and state from enclosing_main's checkout, never the cwd's (T-475).
+AGENT_PINNED = ("set", "new")
+
+
+def enclosing_main(start):
+    """The main checkout of the outermost git checkout around `start` (T-475): where an agent shell's
+    `ergon set`/`new` read config and state, since a worker can write any file in its worktree (its
+    .ergon.toml, its `.git` file, a repo it nests there) but nothing above it.
+
+    Invariants: the walk goes up through the real parent directories, so from a task worktree inside
+    the main checkout (the default .claude/worktrees) or a repo nested in one it ends at the main
+    checkout itself, whose path no file in the worktree can change. Not covered: a worktree outside
+    its main checkout (`worktrees = "../x"`) is its own top, and its main checkout is found from its
+    `.git` file, which the worker can rewrite; a project inside another git checkout (a git-tracked
+    home) takes that outer checkout's config, so a set/new there needs one or a human shell."""
+    repo, home = git_toplevels(start)
+    while repo.parent != repo:
+        up = subprocess.run(["git", "-C", str(repo.parent), "rev-parse", "--show-toplevel"],
+                            capture_output=True, text=True)
+        if up.returncode:
+            break
+        repo, home = git_toplevels(repo.parent)
+    return home
+
+
+def configure(start=None, need_config=True, pin=False):
     """Point every module-level path at the project around `start` (default: the cwd).
 
     REPO is the checkout we're in (an epic or task worktree, possibly): repo content (map
     cards, the log, worker rules) is read there, and its branch is what `set` checks. HOME is
     the main checkout: task state, worktrees, run logs and companion checkouts live there, so
-    every worktree shares one set of task files. Config paths resolve the same way."""
+    every worktree shares one set of task files. Config paths resolve the same way.
+
+    pin (an agent shell's AGENT_PINNED command, T-475): HOME is enclosing_main's and only its config
+    counts, so a worktree's or a nested repo's .ergon.toml can't send the command's writes elsewhere.
+    With no config there (an epic branch still adopting ergon) it refuses: a human runs it."""
     global REPO, HOME, CFG, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
         FOLLOW_UP_DEPTH, FOLLOW_UPS, BUDGET_CAP, BUDGET_CALL, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
-    REPO, HOME = git_toplevels(Path(start or os.getcwd()).resolve())
-    # This checkout's config wins: it's tracked, so an epic branch that adds or changes it
-    # (adopting ergon, say) works before it merges. A worktree cut from a base that predates
-    # the config falls back to the main checkout's.
-    path = next((p for p in (REPO / CONFIG_FILE, HOME / CONFIG_FILE) if p.exists()), HOME / CONFIG_FILE)
+    start = Path(start or os.getcwd()).resolve()
+    REPO, HOME = git_toplevels(start)
+    if pin:
+        HOME = enclosing_main(start)
+        path = HOME / CONFIG_FILE
+        if not path.exists():
+            raise NotConfigured(f"refused: in an agent shell `ergon set`/`ergon new` read their config only from the "
+                                f"main checkout ({HOME}), which has no {CONFIG_FILE}; a worktree's own config is one "
+                                f"a worker can write. Run it from a human shell")
+        if (REPO / CONFIG_FILE).exists() and (REPO / CONFIG_FILE).read_bytes() != path.read_bytes():
+            warn_once(f"in an agent shell this command reads {path}, not {REPO / CONFIG_FILE}")
+    else:
+        # This checkout's config wins: it's tracked, so an epic branch that adds or changes it
+        # (adopting ergon, say) works before it merges. A worktree cut from a base that predates
+        # the config falls back to the main checkout's.
+        path = next((p for p in (REPO / CONFIG_FILE, HOME / CONFIG_FILE) if p.exists()), HOME / CONFIG_FILE)
     if not path.exists():
         if need_config:
             raise NotConfigured(f"no {CONFIG_FILE} in {HOME}: run `ergon init` there")
@@ -539,17 +624,43 @@ def configure(start=None, need_config=True):
     # Opt-in shared task state (docs/shared-state.md): <state>/ becomes a git worktree of an
     # orphan branch that `ergon sync` fetches, merges and pushes. None: state is local-only, and
     # nothing touches git for it.
+    #
+    # T-073: [shared] and [[two_person]] turn approval checks on, so they are read from the config
+    # on the trunk as last fetched from the remote (refs/ergon/trunk), like the approvers file, not
+    # from the working tree. Invariants:
+    # - the working tree's [shared] only bootstraps: it names the remote for the first fetch, and
+    #   counts while the fetched trunk has no [shared] (a project turning shared mode on);
+    # - once the fetched trunk has [shared], its [shared] and [[two_person]] are the ones used,
+    #   whatever the working tree says; a difference is warned about, never obeyed;
+    # - a clone whose <state>/ is joined to the fetched [shared] branch stays in shared mode when
+    #   the working tree has lost [shared] (it never drops to unsigned local mode); a clone that
+    #   isn't joined has no shared state to verify against and reads its working tree as before.
+    # Leaving shared mode is removing [shared] from the trunk upstream, then syncing.
     SHARED = None
-    sh = CFG.get("shared")
-    if sh is not None:
-        if not isinstance(sh, dict) or not isinstance(sh.get("remote"), str) or not sh["remote"].strip():
-            raise NotConfigured(f"{CONFIG_FILE}: [shared] needs remote, a remote name or URL")
-        branch = sh.get("branch", "ergon-state")
-        if (not isinstance(branch, str) or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", branch)
-                or branch == MAIN or branch.startswith((TASK_BRANCH, "epic/"))):
-            raise NotConfigured(f"{CONFIG_FILE}: [shared] branch must be a plain branch name of its own, "
-                                f"not the trunk, task/… or epic/…")
-        SHARED = {"remote": sh["remote"].strip(), "branch": branch}
+    sh, rules_cfg = CFG.get("shared"), CFG
+    fetched = fetched_config() if (STATE / ".git").exists() or sh is not None else {}
+    if fetched.get("shared") is not None:
+        on_trunk = f"{CONFIG_FILE} on {MAIN} as last fetched"
+        SHARED = shared_table(fetched["shared"], on_trunk)
+        from . import shared as _shared
+        if sh is None and not _shared.joined():
+            SHARED = None  # never joined here: local mode, as the working tree says
+        else:
+            rules_cfg = fetched
+            where = f"{MAIN} on {SHARED['remote']}"
+            if sh is None:
+                warn_once(f"{CONFIG_FILE} has no [shared], but {STATE.relative_to(HOME).as_posix()}/ is joined to {SHARED['branch']}: "
+                          f"staying in shared mode with [shared] and [[two_person]] as {where} has them. "
+                          f"Leaving shared mode takes removing [shared] from {where}")
+            else:
+                differ = [name for key, name in (("shared", "[shared]"), ("two_person", "[[two_person]]"))
+                          if CFG.get(key) != fetched.get(key)]
+                if differ:
+                    warn_once(f"{' and '.join(differ)} in {CONFIG_FILE} {'differs' if len(differ) == 1 else 'differ'} "
+                              f"from {where} as last fetched; "
+                              f"using {where}'s. A change counts once it is merged there")
+    elif sh is not None:
+        SHARED = shared_table(sh, CONFIG_FILE)
     # Opt-in signed approvals in local mode (T-210): approving writes a detached SSH signature over
     # `<ID> sha256:<digest>` lines into <state>/approvals/, and an approval counts only if one from a
     # key in the approvers file, as committed on the trunk, covers the brief as it is now. The
@@ -579,10 +690,10 @@ def configure(start=None, need_config=True):
             raise NotConfigured(f"{CONFIG_FILE}: [[protect]] #{n} needs touches and a min_tier in {_tasks.TIERS}")
         PROTECT.append({"touches": [str(x).strip("/") for x in pr["touches"]],
                         "min_tier": pr["min_tier"], "note": pr.get("note", "")})
-    def match_rules(key, allowed):
+    def match_rules(key, allowed, cfg=CFG):
         """[[key]] rules as {tiers, touches}: each needs tiers (from `allowed`) and/or touches."""
         out = []
-        for n, rule in enumerate(CFG.get(key) or [], 1):
+        for n, rule in enumerate(cfg.get(key) or [], 1):
             if not isinstance(rule, dict):
                 raise NotConfigured(f"{CONFIG_FILE}: {key} must be a [[{key}]] table")
             tiers, touches = rule.get("tiers") or [], rule.get("touches") or []
@@ -598,7 +709,7 @@ def configure(start=None, need_config=True):
     # The two-person rule (docs/shared-state.md) counts verified approvals from distinct
     # principals in the approvers file, which only shared mode has. Without [shared] it would
     # silently mean nothing, so it is an error instead.
-    TWO_PERSON = match_rules("two_person", _tasks.TIERS)
+    TWO_PERSON = match_rules("two_person", _tasks.TIERS, rules_cfg)  # the fetched trunk's, as above (T-073)
     if TWO_PERSON and SHARED is None:
         raise NotConfigured(f"{CONFIG_FILE}: [[two_person]] needs [shared]: it counts signed approvals from "
                             f"different approvers, and only shared mode signs and verifies approvals")
