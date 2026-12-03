@@ -2590,3 +2590,65 @@ class TestNotesHeadingOnly(unittest.TestCase):
         from ergon import questions
         t = {"_body": "## What\nsee `## Notes`\n- brief bullet\n\n## Notes\n- 2026-01-01 real note\n"}
         self.assertEqual(questions.asked(t), ([], None))
+
+
+class TestFencedHeadings(unittest.TestCase):
+    """A # or ## line inside a fenced code block is text, not a section boundary (T-483)."""
+    T = {"id": "T-001", "title": "t", "tier": "haiku"}
+
+    def body(self, fenced):
+        return ("## What\nDo the thing.\n```markdown\n" + fenced + "\nhidden text\n```\nafter the fence\n\n"
+                "## Done when\n- it works\n\n## Notes\n- 2026-01-01 a note\n")
+
+    def test_a_fenced_notes_heading_takes_no_text_out_of_the_digest(self):
+        from ergon import tasks
+        t = {**self.T, "_body": self.body("## Notes")}
+        what = tasks.sections(t["_body"], "what")
+        self.assertIn("## Notes\nhidden text\n```\nafter the fence", what)
+        self.assertIn("hidden text", tasks.without_notes(t["_body"]))
+        self.assertNotIn("a note", tasks.without_notes(t["_body"]))
+        self.assertTrue(tasks.v1_covers(t))
+        # the digest covers the fenced text: editing it un-approves; editing a real Note doesn't
+        edited = {**t, "_body": t["_body"].replace("hidden text", "other text")}
+        self.assertNotEqual(tasks.brief_digest(edited), tasks.brief_digest(t))
+        self.assertNotEqual(tasks.brief_digest(edited, 2), tasks.brief_digest(t, 2))
+        noted = {**t, "_body": t["_body"] + "- 2026-01-02 another note\n"}
+        self.assertEqual(tasks.brief_digest(noted), tasks.brief_digest(t))
+
+    def test_a_fenced_unknown_heading_keeps_v1_and_its_text_in_what(self):
+        from ergon import tasks
+        t = {**self.T, "_body": self.body("# AGENTS.md\n## Workflow")}
+        self.assertTrue(tasks.v1_covers(t))
+        self.assertIn("## Workflow\nhidden text", tasks.sections(t["_body"], "what"))
+        self.assertEqual(tasks.sections(t["_body"], "workflow"), "")
+
+    def test_fence_rules(self):
+        from ergon import tasks
+
+        def names(text):
+            return [h for _, h in tasks.headings(text.split("\n")) if h]
+        self.assertEqual(names("## A\n~~~\n## B\n~~~\n## C"), ["a", "c"])
+        # a closing fence is the same character, at least as long, nothing after it
+        self.assertEqual(names("````\n```\n## B\n````\n## C"), ["c"])
+        self.assertEqual(names("```\n~~~\n## B\n```\n## C"), ["c"])
+        self.assertEqual(names("```\n``` x\n## B\n```\n## C"), ["c"])
+        # a backtick run with a backtick after it opens no fence; nor does one indented 4 spaces
+        self.assertEqual(names("``` a`b\n## B"), ["b"])
+        self.assertEqual(names("    ```\n## B"), ["b"])
+        self.assertEqual(names("   ```\n## B\n   ```\n## C"), ["c"])
+        # one left open runs to the end, so a later heading counts as text (the digest covers more)
+        self.assertEqual(names("## A\n```\n## Notes\nx"), ["a"])
+        t = {**self.T, "_body": "## What\n```\n## Notes\nx\n"}
+        self.assertIn("x", tasks.without_notes(t["_body"]))
+
+    def test_a_brief_with_no_fenced_heading_keeps_its_digest(self):
+        from ergon import tasks
+        # digests computed with the code before T-483: a fence with no heading line in it moves nothing
+        t = {**self.T, "_body": "## What\nx\n```\ncode\n```\n\n## Done when\n- y\n\n## Notes\n- n\n"}
+        self.assertTrue(tasks.v1_covers(t))
+        self.assertEqual(tasks.sections(t["_body"], "what"), "\nx\n```\ncode\n```\n")
+        self.assertEqual(tasks.without_notes(t["_body"]), "## What\nx\n```\ncode\n```\n\n## Done when\n- y\n")
+        self.assertEqual(tasks.brief_digest(t), "20e47f8d9a168bed1640e524c957401b1bdbc61a13b2bd96efdeecab7b3f0c3c")
+        t2 = {**t, "_body": t["_body"].replace("## Notes", "## Context\nz\n\n## Notes")}
+        self.assertEqual(tasks.digest_version(t2), 2)
+        self.assertEqual(tasks.brief_digest(t2), "135239e863a91893ef596bcb49b6657ff3a3ecaac2691fd6d2fd237a1d37139e")

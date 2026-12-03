@@ -210,6 +210,16 @@ def today():
 # changes digest and needs a fresh (v2) approval. A signed line names the version: `sha256:` for
 # v1, `sha256v2:` for v2 (DIGEST_LABELS), and a v2 digest hashes a document with "v": 2 in it,
 # so no v1 digest can stand for a v2 brief or the other way round.
+#
+# Fenced code blocks (T-483). Both versions, and v1_covers, read a `#`/`##` line inside a fenced
+# code block as text, not a heading (headings). Before T-483 such a line split the body, so the
+# text under a fenced `## Notes` went unsigned. That moved digests, with no new label: a brief
+# with no heading-like line inside a fence keeps the digest it had, byte for byte, and only a
+# brief with one gets a new digest (and may change version), so its approval goes stale and
+# needs signing again. That fails closed: no text outside a Notes section that a digest covered
+# before goes unsigned now (a fenced line can only stop a section from ending). A new label
+# was left out because the old reading of such a brief is what was wrong, not something to keep
+# verifying.
 
 DIGEST_SECTIONS = ("what", "done when")
 # The person's answers (E-011). In the digest only when non-empty, so an epic signed before they
@@ -222,16 +232,42 @@ V1_SECTIONS = frozenset(DIGEST_SECTIONS + ("options", NOTES))
 EPIC_V1_SECTIONS = frozenset(EPIC_ANSWER_SECTIONS + EPIC_DIGEST_SECTIONS + (NOTES,))
 DIGEST_LABELS = {1: "sha256", 2: "sha256v2"}  # how a signed line names each version
 HEADING = re.compile(r"^#{1,2}\s+(.*?)\s*$")
+# A fenced code block's opening or closing line, as CommonMark reads one: at most 3 spaces, then 3
+# or more backticks or tildes (group 1), then the rest of the line (group 2).
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def headings(lines):
+    """(line, the lowercased name of the # or ## heading it is, or None) for each of lines. A line
+    inside a fenced code block, its fence lines included, is no heading (T-483), so a fenced
+    `## Notes` takes no text out of a digest. The block runs as CommonMark's does: it opens at a
+    fence line (a backtick one with no backtick after its run), closes at a line of the same
+    character at least as long with nothing after it but spaces, and one left open runs to the end
+    of the lines. Reading a fence where CommonMark reads none (one in a list item a column-0 line
+    ends) can only drop a heading, so the digest covers more text, never less."""
+    fence = None
+    for l in lines:
+        m = FENCE.match(l)
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
+                fence = None
+            yield l, None
+        elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+            fence = m.group(1)
+            yield l, None
+        else:
+            h = HEADING.match(l)
+            yield l, h.group(1).strip().lower() if h else None
 
 
 def sections(body, name):
     """The text under every `## <name>` heading of a body (matched case-insensitively), up to the
-    next # or ## heading, joined. Every one counts, so a second `## What` lower down is covered too."""
+    next # or ## heading, joined. Every one counts, so a second `## What` lower down is covered too.
+    A heading line inside a fenced code block is text, not a heading (headings)."""
     out, on = [], False
-    for l in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        m = HEADING.match(l)
-        if m:
-            on = m.group(1).strip().lower() == name
+    for l, h in headings(_body_lines(body)):
+        if h is not None:
+            on = h == name
             if on:
                 out.append("")
             continue
@@ -272,12 +308,11 @@ def _body_lines(body):
 
 def without_notes(body):
     """body with every `## Notes` section (its heading and the text under it, up to the next # or
-    ## heading) taken out, as `sections` reads headings; everything else as it is."""
+    ## heading) taken out, as `sections` reads headings (fenced ones aren't); everything else as it is."""
     out, notes = [], False
-    for l in _body_lines(body):
-        m = HEADING.match(l)
-        if m:
-            notes = m.group(1).strip().lower() == NOTES
+    for l, h in headings(_body_lines(body)):
+        if h is not None:
+            notes = h == NOTES
         if not notes:
             out.append(l)
     return "\n".join(out)
@@ -285,13 +320,13 @@ def without_notes(body):
 
 def v1_covers(t):
     """Does a v1 digest cover all of t's brief a v2 digest would? Yes if t's body has nothing but
-    whitespace above its first heading and no section but those v1 covers and Notes."""
+    whitespace above its first heading and no section but those v1 covers and Notes. Headings are
+    read as `sections` reads them, so a fenced `## Anything` is text of the section it sits in."""
     allowed = EPIC_V1_SECTIONS if is_epic(t) else V1_SECTIONS
     headed = False
-    for l in _body_lines(t.get("_body")):
-        m = HEADING.match(l)
-        if m:
-            if m.group(1).strip().lower() not in allowed:
+    for l, h in headings(_body_lines(t.get("_body"))):
+        if h is not None:
+            if h not in allowed:
                 return False
             headed = True
         elif l.strip() and not headed:
@@ -331,6 +366,7 @@ def brief_digest(t, version=None):
         doc["v"] = 2
         doc["body"] = normalised(without_notes(body))
     elif is_epic(t):  # v1: it must not change, as every approval signed before T-071 is over it
+        # (but for briefs with a heading-like line in a fenced code block, T-483, see above)
         for name in EPIC_DIGEST_SECTIONS:
             doc[name] = normalised(sections(body, name))
         for name in EPIC_ANSWER_SECTIONS:
