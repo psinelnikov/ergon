@@ -194,19 +194,33 @@ def today():
     return datetime.date.today().isoformat()
 
 
-# ---------- what an approval approves (shared mode) ----------
-# docs/shared-state.md, "Trusting approval stamps". An approval covers the brief: id, title, tier,
-# touches, accept and the What and Done when sections (and Options, with its choice, when a task
-# has one). status, depends, epic and Notes are left
-# out: dispatch moves status and adds dependencies to blocked tasks, and Notes are scratch.
-# An epic's approval covers its id, title and the Why, When it's done, Goal, Out of scope and
-# Constraints sections.
+# ---------- what an approval approves (shared mode, and [signing] in local mode) ----------
+# docs/shared-state.md, "Trusting approval stamps". An approval covers the brief: a task's id,
+# title, tier, touches, accept (and the gate-weakening fields, when set), an epic's id and title,
+# and the whole body except `## Notes`, text above the first heading included (T-071). status,
+# depends, epic and Notes are left out: dispatch moves status and adds dependencies to blocked
+# tasks, and dispatch and sync append to Notes.
+#
+# Two digest versions (T-071). v1, the digest approvals were signed with before T-071, covers only
+# the sections named below (a task's What, Done when and Options; an epic's Why, When it's done,
+# Goal, Out of scope and Constraints). v2 covers the whole body except Notes. brief_digest gives
+# the v1 digest exactly when the body holds nothing v1 leaves out but Notes (v1_covers), since
+# then v1 covers all v2 would; otherwise v2. So every brief signed before keeps the digest it
+# was signed with, and a brief that gains any other section, or text above its first heading,
+# changes digest and needs a fresh (v2) approval. A signed line names the version: `sha256:` for
+# v1, `sha256v2:` for v2 (DIGEST_LABELS), and a v2 digest hashes a document with "v": 2 in it,
+# so no v1 digest can stand for a v2 brief or the other way round.
 
 DIGEST_SECTIONS = ("what", "done when")
 # The person's answers (E-011). In the digest only when non-empty, so an epic signed before they
 # existed, or with neither filled, keeps its digest.
 EPIC_ANSWER_SECTIONS = ("why", "when it's done")
 EPIC_DIGEST_SECTIONS = ("goal", "out of scope", "constraints")
+NOTES = "notes"
+# Every section a v1 digest covers, plus Notes, which neither version covers.
+V1_SECTIONS = frozenset(DIGEST_SECTIONS + ("options", NOTES))
+EPIC_V1_SECTIONS = frozenset(EPIC_ANSWER_SECTIONS + EPIC_DIGEST_SECTIONS + (NOTES,))
+DIGEST_LABELS = {1: "sha256", 2: "sha256v2"}  # how a signed line names each version
 HEADING = re.compile(r"^#{1,2}\s+(.*?)\s*$")
 
 
@@ -252,29 +266,90 @@ def is_epic(item):
     return str(item.get("id") or "").startswith("E-")
 
 
-def brief_digest(t):
-    """sha256 (hex) of what approving t (a task or an epic) approves. Notes, status, depends and
-    epic don't change it, nor any field a command writes about the brief (cod*, graded, category,
-    concepts, tagged). A task's gate-weakening fields (a `verify:` override of the runtime gate,
-    `prove: no`) are in it, so writing one after approval un-approves the task. So are a harden
-    task's incidents (`harden:`, as a set) and the gate its proof replays them on (`harden_layer:`,
-    `static` when unset), since together they are what the task must prove it catches. So are the
-    files a task may add a suppression marker to (`suppress_ok:`, as a set, T-160), and the
-    `## Options` section with its `Chosen:` line (E-006): a choice is made before approval, and the
-    approval covers it. Each goes in only when set (the layer only with incidents, as it does
-    nothing without them), so a task that has none of these keeps the digest it had before they
-    counted. An epic's Why and When it's done go in the same way, only when non-empty."""
+def _body_lines(body):
+    return (body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def without_notes(body):
+    """body with every `## Notes` section (its heading and the text under it, up to the next # or
+    ## heading) taken out, as `sections` reads headings; everything else as it is."""
+    out, notes = [], False
+    for l in _body_lines(body):
+        m = HEADING.match(l)
+        if m:
+            notes = m.group(1).strip().lower() == NOTES
+        if not notes:
+            out.append(l)
+    return "\n".join(out)
+
+
+def v1_covers(t):
+    """Does a v1 digest cover all of t's brief a v2 digest would? Yes if t's body has nothing but
+    whitespace above its first heading and no section but those v1 covers and Notes."""
+    allowed = EPIC_V1_SECTIONS if is_epic(t) else V1_SECTIONS
+    headed = False
+    for l in _body_lines(t.get("_body")):
+        m = HEADING.match(l)
+        if m:
+            if m.group(1).strip().lower() not in allowed:
+                return False
+            headed = True
+        elif l.strip() and not headed:
+            return False  # text above the first heading
+    return True
+
+
+def digest_version(t):
+    """1 or 2: the version brief_digest(t) is (see "what an approval approves" above)."""
+    return 1 if v1_covers(t) else 2
+
+
+def digest_label(t):
+    """`sha256` or `sha256v2`: how a signed line or a stamp names brief_digest(t)'s version."""
+    return DIGEST_LABELS[digest_version(t)]
+
+
+def brief_digest(t, version=None):
+    """sha256 (hex) of what approving t (a task or an epic) approves, in the version
+    digest_version(t) says: v1 when v1_covers(t), else v2. `version=1` forces v1, the digest t's
+    brief had before T-071, which a signed decision made before then carries. Notes, status, depends and epic don't
+    change it, nor any field a command writes about the brief (cod*, graded, category, concepts,
+    tagged). A task's gate-weakening fields (a `verify:` override of the runtime gate, `prove: no`)
+    are in it, so writing one after approval un-approves the task. So are a harden task's incidents
+    (`harden:`, as a set) and the gate its proof replays them on (`harden_layer:`, `static` when
+    unset), since together they are what the task must prove it catches. So are the files a task
+    may add a suppression marker to (`suppress_ok:`, as a set, T-160), and the `## Options` section
+    with its `Chosen:` line (E-006): a choice is made before approval, and the approval covers it.
+    Each goes in only when set (the layer only with incidents, as it does nothing without them), so
+    a task that has none of these keeps the digest it had before they counted. An epic's Why and
+    When it's done go in the same way in v1, only when non-empty."""
+    doc = _digest_fields(t)
     body = t.get("_body") or ""
-    if is_epic(t):
-        doc = {"kind": "epic", "id": str(t.get("id") or "").strip(),
-               "title": " ".join(str(t.get("title") or "").split())}
+    if (version or digest_version(t)) == 2:
+        # v2 (T-071): the whole body except Notes, normalised; "v": 2 keeps it apart from v1
+        doc["v"] = 2
+        doc["body"] = normalised(without_notes(body))
+    elif is_epic(t):  # v1: it must not change, as every approval signed before T-071 is over it
         for name in EPIC_DIGEST_SECTIONS:
             doc[name] = normalised(sections(body, name))
         for name in EPIC_ANSWER_SECTIONS:
             text = normalised(sections(body, name))
             if text:
                 doc[name] = text
-        return hashlib.sha256(json.dumps(doc, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    else:
+        for name in DIGEST_SECTIONS:
+            doc[name] = normalised(sections(body, name))
+        opts = normalised(sections(body, "options"))
+        if opts:  # the options and the human's choice among them (E-006)
+            doc["options"] = opts
+    return hashlib.sha256(json.dumps(doc, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _digest_fields(t):
+    """The frontmatter part of brief_digest's document, the same in both versions."""
+    if is_epic(t):
+        return {"kind": "epic", "id": str(t.get("id") or "").strip(),
+                "title": " ".join(str(t.get("title") or "").split())}
     doc = {
         "id": str(t.get("id") or "").strip(),
         "title": " ".join(str(t.get("title") or "").split()),
@@ -295,12 +370,7 @@ def brief_digest(t):
     suppress_ok = sorted(set(_weakening.suppress_ok_paths(t)))
     if suppress_ok:
         doc["suppress_ok"] = suppress_ok
-    for name in DIGEST_SECTIONS:
-        doc[name] = normalised(sections(body, name))
-    opts = normalised(sections(body, "options"))
-    if opts:  # the options and the human's choice among them (E-006)
-        doc["options"] = opts
-    return hashlib.sha256(json.dumps(doc, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return doc
 
 
 # ---------- a task's options (E-006) ----------
@@ -1380,7 +1450,7 @@ def auto_approval(t, parent, tasks):
     if why or depth + 1 > _config.FOLLOW_UP_DEPTH:
         return None
     root_task = parent if root == parent.get("id") else tasks.get(root) or {}
-    by = re.sub(r"\s*sha256:\S+\s*$", "", str(root_task.get("approved") or "")).strip()
+    by = re.sub(r"\s*sha256(?:v2)?:\S+\s*$", "", str(root_task.get("approved") or "")).strip()
     return f"auto {t['category']} follow-up of {parent['id']} (root {root}, {by})", root, depth + 1
 
 

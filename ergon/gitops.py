@@ -516,10 +516,10 @@ def flush_journals(budget=None):
 # docs/shared-state.md, "Trusting approval stamps". In shared mode a task counts as approved only
 # if a commit on the state branch with a good SSH signature from a key in the approvers file
 # carries an `Ergon-Approve: <ID> sha256:<digest>` trailer for the task's current brief digest
-# (tasks.brief_digest). The approvers file is a git allowed_signers file read from the trunk as
-# fetched from the [shared] remote (refs/ergon/trunk, which `ergon sync` and `approve` refresh),
-# never from the working tree, so a change to it counts only once it is merged upstream. The
-# `approved:` field is a display copy: sync rewrites it from what verifies, and editing it does
+# (tasks.brief_digest; `sha256v2:` when the digest is the v2 one, T-071). The approvers file is a
+# git allowed_signers file read from the trunk as fetched from the [shared] remote
+# (refs/ergon/trunk, which `ergon sync` and `approve` refresh), never from the working tree, so a
+# change to it counts only once it is merged upstream. The `approved:` field is a display copy: sync rewrites it from what verifies, and editing it does
 # nothing. Every failure here fails closed: no approvers file, no state worktree, no ssh-keygen,
 # a git error all mean nothing verifies. Nothing turns verification off but removing [shared].
 
@@ -527,7 +527,32 @@ APPROVE_TRAILER = "Ergon-Approve"
 ACCEPT_TRAILER, REJECT_TRAILER, CLOSE_TRAILER = "Ergon-Accept", "Ergon-Reject", "Ergon-Close"
 TRUNK_REF = "refs/ergon/trunk"  # the trunk as last fetched from the [shared] remote
 GATED = ("ready", "doing", "review", "blocked")  # open statuses whose approval must verify
-APPROVE_VALUE = re.compile(r"^([TE]-\d{3,})\s+sha256:([0-9a-f]{64})$")  # a task's brief, or an epic's
+# A task's brief, or an epic's: the ID, then the digest with its version's label (T-071).
+APPROVE_VALUE = re.compile(r"^([TE]-\d{3,})\s+(sha256|sha256v2):([0-9a-f]{64})$")
+V1_LABEL = "sha256"  # tasks.DIGEST_LABELS[1] (tasks imports this module, so not read from it)
+
+
+def digest_key(label, digest):
+    """Approvals.good's key for a signed line's digest: the hex alone for v1 (as before T-071),
+    `sha256v2:<hex>` for v2. So a line counts only for the version it names."""
+    return digest if label == V1_LABEL else f"{label}:{digest}"
+
+
+def brief_key(t):
+    """digest_key of t's brief digest as it is now."""
+    return digest_key(_tasks.digest_label(t), _tasks.brief_digest(t))
+
+
+def shown(key):
+    """`sha256:1a2b3c4d` or `sha256v2:1a2b3c4d` for a digest_key: its label and first 8 hex digits."""
+    label, _, digest = key.rpartition(":")
+    return f"{label or V1_LABEL}:{digest[:8]}"
+
+
+def approve_value(t):
+    """`<ID> sha256:<hex>` (`sha256v2:` for a v2 digest): what an Ergon-Approve trailer or a
+    [signing] approval line says of t's brief."""
+    return f"{t['id']} {_tasks.digest_label(t)}:{_tasks.brief_digest(t)}"
 
 
 def approvers_path():
@@ -677,7 +702,7 @@ class Approvals:
 
     def __init__(self, error=None, good=None, seen=None):
         self.error = error  # why nothing verifies, or None
-        # {task ID: {digest: [(principal, signer name, date), ...]}}, newest approval first. The
+        # {task ID: {digest_key: [(principal, signer name, date), ...]}}, newest approval first. The
         # principal is who the approvers file says the key belongs to (%GS), so one person's two
         # keys are one principal; the name is the signed commit's author, for display.
         self.good = good or {}
@@ -695,7 +720,7 @@ class Approvals:
         brief verifies, each at its first approval, oldest first."""
         self.load(t["id"])
         out = {}
-        for who in reversed((self.good.get(t["id"]) or {}).get(_tasks.brief_digest(t)) or []):
+        for who in reversed((self.good.get(t["id"]) or {}).get(brief_key(t)) or []):
             out.setdefault(who[0], who)
         return list(out.values())
 
@@ -724,7 +749,7 @@ class Approvals:
         """Why t's approval doesn't verify, or None if it does."""
         if self.error:
             return self.error
-        tid, d = t["id"], _tasks.brief_digest(t)
+        tid, d = t["id"], brief_key(t)
         self.load(tid)
         who, need = self.signers(t), self.needed(t)
         if len(who) >= need:
@@ -735,7 +760,7 @@ class Approvals:
         mine = self.good.get(tid) or {}
         if mine:
             old = next(iter(mine))
-            return (f"brief changed after approval (approved sha256:{old[:8]}, now sha256:{d[:8]}): "
+            return (f"brief changed after approval (approved {shown(old)}, now {shown(d)}): "
                     f"a human re-approves it with `ergon approve {tid}`")
         if tid in self.seen:
             return (f"approval not signed by an approver: no good signature from a key in "
@@ -750,7 +775,7 @@ class Approvals:
             return None
         who = self.signers(t)
         names = " and ".join(n for _, n, _ in who)
-        return f"{names} {max(d for _, _, d in who)} sha256:{_tasks.brief_digest(t)[:8]}"
+        return f"{names} {max(d for _, _, d in who)} {shown(brief_key(t))}"
 
 
 _APPROVALS_LOG = [None]  # (key, the records) of the last approvals() that read the log
@@ -902,7 +927,7 @@ def approvals():
                 continue
             seen.add(m.group(1))
             if status == "G" and principal:
-                good.setdefault(m.group(1), {}).setdefault(m.group(2), []).append((principal, name, date))
+                good.setdefault(m.group(1), {}).setdefault(digest_key(m[2], m[3]), []).append((principal, name, date))
     return Approvals(good=good, seen=seen)
 
 
@@ -932,7 +957,7 @@ APPROVAL_FILE = re.compile(r"^[\w.-]+\.txt$")
 DECISION_VALUE = re.compile(r"^(accept|reject|close|answer|pin)\s+([TE]-\d{3,})\s+sha256:([0-9a-f]{64})$")
 AT_LINE = re.compile(r"^at\s+(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)$")
 PINS = ("first", "last", "clear")
-SIGNED_STAMP = re.compile(r"\ssha256:[0-9a-f]{8}\s*$")  # a stamp a signed approval wrote
+SIGNED_STAMP = re.compile(r"\s(?:sha256|sha256v2):[0-9a-f]{8}\s*$")  # a stamp a signed approval wrote
 SENT_BACK = re.compile(r"\breview: rejected by ")  # reject's Note on a task it sends back to ready
 HELD_MARK = "waits for a human: `ergon accept "  # dispatch's Note on a task it holds at review
 
@@ -941,9 +966,10 @@ def approvals_dir():
     return _config.STATE / "approvals"
 
 
-def approval_message(pairs):
-    """What an approval signs: one `<ID> sha256:<digest>` line per (ID, digest)."""
-    return "".join(f"{tid} sha256:{digest}\n" for tid, digest in pairs)
+def approval_message(items):
+    """What an approval signs: one `<ID> sha256:<digest>` line (`sha256v2:` for a v2 digest,
+    T-071) per task or epic brief in `items` (approve_value)."""
+    return "".join(approve_value(t) + "\n" for t in items)
 
 
 def decision_digest(verb, tid, **fields):
@@ -952,10 +978,23 @@ def decision_digest(verb, tid, **fields):
     return hashlib.sha256(json.dumps(doc, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def ended_digest(verb, t):
+def ended_digest(verb, t, version=None):
     """accept, close, or reject of a proposed task: t ended in the status its file says, with its
-    brief as it is now (after the command appended its reason)."""
-    return decision_digest(verb, t["id"], status=str(t.get("status") or ""), brief=_tasks.brief_digest(t))
+    brief as it is now (after the command appended its reason). `version` as for brief_digest."""
+    return decision_digest(verb, t["id"], status=str(t.get("status") or ""),
+                           brief=_tasks.brief_digest(t, version))
+
+
+def ended_digests(verb, t):
+    """Every ended_digest a signed decision on t may carry: the current one, and for a brief whose
+    digest is v2 also the v1 one, which a decision signed before T-071 carries (that brief then had
+    a v1 digest, as every brief did). So no decision signed then stops verifying; a v1 one proves
+    what it proved then. Decisions are signed only as a task ends, when its approval is no longer
+    checked."""
+    out = {ended_digest(verb, t)}
+    if _tasks.digest_version(t) == 2:
+        out.add(ended_digest(verb, t, version=1))
+    return out
 
 
 def last_note(t):
@@ -1036,7 +1075,7 @@ class LocalApprovals(Approvals):
                 m = APPROVE_VALUE.match(line)
                 if m:
                     self.seen.add(m[1])
-                    self.files.setdefault(m[1], []).append((name, msg, m[2]))
+                    self.files.setdefault(m[1], []).append((name, msg, digest_key(m[2], m[3])))
                 elif m := DECISION_VALUE.match(line):
                     self.decisions.setdefault((m[1], m[2]), []).append((name, msg, m[3], at))
 
@@ -1066,12 +1105,14 @@ class LocalApprovals(Approvals):
         return self.verdicts[name]
 
     def decided(self, tid, digests):
-        """Does a signed decision verify for tid? digests: {verb: the digest it must carry}.
+        """Does a signed decision verify for tid? digests: {verb: the digest it must carry, or a
+        set of the digests it may carry}.
         'ok' if one does; 'changed' if a verified one carries another digest (the file changed
         since); 'unlisted' if lines name it but none verifies; 'none' if no line names it."""
         recs = [(v, r) for v in digests for r in self.decisions.get((v, tid), [])]
         good = [(v, r) for v, r in recs if self.verdict(r[0], r[1])]
-        if any(r[2] == digests[v] for v, r in good):
+        ok = {v: d if isinstance(d, (set, frozenset)) else {d} for v, d in digests.items()}
+        if any(r[2] in ok[v] for v, r in good):
             return "ok"
         return "changed" if good else "unlisted" if recs else "none"
 
@@ -1121,7 +1162,7 @@ class LocalApprovals(Approvals):
                       + (" and the tasks that depend on it wait" if status == "done" else ""))
             if self.error:
                 return f"{status}, but its decision can't be verified: {self.error}; {effect}"
-            got = self.decided(tid, {v: ended_digest(v, t) for v in verbs})
+            got = self.decided(tid, {v: ended_digests(v, t) for v in verbs})
             if got == "ok":
                 return None
             return (f"{status} without a signed `ergon {verbs[0]}` or `ergon close` ({how[got]}), {effect}; "
@@ -1220,9 +1261,9 @@ def sign_message(message, noun="approval", outcome="nothing was approved"):
     return out
 
 
-def sign_approvals(pairs):
-    """[signing]: sign one approval of `pairs`, [(ID, digest)] (sign_message)."""
-    return sign_message(approval_message(pairs))
+def sign_approvals(items):
+    """[signing]: sign one approval of `items`, the task and epic briefs it approves (sign_message)."""
+    return sign_message(approval_message(items))
 
 
 def decision_at():

@@ -33,9 +33,11 @@ should outlive your machine goes in a commit message, not in a task file.
 **Exception: shared mode.** With `[shared]` in `.ergon.toml` the task files are a worktree of an
 orphan state branch (`ergon-state`) that a team keeps in step with `ergon sync`. **Never run `ergon
 sync`, and never push**; don't cite a `proposed` task's ID anywhere durable (sync can renumber it).
-With `[shared]` or `[signing]`, approvals are SSH-signed over the brief's digest: writing `status:
-ready` or an `approved:` stamp yourself does nothing, editing an approved brief un-approves it, and
-follow-ups stay `proposed`. Never touch the approvers file, `<state>/approvals/` or `[signing]`.
+With `[shared]` or `[signing]`, approvals are SSH-signed over the brief's digest, which covers the
+title, tier, touches, accept, the gate-weakening fields and the whole body except `## Notes` (any
+section, and text above the first heading): writing `status: ready` or an `approved:` stamp yourself
+does nothing, editing an approved brief (adding a section included) un-approves it, and follow-ups
+stay `proposed`. Never touch the approvers file, `<state>/approvals/` or `[signing]`.
 Read `shared.md` when the project has `[shared]` or `[signing]`.
 
 The project's own rules (tier signals that are specific to it, hosts that need a human, what workers
