@@ -2708,6 +2708,142 @@ def git_config_reason(cmd):
     return None
 
 
+# ---------- the remotes approvals trust (T-069) ----------
+# In shared mode approvals verify against the approvers file on the trunk as fetched from the
+# [shared] remote (gitops.approvers_text); in local mode the trunk a human pulls comes from the remote
+# it tracks. An agent that repoints either remote (`git remote set-url`, `remote.<name>.url`, a
+# `url.<base>.insteadOf` rewrite) makes the next fetch bring a forged trunk whose approvers file
+# verifies. Like the rest of the guard this is a speed bump, not a wall: a write straight into
+# .git/config is T-060's, and the structural fix, config an agent can't rewrite, is T-073.
+# A remote's URL key, group 1 its name: the section and key are case-blind, the name isn't.
+REMOTE_URL_KEY = re.compile(r"(?i:remote)\.(.+)\.(?i:url|pushurl)", re.S)
+REMOTE_SECTION = re.compile(r"(?i:remote)\.(.+)", re.S)
+URL_SECTION = re.compile(r"(?i:url)\..+", re.S)  # url.<base> and its insteadOf / pushInsteadOf keys
+# `git remote` verbs that change a remote's URL or which remote a name means; `add` too, as with
+# remove refused it only adds a name that isn't a remote yet. Their options that take the next word.
+REMOTE_URL_VERBS = {"set-url", "rename", "remove", "rm", "add"}
+REMOTE_VALUED = {"-t", "-m", "--track", "--master"}
+# `git config` words that make a call a write, and ones that make it a read. With neither, a key
+# followed by a value is a write (`git config remote.origin.url <url>`) and a lone key a read.
+CONFIG_WRITE_WORDS = {"--unset", "--unset-all", "--add", "--replace-all", "--remove-section", "--rename-section",
+                      "set", "unset", "remove-section", "rename-section"}
+CONFIG_READ_WORDS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list", "get", "list"}
+
+
+def trusted_remotes():
+    """The remote names whose URL approvals trust: the [shared] remote when it's a name (not a URL or
+    path) and the remote the trunk tracks (branch.<trunk>.remote), or `origin`, git's default, when
+    it tracks none. None when git can't be asked: then every remote counts (fail closed)."""
+    out = set()
+    if _config.SHARED and not re.search(r"[:/\\]", _config.SHARED["remote"]):
+        out.add(_config.SHARED["remote"])
+    try:
+        r = subprocess.run(["git", "-C", str(_config.HOME), "config", "--get", f"branch.{_config.MAIN}.remote"],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    tracked = r.stdout.strip() if r.returncode == 0 else ""
+    out.add(tracked if tracked not in ("", ".") else "origin")
+    return out
+
+
+def remote_url_reason(cmd, _trusted=None):
+    """Why a shell command must not run because it changes where a trusted remote (trusted_remotes)
+    fetches from, or None: `git remote set-url | rename | remove | add` naming one, `git config` setting,
+    adding, replacing or unsetting `remote.<name>.url` / `pushurl` or removing its section, any
+    `url.<base>.insteadOf` / `pushInsteadOf` write (it may rewrite any remote's URL), and the same keys
+    set with `git -c`, `--config-env`, GIT_CONFIG_PARAMETERS or GIT_CONFIG_KEY_<n>. A name or key with
+    a `$` or backtick expansion counts as a trusted one, but as the new name of `remote add` or
+    `rename`, which can't take an existing remote's. Reads (`git remote -v`, `get-url`, `git config
+    --get`, `-l`) pass. Strings run as code, and the commands git runs from an alias or the environment
+    a command sets (git_commands, env_commands), are checked too; text it can't split is refused if
+    it looks like one of these."""
+    trusted = _trusted if _trusted is not None else [None]  # computed once, on the first candidate
+
+    def is_trusted(name):
+        if trusted[0] is None:
+            trusted[0] = trusted_remotes() or "*"
+        return _unseen(name) or trusted[0] == "*" or name in trusted[0]
+
+    def key_hit(key):  # a remote URL key of a trusted remote, or an insteadOf key
+        m = REMOTE_URL_KEY.fullmatch(key)
+        return bool((m and is_trusted(m.group(1))) or GIT_INSTEADOF_KEY.fullmatch(key))
+
+    def refuse(what, name=None):
+        where = (f"where the remote `{name}` fetches from (or which remote that name means)" if name else
+                 "the URL git fetches from for every remote whose URL starts with its value")
+        return (f"`{what}` changes {where}. Approvals verify against the trunk and approvers file fetched "
+                "from the [shared] remote (or, in local mode, pulled from the remote the trunk tracks), so a "
+                "repointed remote would let a forged one verify; it's refused. Ask the user to change the "
+                "remote")
+
+    try:
+        cmds = shell_commands(cmd)[0]
+    except (ValueError, RecursionError):
+        if re.search(r"\bremote\s.*\b(set-url|rename|remove|rm|add)\b|insteadof|remote\.\S*\.(push)?url", cmd, re.I):
+            return ("this command may change a git remote's URL and the guard can't split it to see which, "
+                    "so it's refused; ask the user")
+        return None
+    for words, docs in cmds:
+        if any(CODE_RUNNER.fullmatch(_program(w)) for w in words):  # bash -c '...', a heredoc fed to sh
+            for t in words + [d for d, _ in docs]:
+                if t != cmd and (why := remote_url_reason(t, trusted)):
+                    return why
+        for name, _, val in _env_assignments(words):
+            if name == "GIT_CONFIG_PARAMETERS":
+                try:
+                    keys = [e.partition("=")[0] for e in shlex.split(val)]
+                except ValueError:
+                    keys = []  # git_config_reason refuses a value it can't split
+            else:
+                keys = [val] if name.startswith("GIT_CONFIG_KEY_") else []
+            for key in keys:
+                if key_hit(key):
+                    return refuse(f"{name}={key}", (REMOTE_URL_KEY.fullmatch(key) or [None, None])[1])
+        for sets, sub, rest in _git_calls(words):
+            for key, _, _ in sets:  # -c key=value, --config-env key=VAR
+                if key_hit(key):
+                    return refuse(f"git -c {key}=…", (REMOTE_URL_KEY.fullmatch(key) or [None, None])[1])
+            if sub == "remote":
+                j = next((m for m, a in enumerate(rest) if not a.startswith("-")), len(rest))
+                verb, pos, skip, dashed = (rest[j] if j < len(rest) else ""), [], False, False
+                for a in rest[j + 1:]:
+                    if skip:
+                        skip = False
+                    elif not dashed and a == "--":
+                        dashed = True
+                    elif not dashed and a.startswith("-"):
+                        skip = verb == "add" and a in REMOTE_VALUED
+                    else:
+                        pos.append(a)
+                if verb in REMOTE_URL_VERBS:
+                    for k, name in enumerate(pos[:2 if verb == "rename" else 1]):
+                        # add and rename fail onto a name that is already a remote, so an expansion
+                        # as the new name (`git remote add "$N" <url>`, `rename o "$N"`) can only make
+                        # a new one: there only a literal trusted name counts
+                        new = verb == "add" or k == 1
+                        if is_trusted(name) and not (new and _unseen(name)):
+                            return refuse(f"git remote {verb} {name}", name)
+            elif sub == "config":
+                writes = any(a in CONFIG_WRITE_WORDS for a in rest)
+                reads = any(a in CONFIG_READ_WORDS or a.startswith("--get") for a in rest)
+                sections = any(a in ("--remove-section", "--rename-section", "remove-section", "rename-section")
+                               for a in rest)
+                for k, a in enumerate(rest):
+                    m = (REMOTE_SECTION if sections else REMOTE_URL_KEY).fullmatch(a)
+                    hit = (m and is_trusted(m.group(1))) or (URL_SECTION if sections else GIT_INSTEADOF_KEY).fullmatch(a)
+                    valued = k + 1 < len(rest) and not rest[k + 1].startswith("-")
+                    if hit and (writes or (valued and not reads)):
+                        return refuse(f"git config {a}", m.group(1) if m else None)
+        for t in git_commands(words):  # an alias's expansion (`git -c alias.x='remote set-url ...' x`)
+            if t != cmd and (why := remote_url_reason(t, trusted)):
+                return why
+    for t in env_commands(cmds):
+        if t != cmd and (why := remote_url_reason(t, trusted)):
+            return why
+    return None
+
+
 # The GIT_COMMAND_ENV variables only git reads. A value the text doesn't show is refused for these
 # (git_env_reason) but not for EDITOR, VISUAL, PAGER, SSH_ASKPASS or LESSOPEN, which other programs read
 # too and which a profile or script often sets from another variable.
@@ -4161,6 +4297,9 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
         if why:
             return why
         why = git_env_reason(cmd)
+        if why:
+            return why
+        why = remote_url_reason(cmd)
         if why:
             return why
         why = config_source_reason(cmd, cwd or str(_config.HOME))
