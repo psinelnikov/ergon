@@ -276,6 +276,30 @@ def last_note(t):
     return bullets[-1] if bullets else ""
 
 
+def epic_merge_stats(rows, since=None):
+    """Gated epic merges (T-438's hold): {"runs", "red"}. Rows are history `verify` rows with
+    merged true, task null and an epic set. A pass is one epic's run of such rows; a row whose
+    round (default 1) is not above the previous row's for that epic starts a new pass (rows are in
+    time order). A pass is red if any row has ok False. Never raises on odd rows."""
+    out = {"runs": 0, "red": 0}
+    last, red = {}, {}
+    for r in rows:
+        if r.get("event") != "verify" or r.get("merged") is not True or r.get("task") or not r.get("epic"):
+            continue
+        if since and str(r.get("at") or "")[:10] < since:
+            continue
+        e, rnd = r["epic"], r.get("round")
+        rnd = rnd if isinstance(rnd, int) and not isinstance(rnd, bool) else 1
+        if e not in last or rnd <= last[e]:
+            out["runs"] += 1
+            red[e] = False
+        last[e] = rnd
+        if r.get("ok") is False and not red[e]:
+            red[e] = True
+            out["red"] += 1
+    return out
+
+
 def report(args):
     tasks = _tasks.load(_config.ITEMS)
     mark = _config.STATE / ".report-last"
@@ -345,5 +369,8 @@ def report(args):
     if runs:
         section("Spend", [f"  ${sum(v['cost'] for v in r['tiers'].values()):.2f} over {runs} run(s)"]
                 + [f"    {k:<7} ${v['cost']:.2f}  {v['runs']} run(s)" for k, v in r["tiers"].items()])
+    m = epic_merge_stats(_history.read(), since=since[:10] if since else None)
+    if m["runs"]:
+        section("Gated epic merges", [f"  {m['runs']} ran, {m['red']} red (feeds the T-438 hold)"])
     print("\n".join(out).rstrip() or "(nothing to report)")
     mark.write_text(datetime.datetime.now().isoformat(timespec="seconds") + "\n")

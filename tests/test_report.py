@@ -269,6 +269,27 @@ class TestReport(Project):
         self.assertTrue((self.root / "tasks" / ".report-last").exists())
         self.assertNotIn("Landed", self.ergon("report", "--since", "last").stdout)
 
+    def test_report_gated_epic_merges(self):
+        """T-450: verify rows with merged true, task null and an epic count as epic merge passes."""
+        self.ergon("new", "task", "A", "--tier", "sonnet")
+        self.assertNotIn("Gated epic merges", self.ergon("report").stdout)
+
+        def v(epic, ok, task=None, merged=True, rnd=None):
+            r = {"at": "2026-11-03T10:00:00+00:00", "task": task, "epic": epic, "event": "verify",
+                 "ok": ok, "layer": "runtime"}
+            if merged:
+                r["merged"] = True
+            if rnd:
+                r["round"] = rnd
+            return r
+        rows = [v("E-001", True),                            # green pass
+                v("E-002", False), v("E-002", True, rnd=2),  # red, then fixed in round 2: one pass, red
+                v("E-001", True, task="T-001"),              # a task's merge: not counted
+                v("E-003", True, merged=False)]              # not a merge pass: not counted
+        with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as h:
+            h.write("".join(json.dumps(r) + "\n" for r in rows))
+        self.assertIn("Gated epic merges\n  2 ran, 1 red (feeds the T-438 hold)", self.ergon("report").stdout)
+
     def test_report_blocked_clips_title_and_note_separately(self):
         self.ergon("new", "task", "T" * 150, "--tier", "sonnet")
         f = self.task_file("T-001")
