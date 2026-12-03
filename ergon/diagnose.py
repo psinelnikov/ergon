@@ -404,6 +404,8 @@ def parse_reply(text, tasks):
         out["warning"] = f"NEXT: {one_line(nexts[0], 80)!r} is none of fix, retry, replan"
         return out
     kind, note = m.group(1).lower(), one_line(m.group(2))
+    # T-462: a replan's note becomes a human task's What, so it is kept whole (still one line)
+    full = one_line(m.group(2), 10**9)
     if kind == "fix":
         blocks = _breakdown.parse_blocks(text)
         if len(blocks) != 1:
@@ -421,8 +423,17 @@ def parse_reply(text, tasks):
     elif not note:
         out["warning"] = f"NEXT: {kind} gives no {'cause' if kind == 'retry' else 'note'}"
         return out
-    out.update(next=kind, note=note)
+    out.update(next=kind, note=note, full=full)
     return out
+
+
+def replan_title(note, n=100):
+    """A short title for the human task a replan files: the note's first sentence, else its first
+    words, cut at a word boundary. Invariant: never cuts a word."""
+    first = re.split(r"(?<=[.!?])\s", note, 1)[0].rstrip(".:;")
+    if len(first) <= n:
+        return first
+    return first[:n - 1].rsplit(" ", 1)[0].rstrip(",;:- ") + "…"
 
 
 def note_text(info, row):
@@ -744,7 +755,8 @@ def next_step(t, row, info, gate, epics):
                     + (f"; it still waits on {', '.join(rest)}" if rest else "")
                     + "; a second block for the same reason, or a second retry, waits for a human")
     else:
-        hid, _ = _found.file_human(t, info["note"], epics, by="diagnose")
+        note = info.get("full") or info["note"]
+        hid, _ = _found.file_human(t, note, epics, by="diagnose", title=replan_title(note))
         out.update(filed=hid, status="proposed")
         text = f"replan — filed {hid} (human, proposed); {tid} now depends on it"
     cur = _tasks.load(_config.ITEMS)[tid]

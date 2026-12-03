@@ -498,6 +498,17 @@ class TestDiagnose(DispatchProject):
                     self.assertIn("diagnosis next: retry refused — the runtime gate is still red on a clean main: "
                                   "still-red; it waits for a human", out)
 
+    def test_a_long_replan_files_a_whole_title_and_an_uncut_what(self):
+        self.block()
+        note = ("Pick the db the tests run against. " + "Option A keeps the shared one and adds a retry, "
+                "option B gives each run its own and drops the retry loop entirely; " * 8).strip()
+        self.assertGreater(len(note), 400)
+        self.env["FAKE_DIAGNOSE"] = f"DIAGNOSIS: db\nNEXT: replan — {note}"
+        self.ergon("diagnose", "T-001")
+        text = self.task_file("T-003").read_text()
+        self.assertIn("\ntitle: Pick the db the tests run against\n", text)
+        self.assertIn(f"## What\n{note}\n", text)
+
     def test_a_replan_files_a_human_task_the_blocked_task_depends_on(self):
         self.block()
         before = self.front("T-001")
