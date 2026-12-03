@@ -33,7 +33,7 @@ Working tree: {wt}, on branch {branch}, cut from {base}. A {tier}-tier worker sa
 The task file:
 
 {text}
-
+{notes}
 The diff, `git diff {base}...{branch}`{size}:
 
 {diff}
@@ -186,10 +186,11 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
                        f"{c['trunk']}. Its diff, `git -C {pub} diff {c['trunk']}...{branch}`{csize}:\n\n{cdiff}\n")
     rules = _worker.worker_rules()
     pol = _policies.policies_text()
+    brief, notes = _worker.brief_and_notes(t["_path"].read_text())
     prompt = REVIEW_PROMPT.format(id=t["id"], wt=wt, branch=branch, base=base, tier=tier, companions=companions,
                                   rules=(f"\nThe worker followed these project rules:\n\n{rules}\n" if rules else "")
                                   + (_prompts.REVIEW_POLICIES.format(policies=pol) if pol else ""),
-                                  text=t["_path"].read_text(), diff=diff, size=size, found=found_lines(found) + decided_text(decided),
+                                  text=brief, notes=_worker.notes_block(notes), diff=diff, size=size, found=found_lines(found) + decided_text(decided),
                                   waived=REVIEW_WAIVED.format(reason=waived) if waived else "",
                                   others=REVIEW_OTHERS.format(tasks=others) if others else "",
                                   evidence=_worker.evidence_text(t["id"], *evidence) if evidence else "")
