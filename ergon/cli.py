@@ -1036,7 +1036,8 @@ def main():
     if args.cmd == "guide":
         return guide(args)
     try:
-        _config.configure(args.path if args.cmd == "serve" else None, need_config=args.cmd != "init")
+        _config.configure(args.path if args.cmd == "serve" else None, need_config=args.cmd != "init",
+                          pin=args.cmd in _config.AGENT_PINNED and _gates.in_agent_shell())
     except _config.NotConfigured as err:
         raise SystemExit(f"ergon: {err}")
     if args.cmd == "init":
