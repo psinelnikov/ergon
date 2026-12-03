@@ -72,6 +72,10 @@ SANDBOX_DENY_READ = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc", "~/.git-credent
 # starts a local server (ergon's own `serve` tests do) must be able to listen and connect.
 SANDBOX_DOMAINS = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "registry.yarnpkg.com",
                    "crates.io", "index.crates.io", "static.crates.io", "proxy.golang.org", "sum.golang.org"]
+# The only commands that run outside the sandbox (T-472): the two that write ergon's state for a
+# worker. An entry is the command's start followed by ` *` (Claude Code's pattern form); only
+# `ergon` found on PATH matches, not `python3 …/ergon set`, which stays sandboxed and can't write state.
+SANDBOX_EXCLUDED = ["ergon set *", "ergon new *"]
 
 
 def _git_common_dir(path):
@@ -89,9 +93,18 @@ def worker_sandbox():
 
     Invariants the tests hold:
     - writes reach the cwd (the worktree and its companion worktrees), temp ($TMPDIR, /tmp, the
-      dispatcher's own temp dir), the caches above, the git dirs commits need (main and companion checkouts', minus hooks/ and config:
-      either would run code in the dispatcher, outside any sandbox), and the state `ergon set` /
-      `ergon new` write (items/, epics/, runs/history.jsonl; not the rest of runs/, not policies);
+      dispatcher's own temp dir), the caches above, and the git dirs commits need (main and
+      companion checkouts', minus hooks/ and config: either would run code in the dispatcher,
+      outside any sandbox). Never ergon's state (items/, epics/, runs/): a script there could
+      rewrite a task file or the history unseen by the guard, which reads only the command's text;
+    - `ergon set` and `ergon new` reach that state by running outside the sandbox
+      (SANDBOX_EXCLUDED, T-472). Claude Code exempts a command only when every part of it matches
+      an entry (`ergon set x; python3 -c …`, `ergon set x$(…)`, `ergon set x > f` and
+      `VAR=… ergon set x` run sandboxed whole, so their ergon part can't write either:
+      tests/sandbox_check.py), and the guard still reads the exempt command's text, as it reads
+      every Bash call. Assumed, not enforced: no directory on the worker shell's PATH is one the
+      sandbox lets it write (else its own `ergon` would run unsandboxed). Not covered: an exempt
+      ergon reads the .ergon.toml of the checkout it runs in, which the worker can write;
     - failIfUnavailable: a host where the sandbox can't start (no bwrap) fails the worker at
       startup instead of running its shell open: it fails closed;
     - allowUnsandboxedCommands is off, so `dangerouslyDisableSandbox` can't retry a refused command
@@ -109,9 +122,9 @@ def worker_sandbox():
         "autoAllowBashIfSandboxed": True,
         "failIfUnavailable": True,
         "allowUnsandboxedCommands": False,
+        "excludedCommands": list(SANDBOX_EXCLUDED),
         "filesystem": {
-            "allowWrite": [*temps, *map(str, gits), str(_config.ITEMS.resolve()), str(_config.EPICS.resolve()),
-                           str(_history.path().resolve()), *SANDBOX_CACHES],
+            "allowWrite": [*temps, *map(str, gits), *SANDBOX_CACHES],
             "denyWrite": [str(g / x) for g in gits for x in ("hooks", "config")],
             "denyRead": list(SANDBOX_DENY_READ),
         },

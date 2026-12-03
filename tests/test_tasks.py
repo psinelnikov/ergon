@@ -2276,8 +2276,9 @@ class TestPluginGuardMatcher(unittest.TestCase):
 
 class TestWorkerSandbox(Project):
     """T-464: a worker's --settings turn on Claude Code's sandboxed Bash, with a write allowlist (cwd is
-    Claude Code's default; on top: temp, tool caches, the git dirs commits need, the state `ergon set`
-    writes), git hooks/config denied, credentials unreadable, the network limited to package
+    Claude Code's default; on top: temp, tool caches, the git dirs commits need; not ergon's state,
+    which `ergon set` / `ergon new` write as the only commands outside the sandbox, T-472), git
+    hooks/config denied, credentials unreadable, the network limited to package
     registries plus loopback, and the choices that fail closed. The read-only agents get none.
     tests/sandbox_check.py runs a real session under it (refusals and allowances on disk)."""
 
@@ -2304,14 +2305,21 @@ class TestWorkerSandbox(Project):
         root = self.root.resolve()
         temps = dict.fromkeys([str(Path("/tmp").resolve()), str(Path(tempfile.gettempdir()).resolve())])
         gits = [str(root / ".git"), str(pub / ".git")]
-        self.assertEqual(fs["allowWrite"], [*temps, *gits, str(root / "tasks" / "items"), str(root / "tasks" / "epics"),
-                                            str(root / "tasks" / "runs" / "history.jsonl"),
-                                            "~/.cache", "~/Library/Caches", "~/.npm", "~/.cargo/registry",
+        self.assertEqual(fs["allowWrite"], [*temps, *gits, "~/.cache", "~/Library/Caches", "~/.npm", "~/.cargo/registry",
                                             "~/.cargo/git", "~/go/pkg/mod", "~/.gradle/caches"])
-        # nothing wider: not the home folder, not runs/ (logs, incidents) or the policies file, not the checkout
+        # nothing wider: not the home folder, not the checkout, and none of ergon's state (T-472): a
+        # script could rewrite a task file or the history there, unseen by the guard's text check
+        state = root / "tasks"
         for p in fs["allowWrite"]:
             self.assertTrue(p.startswith("/") or (p.startswith("~/") and len(p) > 2), p)
-            self.assertNotIn(p, (str(root), str(root / "tasks"), str(root / "tasks" / "runs"), "~/"))
+            self.assertNotIn(p, (str(root), "~/"))
+            self.assertFalse(p == str(state) or p.startswith(str(state) + "/"), p)
+            # (this test's project is in temp; a real one isn't)
+            self.assertTrue(p in temps or not str(state).startswith(p + "/"), p)
+        # `ergon set` / `ergon new` write that state from outside the sandbox, and nothing else does:
+        # an entry is a command's start plus ` *`, and Claude Code exempts a Bash call only when
+        # every part of it matches one (tests/sandbox_check.py runs both, and the ride-alongs)
+        self.assertEqual(box["excludedCommands"], ["ergon set *", "ergon new *"])
         # hooks and config would run code in the dispatcher, outside any sandbox
         self.assertEqual(fs["denyWrite"], [f"{g}/{x}" for g in gits for x in ("hooks", "config")])
         for cred in ("~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc", "~/.npmrc", "~/.pypirc"):

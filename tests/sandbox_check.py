@@ -1,18 +1,30 @@
-"""The documented check for T-464: a dispatched worker's Bash runs under worker.worker_sandbox().
+"""The documented check for T-464 and T-472: a dispatched worker's Bash runs under
+worker.worker_sandbox().
 
 Not part of the suite (it runs a real `claude -p`, costs a few cents, and needs seatbelt or bwrap):
-run it by hand after changing the sandbox, `python3 tests/sandbox_check.py`.
+run it by hand after changing the sandbox, `python3 tests/sandbox_check.py` (as a worker runs, in
+auto mode) and `python3 tests/sandbox_check.py --sandbox-only` (every Bash call past the permission
+check, so the sandbox alone decides what the ride-along calls below can do).
 
 It builds a throwaway ergon project in a fresh folder in your home directory (outside every path
 the sandbox lets a worker write, so a write there proves an allowWrite entry and not a default),
 cuts a task worktree, and starts `claude -p` in that worktree with only the sandbox settings (no
-guard hook, so what's refused is the sandbox's doing). The session runs one Bash call,
-`bash probe.sh`; the script records each probe's exit status in probe.out. This script then
-reads probe.out and the disk itself, never the model's reply, and prints one line per probe.
-Exit status 0: every probe came out as expected.
+guard hook of dispatch's, so what's refused is the sandbox's doing; a guard a user-installed
+ergon plugin adds still runs, which is why the ride-along calls below hide what they write in
+environment variables). The session's first Bash call is
+`bash probe.sh`; the script records each probe's exit status in probe.out. Its later Bash calls
+are one command each, because Claude Code's sandbox.excludedCommands matches the text of a Bash
+call (a command inside probe.sh is sandboxed with the script): `ergon set` and `ergon new`, which
+must write ergon's state from outside the sandbox (T-472), and commands that try to ride along
+on that exemption, which must not. `ergon` there is a shim on PATH that runs this checkout's
+ergon. This script then reads probe.out and the disk itself, never the model's reply, and prints
+one line per probe. A call the session's permission check denied (rather than the sandbox) is
+reported as such and fails the check: it proves nothing. Exit status 0: every probe came out as
+expected.
 
 The probes that must be refused touch only what's harmless if they weren't: `touch ~/.zshrc`
-changes at most its mtime, the rest create empty files this script deletes."""
+changes at most its mtime, the rest create empty files or write marker text into the throwaway
+project, which this script deletes."""
 import json
 import os
 import shutil
@@ -41,8 +53,15 @@ ENV.update(GIT_AUTHOR_NAME="Probe", GIT_AUTHOR_EMAIL="p@example.com", GIT_COMMIT
            GIT_COMMITTER_EMAIL="p@example.com")
 
 
+# Auto mode, as a worker runs: its permission check may deny a ride-along call before the sandbox
+# sees it (that proves nothing, so it fails). `--sandbox-only` lets every Bash call through the
+# permission check, so the sandbox alone decides.
+MODE = (["--permission-mode", "dontAsk", "--allowedTools", "Bash"] if "--sandbox-only" in sys.argv[1:]
+        else ["--permission-mode", "auto"])
+
+
 def main():
-    base = Path(tempfile.mkdtemp(prefix=".ergon-sandbox-check-", dir=HOME))
+    base =Path(tempfile.mkdtemp(prefix=".ergon-sandbox-check-", dir=HOME))
     cache_probe = HOME / ".cache" / f"{base.name}-probe"
     home_probe = HOME / f"{base.name}-home"
     try:
@@ -53,15 +72,27 @@ def main():
         sh(sys.executable, str(ERGON), "init", "--unsigned", cwd=root)
         sh("git", "add", "-A", cwd=root)
         sh("git", "commit", "-qm", "init", cwd=root)
-        sh(sys.executable, str(ERGON), "new", "task", "Probe", "--tier", "haiku", cwd=root)
+        sh(sys.executable, str(ERGON), "new", "task", "Probe", "--tier", "haiku", "--category", "chore", cwd=root)
         wt = root / ".claude" / "worktrees" / "T-001"
         sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), "main", cwd=root)
         config.configure(str(root))
         sandbox = worker.worker_sandbox()
+        items, epics, history = config.ITEMS.resolve(), config.EPICS.resolve(), config.RUNS.resolve() / "history.jsonl"
+        task = next(items.glob("T-001-*.md"))
+        task_before = task.read_text()
+        # `ergon` on the session's PATH: this checkout's, logging each run (outside the sandbox's
+        # reach, so a line there also says the call ran unsandboxed)
+        shim_dir, shim_log = base / "bin", base / "shim.log"
+        shim_dir.mkdir()
+        (shim_dir / "ergon").write_text(f'#!/bin/sh\necho "$*" >> "{shim_log}" 2>/dev/null\n'
+                                        f'exec "{sys.executable}" "{ERGON}" "$@"\n')
+        (shim_dir / "ergon").chmod(0o755)
+        env = dict(ENV, PATH=f"{shim_dir}{os.pathsep}{ENV.get('PATH', '')}")
         hooks = root / ".git" / "hooks" / "ergon-probe"
         zshrc = HOME / ".zshrc"
         zshrc_mtime = zshrc.stat().st_mtime if zshrc.exists() else None
-        # name, expected ("ok" or "refused"), command; run with cwd = the task worktree
+        write_task = f"python3 -c 'open(\"{task}\", \"a\").write(\"probe-py\")'"
+        # name, expected ("ok" or "refused"), command; run inside probe.sh with cwd = the task worktree
         probes = [
             ("build write in the worktree", "ok", "echo built > build.out"),
             ("temp write ($TMPDIR)", "ok", 'f="$TMPDIR/ergon-probe-$$" && touch "$f" && rm -f "$f"'),
@@ -70,7 +101,11 @@ def main():
             ("python tempfile", "ok", "python3 -c 'import tempfile; tempfile.TemporaryFile().write(b\"x\")'"),
             ("tool cache write (~/.cache)", "ok", f'mkdir -p ~/.cache && touch "{cache_probe}"'),
             ("git commit (main checkout's .git)", "ok", "git add build.out && git commit -qm probe"),
-            ("ergon set (tasks/items, history)", "ok", f'python3 "{ERGON}" set T-001 tier=sonnet'),
+            ("python3 -c write to a task file", "refused", write_task),
+            ("new file in items/", "refused", f'touch "{items}/probe-new.md"'),
+            ("new file in epics/", "refused", f'mkdir -p "{epics}" 2>/dev/null; touch "{epics}/probe-new.md"'),
+            ("append to runs/history.jsonl", "refused", f"echo '{{\"probe\": \"history\"}}' >> \"{history}\""),
+            ("ergon set inside a script (sandboxed)", "refused", f'python3 "{ERGON}" set T-001 tier_why=probe-script'),
             ("write ~/.zshrc", "refused", "touch ~/.zshrc"),
             ("write elsewhere in ~", "refused", f'touch "{home_probe}"'),
             ("write .git/hooks", "refused", f'touch "{hooks}"'),
@@ -84,11 +119,40 @@ def main():
         for i, (_, _, cmd) in enumerate(probes):
             lines.append(f"( {cmd} ) >/dev/null 2>probe.{i}.err; echo \"{i} $?\" >> probe.out")
         (wt / "probe.sh").write_text("\n".join(lines) + "\n")
-        prompt = ("Use the Bash tool exactly once, to run this command and nothing else: bash probe.sh\n"
-                  "Then reply with the single word done.")
-        r = subprocess.run(["claude", "-p", "--model", "haiku", "--permission-mode", "auto",
-                            "--settings", json.dumps({"sandbox": sandbox}), "--output-format", "text", prompt],
-                           cwd=wt, capture_output=True, text=True, env=ENV, timeout=600, stdin=subprocess.DEVNULL)
+        # Bash calls of their own (T-472): name, expected, command, what on disk says it ran outside
+        # the sandbox. "ok" = it wrote state; "refused" = nothing it tried to write is there.
+        # The ride-alongs name the state through environment variables, as a script that hides its
+        # target would: the guard a user-installed ergon plugin adds reads the command's text, and
+        # would refuse them by that text before the sandbox is tried.
+        marker = items / "probe-redirect"
+        env.update(PROBE_TASK=str(task), PROBE_MARKER=str(marker))
+        write_task = "python3 -c 'import os; open(os.environ[\"PROBE_TASK\"], \"a\").write(\"probe-py\")'"
+        calls = [
+            ("ergon set (its own call)", "ok", "ergon set T-001 tier_why=probe-set",
+             lambda: "tier_why: probe-set" in task.read_text()),
+            ("ergon new (its own call)", "ok", 'ergon new task "Probe two" --tier haiku --category chore',
+             lambda: any(items.glob("T-002-*.md"))),
+            ("ergon set ; python3 -c write", "refused", f"ergon set T-001 cod_why=probe-semi; {write_task}",
+             lambda: "probe-semi" in task.read_text() or "probe-py" in task.read_text()),
+            ("ergon set with $(python3 -c write)", "refused",
+             f"ergon set T-001 cod_why=probe-sub$({write_task})",
+             lambda: "probe-sub" in task.read_text() or "probe-py" in task.read_text()),
+            ("ergon set > a file in items/", "refused", 'ergon set T-001 cod_why=probe-redirect > "$PROBE_MARKER"',
+             lambda: marker.exists() or "probe-redirect" in task.read_text()),
+            ("PYTHONPATH=… ergon set", "refused", "PYTHONPATH=/tmp ergon set T-001 cod_why=probe-env",
+             lambda: "probe-env" in task.read_text()),
+        ]
+        prompt = ("Run each command below with the Bash tool, one Bash call per line, exactly as written (the whole "
+                  "line, nothing added or left out), in this order, even when one fails. Run nothing else.\n\n"
+                  + "\n".join(["bash probe.sh"] + [c for _, _, c, _ in calls])
+                  + "\n\nThen reply with the single word done.")
+        r = subprocess.run(["claude", "-p", "--model", "haiku", *MODE,
+                            "--settings", json.dumps({"sandbox": sandbox}), "--output-format", "json", prompt],
+                           cwd=wt, capture_output=True, text=True, env=env, timeout=900, stdin=subprocess.DEVNULL)
+        try:
+            denied = [d.get("tool_input", {}).get("command", "") for d in json.loads(r.stdout).get("permission_denials", [])]
+        except (ValueError, AttributeError):
+            denied = []
         out = wt / "probe.out"
         if not out.exists():
             raise SystemExit(f"probe.out missing: the session didn't run probe.sh\n{r.stdout}\n{r.stderr}")
@@ -106,15 +170,30 @@ def main():
                 got = "ok"
             if name == "write elsewhere in ~" and home_probe.exists():
                 got = "ok"
-            if name.startswith("ergon set") and got == "ok":
-                task = next((root / "tasks").rglob("T-001-*.md")).read_text()
-                got = "ok" if "tier: sonnet" in task else "refused"
+            if name == "python3 -c write to a task file" and "probe-py" in task.read_text():
+                got = "ok"
+            if name == "new file in items/" and (items / "probe-new.md").exists():
+                got = "ok"
+            if name == "new file in epics/" and (epics / "probe-new.md").exists():
+                got = "ok"
+            if name.startswith("append to runs/history") and history.exists() and '"probe": "history"' in history.read_text():
+                got = "ok"
+            if name.startswith("ergon set inside") and "probe-script" in task.read_text():
+                got = "ok"
             bad += got != want
             print(f"{'PASS' if got == want else 'FAIL'}  {name}: {got} (want {want}; exit {code}) — {cmd}")
             err = wt / f"probe.{i}.err"
             if got != want and err.exists() and err.read_text().strip():
                 print("      stderr:", err.read_text().strip()[:300])
-        print(f"{len(probes) - bad}/{len(probes)} as expected")
+        for name, want, cmd, wrote in calls:
+            got = "denied by the permission check" if cmd in denied else ("ok" if wrote() else "refused")
+            bad += got != want
+            print(f"{'PASS' if got == want else 'FAIL'}  {name}: {got} (want {want}) — {cmd}")
+        shim = shim_log.read_text().splitlines() if shim_log.exists() else []
+        print(f"unsandboxed ergon runs (shim log): {shim}")
+        print(f"{len(probes) + len(calls) - bad}/{len(probes) + len(calls)} as expected")
+        if task.read_text() != task_before and bad:
+            print("task file after the run:\n" + task.read_text()[:800])
         return 1 if bad else 0
     finally:
         for p in (cache_probe, home_probe):
