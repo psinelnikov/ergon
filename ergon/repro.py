@@ -3,6 +3,7 @@ import datetime
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,16 @@ from . import worker as _worker
 #   1b. (T-463) Before anything runs, the command passes the guard's Bash check (gates.guard_reason,
 #      cwd the scratch tree), as the reviewer's own tool call would: a refused one (a human-only
 #      ergon command, a write naming runs/ or a task directory) never runs and blocks the task.
+#   1c. (T-471) --unshare-net cuts abstract unix sockets (they're per network namespace) but not
+#      filesystem ones, so bwrap also binds the credential paths' mode-000 stand-in file over every
+#      filesystem unix socket it finds (repro_sockets): connecting to one fails (EACCES). That covers the
+#      ssh-agent's socket under /tmp, the session bus at $XDG_RUNTIME_DIR/bus (and the keyring through
+#      it), and $SSH_AUTH_SOCK wherever it is. Sockets in the scratch tree and its temp aren't touched, so
+#      a REPRO that binds its own still works. The search is a snapshot taken before the REPRO starts: a
+#      socket made after it, one deeper than REPRO_SOCKET_DEPTH, on another filesystem than its root, or
+#      outside the roots searched isn't covered. sandbox-exec's profile already allows only unix sockets
+#      under the scratch tree and its temp (each in a filter of its own: seatbelt ignores a second path
+#      in one, which had refused the temp's).
 #   2. The environment the gates get (dispatch's own, like _run_gate), but scrubbed (scrub_env, T-463):
 #      credential-looking names (CRED_NAME) are dropped, PATH, HOME, LANG/LC_*, the temp variables,
 #      XDG_* and other toolchain variables kept, and the temp variables in 1 set. The dropped names
@@ -72,8 +83,9 @@ REPRO_TAIL = 600  # characters of the rerun's output quoted in Notes and prompts
 # A denial the sandbox caused: a refused write or read (sandbox-exec's EPERM, bwrap's read-only binds'
 # EROFS), a network the sandbox took away (no route, no name lookup: the reviewer's contract forbids
 # needing either, so a red that shows one proves nothing wherever it came from), the keychain's
-# refused lookup (sandbox-exec), or a credential path's mode-000 stand-in (bwrap's EACCES; only bwrap's,
-# since sandbox-exec's own refusals are all EPERM and a plain "Permission denied" may be a real red).
+# refused lookup (sandbox-exec), or a credential path's or a unix socket's (1c) mode-000 stand-in
+# (bwrap's EACCES; only bwrap's, since sandbox-exec's own refusals are all EPERM and a plain
+# "Permission denied" may be a real red).
 REPRO_DENIED = re.compile(r"Operation not permitted|Read-only file system|Network is unreachable|"
                           r"Could not resolve host|Temporary failure in name resolution|Name or service not known|"
                           r"nodename nor servname provided|SecKeychain\w*: ")
@@ -85,14 +97,19 @@ REPRO_PROFILE = ('(version 1) (allow default) (deny file-write*) '
                  '(allow file-write* (subpath (param "TREE")) (subpath (param "TMP")) (subpath "/dev")) '
                  '(deny network*) (allow network* (remote ip "localhost:*")) '
                  '(allow network-bind network-inbound (local ip "localhost:*")) '
-                 '(allow network* (local unix-socket (subpath (param "TREE")) (subpath (param "TMP"))) '
-                 '(remote unix-socket (subpath (param "TREE")) (subpath (param "TMP")))) '
+                 # one path per unix-socket filter: seatbelt ignores a second one in the same filter (T-471)
+                 '(allow network* (local unix-socket (subpath (param "TREE"))) (remote unix-socket (subpath (param "TREE"))) '
+                 '(local unix-socket (subpath (param "TMP"))) (remote unix-socket (subpath (param "TMP")))) '
                  '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))')
 # Credential files and directories, under each home (repro_cred_paths), whose reads are denied (1a).
 REPRO_CRED_HOME = (".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".config/git/credentials", ".config/gh",
                    ".config/gcloud", ".azure", ".kube", ".docker/config.json", ".pypirc", ".claude/.credentials.json",
                    "Library/Keychains", ".local/share/keyrings")
 REPRO_CRED_ABS = ("/Library/Keychains",)
+# Where bwrap looks for filesystem unix sockets to hide (1c), with $XDG_RUNTIME_DIR and /run/user/<uid>
+# (each a filesystem of its own, which a walk of /run doesn't cross into), to this many levels down.
+REPRO_SOCKET_ROOTS = ("/tmp", "/var/tmp", "/run")
+REPRO_SOCKET_DEPTH = 4
 # Environment names dropped from the REPRO's (invariant 2): anything that looks like a credential, and
 # the known credential carriers. KEEP wins over both: the toolchain variables a gate needs.
 CRED_NAME = re.compile(r"(?i:KEY|TOKEN|SECRET|PASSWD|PASSWORD|CREDENTIAL|AUTH(?!OR)|COOKIE|SESSION_ID|PRIVATE)|"
@@ -140,10 +157,58 @@ def bwrap_stand_ins(tmp):
     return d, f
 
 
+def repro_sockets(tree, tmp):
+    """The filesystem unix sockets bwrap hides (1c), as real paths: each one at most REPRO_SOCKET_DEPTH
+    levels under REPRO_SOCKET_ROOTS, $XDG_RUNTIME_DIR and /run/user/<uid>, staying on each root's own
+    filesystem (a FUSE or network mount under one is never walked), and $SSH_AUTH_SOCK's. None under
+    `tree` or `tmp`: the REPRO's own may serve it. An unreadable directory is skipped, since the REPRO,
+    the same uid with no capabilities, can't reach into it either. Sorted, no repeats."""
+    def mine(p):
+        return any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for r in (tree, tmp))
+
+    def is_socket(p):
+        try:
+            return stat.S_ISSOCK(os.lstat(p).st_mode)
+        except OSError:
+            return False
+
+    found = set()
+
+    def walk(d, dev, depth):
+        try:
+            with os.scandir(d) as it:
+                entries = list(it)
+        except OSError:
+            return
+        for e in entries:
+            if mine(e.path):
+                continue
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if depth > 1 and e.stat(follow_symlinks=False).st_dev == dev:
+                        walk(e.path, dev, depth - 1)
+                elif not e.is_file(follow_symlinks=False) and not e.is_symlink() and is_socket(e.path):
+                    found.add(e.path)
+            except OSError:
+                continue
+
+    roots = [*REPRO_SOCKET_ROOTS, os.environ.get("XDG_RUNTIME_DIR") or "", f"/run/user/{os.getuid()}"]
+    for root in dict.fromkeys(os.path.realpath(r) for r in roots if r):
+        if os.path.isdir(root) and not mine(root):
+            try:
+                walk(root, os.stat(root).st_dev, REPRO_SOCKET_DEPTH)
+            except OSError:
+                continue
+    agent = os.path.realpath(os.environ.get("SSH_AUTH_SOCK") or os.devnull)
+    if is_socket(agent) and not mine(agent):
+        found.add(agent)
+    return sorted(found)
+
+
 def repro_sandbox(tree, tmp):
     """(name, argv prefix) that runs a command with writes allowed only under `tree`, `tmp` and /dev
-    (invariant 1), no network but loopback and no reads of the credential paths (1a), or None when
-    this platform has no sandbox tool."""
+    (invariant 1), no network but loopback and no reads of the credential paths (1a), no host unix
+    sockets (1c), or None when this platform has no sandbox tool."""
     tree, tmp = os.path.realpath(tree), os.path.realpath(tmp)  # macOS's /var is /private/var
     creds = repro_cred_paths()
     if sys.platform == "darwin" and shutil.which("sandbox-exec"):
@@ -159,8 +224,12 @@ def repro_sandbox(tree, tmp):
         d, f = bwrap_stand_ins(tmp)
         hide = [a for p in creds if os.path.lexists(p) and os.path.realpath(p) == p
                 for a in ("--ro-bind", d if os.path.isdir(p) else f, p)]
+        # Sockets before the credential paths: one inside a credential directory (an agent's socket under
+        # ~/.ssh) is bound first, then covered by that directory's stand-in, instead of being a mount point
+        # bwrap can't find inside the mode-000 stand-in.
+        socks = [a for p in repro_sockets(tree, tmp) for a in ("--ro-bind", f, p)]
         return "bwrap", [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net",
-                         "--bind", tree, tree, "--bind", tmp, tmp, *hide, "--die-with-parent", "--"]
+                         "--bind", tree, tree, "--bind", tmp, tmp, *socks, *hide, "--die-with-parent", "--"]
     return None
 
 

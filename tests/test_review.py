@@ -662,6 +662,71 @@ class TestReproSandbox(DispatchProject):
         self.assertEqual((row["exit"], row["kept"]), (3, True))
         self.assertIn("T463-LOOPBACK", why)
 
+    def listening(self, d, name):
+        """A unix socket listening at `d`/`name`, closed after the test: a connection to it succeeds
+        unless the sandbox stops it (the backlog takes it with no accept)."""
+        import socket
+        s = socket.socket(socket.AF_UNIX)
+        self.addCleanup(s.close)
+        s.bind(str(Path(d) / name))
+        s.listen()
+        probe = socket.socket(socket.AF_UNIX)
+        probe.connect(str(Path(d) / name))  # live from outside the sandbox
+        probe.close()
+        return str(Path(d) / name)
+
+    @unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux)")
+    def test_the_session_bus_and_an_ssh_agent_socket_are_unreachable(self):
+        """T-471: a filesystem unix socket outside the scratch tree and its temp can't be reached: the
+        session bus at $XDG_RUNTIME_DIR/bus, and an ssh-agent's socket under /tmp found with no
+        SSH_AUTH_SOCK naming it. A red that caused proves nothing. (Short dirs under /tmp: a unix
+        socket's path is at most 104 bytes on macOS.)"""
+        import shutil
+        import tempfile
+        xdg, agent_dir = tempfile.mkdtemp(dir="/tmp"), tempfile.mkdtemp(dir="/tmp", prefix="ssh-")
+        for d in (xdg, agent_dir):
+            self.addCleanup(shutil.rmtree, d, True)
+        self.env["XDG_RUNTIME_DIR"] = xdg
+        self.env.pop("SSH_AUTH_SOCK", None)
+        connect = ("python3 -c \"import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); "
+                   "print('T471-' + 'CONNECTED')\" ")
+        for name, path in (("$XDG_RUNTIME_DIR/bus", self.listening(xdg, "bus")),
+                           ("an ssh-agent socket under /tmp", self.listening(agent_dir, "agent.4711"))):
+            with self.subTest(name):
+                row, why, fixable = self.check(connect + path)
+                self.assertIs(fixable, False, why)
+                self.assertFalse(row["kept"])
+                self.assertNotIn(row["exit"], (0, None))
+                self.assertIn(self.denied_why(row), why)
+                self.assertNotIn("T471-CONNECTED", why)
+
+    @unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux)")
+    def test_a_unix_socket_in_the_scratch_tree_and_its_temp_still_answers(self):
+        """T-471: hiding the host's sockets leaves the REPRO's own: a server bound to a unix socket in the
+        scratch tree, and one in its temp, answer a client inside the sandbox. (Relative paths, from a cwd
+        in each: a unix socket's path is at most 104 bytes on macOS.)"""
+        server = self.outside / "serve.py"  # read, never written, by the REPRO
+        server.write_text(textwrap.dedent("""
+            import os, socket, threading
+            def serve(d, tag):
+                os.chdir(d)
+                s = socket.socket(socket.AF_UNIX)
+                s.bind("s.sock")
+                s.listen()
+                threading.Thread(target=lambda: s.accept()[0].sendall(tag), daemon=True).start()
+                c = socket.socket(socket.AF_UNIX)
+                c.settimeout(5)
+                c.connect("s.sock")
+                print(c.recv(64).decode())
+            serve(os.getcwd(), b"T471-TREE")
+            serve(os.environ["TMPDIR"], b"T471-TMP")
+        """))
+        row, why, fixable = self.check(f"python3 {server}; exit 3")
+        self.assertIs(fixable, True, why)
+        self.assertEqual((row["exit"], row["kept"]), (3, True))
+        self.assertIn("T471-TREE", why)
+        self.assertIn("T471-TMP", why)
+
     @unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux)")
     def test_the_environment_is_scrubbed(self):
         """T-463: a *_KEY / *_TOKEN variable in dispatch's environment doesn't reach the REPRO; PATH and
@@ -760,7 +825,8 @@ class TestReproUnits(unittest.TestCase):
             tree.mkdir()
             tmp = Path(tempfile.mkdtemp(dir=d))
             with mock.patch.dict(os.environ, {"HOME": str(home)}), \
-                    mock.patch.object(repro.shutil, "which", lambda name: f"/usr/bin/{name}"):
+                    mock.patch.object(repro.shutil, "which", lambda name: f"/usr/bin/{name}"), \
+                    mock.patch.object(repro, "repro_sockets", lambda tree, tmp: []):  # T-471's, tested below
                 creds = repro.repro_cred_paths()
                 self.assertIn(os.path.realpath(home / ".ssh"), creds)
                 self.assertIn(os.path.realpath(home / "Library/Keychains"), creds)
@@ -788,6 +854,61 @@ class TestReproUnits(unittest.TestCase):
                 with repro.repro_confined({"id": "T-001"}, tree):
                     pass
             self.assertFalse(tmp.exists())  # its temp, mode-000 stand-ins included, is removed
+
+    def test_bwrap_hides_filesystem_unix_sockets(self):
+        """T-471: bwrap binds the mode-000 stand-in file over each unix socket under the roots searched,
+        $XDG_RUNTIME_DIR and $SSH_AUTH_SOCK (wherever that is), on whatever platform runs the test; never
+        over one in the scratch tree or its temp, one deeper than REPRO_SOCKET_DEPTH, or a plain file. The
+        socket binds come after the tree's and before the credential paths' (an agent socket under ~/.ssh
+        is then covered by ~/.ssh's stand-in, not a mount point inside it). (Short dirs under /tmp: a unix
+        socket's path is at most 104 bytes on macOS.)"""
+        import os
+        import shutil
+        import socket
+        import tempfile
+        from unittest import mock
+        from ergon import repro
+        d = os.path.realpath(tempfile.mkdtemp(dir="/tmp"))
+        self.addCleanup(shutil.rmtree, d, True)
+        root, xdg, other = (os.path.join(d, n) for n in ("r", "x", "o"))
+        tree, tmp, home = os.path.join(root, "proj", "tree"), os.path.join(root, "rt"), os.path.join(d, "h")
+        for p in (os.path.join(root, "ssh-a"), os.path.join(root, "a", "b", "c"), xdg, other, tree, tmp,
+                  os.path.join(home, ".ssh")):
+            os.makedirs(p, exist_ok=True)
+        socks = []
+
+        def sock(*parts):
+            path = os.path.join(*parts)
+            s = socket.socket(socket.AF_UNIX)
+            self.addCleanup(s.close)
+            s.bind(path)
+            socks.append(path)
+            return path
+        agent, deep = sock(root, "ssh-a", "agent.1"), sock(root, "a", "b", "c", "deep")
+        bus, elsewhere = sock(xdg, "bus"), sock(other, "agent")
+        own_tree, own_tmp = sock(tree, "s"), sock(tmp, "s")
+        Path(root, "plain").write_text("x")
+        env = {"HOME": home, "XDG_RUNTIME_DIR": xdg, "SSH_AUTH_SOCK": elsewhere}
+        with mock.patch.dict(os.environ, env), mock.patch.object(repro, "REPRO_SOCKET_ROOTS", (root,)), \
+                mock.patch.object(repro, "REPRO_SOCKET_DEPTH", 3), \
+                mock.patch.object(repro.shutil, "which", lambda name: f"/usr/bin/{name}"), \
+                mock.patch.object(repro.sys, "platform", "linux"):
+            found = repro.repro_sockets(tree, tmp)
+            name, argv = repro.repro_sandbox(tree, tmp)
+            self.addCleanup(lambda: [os.chmod(p, 0o700) for p in (os.path.join(tmp, ".denied", q) for q in "df")])
+        mine = [p for p in found if p.startswith(d)]
+        self.assertEqual(mine, sorted([agent, bus, elsewhere]))  # not deep (4 levels), the tree's, tmp's
+        self.assertNotIn(own_tree, found)
+        self.assertNotIn(own_tmp, found)
+        self.assertEqual(name, "bwrap")
+        stand_in = os.path.join(tmp, ".denied", "f")
+        for p in (agent, bus, elsewhere):
+            i = argv.index(p)
+            self.assertEqual(argv[i - 2:i], ["--ro-bind", stand_in])
+            self.assertLess(argv.index("--bind") + 2, i)  # after the tree's bind
+            self.assertLess(i, argv.index(os.path.join(home, ".ssh")))  # before the credentials'
+        for p in (deep, own_tree, own_tmp):
+            self.assertNotIn(p, argv)
 
     def test_parse_repro(self):
         from ergon import repro as disp
