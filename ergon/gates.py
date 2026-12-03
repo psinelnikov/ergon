@@ -86,9 +86,12 @@ def setf(args):
         if is_task and key == "limited":
             raise SystemExit("`limited:` is written by dispatch only: it parks a task the usage limit stopped and "
                              "resumes it after the reset")
-        if is_task and key == "status" and item.get("limited"):
+        if is_task and key == "status" and item.get("limited") and in_agent_shell():
+            # T-379: un-parking is a human's call. A worker must not un-park itself, so inside an
+            # agent shell the refusal stays and names the human escape.
             raise SystemExit(f"{args.id} is parked by the usage limit (`limited: {item['limited']}`): the next "
-                             f"dispatch at or after the reset resumes it (a human's `close` gives it up)")
+                             f"dispatch at or after the reset resumes it; a human's `ergon set {args.id} "
+                             f"status=ready`, run in their own terminal, un-parks it now (`close` gives it up)")
         if is_task and key == "status" and _tasks.is_asking(item):
             raise SystemExit(f"{args.id} waits on an answer to its worker's question: a human runs "
                              f"`ergon answer {args.id}` in their own terminal (or `ergon close` to give it up)")
@@ -127,7 +130,17 @@ def setf(args):
             for note in _concepts.fn_notes({"touches": val}, _concepts.fn_map()):
                 print(f"{args.id}: touches: {note}", file=sys.stderr)
         item[key] = val
-    if epic and new_status == "doing":  # only starting work is tied to the branch's checkout (T-451)
+    # T-379: a human's status move on a task the usage limit parked un-parks it. Invariants: only a
+    # status move gets here with a mark (the loop refused it in an agent shell and on a task branch,
+    # and `limited=` is refused outright), so the mark is only ever dropped, never written, by set;
+    # the move itself passed AGENT_MOVES (blocked -> ready|doing).
+    unparked = item.pop("limited", None) if is_task and new_status else None
+    if unparked:
+        _worker.add_note(item, f"un-parked from the usage limit (`limited: {unparked}`), now {new_status}",
+                         who=f"set by {approver()}")
+    # only starting work is tied to the branch's checkout (T-451); un-parking is queue bookkeeping,
+    # like `close`, and dispatch's own resume needs no checkout either (T-379)
+    if epic and new_status == "doing" and not unparked:
         try:
             _gitops.enter_epic(epic, starting=True)
         except _gitops.GitError as err:
@@ -142,6 +155,8 @@ def setf(args):
     if new_status and new_status != old_status:  # work moved outside dispatch leaves a row too
         _history.record("status", item, by=approver(), agent=in_agent_shell(),
                         **{"from": old_status, "to": new_status})
+    if unparked:
+        print(f"{args.id}: un-parked from the usage limit (dropped `limited: {unparked}`); now {new_status}")
     if (epic and new_status == "done" and item["tier"] != "human"
             and _gitops.branch_exists(_gitops.epic_branch(epic))
             and not any(_gitops.cites(c, args.id) for c in _gitops.branch_commits(_gitops.epic_branch(epic)))):

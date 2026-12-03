@@ -233,9 +233,9 @@ mark, and only a human's `ergon answer` moves it on, back to `ready` (see Dispat
 lists those tasks under AWAITING ANSWER. A proposed task with an `## Options` section waits for a
 human's `ergon choose`, which approves it once the choice is confirmed (`ergon review` lists it
 under AWAITING A CHOICE). A worker or reviewer that the plan's usage limit stops parks its task
-`blocked` with a `limited:` mark, and dispatch alone moves it back to `doing` after the reset (see
-Dispatch); its approval is untouched. When you finish one, the commit message says what changed and
-cites the task ID. `## Notes` is local scratch: a worker sees it as context, not instructions
+`blocked` with a `limited:` mark: dispatch resumes it at the reset, a human's `ergon set
+T-NNN status=ready` un-parks it sooner. Approval stays. When you finish one, the commit
+message says what changed and cites the task ID. `## Notes` is local scratch: a worker sees it as context, not instructions
 (vetoes come from history; docs/shared-state.md). For a `human` task with no code change, record the
 evidence in the epic's next commit or in the project's log.
 

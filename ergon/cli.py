@@ -201,7 +201,8 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                run ends `paused by the 5-hour limit until HH:MM: T-…`), and the
                                first scan after it restarts that step: the worker or round
                                (session resumed, or a fresh worker), or just the review. The
-                               board and --dry-run show `limited until HH:MM`
+                               board and --dry-run show `limited until HH:MM`; a human's
+                               `ergon set T-NNN status=ready` un-parks it early
                                An approved open epic with no tasks is broken down first, once
                                (as `breakdown` below; not with --ids or --tier). With [shared],
                                each task is claimed by pushing ready -> doing, and each breakdown
@@ -954,7 +955,9 @@ def main():
         "— the login changed, the limit lifted early — so while anything waits on it each scan re-checks the "
         "limit with one probe (limit_probe = false keeps the plain wait): a live window resumes the parked "
         "work at once, a limit reply waits out the fresher reset it names. --dry-run and the board show "
-        "`limited until HH:MM`; only dispatch writes the mark, and a human's close clears it."))
+        "`limited until HH:MM`; only dispatch writes the mark. A human's close clears it, and a human's "
+        "`ergon set T-NNN status=ready` (or doing) un-parks the task early, dropping the mark (refused inside "
+        "an agent shell)."))
     d.add_argument("--tier", choices=_config.WORKER_TIERS)
     d.add_argument("--epic")
     d.add_argument("--ids", help="comma-separated task IDs (still only ready ones)")
