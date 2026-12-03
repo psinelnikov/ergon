@@ -5,11 +5,12 @@ Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discove
 import subprocess
 import sys
 import textwrap
+import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import DispatchProject, ERGON, approve_epic, check_incident, clean_env, events, history, sh, stamp  # noqa: E402
+from test_ergon import DispatchProject, ERGON, approve_epic, check_incident, clean_env, events, has_repro_sandbox, history, sh, stamp  # noqa: E402
 import test_dispatch  # noqa: E402
 
 
@@ -90,6 +91,7 @@ class TestHistory(DispatchProject):
         self.assertEqual(rows_by_tier["opus"][:4], ["opus", "1", "0", "1"])
         self.assertNotIn("skipped", stats)
 
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_failed_verify_and_review(self):
         self.ergon("new", "task", "Red", "--tier", "sonnet", "--touches", "r.py")
         self.ergon("new", "task", "Vetoed", "--tier", "haiku", "--touches", "v.py")

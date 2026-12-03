@@ -41,8 +41,21 @@ import unittest
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 import multiprocessing
+import concurrent.futures.process as _cfp
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
+
+# T-464: a dispatched worker's Bash runs in Claude Code's sandbox, whose macOS profile refuses the
+# sysctl behind os.sysconf("SC_SEM_NSEMS_MAX"). ProcessPoolExecutor's limit check lets only
+# AttributeError/ValueError from it through, so the PermissionError would kill the run, although
+# the semaphores, queues and spawned processes the pool uses all work there (checked by hand under
+# the sandbox). Only that one refusal is waved through; a real limit still raises as before.
+try:
+    os.sysconf("SC_SEM_NSEMS_MAX")
+except PermissionError:
+    _cfp._check_system_limits = lambda: None
+except (AttributeError, ValueError, OSError):
+    pass
 
 
 DURATIONS = os.path.join(tempfile.gettempdir(), "ergon-test-durations.json")  # test id -> seconds, last run

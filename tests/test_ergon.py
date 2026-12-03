@@ -13,6 +13,9 @@ import atexit
 import datetime
 
 
+import functools
+
+
 import json
 
 
@@ -742,10 +745,31 @@ class DispatchProject(Project):
         self.env = clean_env(PATH=f"{bindir}:{os.environ['PATH']}")
 
 
+@functools.cache
 def has_repro_sandbox():
-    """Does this platform have the sandbox a reviewer's REPRO runs under (T-391)?"""
-    return bool(shutil.which("sandbox-exec") if sys.platform == "darwin"
-                else sys.platform.startswith("linux") and shutil.which("bwrap"))
+    """Does this platform have the sandbox a reviewer's REPRO runs under (T-391), and does it start
+    here? T-464: inside a dispatched worker's own sandbox (Claude Code's sandboxed Bash) it is on the
+    path but can't start, as a seatbelt profile can't nest; the dispatcher's gates, which run
+    outside that sandbox, still run these tests."""
+    cmd = (["sandbox-exec", "-p", "(version 1)(allow default)", "true"] if sys.platform == "darwin"
+           else ["bwrap", "--ro-bind", "/", "/", "true"] if sys.platform.startswith("linux") else None)
+    if not cmd or not shutil.which(cmd[0]):
+        return False
+    return subprocess.run(cmd, capture_output=True).returncode == 0
+
+
+@functools.cache
+def has_pty():
+    """Can this process open a pseudo-terminal? T-464: a dispatched worker's sandboxed Bash can't (its
+    seatbelt profile refuses it), so the tests that play a human at a terminal skip there; the
+    dispatcher's gates run them."""
+    try:
+        a, b = os.openpty()
+    except OSError:
+        return False
+    os.close(a)
+    os.close(b)
+    return True
 
 
 BREAKDOWN_REPLY = """Read the code.

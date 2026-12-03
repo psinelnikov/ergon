@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
-from test_ergon import BREAKDOWN_REPLY, DispatchProject, ERGON, FAKE_EPIC_CLAUDE, FAKE_SHEBANG, LENS_OPTIONS, Project, SKILL_DIR, approve_epic, clean_env, history, sh, skill_docs, stamp  # noqa: E402
+from test_ergon import BREAKDOWN_REPLY, DispatchProject, ERGON, FAKE_EPIC_CLAUDE, FAKE_SHEBANG, LENS_OPTIONS, Project, SKILL_DIR, approve_epic, clean_env, has_pty, history, sh, skill_docs, stamp  # noqa: E402
 
 
 class TestEpicBranch(Project):
@@ -330,6 +330,7 @@ class TestEpicQuestions(Project):
         os.kill(pid, 9)
         self.fail(f"child {pid} still running after {limit} s")
 
+    @unittest.skipUnless(has_pty(), "no pseudo-terminal here (a dispatched worker's sandboxed Bash, T-464)")
     def test_in_a_real_terminal_it_asks_and_holds_no_lock_meanwhile(self):
         import pty
         pid, fd = pty.fork()
@@ -354,6 +355,7 @@ class TestEpicQuestions(Project):
             os.close(fd)
         self.assertEqual(self.brief(), ["Mike Shorter reviews for people who wait", ""])
 
+    @unittest.skipUnless(has_pty(), "no pseudo-terminal here (a dispatched worker's sandboxed Bash, T-464)")
     def test_arrow_keys_edit_the_answer_and_never_reach_it(self):  # T-302
         import pty
         try:

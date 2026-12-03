@@ -2272,3 +2272,59 @@ class TestPluginGuardMatcher(unittest.TestCase):
         guard = [m for m in hooks if "hook guard" in m["hooks"][0]["command"]]
         self.assertEqual(len(guard), 1)
         self.assertEqual(guard[0]["matcher"], GUARD_TOOLS)
+
+
+class TestWorkerSandbox(Project):
+    """T-464: a worker's --settings turn on Claude Code's sandboxed Bash, with a write allowlist (cwd is
+    Claude Code's default; on top: temp, tool caches, the git dirs commits need, the state `ergon set`
+    writes), git hooks/config denied, credentials unreadable, the network limited to package
+    registries plus loopback, and the choices that fail closed. The read-only agents get none.
+    tests/sandbox_check.py runs a real session under it (refusals and allowances on disk)."""
+
+    def settings(self, read_only=False, companion=None):
+        code = (f"import sys; sys.path.insert(0, {str(ERGON.parent)!r}); from ergon import config, worker; "
+                f"config.configure({str(self.root)!r}); "
+                + (f"config.COMPANIONS = [{{'name': 'pub', 'path': {str(companion)!r}}}]; " if companion else "")
+                + f"print(worker.worker_settings(read_only={read_only}))")
+        return json.loads(sh(sys.executable, "-c", code, cwd=self.root, env=self.env).stdout)
+
+    def test_worker_settings_carry_the_sandbox(self):
+        pub = Path(self.tmp.name).resolve() / "pub"
+        git_init(pub)
+        s = self.settings(companion=pub)
+        self.assertIn("hooks", s)  # the guard is still there: the sandbox adds to it
+        box = s["sandbox"]
+        # on, without a prompt per sandboxed command; fails closed: no sandbox, no session (a host
+        # without bwrap), and no `dangerouslyDisableSandbox` retry outside it
+        self.assertEqual({k: box[k] for k in ("enabled", "autoAllowBashIfSandboxed", "failIfUnavailable",
+                                              "allowUnsandboxedCommands")},
+                         {"enabled": True, "autoAllowBashIfSandboxed": True, "failIfUnavailable": True,
+                          "allowUnsandboxedCommands": False})
+        fs = box["filesystem"]
+        root = self.root.resolve()
+        temps = dict.fromkeys([str(Path("/tmp").resolve()), str(Path(tempfile.gettempdir()).resolve())])
+        gits = [str(root / ".git"), str(pub / ".git")]
+        self.assertEqual(fs["allowWrite"], [*temps, *gits, str(root / "tasks" / "items"), str(root / "tasks" / "epics"),
+                                            str(root / "tasks" / "runs" / "history.jsonl"),
+                                            "~/.cache", "~/Library/Caches", "~/.npm", "~/.cargo/registry",
+                                            "~/.cargo/git", "~/go/pkg/mod", "~/.gradle/caches"])
+        # nothing wider: not the home folder, not runs/ (logs, incidents) or the policies file, not the checkout
+        for p in fs["allowWrite"]:
+            self.assertTrue(p.startswith("/") or (p.startswith("~/") and len(p) > 2), p)
+            self.assertNotIn(p, (str(root), str(root / "tasks"), str(root / "tasks" / "runs"), "~/"))
+        # hooks and config would run code in the dispatcher, outside any sandbox
+        self.assertEqual(fs["denyWrite"], [f"{g}/{x}" for g in gits for x in ("hooks", "config")])
+        for cred in ("~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc", "~/.npmrc", "~/.pypirc"):
+            self.assertIn(cred, fs["denyRead"])
+        # registries for a build's dependencies, loopback for a suite's local servers, and no forge:
+        # the keychain's credential helper would let a push through
+        net = box["network"]
+        self.assertIn("pypi.org", net["allowedDomains"])
+        self.assertIn("registry.npmjs.org", net["allowedDomains"])
+        self.assertFalse([d for d in net["allowedDomains"] if "github" in d or "gitlab" in d or "*" in d])
+        self.assertTrue(net["allowLocalBinding"])
+
+    def test_read_only_agents_get_no_sandbox(self):
+        s = self.settings(read_only=True)
+        self.assertNotIn("sandbox", s)
+        self.assertIn("--read-only", s["hooks"]["PreToolUse"][0]["hooks"][0]["command"])

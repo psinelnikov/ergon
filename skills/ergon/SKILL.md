@@ -515,6 +515,19 @@ What a dispatched worker must know:
   the trunk. A headless `claude -p --agent task-<tier>` works it there. The project's `worker_rules`
   and policies file are inlined into its prompt; only a human writes the policies file (propose one
   with a `POLICY: <title> — <why>` line before the RESULT line).
+- **Its Bash runs sandboxed** (Claude Code's `sandbox` settings, `worker.worker_sandbox()`: seatbelt
+  on macOS, bwrap on Linux). Writes reach only its worktree (companion worktrees sit inside it),
+  temp (`$TMPDIR`, `/tmp`, the dispatcher's temp dir), tool caches (`~/.cache`, `~/Library/Caches`,
+  `~/.npm`, cargo, go and gradle caches), the git dirs a commit writes (never their `hooks/` or
+  `config`) and what `ergon set`/`new` write (`items/`, `epics/`, `runs/history.jsonl`): so a write
+  to `~/.zshrc` or `.git/hooks` is refused. Credentials can't be read: `~/.ssh`, `~/.aws`,
+  `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh` and the registries' publish tokens
+  (`~/.npmrc`, `~/.pypirc`, cargo's). The network reaches package registries (PyPI, npm, crates, Go
+  proxy) and loopback only; no forge, so no push. It fails closed: no sandbox on the host (no
+  bwrap) and the worker's session won't start, and no command retries outside it. It confines Bash
+  only: Edit and Write are left to the guard hook. A suite that opens a pty or nests its own
+  sandbox can't run those tests in there; the dispatcher's gates run outside it.
+  `tests/sandbox_check.py` checks it live.
 - **Status is the dispatcher's.** Workers never run `ergon set` (it refuses on a `task/` branch);
   they end with `RESULT: done`, `RESULT: blocked — <why>` or `RESULT: asking`. Work they find but
   don't do goes on `FOUND: <title> — <why>` lines before the RESULT line, each followed by at least

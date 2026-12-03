@@ -188,6 +188,7 @@ class TestPremiseAcrossGates(DispatchProject):
         self.ergon("new", "task", "Mixed", "--tier", "haiku")
         stamp(self.task_file("T-001"))
 
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_runtime_then_review_fail_gets_no_premise_round(self):
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
@@ -285,6 +286,7 @@ class TestReviewRounds(DispatchProject):
         self.assertEqual(est(), 17.0)  # T-002 (unreviewed) adds only its worker
         self.assertEqual(self.calls(), [])
 
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_fail_then_fix_then_pass_lands(self):
         self.env["FAKE_REVIEWS"] = "REPRO: false\nREVIEW: fail — no test for the empty list|REVIEW: pass"
         out = self.ergon("dispatch").stdout
@@ -316,6 +318,7 @@ class TestReviewRounds(DispatchProject):
         self.assertEqual(haiku[:4], ["haiku", "1", "1", "0"])  # a fix round isn't another run
         self.assertEqual(haiku[5], "$0.06")
 
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_fails_every_round_then_blocks_with_all_reasons(self):
         self.env["FAKE_REVIEWS"] = "REPRO: false\nREVIEW: fail — first gap|REPRO: false\nREVIEW: fail — second gap|REPRO: false\nREVIEW: fail — third gap"
         out = self.ergon("dispatch").stdout
@@ -356,6 +359,7 @@ class TestReviewRounds(DispatchProject):
                 self.assertNotIn("fix round", self.task_file("T-001").read_text())
                 self.assertEqual(self.rows("resumed"), [])
 
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_budget_cap_stops_the_loop(self):
         # A round costs $0.03 (worker $0.01, review $0.02). After round 2: $0.06 spent, and a
         # third round would take it to $0.09, past $0.07.
@@ -372,6 +376,7 @@ class TestReviewRounds(DispatchProject):
         self.assertIn("gap (review log", self.task_file("T-001").read_text())
         self.assertIn("; no fix round 1: $0.03 spent", self.task_file("T-001").read_text())
 
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_relocated_config_dir_is_read(self):
         # Claude Code keeps transcripts under $CLAUDE_CONFIG_DIR/projects when that is set: the fix
         # round still finds the worker's and resumes it, and nothing lands under ~/.claude.
@@ -384,6 +389,7 @@ class TestReviewRounds(DispatchProject):
         self.assertTrue(any((config / "projects").iterdir()))
         self.assertFalse((Path(self.env["HOME"]) / ".claude").exists())
 
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_stale_or_heavy_session_starts_fresh(self):
         cases = [("stale", {"FAKE_TRANSCRIPT_AGE": "4000"}, "its last request was 67 min ago, so its prompt cache "
                   "has likely expired (review_resume_secs = 3300)"),
@@ -408,6 +414,7 @@ class TestReviewRounds(DispatchProject):
                 self.assertEqual(d[1]["fresh_because"], why)
                 self.assertIn(f"fresh session ({why})", out)
 
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_fix_that_commits_nothing_blocks(self):
         self.env.update(FAKE_REVIEWS="REPRO: false\nREVIEW: fail — gap|REVIEW: pass", FAKE_FIX_NOTHING="1")
         out = self.ergon("dispatch").stdout

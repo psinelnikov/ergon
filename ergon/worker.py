@@ -6,6 +6,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -56,13 +57,79 @@ def worker_agents():
     return out
 
 
+# T-464: what a worker's sandboxed Bash may reach beyond its cwd (the task's worktree, which
+# holds its companion worktrees too, prepare()) and the per-user $TMPDIR the sandbox sets; both
+# are Claude Code's defaults. Tool caches a build or test run fills:
+SANDBOX_CACHES = ["~/.cache", "~/Library/Caches", "~/.npm", "~/.cargo/registry", "~/.cargo/git",
+                  "~/go/pkg/mod", "~/.gradle/caches"]
+# Credentials: a worker never pushes, publishes, signs or SSHes, so its shell never reads them. The
+# registries' publish tokens are here because their domains are allowed below.
+SANDBOX_DENY_READ = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc", "~/.git-credentials", "~/.config/gh",
+                     "~/.npmrc", "~/.pypirc", "~/.cargo/credentials", "~/.cargo/credentials.toml"]
+# Network: package registries only, so a build can fetch its dependencies; tests fetch nothing.
+# No forge (github.com and the like): git's credential helper (the keychain) would let a push
+# through, and a worker never pushes. Loopback is open (allowLocalBinding): a test suite that
+# starts a local server (ergon's own `serve` tests do) must be able to listen and connect.
+SANDBOX_DOMAINS = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "registry.yarnpkg.com",
+                   "crates.io", "index.crates.io", "static.crates.io", "proxy.golang.org", "sum.golang.org"]
+
+
+def _git_common_dir(path):
+    """The .git directory a checkout's worktrees share (objects, refs, worktrees/<name>)."""
+    try:
+        return Path(_gitops.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=path))
+    except _gitops.GitError:
+        return Path(path) / ".git"
+
+
+def worker_sandbox():
+    """Claude Code's `sandbox` settings for a worker's Bash calls (T-464): seatbelt on macOS, bwrap
+    on Linux confine each command's writes, reads and network, which the guard (it reads the
+    command's text) can't see. Bash only: Edit/Write stay covered by the guard alone.
+
+    Invariants the tests hold:
+    - writes reach the cwd (the worktree and its companion worktrees), temp ($TMPDIR, /tmp, the
+      dispatcher's own temp dir), the caches above, the git dirs commits need (main and companion checkouts', minus hooks/ and config:
+      either would run code in the dispatcher, outside any sandbox), and the state `ergon set` /
+      `ergon new` write (items/, epics/, runs/history.jsonl; not the rest of runs/, not policies);
+    - failIfUnavailable: a host where the sandbox can't start (no bwrap) fails the worker at
+      startup instead of running its shell open: it fails closed;
+    - allowUnsandboxedCommands is off, so `dangerouslyDisableSandbox` can't retry a refused command
+      outside the sandbox, and (as a --settings value) a repo's own .claude/settings*.json can't
+      widen what's set here."""
+    # Paths resolved: seatbelt matches real paths, so "/tmp" (macOS: a symlink to /private/tmp)
+    # as written lets nothing through (tests/sandbox_check.py showed it).
+    gits = list(dict.fromkeys([_git_common_dir(_config.HOME).resolve()] +
+                              [_git_common_dir(c["path"]).resolve() for c in _config.COMPANIONS]))
+    # Temp: the sandbox points $TMPDIR at its own folder, but /tmp is hard-coded by many tools and
+    # macOS mktemp uses the per-user temp dir (/var/folders/…/T), which is this process's own.
+    temps = dict.fromkeys(str(Path(p).resolve()) for p in ("/tmp", tempfile.gettempdir()))
+    return {
+        "enabled": True,
+        "autoAllowBashIfSandboxed": True,
+        "failIfUnavailable": True,
+        "allowUnsandboxedCommands": False,
+        "filesystem": {
+            "allowWrite": [*temps, *map(str, gits), str(_config.ITEMS.resolve()), str(_config.EPICS.resolve()),
+                           str(_history.path().resolve()), *SANDBOX_CACHES],
+            "denyWrite": [str(g / x) for g in gits for x in ("hooks", "config")],
+            "denyRead": list(SANDBOX_DENY_READ),
+        },
+        "network": {"allowedDomains": list(SANDBOX_DOMAINS), "allowLocalBinding": True},
+    }
+
+
 def worker_settings(read_only=False):
-    """The --settings that install the guard hook. read_only (the breakdown and diagnosis agents',
-    never a worker's): the guard sees every tool call and refuses anything that may write
-    (gates.read_only_reason)."""
+    """The --settings that install the guard hook, and for a worker the Bash sandbox
+    (worker_sandbox). read_only (the breakdown and diagnosis agents', never a worker's): the guard
+    sees every tool call and refuses anything that may write (gates.read_only_reason), so they
+    get no sandbox."""
     cmd = f'python3 "{_config.PKG}" hook guard --worker{" --read-only" if read_only else ""} --project "{_config.HOME}"'
-    return json.dumps({"hooks": {"PreToolUse": [
-        {"matcher": "*" if read_only else _gates.GUARD_TOOLS, "hooks": [{"type": "command", "command": cmd}]}]}})
+    out = {"hooks": {"PreToolUse": [
+        {"matcher": "*" if read_only else _gates.GUARD_TOOLS, "hooks": [{"type": "command", "command": cmd}]}]}}
+    if not read_only:
+        out["sandbox"] = worker_sandbox()
+    return json.dumps(out)
 
 
 def worker_rules():

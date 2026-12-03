@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
 import forkcli  # noqa: E402
-from test_ergon import DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
+from test_ergon import DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, has_pty, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
 
 
 class TestDispatchHelp(Project):
@@ -2409,6 +2409,8 @@ class TestAccept(DispatchProject):
 
     def human(self, *args, answer="y"):
         """Run ergon the way a human does: on a terminal of its own, answering the [y/N] prompt."""
+        if not has_pty():
+            self.skipTest("no pseudo-terminal here (a dispatched worker's sandboxed Bash, T-464)")
         import pty
         pid, fd = pty.fork()
         if pid == 0:

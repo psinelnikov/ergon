@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import ARGV_LOG_CLAUDE, DispatchProject, ERGON, approve_epic, dispatch_json, history, next_second, sh, skill_docs, stamp, wait_dispatch_json  # noqa: E402
+from test_ergon import ARGV_LOG_CLAUDE, DispatchProject, ERGON, approve_epic, dispatch_json, has_repro_sandbox, history, next_second, sh, skill_docs, stamp, wait_dispatch_json  # noqa: E402
 import test_dispatch  # noqa: E402
 import test_dispatch  # noqa: E402
 
@@ -652,6 +652,7 @@ class TestUsageLimit(DispatchProject):
         self.assertIn("- DECIDED: kept the name — it was there — a.py:1\n", review)
         self.assertEqual(len(self.rows("decided")), 1)  # the review rerun runs no worker
 
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_fix_round_hit_parks_at_that_round(self):
         cfg = self.root / ".ergon.toml"
         cfg.write_text('review = ["sonnet"]\nverify = "true"\n' + cfg.read_text())
