@@ -78,7 +78,11 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
   ergon approve ID [ID ...]    HUMAN ONLY, real terminal. An epic ID approves its brief when it's
                                proposed, or in shared mode open with no signed approval that
                                verifies (an old epic with no approved: stamp counts as approved
-                               in local mode only); otherwise it approves its proposed tasks
+                               in local mode only); otherwise it approves its proposed tasks.
+                               A task's `follow_ups: [bugfix, chore]` (shown with its brief) is
+                               signed with it: in shared mode or with [signing], its FOUND
+                               follow-ups in those categories inherit the approval (direct
+                               ones only; a human writes the field, set and the guard refuse it)
   ergon reject ID --reason R   HUMAN ONLY. proposed -> dropped; review -> ready (the reason is
                                what the next worker is shown; branch and worktree are kept).
                                An epic ID drops its brief when it's proposed (its tasks stay

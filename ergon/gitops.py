@@ -748,9 +748,16 @@ class Approvals:
         return None
 
     def approval_problem(self, t):
-        """Why t's approval doesn't verify, or None if it does."""
+        """Why t's approval doesn't verify, or None if it does. An `auto` stamp (T-486) carries no
+        signature of its own: it verifies when it holds by delegation (tasks.approval_of), i.e.
+        its parent's signed brief lists its category in `follow_ups:` and that parent's own
+        signed approval verifies here. Invariant: that parent is human-approved, so this doesn't
+        recurse past one level."""
         if self.error:
             return self.error
+        if _tasks.is_auto(t) and not _tasks.is_epic(t):
+            why = _tasks.approval_of(t, _tasks.load(_config.ITEMS), apr=self)[2]
+            return why and f"no signed approval, and its auto stamp doesn't hold by delegation: {why}"
         tid, d = t["id"], brief_key(t)
         self.load(tid)
         who, need = self.signers(t), self.needed(t)
@@ -775,6 +782,8 @@ class Approvals:
         latest), or None if it doesn't verify."""
         if self.approval_problem(t):
             return None
+        if _tasks.is_auto(t):  # T-486: held by delegation, so the auto stamp is what verifies
+            return str(t.get("approved")).strip()
         who = self.signers(t)
         names = " and ".join(n for _, n, _ in who)
         return f"{names} {max(d for _, _, d in who)} {shown(brief_key(t))}"

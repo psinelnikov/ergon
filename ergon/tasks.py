@@ -318,7 +318,8 @@ def brief_digest(t, version=None):
     are in it, so writing one after approval un-approves the task. So are a harden task's incidents
     (`harden:`, as a set) and the gate its proof replays them on (`harden_layer:`, `static` when
     unset), since together they are what the task must prove it catches. So are the files a task
-    may add a suppression marker to (`suppress_ok:`, as a set, T-160), and the `## Options` section
+    may add a suppression marker to (`suppress_ok:`, as a set, T-160), the follow-up categories it
+    delegates approval to in signed modes (`follow_ups:`, as a set, T-486), and the `## Options` section
     with its `Chosen:` line (E-006): a choice is made before approval, and the approval covers it.
     Each goes in only when set (the layer only with incidents, as it does nothing without them), so
     a task that has none of these keeps the digest it had before they counted. An epic's Why and
@@ -370,6 +371,9 @@ def _digest_fields(t):
     suppress_ok = sorted(set(_weakening.suppress_ok_paths(t)))
     if suppress_ok:
         doc["suppress_ok"] = suppress_ok
+    follow_ups = delegated(t)  # T-486: only when set, so a brief without one keeps its digest
+    if follow_ups:
+        doc["follow_ups"] = follow_ups
     return doc
 
 
@@ -1369,13 +1373,42 @@ def two_person(t):
 #      root, is at most follow_up_depth (a follow-up of a human-approved task is depth 1; 0: off);
 #   5. approvals aren't signed (neither shared mode nor [signing]): a signed approval covers one
 #      task's digest, and a parent's signature can't vouch for a task that didn't exist when it
-#      was signed;
+#      was signed. Unless (T-486) the parent's signed brief delegates: its `follow_ups:` lists
+#      the follow-up's category, so the signature covers that intent. Then also: the parent is
+#      human-approved and its own approval verifies (every signature [[two_person]] asks for),
+#      so delegation reaches direct children only (an auto stamp holds no key to delegate with),
+#      and the follow-up itself matches no [[two_person]] rule;
 #   6. its Done when section isn't empty: nothing to work or review against otherwise.
 # The guard refuses an agent's edit to category: or touches: of an auto-approved task, so a
-# follow-up can't be relabelled or widened after it was approved.
+# follow-up can't be relabelled or widened after it was approved, and any agent write of
+# `follow_ups:`, so only a human delegates (and, being in the digest, re-signs to change it).
 
 AUTO_CATEGORIES = ("bugfix", "refactor", "chore")
 AUTO_STAMP = re.compile(r"^auto (\S+) follow-up of (T-\d+) \(root (T-\d+), (.*)\)$")
+FOLLOW_UPS_KEY = "follow_ups"  # T-486: the frontmatter key; written by a human only
+
+
+def delegated(t):
+    """The follow-up categories t's `follow_ups:` delegates approval to (T-486), sorted, no
+    duplicates; [] when it has none. A flow list, a block list or one bare name all read."""
+    v = t.get(FOLLOW_UPS_KEY) or []
+    if not isinstance(v, list):
+        v = str(v).strip().strip("[]").split(",")
+    return sorted({str(x).strip() for x in v if str(x).strip()})
+
+
+def signed_mode():
+    """`shared mode` or `[signing]` when approvals are signed, else None (unsigned local mode)."""
+    return "shared mode" if _config.SHARED else "[signing]" if _config.SIGNING else None
+
+
+def signed_problem(t, apr=None):
+    """Why t's own signed approval doesn't verify, or None (always None in unsigned local mode).
+    apr: an Approvals to ask, or None to read them now."""
+    if not signed_mode():
+        return None
+    apr = apr or _gitops.approvals()
+    return apr.approval_problem(t) if apr else "approvals can't be verified"
 
 
 def is_auto(t):
@@ -1383,13 +1416,21 @@ def is_auto(t):
     return str(t.get("approved") or "").startswith("auto ")
 
 
-def auto_problem(t):
-    """Why t, as filed, can't be approved by inheritance (conditions 1, 2, 3, 5 and 6), or None."""
-    if _config.SHARED:
-        return "shared mode: approvals must be signed by an approver"
-    if _config.SIGNING:
-        return "[signing]: approvals must be signed by an approver"
+def auto_problem(t, parent=None):
+    """Why t, as filed, can't be approved by inheritance (conditions 1, 2, 3, 5 and 6), or None.
+    parent: the task its source: names, whose `follow_ups:` may delegate in a signed mode (5);
+    whether the parent's own approval holds is approval_of's and auto_approval's to check."""
     cat = str(t.get("category") or "").strip()
+    mode = signed_mode()
+    if mode and (parent is None or cat not in delegated(parent)):
+        return f"{mode}: approvals must be signed by an approver" + (
+            f", and {parent['id']}'s brief delegates no {cat or '(empty)'} follow-ups (`follow_ups:`)"
+            if parent is not None else "")
+    if mode and is_auto(parent):
+        return (f"{mode}: its parent {parent['id']} was approved by inheritance, so its `follow_ups:` "
+                f"delegates nothing (only a signed approval does)")
+    if mode and two_person(t):
+        return f"{mode}: it matches a [[two_person]] rule, so its own approvers sign it"
     if cat not in AUTO_CATEGORIES:
         return f"category {cat or '(empty)'} is a feature: a human approves it"
     if t.get("tier") not in TIERS or t.get("tier") == "human":
@@ -1406,11 +1447,12 @@ def auto_problem(t):
     return None
 
 
-def approval_of(t, tasks, _seen=()):
+def approval_of(t, tasks, _seen=(), apr=None):
     """How t's approval stands: (root ID, depth, None) when it holds, depth 0 for a human stamp
     and n for an `auto` stamp n follow-ups from its human-approved root; else (None, None, why).
     An auto stamp holds only if the task as filed meets conditions 1-6, it names the task's
-    source: as its parent and category: as its category, and that parent's approval holds too."""
+    source: as its parent and category: as its category, and that parent's approval holds too
+    (in a signed mode: its signed approval verifies, asked of `apr` or of approvals read now)."""
     stamp = str(t.get("approved") or "").strip()
     if not stamp:
         return None, None, "not approved"
@@ -1428,30 +1470,47 @@ def approval_of(t, tasks, _seen=()):
         return None, None, f"stamped as a {cat} follow-up, but category is {t.get('category') or '(empty)'}"
     if parent != str(t.get("source") or "").strip():
         return None, None, f"stamped as a follow-up of {parent}, but source is {t.get('source') or '(empty)'}"
-    why = auto_problem(t)
+    why = auto_problem(t, tasks.get(parent))
     if why:
         return None, None, why
     if parent not in tasks:
         return None, None, f"its parent {parent} doesn't exist"
-    root, depth, why = approval_of(tasks[parent], tasks, _seen + (t.get("id"),))
+    root, depth, why = approval_of(tasks[parent], tasks, _seen + (t.get("id"),), apr)
     if why:
         return None, None, f"its parent {parent} isn't approved ({why})"
+    why = signed_problem(tasks[parent], apr)  # T-486: a human-approved parent, so no recursion
+    if why:
+        return None, None, f"its parent {parent}'s signed approval doesn't verify ({why})"
     if depth + 1 > _config.FOLLOW_UP_DEPTH:
         return None, None, f"depth {depth + 1} is past follow_up_depth = {_config.FOLLOW_UP_DEPTH}"
     return root, depth + 1, None
 
 
-def auto_approval(t, parent, tasks):
+def auto_approval(t, parent, tasks, apr=None):
     """Is t, a follow-up `parent` found, approved by inheritance as it is filed? (stamp, root ID,
-    depth), or None when it waits at proposed for a human. tasks: the ancestors to walk."""
-    if auto_problem(t):
+    depth, extra history fields), or None when it waits at proposed for a human. tasks: the
+    ancestors to walk. In a signed mode the stamp names the approvers whose signatures verify on
+    the parent and the parent's signed digest, and the extra fields say which category the
+    parent's `follow_ups:` delegated under which digest, so a review can hold what landed to it."""
+    if auto_problem(t, parent):
         return None
-    root, depth, why = approval_of(parent, tasks)
+    root, depth, why = approval_of(parent, tasks, apr=apr)
     if why or depth + 1 > _config.FOLLOW_UP_DEPTH:
         return None
-    root_task = parent if root == parent.get("id") else tasks.get(root) or {}
-    by = re.sub(r"\s*sha256(?:v2)?:\S+\s*$", "", str(root_task.get("approved") or "")).strip()
-    return f"auto {t['category']} follow-up of {parent['id']} (root {root}, {by})", root, depth + 1
+    extra = {}
+    if signed_mode():
+        apr = apr or _gitops.approvals()
+        if signed_problem(parent, apr):
+            return None
+        who = apr.signers(parent)
+        key = _gitops.brief_key(parent)
+        by = f"{' and '.join(n for _, n, _ in who)} {max(d for _, _, d in who)}"
+        by += f", delegated {t['category']} by follow_ups: of {_gitops.shown(key)}"
+        extra = {"delegated": t["category"], "parent_digest": key}
+    else:
+        root_task = parent if root == parent.get("id") else tasks.get(root) or {}
+        by = re.sub(r"\s*sha256(?:v2)?:\S+\s*$", "", str(root_task.get("approved") or "")).strip()
+    return f"auto {t['category']} follow-up of {parent['id']} (root {root}, {by})", root, depth + 1, extra
 
 
 def follow_ups(t, tasks, open_only=True):
@@ -2731,7 +2790,7 @@ def lint(warns=None):
         elif t.get("status") in NEEDS_APPROVAL and not t.get("approved"):
             errs.append(f"{where}: status {t['status']} without a human `approved:` stamp")
         elif is_auto(t) and t.get("status") not in ("done", "dropped"):
-            why = approval_of(t, tasks)[2]
+            why = approval_of(t, tasks, apr=apr)[2]
             if why:
                 errs.append(f"{where}: its `approved: auto …` stamp doesn't hold: {why}; a human edits it "
                             f"back to proposed (status and approved:) and approves it, or drops it")
@@ -2772,6 +2831,14 @@ def lint(warns=None):
         for x in _weakening.suppress_ok_paths(t):  # T-160: a file, named on purpose
             if any(ch in x for ch in "*?["):
                 errs.append(f"{where}: suppress_ok: {x!r} is a glob; it names files one by one (a glob exempts nothing)")
+        if delegated(t) and is_auto(t) and t.get("status") not in ("done", "dropped"):  # T-486
+            errs.append(f"{where}: follow_ups: on a task approved by inheritance delegates nothing: an auto stamp "
+                        f"holds no key to delegate with (delegation covers a signed task's direct follow-ups only); "
+                        f"a human removes it")
+        for x in delegated(t):
+            if x not in AUTO_CATEGORIES:
+                errs.append(f"{where}: follow_ups: {x!r} isn't a category a follow-up can inherit approval in "
+                            f"({', '.join(AUTO_CATEGORIES)})")
         if t.get("status") != "dropped":  # E-006: the options and the human's choice among them
             errs += [f"{where}: {why}" for why in options_problems(t)]
             errs += [f"{where}: {why}" for why in single_lint(t)]

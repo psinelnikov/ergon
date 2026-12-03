@@ -79,6 +79,10 @@ def setf(args):
             raise SystemExit("`suppress_ok:` names the files the weakening check lets a task add a suppression "
                              "marker to, so set won't write it: a human edits the task file (it's in the brief "
                              "digest, so an approved task needs approving again)")
+        if key == _tasks.FOLLOW_UPS_KEY:  # T-486: delegates approval of follow-ups in a signed mode
+            raise SystemExit("`follow_ups:` delegates approval of a task's follow-ups to its signature, so set "
+                             "won't write it: a human edits the task file (it's in the brief digest, so an "
+                             "approved task needs approving again)")
         if is_task and key == "pin":
             raise SystemExit("`pin:` is human-only: use `ergon pin ID first|last|clear` from a real terminal")
         if is_task and key in ("asking", "answered"):
@@ -517,6 +521,9 @@ def approve(args):
             print(f"      verify: {str(t['verify']).strip()}  (replaces the runtime gate)")
         if _tasks.prove_off(t):
             print("      prove: no  (skips the red-on-base proof)")
+        if _tasks.delegated(t):  # T-486: the delegation is signed with the brief, so show it
+            print(f"      follow_ups: {', '.join(_tasks.delegated(t))}  (its follow-ups in these categories "
+                  f"inherit this approval)")
         if _tasks.choice_text(t):  # the choice is part of what the approval approves
             print(f"      chosen {_tasks.choice_text(t)}")
     n_epics = sum(map(_tasks.is_epic, todo))
@@ -4519,6 +4526,11 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     if fm_value(fb, "suppress_ok") != fm_value(fa, "suppress_ok"):
         return ("`suppress_ok:` names the files the weakening check lets a task add a suppression marker to, "
                 "so a human writes, changes or removes it by editing the task file")
+    # follow_ups: delegates approval of a task's follow-ups to its signed approval (T-486): refused
+    # by `set` whatever the value, and the same edit by hand here, a new file arriving with one included.
+    if fm_value(fb, _tasks.FOLLOW_UPS_KEY) != fm_value(fa, _tasks.FOLLOW_UPS_KEY):
+        return ("`follow_ups:` delegates approval of a task's follow-ups (by category) to its signed approval, "
+                "so a human writes, changes or removes it by editing the task file")
     # A new task or epic file starts proposed: in local mode an open epic with no stamp counts as
     # approved (nothing verifies one), so an agent's new EPIC.md can't be open.
     if fb.get("status", "") != fa.get("status", "") and not (not before and fa.get("status") == "proposed"):
@@ -4641,6 +4653,8 @@ def fm_value(fm, key):
     entries (weakening.touch_key), so reordering or re-spacing the list changes nothing; anything
     else stripped."""
     val = fm.get(key, "")
+    if key == _tasks.FOLLOW_UPS_KEY:  # category names: a set, as the digest reads them
+        return frozenset(_tasks.delegated({key: val}))
     if key not in ("touches", "suppress_ok"):
         return ", ".join(val) if isinstance(val, list) else val.strip()
     if not isinstance(val, list):

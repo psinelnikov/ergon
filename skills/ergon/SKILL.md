@@ -96,9 +96,9 @@ The full rule, every case included, is in `approval.md`. In short:
 - **One exception: follow-ups that aren't features.** A dispatched worker's FOUND line is filed
   straight to `ready`, approved by inheritance (`approved: auto …`), only if it is a `bugfix`,
   `refactor` or `chore`, not `human`, has non-empty `touches:` outside every `[[protect]]` rule, is
-  within `follow_up_depth` (default 3), approvals aren't signed, its `## Done when` isn't empty, and
-  the run that found it finished `done`. A feature always waits for a human. `ergon check` holds an
-  `auto` stamp to these conditions. Details: `approval.md`.
+  within `follow_up_depth` (default 3), approvals are unsigned or the finder's signed `follow_ups:`
+  lists its category, its `## Done when` isn't empty, and the run that found it finished `done`.
+  `check` holds `auto` stamps to them. Details: `approval.md`.
 - **Agents never write `approved:`, never set `status: ready` on a proposed task, and never work a
   task that isn't `ready`.** The guard hook (`ergon hook guard`) refuses agent edits of a task
   file's `status:`, `approved:`, `asking:`, `answered:`, `pin:` or `Chosen:` line or an

@@ -158,8 +158,9 @@ def file_found(t, found, epics, vouch=True):
     """Create each FOUND line a worker emitted as a task: its TIER line's tier or the finder's, same epic and a
     source: of the task that found it. It is `proposed`, unless it is approved by inheritance from t
     (tasks.auto_approval: a bugfix, refactor or chore, not human, declared touches none of them
-    protected, within follow_up_depth, local mode): then it is `ready` with an `auto …` stamp and an
-    `approved` history row by auto. vouch=False files every one proposed (the run that found them
+    protected, within follow_up_depth; in a signed mode only when t's signed brief delegates its
+    category in `follow_ups:`, T-486): then it is `ready` with an `auto …` stamp and an `approved`
+    history row by auto (naming the delegated category and t's signed digest, in a signed mode). vouch=False files every one proposed (the run that found them
     didn't finish done or held for accept, so no reviewer passed what it reported). Returns
     [(id, title, status)]. Caller holds the state lock."""
     made = []
@@ -220,7 +221,7 @@ def file_found(t, found, epics, vouch=True):
         _history.record("created", meta, tier=meta["tier"], title=title, source=t["id"], by="found", vouch=bool(vouch))
         if auto:
             _history.record("approved", meta, by="auto", tier=meta["tier"], category=meta["category"],
-                            parent=t["id"], root=auto[1], depth=auto[2], **_weakening.approval_record(meta))
+                            parent=t["id"], root=auto[1], depth=auto[2], **auto[3], **_weakening.approval_record(meta))
         made.append((tid, title, meta["status"]))
     return made
 
@@ -250,7 +251,7 @@ def inherit_after_fill(tid):
         t["tier_why"] = f"tier of the task that found it ({parent['id']})"
     _tasks.dump(t, _tasks.TASK_KEYS)
     _history.record("approved", t, by="auto", tier=t["tier"], category=t["category"],
-                    parent=parent["id"], root=auto[1], depth=auto[2], **_weakening.approval_record(t))
+                    parent=parent["id"], root=auto[1], depth=auto[2], **auto[3], **_weakening.approval_record(t))
     return True
 
 

@@ -2078,3 +2078,184 @@ class TestDigestVersionsSignedLocal(DispatchProject):
             self.assertNotIn(G.ended_digest("reject", epic), msgs[0].read_text())
         self.assertEqual([T.digest_version(T.parse(p)) for p in sorted((self.root / "tasks" / "epics").glob("*/EPIC.md"))],
                          [1, 2])
+
+
+class TestFollowUpsSignedLocal(DispatchProject):
+    """T-486, [signing] in local mode: a signed brief's `follow_ups:` delegates approval of its direct
+    FOUND follow-ups in the categories it lists; nothing else inherits."""
+    config = TestDigestVersionsSignedLocal.config
+    FOUND = "Fix X — y breaks\nTOUCHES: a.py\nDONE WHEN: ok\nCATEGORY: {}"
+
+    def setUp(self):
+        super().setUp()
+        self.env["ERGON_ASK_STDIN"] = "1"
+        self.keys = Path(self.tmp.name) / "keys"
+        shutil.copytree(throwaway_keys(), self.keys)
+        (self.root / ".ergon").mkdir()
+        (self.root / ".ergon" / "approvers").write_text(
+            f'a@example.com namespaces="ergon" {(self.keys / "a.pub").read_text().strip()}\n')
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "approvers", cwd=self.root)
+        sh("git", "config", "user.signingkey", str(self.keys / "a.pub"), cwd=self.root)
+        self.ergon("new", "task", "Source", "--tier", "sonnet")
+
+    def delegate(self, tid="T-001", value="[bugfix]"):
+        """What a human does by hand: write `follow_ups:` into tid's frontmatter."""
+        f = self.task_file(tid)
+        f.write_text(f.read_text().replace("\ntier_why:", f"\nfollow_ups: {value}\ntier_why:", 1))
+
+    def found(self, *categories):
+        self.env.update(FAKE_FOUND="|".join(self.FOUND.format(c) for c in categories))
+        return self.ergon("dispatch", "--ids", "T-001").stdout
+
+    def digest(self, tid="T-001"):
+        from ergon import tasks as T
+        return T.brief_digest(T.parse(self.task_file(tid)))
+
+    def test_the_digest_moves_only_when_follow_ups_is_set(self):
+        from ergon import tasks as T
+        t = T.parse(self.task_file("T-001"))
+        before = T.brief_digest(t)
+        self.assertEqual(T.brief_digest(dict(t, follow_ups=[])), before)  # empty: as if absent
+        one = T.brief_digest(dict(t, follow_ups=["chore", "bugfix"]))
+        self.assertNotEqual(one, before)
+        self.assertEqual(T.brief_digest(dict(t, follow_ups=["bugfix", "chore", "bugfix"])), one)  # a set
+        self.assertEqual(T.brief_digest(dict(t, follow_ups="bugfix, chore")), one)
+        self.assertNotEqual(T.brief_digest(dict(t, follow_ups=["bugfix"])), one)
+
+    def test_a_delegated_category_inherits_and_the_rest_waits(self):
+        from test_ergon import history
+        self.delegate()
+        r = self.ergon("approve", "T-001", inp="y\n")
+        self.assertIn("follow_ups: bugfix  (its follow-ups in these categories inherit this approval)", r.stdout)
+        d = self.digest()
+        out = self.found("bugfix", "chore")
+        self.assertEqual(self.status("T-001"), "done", out)
+        text = self.task_file("T-002").read_text()
+        self.assertEqual(self.status("T-002"), "ready", text)
+        self.assertRegex(text, r"\napproved: auto bugfix follow-up of T-001 \(root T-001, a@example\.com \d{4}-\d\d-\d\d, "
+                               rf"delegated bugfix by follow_ups: of sha256:{d[:8]}\)\n")
+        self.assertEqual(self.status("T-003"), "proposed")  # chore isn't delegated
+        row = [r for r in history(self.root) if r["task"] == "T-002" and r["event"] == "approved"]
+        self.assertEqual([(r["by"], r["category"], r["delegated"], r["parent_digest"]) for r in row],
+                         [("auto", "bugfix", "bugfix", d)])
+        self.assertFalse([r for r in history(self.root) if r["task"] == "T-003" and r["event"] == "approved"])
+        self.assertIn("  T-002  ", self.ergon("next").stdout)
+        self.ergon("check")
+        self.assertIn("would run  T-002", self.ergon("dispatch", "--dry-run").stdout)
+        # the parent's brief edited after it was signed: the delegation goes with its approval
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("## What\n", "## What\nAnd more.\n", 1))
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("T-002: ready, but its approval doesn't verify: no signed approval, and its auto stamp doesn't "
+                      "hold by delegation: its parent T-001's signed approval doesn't verify (brief changed", r.stdout)
+        self.assertNotIn("would run  T-002", self.ergon("dispatch", "--dry-run").stdout)
+
+    def test_without_follow_ups_or_with_it_added_after_signing_nothing_inherits(self):
+        self.ergon("approve", "T-001", inp="y\n")
+        self.delegate()  # after approval: the digest moved, so T-001 itself no longer counts
+        r = self.ergon("check", check=False)
+        self.assertIn("T-001: ready, but its approval doesn't verify: brief changed after approval", r.stdout)
+        self.assertIn("skipped  T-001  approval doesn't verify", self.ergon("dispatch", "--dry-run").stdout)
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("follow_ups: [bugfix]\n", ""))  # back to what was signed
+        self.found("bugfix")
+        self.assertEqual(self.status("T-002"), "proposed")
+        self.assertRegex(self.task_file("T-002").read_text(), r"(?m)^approved:\s*$")
+
+    def test_delegation_covers_direct_follow_ups_only(self):
+        self.delegate()
+        self.ergon("approve", "T-001", inp="y\n")
+        self.found("bugfix")
+        self.assertEqual(self.status("T-002"), "ready")
+        self.ergon("check")
+        self.delegate("T-002")  # an auto-approved task has no key to delegate with
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("T-002: follow_ups: on a task approved by inheritance delegates nothing", r.stdout)
+        self.env.update(FAKE_FOUND=self.FOUND.format("bugfix"))
+        self.ergon("dispatch", "--ids", "T-002", check=False)
+        self.assertEqual(self.status("T-003"), "proposed")
+
+    def test_check_flags_a_category_that_cant_inherit(self):
+        self.delegate(value="[feature, bugfix]")
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("T-001: follow_ups: 'feature' isn't a category a follow-up can inherit approval in", r.stdout)
+        self.assertNotIn("'bugfix'", r.stdout)
+
+    def test_agents_cant_write_follow_ups(self):
+        f = self.task_file("T-001")
+        why = self.guard("Edit", {"file_path": str(f), "old_string": "\ntier_why:",
+                                  "new_string": "\nfollow_ups: [bugfix]\ntier_why:"})
+        self.assertIn("`follow_ups:` delegates approval", why or "")
+        new = f.with_name("T-009-sneak.md")  # a new task file arriving with one
+        content = f.read_text().replace("T-001", "T-009").replace("\ntier_why:", "\nfollow_ups: [chore]\ntier_why:")
+        why = self.guard("Write", {"file_path": str(new), "content": content})
+        self.assertIn("`follow_ups:` delegates approval", why or "")
+        self.delegate()
+        why = self.guard("Edit", {"file_path": str(f), "old_string": "follow_ups: [bugfix]",
+                                  "new_string": "follow_ups: [bugfix, chore]"})
+        self.assertIn("`follow_ups:` delegates approval", why or "")
+        # reordering or re-spacing the list is no change
+        self.assertIsNone(self.guard("Edit", {"file_path": str(f), "old_string": "follow_ups: [bugfix]",
+                                              "new_string": "follow_ups: [ bugfix ]"}))
+        r = self.ergon("set", "T-001", "follow_ups=chore", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("`follow_ups:` delegates approval", r.stderr)
+        self.assertIn("follow_ups: [bugfix]\n", f.read_text())
+
+
+class TestFollowUpsShared(Shared):
+    """T-486 in shared mode: an auto stamp counts (next, check, dispatch, sync's restamp) only while
+    its parent's signed brief delegates its category and the follow-up needs no two-person approval."""
+
+    counts, doesnt_count = TestSignedApprovals.counts, TestSignedApprovals.doesnt_count
+
+    def follow_up(self, tier="haiku"):
+        """T-002, a bugfix of T-001 stamped as an auto follow-up (what dispatch files)."""
+        self.ergon(self.a, "new", "task", "Fix", "--tier", tier, "--category", "bugfix", "--touches", "a.py",
+                   "--source", "T-001")
+        f = self.task(self.a, "T-002")
+        text = f.read_text().replace("status: proposed", "status: ready").replace("## Done when\n", "## Done when\n- ok\n", 1)
+        f.write_text(re.sub(r"(?m)^approved:.*$", "approved: auto bugfix follow-up of T-001 (root T-001, Tester "
+                                                   "2026-01-01, delegated bugfix by follow_ups: of sha256:00000000)", text))
+
+    def delegate(self):
+        f = self.task(self.a, "T-001")
+        f.write_text(f.read_text().replace("\ntier_why:", "\nfollow_ups: [bugfix]\ntier_why:", 1))
+
+    def test_a_delegated_follow_up_counts_and_sync_keeps_its_stamp(self):
+        self.start()
+        self.delegate()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.follow_up()
+        self.counts(self.a, "T-002")
+        r = self.ergon(self.a, "sync")
+        self.assertNotIn("restamped: T-002", r.stdout)
+        self.assertIn("approved: auto bugfix follow-up of T-001", self.task(self.a, "T-002").read_text())
+        self.ergon(self.b, "sync")
+        self.counts(self.b, "T-002")
+
+    def test_an_undelegated_follow_up_doesnt_count(self):
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.follow_up()
+        self.doesnt_count(self.a, "T-002", "no signed approval, and its auto stamp doesn't hold by delegation: shared "
+                                           "mode: approvals must be signed by an approver, and T-001's brief delegates "
+                                           "no bugfix follow-ups")
+
+    def test_a_two_person_follow_up_cant_inherit(self):
+        self.start()
+        self.delegate()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        for where in (self.a, self.b):
+            with open(where / ".ergon.toml", "a") as f:
+                f.write('\n[[two_person]]\ntiers = ["opus"]\n')
+        sh("git", "commit", "-qam", "two-person rule", "--no-verify", cwd=self.a)
+        sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
+        self.ergon(self.a, "sync")
+        self.follow_up(tier="opus")
+        self.doesnt_count(self.a, "T-002", "no signed approval, and its auto stamp doesn't hold by delegation: "
+                                           "shared mode: it matches a [[two_person]] rule, so its own approvers sign it")
