@@ -4455,7 +4455,8 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
         return POLICY_MSG
     if is_runs(path):
         return RUNS_MSG
-    why = trunk_edit_reason(path)
+    # Invariant: trunk_edit_reason is for edit tools only; a Read of a tracked file is no edit (T-480).
+    why = None if tool == "Read" else trunk_edit_reason(path)
     if why:
         return why
     why = config_edit_reason(path, tool, inp)
