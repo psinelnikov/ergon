@@ -85,7 +85,9 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   `tier:` of a task past `proposed` (part of what a human approved: changing either is a re-plan, so
   a dispatched worker ends `RESULT: blocked — re-plan: <why>`; `ergon set` refuses both from an
   agent shell or a `task/` branch too), shell writes to task files, any write to `<state>/runs/`
-  (`history.jsonl` and the run logs),
+  (`history.jsonl` and the run logs), git commands that change where the `[shared]` remote or the
+  remote the trunk tracks fetches from (`git remote set-url|rename|remove`, `remote.<name>.url` /
+  `pushurl`, `url.<base>.insteadOf`, by `git config`, `-c`, `--config-env` or `GIT_CONFIG_*`),
   `approve`/`reject`/`close`/`accept`/`answer`/`pin`/`choose`/`review -i`, and touching
   `CLAUDECODE`/`AI_AGENT`.
   Its Stop hook runs `check` once before a session ends. All of it is a speed bump, not security.
