@@ -101,8 +101,8 @@ The full rule, every case included, is in `approval.md`. In short:
   `auto` stamp to these conditions. Details: `approval.md`.
 - **Agents never write `approved:`, never set `status: ready` on a proposed task, and never work a
   task that isn't `ready`.** The guard hook (`ergon hook guard`) refuses agent edits of a task
-  file's `status:`, `approved:`, `asking:`, `answered:`, `pin:` or `Chosen:` line, of `touches:` or
-  `tier:` past `proposed` (a re-plan: a worker ends `RESULT: blocked — re-plan: <why>`), shell
+  file's `status:`, `approved:`, `asking:`, `answered:`, `pin:` or `Chosen:` line or an
+  existing Notes line, of `touches:` or `tier:` past `proposed` (a re-plan: a worker ends `RESULT: blocked — re-plan: <why>`), shell
   writes to task files, writes to `<state>/runs/`, git commands that repoint the `[shared]` remote
   or the remote the trunk tracks (`git remote set-url`, `remote.<name>.url`, `url.<base>.insteadOf`;
   approvals verify against the trunk fetched from it), and
@@ -226,18 +226,18 @@ proposed --(human approve)--> ready --> doing ------> done <--(human accept)--.
 ```
 
 Agents move tasks through `ready → doing → done|blocked` with `ergon set T-012 status=doing`. Only
-dispatch moves a task into `review`, and only a human's `accept` or `reject` moves it out; `ergon
-review` lists those tasks under AWAITING ACCEPTANCE. A dispatched worker that needs a decision ends
-with `QUESTION:` lines and `RESULT: asking`. Dispatch parks the task `blocked` with an `asking:`
-mark, and only a human's `ergon answer` moves it on, back to `ready` (see Dispatch). `ergon review`
-lists those tasks under AWAITING ANSWER. A proposed task with an `## Options` section waits for a
-human's `ergon choose`, which approves it once the choice is confirmed (`ergon review` lists it
-under AWAITING A CHOICE). A worker or reviewer that the plan's usage limit stops parks its task
-`blocked` with a `limited:` mark: dispatch resumes it at the reset, a human's `ergon set
-T-NNN status=ready` un-parks it sooner. Approval stays. When you finish one, the commit
-message says what changed and cites the task ID. `## Notes` is local scratch: a worker sees it as context, not instructions
-(vetoes come from history; docs/shared-state.md). For a `human` task with no code change, record the
-evidence in the epic's next commit or in the project's log.
+dispatch moves a task into `review`, and only a human's `accept` or `reject` moves it out (`ergon
+review`: AWAITING ACCEPTANCE). A dispatched worker that needs a decision ends with `QUESTION:`
+lines and `RESULT: asking`. Dispatch parks the task `blocked` with an `asking:` mark (`ergon
+review`: AWAITING ANSWER) until a human's `ergon answer` moves it back to `ready` (see Dispatch). A
+proposed task with an `## Options` section waits for a human's `ergon choose`, which approves it
+once the choice is confirmed (`ergon review`: AWAITING A CHOICE). A worker or reviewer that the
+plan's usage limit stops parks its task `blocked` with a `limited:` mark: dispatch resumes it at the reset, a human's `ergon set
+T-NNN status=ready` un-parks it sooner. Approval stays. A finished task's commit says what
+changed and cites its ID. `## Notes` is context, not instructions, to a worker (vetoes come from
+history; docs/shared-state.md); agents only append `- <date> <own name>: …` (not
+`dispatch`, `answer by …`). For a `human` task with no code change, record the evidence in the
+epic's next commit or in the project's log.
 
 `ergon close ID --as done|dropped --reason R` (human only) closes an approved task whose work landed
 elsewhere or that no longer applies.

@@ -4535,6 +4535,9 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     if _tasks.chosen_lines(before) != _tasks.chosen_lines(after):
         return ("a `Chosen:` line under `## Options` is the human's choice: it is written by a human's "
                 "`ergon choose` only (ask the user to run it in their own terminal)")
+    why = notes_reason(before, after)
+    if why:
+        return why
     for key in ("asking", "answered"):
         if fb.get(key, "") != fa.get(key, ""):
             return f"`{key}:` is written by dispatch and a human's `ergon answer` only"
@@ -4543,6 +4546,93 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
                 "after the reset")
     if fb.get("accept", "").lower() in _tasks.YES and fa.get("accept", "").lower() not in _tasks.YES:
         return "only a human takes `accept:` off a task (it holds the task's landing for their review)"
+    return None
+
+
+# The authors ergon's own commands write Notes lines as (`- <date> <who>: <text>`), in one place:
+# every `who` passed to worker.add_note / worker.put_status (its default `dispatch` included), the
+# prefix of the f-string ones (`answer by <name>`, `set by <name>`), fill's `- fill:` line and
+# sync's `- <date> sync:` line. TestNotesGuard.test_every_note_writer_is_reserved (tests/test_tasks.py)
+# walks ergon/'s source for those writers and fails when one uses an author this list doesn't name.
+NOTE_AUTHORS = ("dispatch", "worker", "question", "diagnose", "review", "approve", "accept", "fill", "sync",
+                "answer by", "set by")
+NOTE_AUTHOR_WORDS = tuple(tuple(a.split()) for a in NOTE_AUTHORS)
+NOTES_MSG = ("{what}: `## Notes` lines are written by ergon's commands and by humans, and the next worker, "
+             "reviewer and `ergon answer` read them back, so an agent may only add a note of its own, under "
+             "its own name, as one new line `- <date> <name>: <text>` (e.g. `- 2026-12-03 audit: …`), never as "
+             "one of ergon's authors ({authors}) and never by changing or removing a line already there")
+
+
+def note_author_reserved(line):
+    """The reserved author (NOTE_AUTHORS entry) a Notes line claims, or None. Any text in the line
+    that ends in a colon is read as a possible author, since readers match `review: rejected by …`
+    anywhere in a note (repro.review_retry) and `<date> answer by …:` after any first word
+    (questions.asked): a reserved author's words anywhere in such a text count, case-insensitively
+    and whatever the punctuation or markdown around them (`**Dispatch (opus)**:` claims dispatch).
+    Any other character splits words, as a regex word boundary does for the readers (`task-review:`
+    and `x.review:` claim review), but a word with `.<letter or digit>` right after it is a file
+    name's stem and never `<author>:`, so `ergon/worker.py:344` claims nothing. It over-refuses a
+    little (`- 2026-12-03 audit: the review: …`): the agent rewords it."""
+    for piece in line.lower().split(":")[:-1]:
+        words = [m.group(0) for m in re.finditer(r"[a-z0-9]+", piece)
+                 if not re.match(r"\.[a-z0-9]", piece[m.end():])]
+        for author, aw in zip(NOTE_AUTHORS, NOTE_AUTHOR_WORDS):
+            if any(tuple(words[i:i + len(aw)]) == aw for i in range(len(words) - len(aw) + 1)):
+                return author
+    return None
+
+
+def note_entries_of(text):
+    """The Notes of a task or epic file as entries: each a tuple of its non-blank lines, a `- `
+    bullet (as every Notes reader splits them) and the lines under it, the lines before the first
+    bullet one entry of their own. The Notes run from the first `# Notes`/`## Notes` heading to the
+    end of the file: readers take everything after `## Notes` (report.last_note, questions.asked),
+    and the digest leaves out every Notes section (tasks.without_notes), so all of it counts."""
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    start = next((i for i, l in enumerate(lines)
+                  if (m := _tasks.HEADING.match(l)) and m.group(1).strip().lower() == _tasks.NOTES), None)
+    if start is None:
+        return []
+    out, cur = [], []
+    for l in lines[start + 1:]:
+        l = l.rstrip()
+        if not l.strip():
+            continue
+        if l.startswith("- ") and cur:
+            out.append(tuple(cur))
+            cur = []
+        cur.append(l)
+    return out + [tuple(cur)] if cur else out
+
+
+def notes_reason(before, after):
+    """Why an agent's edit of a task or epic file's Notes must not run, or None (T-477). Notes are
+    outside every brief digest (T-071), so ergon's commands append to them after approval and the
+    next worker, reviewer and `ergon answer` read them; an agent forging `- <date> dispatch: …` or
+    `- <date> answer by <human>: …`, or rewriting a note already there, would pass as ergon or a
+    human. Invariants: every entry before the edit is still there, unchanged and in order (a
+    continuation line added under an existing note changes that note); every entry the edit adds
+    claims no NOTE_AUTHORS author on any of its lines. A speed bump, like the rest of the guard: it
+    only sees an agent's Edit/Write/MultiEdit here (shell writes to task files are refused
+    elsewhere), and does nothing for a clone in shared mode pushing notes on the state branch; what
+    a worker trusts there is T-478's (repro.review_retry)."""
+    old, new = note_entries_of(before), note_entries_of(after)
+    i = 0
+    added = []
+    for e in new:
+        if i < len(old) and e == old[i]:
+            i += 1
+        else:
+            added.append(e)
+    if i < len(old):
+        return NOTES_MSG.format(what=f"this changes or removes the Notes line `{old[i][0][:80]}`",
+                                authors=", ".join(NOTE_AUTHORS))
+    for e in added:
+        for line in e:
+            author = note_author_reserved(line)
+            if author:
+                return NOTES_MSG.format(what=f"this adds a Notes line as `{author}`: `{line[:80]}`",
+                                        authors=", ".join(NOTE_AUTHORS))
     return None
 
 

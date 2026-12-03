@@ -702,6 +702,22 @@ class TestEpicApproval(Project):
         # from the shell, the epics dir is already off limits
         self.assertIn("don't write task files", self.guard("Bash", {"command": f"echo 'breakdown: x' >> {f}"}) or "")
 
+    def test_guard_refuses_forged_or_rewritten_notes_in_an_epic(self):
+        """T-477: an epic's Notes take the same rules as a task's (test_tasks.notes_guard_cases)."""
+        from test_tasks import FORGED_NOTES, notes_guard_cases
+        self.ergon("new", "epic", "Big thing")
+        ef = self.epic_file()
+        # an epic with no Notes yet: adding the section with a forged line is refused, an own one passes
+        add = {"file_path": str(ef), "old_string": "## Goal\n"}
+        why = self.guard("Edit", {**add, "new_string": f"## Goal\n\n## Notes\n{FORGED_NOTES[2]}\n\n## Goal 2\n"})
+        self.assertIn("this adds a Notes line as `review`", why or "")
+        self.assertIsNone(self.guard("Write", {"file_path": str(ef), "content": ef.read_text().rstrip("\n")
+                                               + "\n\n## Notes\n- 2026-12-03 audit: x\n"}))
+        ef.write_text(ef.read_text().rstrip("\n") + "\n\n## Notes\n- 2026-12-01 question: which host? [options: a | b]\n")
+        notes_guard_cases(self, ef, ("## Goal\n", "## Goal\nShip.\n"))
+        approve_epic(self)  # an open epic: the same
+        notes_guard_cases(self, ef, None)
+
     def test_guard_refuses_agent_edits_of_an_epics_status_and_stamp(self):
         self.ergon("new", "epic", "Big thing")
         f = str(self.epic_file())
