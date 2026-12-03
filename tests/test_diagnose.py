@@ -5,12 +5,14 @@ Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discove
 import json
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_ergon import DIAGNOSE_FIX, DIAGNOSE_OPTIONS, DispatchProject, history, sh, stamp  # noqa: E402
+from test_shared import throwaway_keys  # noqa: E402
 
 
 class TestDiagnose(DispatchProject):
@@ -532,3 +534,44 @@ class TestDiagnose(DispatchProject):
         self.assertIn("diagnosis: the task needs the companion repo it doesn't touch", blocked)
         self.assertIn("next: re-plan T-003 (proposed)", blocked)
         self.assertIn("act: ergon approve T-003", blocked)
+
+
+class TestDiagnoseDelegatedFix(DispatchProject):
+    """T-493: in a signed mode ([signing] in local mode), a fix that `ergon diagnose` files and approves
+    by delegation writes the `approved` history row with auto_approval's extra fields (`delegated`,
+    `parent_digest`), as found.py does. Invariant: the blocked task's brief delegates the fix's category
+    under `follow_ups:` and its signed approval verifies, so auto_approval returns those fields."""
+    config = DispatchProject.config + '''
+        [signing]
+        approvers = ".ergon/approvers"
+    '''
+
+    def setUp(self):
+        super().setUp()
+        self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX
+        self.env["ERGON_ASK_STDIN"] = "1"
+        self.keys = Path(self.tmp.name) / "keys"
+        shutil.copytree(throwaway_keys(), self.keys)
+        (self.root / ".ergon").mkdir()
+        (self.root / ".ergon" / "approvers").write_text(
+            f'a@example.com namespaces="ergon" {(self.keys / "a.pub").read_text().strip()}\n')
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "approvers", cwd=self.root)
+        sh("git", "config", "user.signingkey", str(self.keys / "a.pub"), cwd=self.root)
+
+    def test_a_delegated_fix_records_delegated_and_parent_digest(self):
+        from ergon import tasks as T
+        self.ergon("new", "task", "One", "--tier", "haiku")
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("\ntier_why:", "\nfollow_ups: [bugfix]\ntier_why:", 1))
+        self.ergon("approve", "T-001", inp="y\n")
+        env = dict(self.env, FAKE_RESULT="RESULT: blocked — the test db is down", FAKE_DIRTY="1")
+        self.ergon("dispatch", env=env)
+        self.assertEqual(self.status("T-001"), "blocked")
+        self.ergon("diagnose", "T-001")
+        # T-002 is the human task the block filed; the fix is T-003
+        self.assertEqual(self.status("T-003"), "ready", self.task_file("T-003").read_text())
+        d = T.brief_digest(T.parse(self.task_file("T-001")))
+        [apr] = [r for r in history(self.root) if r["event"] == "approved" and r["task"] == "T-003"]
+        self.assertEqual((apr["by"], apr["category"], apr["delegated"], apr["parent_digest"]),
+                         ("auto", "bugfix", "bugfix", d))
