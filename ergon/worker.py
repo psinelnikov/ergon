@@ -27,6 +27,7 @@ from . import prompts as _prompts
 from . import prove as _prove
 from . import questions as _questions
 from . import repro as _repro
+from . import shared as _shared
 from . import tasks as _tasks
 
 
@@ -349,7 +350,12 @@ def brief_and_notes(text):
     split is tasks.without_notes': what an approval's digest covers (T-071) is exactly the first
     part, so Notes never pass for the approved brief, and nothing the digest covers is left out."""
     brief, notes, inside = [], [], False
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    # Headings are looked for in the body only, as the digest reads it (T-516); the frontmatter
+    # stays with the brief.
+    head, body = _shared.frontmatter_split(text.replace("\r\n", "\n").replace("\r", "\n"))
+    if head:
+        brief.extend(head.rstrip("\n").split("\n"))
+    lines = body.split("\n")
     for line, h in _tasks.headings(lines):  # fenced lines are no heading (T-483)
         if h is not None:
             inside = h == _tasks.NOTES

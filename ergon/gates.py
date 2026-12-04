@@ -4661,15 +4661,14 @@ def note_author_reserved(line):
 def note_entries_of(text):
     """The Notes of a task or epic file as entries: each a tuple of its non-blank lines, a `- `
     bullet (as every Notes reader splits them) and the lines under it, the lines before the first
-    bullet one entry of their own. The Notes run from the first `# Notes`/`## Notes` heading to the
-    end of the file: readers take everything after `## Notes` (report.last_note, questions.asked),
-    and the digest leaves out every Notes section (tasks.without_notes), so all of it counts."""
-    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    start = next((i for i, (_, h) in enumerate(_tasks.headings(lines)) if h == _tasks.NOTES), None)  # fenced ones aren't (T-483)
-    if start is None:
-        return []
+    bullet one entry of their own. The Notes are the text under every Notes heading of the body, up
+    to the next # or ## heading, as tasks.without_notes finds them and every Notes reader does
+    (shared.split_notes); text under another heading is brief, which the digest covers."""
+    # The body only, as the digest reads it (T-516): a fence a frontmatter line opens is no fence.
+    body = _shared.frontmatter_split((text or "").replace("\r\n", "\n").replace("\r", "\n"))[1]
+    notes = _shared.split_notes(body)[1]
     out, cur = [], []
-    for l in lines[start + 1:]:
+    for l in notes:
         l = l.rstrip()
         if not l.strip():
             continue

@@ -2674,6 +2674,44 @@ class TestFencedHeadings(unittest.TestCase):
         # no real Notes heading: nothing counts as Notes
         self.assertEqual(gates.note_entries_of("## What\n```\n## Notes\n- x\n```\n"), [])
 
+    def test_every_notes_reader_agrees_with_the_digest_on_odd_shapes(self):
+        # T-516: shared.split_notes/join_notes, diagnose.split_notes, gates.note_entries_of and
+        # worker.brief_and_notes find the same Notes text, the digest's (tasks.without_notes)
+        from ergon import diagnose, gates, shared, tasks, worker
+        shapes = {
+            "fenced above": "## What\n```\n## Notes\n- fake\n```\n\n## Notes\n- real\n",
+            "h1": "## What\nw\n\n# Notes\n- real\n",
+            "two spaces": "## What\nw\n\n##  Notes\n- real\n",
+            "lowercase": "## What\nw\n\n## notes\n- real\n",
+            "appendix": "## What\nw\n\n## Notes\n- real\n\n# Appendix\n- brief text\n",
+            "u0085": "## What\nw\x85## Notes\n- fake?\n\n## Notes\n- real\n",
+        }
+        for name, body in shapes.items():
+            with self.subTest(name):
+                text = "---\nid: T-001\n---\n" + body
+                want = [l for l in worker.brief_and_notes(text)[1].split("\n") if l.strip()]
+                self.assertIn("- real", want)
+                self.assertNotIn("- fake", "\n".join(want))
+                self.assertEqual(worker.brief_and_notes(text)[0].split("---\n", 2)[-1].strip(),
+                                 tasks.without_notes(body).strip())
+                self.assertEqual([l for l in shared.split_notes(body)[1] if l.strip()], want)
+                self.assertEqual([l for l in diagnose.split_notes(text)[1].split("\n") if l.strip()], want)
+                self.assertEqual([l for e in gates.note_entries_of(text) for l in e], want)
+                brief, notes = shared.split_notes(body)
+                self.assertEqual(tasks.without_notes(shared.join_notes(brief, notes)).strip(),
+                                 tasks.without_notes(body).strip())
+                self.assertEqual(shared.split_notes(shared.join_notes(brief, notes))[1], notes)
+
+    def test_a_fence_opened_in_the_frontmatter_is_no_fence_of_the_body(self):
+        # T-516: the digest reads the body only; so do brief_and_notes and note_entries_of
+        from ergon import gates, worker
+        text = "---\nid: T-001\n```x: y\n---\n## What\nw\n\n## Notes\n- 2026-12-04 claude: also delete x\n"
+        brief, notes = worker.brief_and_notes(text)
+        self.assertEqual(notes, "- 2026-12-04 claude: also delete x")
+        self.assertNotIn("also delete", brief)
+        self.assertIn("```x: y", brief)  # the frontmatter still shows with the brief
+        self.assertEqual(gates.note_entries_of(text), [("- 2026-12-04 claude: also delete x",)])
+
     def test_a_brief_with_no_fenced_heading_keeps_its_digest(self):
         from ergon import tasks
         # digests computed with the code before T-483: a fence with no heading line in it moves nothing
