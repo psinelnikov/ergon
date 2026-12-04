@@ -2327,6 +2327,23 @@ class TestImport(Project):
         self.assertIn("needs the GitHub CLI", r.stderr)
 
 
+class TestNewOneLine(Project):
+    def test_new_refuses_a_line_break_in_title_or_source(self):
+        # every character str.splitlines splits at must be refused, and no file written
+        for bad in ("two\nlines", "two\rlines", "two\x0blines", "two\x0clines", "two\x1clines",
+                    "two\x1dlines", "two\x1elines", "two\x85lines", "two lines", "two lines",
+                    "trailing\n"):
+            r = self.ergon("new", "task", bad, "--tier", "sonnet", check=False)
+            self.assertNotEqual(r.returncode, 0, repr(bad))
+            self.assertIn("one line", r.stderr, repr(bad))
+            r = self.ergon("new", "task", "Fix it", "--tier", "sonnet", "--source", bad, check=False)
+            self.assertNotEqual(r.returncode, 0, repr(bad))
+            self.assertIn("one line", r.stderr, repr(bad))
+        self.assertEqual(list((self.root / "tasks").rglob("T-*.md")), [])
+        self.ergon("new", "task", "Fine", "--tier", "sonnet")  # a one-line title still files
+        self.assertTrue(self.task_file("T-001").exists())
+
+
 class TestCategory(Project):
     def test_new_writes_and_refuses(self):
         self.ergon("new", "task", "X", "--tier", "sonnet", "--category", "bugfix")

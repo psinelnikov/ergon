@@ -2383,7 +2383,12 @@ def _file_new(args, why, when_done):
             raise SystemExit(f"--tier must be one of {TIERS}")
         if args.category and args.category not in CATEGORIES:
             raise SystemExit(f"--category must be one of {CATEGORIES}")
-        opts = [o for o in (" ".join(str(x).split()) for x in getattr(args, "option", None) or []) if o]
+        # The title and --source are written as one frontmatter line each; a line break
+        # (anything str.splitlines splits at) would start a line of its own and break the file.
+        for name, text in (("title", args.title), ("--source", args.source)):
+            if text and text.splitlines() != [text]:
+                raise SystemExit(f"{name} takes one line: no line breaks")
+        opts =[o for o in (" ".join(str(x).split()) for x in getattr(args, "option", None) or []) if o]
         crux = _parse_crux_flag(" ".join(str(getattr(args, "crux", None) or "").split()))
         feature = category({"category": args.category}) == "feature"
         agent_feature = _gates.in_agent_shell() and feature
