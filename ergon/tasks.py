@@ -260,6 +260,38 @@ def headings(lines):
             yield l, h.group(1).strip().lower() if h else None
 
 
+def fence_left_open(body):
+    """Does a fenced code block of body run to its end (headings reads the block as CommonMark)?"""
+    fence = None
+    for l in _body_lines(body):
+        m = FENCE.match(l)
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
+                fence = None
+        elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+            fence = m.group(1)
+    return fence is not None
+
+
+def add_note_line(body, line):
+    """body with `line` at the end of its (last) `## Notes` section, found as without_notes finds
+    it (T-510), whatever sections follow; a Notes heading is added at the end when there is none.
+    Invariant: with no fence left open, the brief (without_notes) is unchanged; `line` is one line
+    (callers fold newlines), so it can't start a heading. Under an open fence the note lands inside it."""
+    lines = _body_lines(body)
+    hs = [(i, h) for i, (_, h) in enumerate(headings(lines)) if h is not None]
+    start = next((i for i, h in reversed(hs) if h == NOTES), None)
+    if start is None:
+        return "\n".join(lines).rstrip("\n") + f"\n\n## Notes\n{line}\n"
+    end = next((i for i, _ in hs if i > start), len(lines))
+    at = start
+    for i in range(start + 1, end):
+        if lines[i].strip():
+            at = i
+    out = "\n".join(lines[:at + 1] + [line] + lines[at + 1:])
+    return out if out.endswith("\n") else out + "\n"
+
+
 def sections(body, name):
     """The text under every `## <name>` heading of a body (matched case-insensitively), up to the
     next # or ## heading, joined. Every one counts, so a second `## What` lower down is covered too.
@@ -2818,6 +2850,9 @@ def lint(warns=None):
         for t in kind.values():
             for n, line in t.get("_bad", []):
                 errs.append(f"{t['_path'].name}:{n}: frontmatter line can't be read: {line.strip()!r}")
+    for t in epics.values():
+        if fence_left_open(t.get("_body")):
+            errs.append(f"{t['id']}: a code fence in its body is never closed; close it before approval")
     for t in tasks.values():
         where = t["id"]
         if t["_path"].parent != task_home(t, epics):
@@ -2832,6 +2867,8 @@ def lint(warns=None):
             errs.append(f"{where}: category {t.get('category')!r} not in {CATEGORIES}")
         if t.get("status") not in TASK_STATUSES:
             errs.append(f"{where}: status {t.get('status')!r} not in {TASK_STATUSES}")
+        if fence_left_open(t.get("_body")):
+            errs.append(f"{where}: a code fence in its body is never closed; close it before approval")
         # shared mode or [signing]: an open task's approval must verify (a signed commit from an approver
         # approving its current brief); the approved: stamp is only a copy
         why = apr.approval_problem(t) if apr and t.get("status") in _gitops.GATED else None
