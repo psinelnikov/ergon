@@ -234,3 +234,35 @@ class TestConfigOnABranch(unittest.TestCase):
             self.assertTrue((root / "work" / "items").is_dir())  # state lives in the main checkout
             r = sh(sys.executable, str(ERGON), "check", cwd=root, env=env, check=False)
             self.assertIn("ergon init", r.stderr)  # main checkout has no config yet
+
+
+class TestVerifyIsOneCommand(Project):
+    """T-531: `verify` is one shell string; a list with shell=True would run only its first item."""
+    config = """
+        verify = "true"
+    """
+
+    def _set_verify(self, tid, lines):
+        f = self.task_file(tid)
+        f.write_text(re.sub(r"^(verify:.*\n)?(?=tier:)", lines, f.read_text(), count=1, flags=re.M))
+
+    def test_check_refuses_flow_and_block_lists(self):
+        self.ergon("new", "task", "A", "--tier", "sonnet")
+        self.ergon("new", "task", "B", "--tier", "sonnet")
+        self._set_verify("T-001", "verify: [make lint, make test]\n")
+        self._set_verify("T-002", "verify:\n- make lint\n- make test\n")
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 1)
+        for tid in ("T-001", "T-002"):
+            self.assertRegex(r.stdout, rf"{tid}.*verify: is one shell command.*`&&`")
+
+    def test_a_gate_handed_a_list_fails_naming_the_field(self):
+        with mock.patch.object(ergon.weakening._history, "record"):
+            why = ergon.weakening._run_gate({"id": "T-9"}, Path("."), "runtime", ["true", "true"], None)
+        self.assertIn("isn't one shell command", why)
+
+    def test_config_refuses_a_list(self):
+        (self.root / ".ergon.toml").write_text('verify = ["true", "true"]\n')
+        r = self.ergon("check", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("verify is one shell command", r.stdout + r.stderr)
