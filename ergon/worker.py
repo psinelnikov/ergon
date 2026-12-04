@@ -104,9 +104,9 @@ def worker_sandbox():
       `VAR=… ergon set x` run sandboxed whole, so their ergon part can't write either:
       tests/sandbox_check.py), and the guard still reads the exempt command's text, as it reads
       every Bash call. Assumed, not enforced: no directory on the worker shell's PATH is one the
-      sandbox lets it write (else its own `ergon` would run unsandboxed). Not covered: which config
-      an exempt `set`/`new` reads is config.enclosing_main's pick (the outermost checkout around the
-      cwd, T-475), not the cwd's .ergon.toml, which the worker can write;
+      sandbox lets it write (else its own `ergon` would run unsandboxed). An exempt `set`/`new`
+      reads the config and state of the main checkout run_proc names in config.MAIN_CHECKOUT_ENV
+      (T-490), not those of the cwd's .ergon.toml or `.git` file, which the worker can write;
     - failIfUnavailable: a host where the sandbox can't start (no bwrap) fails the worker at
       startup instead of running its shell open: it fails closed;
     - allowUnsandboxedCommands is off, so `dangerouslyDisableSandbox` can't retry a refused command
@@ -267,12 +267,18 @@ def run_proc(cmd, cwd, timeout):
     decides what an interrupt means. Returns (stdout, stderr); stderr starts with KILLED if
     kill_workers() ended it. A KeyboardInterrupt (Ctrl-C outside dispatch's own SIGINT handler:
     breakdown, finish --resolve) kills the worker's process group, so the call stops spending,
-    and is raised again for the caller (cli.main turns it into one line)."""
+    and is raised again for the caller (cli.main turns it into one line).
+
+    The agent's environment names this project's main checkout (config.MAIN_CHECKOUT_ENV, T-490):
+    an agent shell's `ergon set`/`new` take config and state from there, not from its worktree's
+    `.git` file, which it can rewrite."""
+    home = getattr(_config, "HOME", None)  # None before configure(): the limits probe may run first
+    env = {**os.environ, _config.MAIN_CHECKOUT_ENV: str(home)} if home else None
     with PROCS_LOCK:
         if KILL_ALL.is_set():
             return "", KILLED
         p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, start_new_session=True)
+                             text=True, start_new_session=True, env=env)
         PROCS.add(p)
     try:
         out, err = p.communicate(timeout=timeout)
