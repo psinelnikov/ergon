@@ -329,6 +329,34 @@ class TestBasics(Project):
         self.assertIn("touches: [a.py, b.py]", out)
         self.assertIn("status: proposed", out)
 
+    def test_titles_with_a_hash_or_brackets_read_back(self):
+        # T-511: `ergon new` and `ergon set title=` write a title so it reads back as it was given
+        titles = ["Fix crash #12 on start", "#13 crash on exit", "[docs] Fix links [skip ci]", "[[x]]"]
+        for n, title in enumerate(titles, 1):
+            self.ergon("new", "task", title, "--tier", "haiku")
+            got = ergon.tasks.parse(self.task_file(f"T-{n:03}"))
+            self.assertEqual((got["title"], got["_bad"]), (title, []))
+        out = self.ergon("check", check=False).stdout
+        self.assertNotIn("title", out)
+        self.assertNotIn("can't be read", out)
+        self.ergon("set", "T-001", "title=Fix #1 [again], it's \"done\" # now")
+        self.assertEqual(ergon.tasks.parse(self.task_file("T-001"))["title"], "Fix #1 [again], it's \"done\" # now")
+
+    def test_a_hand_quoted_title_keeps_its_title_and_digest_through_a_set(self):
+        # T-511: a title a human quoted by hand used to be written back bare by the next write of any
+        # field, which cut it at ` #` and changed the brief digest, so a signed approval stopped verifying
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        f = self.task_file("T-001")
+        f.write_text(re.sub(r"^title: .*$", 'title: "Fix #12 crash"', f.read_text(), flags=re.M))
+        before = ergon.tasks.parse(f)
+        self.assertEqual(before["title"], "Fix #12 crash")
+        self.ergon("set", "T-001", "category=bugfix")  # a field outside the digest
+        after = ergon.tasks.parse(f)
+        self.assertEqual(after["category"], "bugfix")
+        self.assertEqual(after["title"], "Fix #12 crash")
+        self.assertIn('\ntitle: "Fix #12 crash"\n', f.read_text())
+        self.assertEqual(ergon.tasks.brief_digest(after), ergon.tasks.brief_digest(before))
+
     def test_guard_requote_status(self):
         self.ergon("new", "task", "Fix it", "--tier", "haiku")
         f = self.task_file("T-001")
@@ -2723,3 +2751,77 @@ class TestFencedHeadings(unittest.TestCase):
         t2 = {**t, "_body": t["_body"].replace("## Notes", "## Context\nz\n\n## Notes")}
         self.assertEqual(tasks.digest_version(t2), 2)
         self.assertEqual(tasks.brief_digest(t2), "135239e863a91893ef596bcb49b6657ff3a3ecaac2691fd6d2fd237a1d37139e")
+
+
+class TestFrontmatterRoundTrip(unittest.TestCase):
+    """render writes every single-line value so parse_text reads it back as it is, and a value that
+    read back before T-511 is written exactly as before, so existing task files don't change."""
+    SCALARS = ["Fix crash #12 on start", "#13 crash on exit", "[docs] Fix links [skip ci]", "[wip] thing",
+               "[[x]]", "a, b, c", '"quoted"', "'quoted'", "it's", "Don't crash #1", 'say "hi" # now',
+               "it's # 1", "both \"x\" # and 'y' # z", "'a'' # b'", "C:\\new #1", "x #", "#", " padded ",
+               "a'' b", "key: value", ""]
+    LISTS = [["src/x.py # legacy", "b.py"], ["src/a,b.py"], ["src/a,b.py", "src/x.py # legacy"],
+             ["[x]", "#y", '"q"', "it's # z", ""], ["a, b"], ["[a]"]]
+
+    def roundtrip(self, meta):
+        from ergon import tasks
+        return tasks.parse_text(tasks.render({**meta, "_body": "## What\nx\n"}, tasks.TASK_KEYS))
+
+    def test_scalars_read_back_as_written(self):
+        for v in self.SCALARS:
+            with self.subTest(v=v):
+                got = self.roundtrip({"id": "T-001", "title": v, "source": v, "cod_why": v})
+                self.assertEqual((got["title"], got["source"], got["cod_why"], got["_bad"]), (v, v, v, []))
+
+    def test_list_items_read_back_as_written(self):
+        for items in self.LISTS:
+            with self.subTest(items=items):
+                got = self.roundtrip({"id": "T-001", "touches": items, "depends": items, "title": "t"})
+                self.assertEqual((got["touches"], got["depends"], got["title"], got["_bad"]), (items, items, "t", []))
+
+    def test_plain_values_and_lists_render_as_before(self):
+        from ergon import tasks
+        text = textwrap.dedent("""\
+            ---
+            id: T-001
+            title: Fix it: the parser's edge, a and b (see T-2, issue#4)
+            tier: haiku
+            category: bugfix
+            status: proposed
+            epic:
+            depends: [T-1]
+            touches: [a, b, app/[id]/page.tsx]
+            source: audit 2026-12-04
+            created: 2026-12-04
+            approved: A Human 2026-12-04 sha256:2a0d688c
+            tier_why:
+            cod: 70
+            concepts: []
+            note: it's "fine"
+            ---
+            ## What
+            x
+            """)
+        self.assertEqual(tasks.render(tasks.parse_text(text), tasks.TASK_KEYS), text)
+
+    def test_how_a_quoted_value_is_written_and_read(self):
+        from ergon import tasks
+
+        def line(v):
+            return tasks.render({"title": v, "_body": ""}, ["title"]).splitlines()[1]
+
+        self.assertEqual(line("Fix #12 crash"), 'title: "Fix #12 crash"')
+        self.assertEqual(line('a "b" # c'), "title: 'a \"b\" # c'")
+        self.assertEqual(line("C:\\x #1"), "title: 'C:\\x #1'")  # no `\` in double quotes: YAML reads it as an escape
+        self.assertEqual(line("it's \"x\" # y"), "title: 'it''s \"x\" # y'")
+        self.assertEqual(tasks.render({"touches": ["a # b", "c,d"], "_body": ""}, ["touches"]),
+                         '---\ntouches:\n  - "a # b"\n  - c,d\n---\n')
+
+        def read(s):
+            return tasks.parse_text(f"---\ntitle: {s}\n---\n")["title"]
+
+        # the reader reads every quoted value as before T-511 but one with `''` in single quotes
+        self.assertEqual(read("'it's'"), "it's")
+        self.assertEqual(read("'a # b' # c"), "a # b")
+        self.assertEqual(read('"a # b"'), "a # b")
+        self.assertEqual(read("'Don''t'"), "Don't")
