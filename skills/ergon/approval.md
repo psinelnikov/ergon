@@ -56,7 +56,7 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
      follow-ups in these categories may inherit". Then the follow-up's category must be listed,
      the parent must be human-approved with its own approval verifying (`[[two_person]]` included),
      and the follow-up must match no `[[two_person]]` rule. `follow_ups:` on an auto-approved task
-     delegates nothing (`check` flags it); a human writes the field (`set` and the guard refuse it),
+     delegates nothing (`check` flags it); a human writes the field (`set` and the guard refuse it; `follow_ups_default` in `.ergon.toml` presets it on new features from every filing path, and `new task --no-follow-ups` skips it),
      approving prints it with the brief, and the stamp (`…, delegated bugfix by follow_ups: of
      sha256:1a2b3c4d)`) and its history row name the category and the parent's signed digest;
   6. its `## Done when` isn't empty: a follow-up with nothing to work or review against waits for a
