@@ -68,8 +68,14 @@ EPIC_KEYS = ["id", "title", "status", "created", "approved"]
 
 def _scalar(val):
     """A frontmatter scalar or flow list: a quoted value loses its quotes (a ` #` inside is text),
-    a bare one loses a trailing ` # comment`."""
+    a bare one loses a trailing ` # comment`. In a single-quoted value made of `''` pairs and other
+    characters, `''` is one `'`, as in YAML (T-511): render writes that form for a value no other
+    form reads back as. Only such a value reads differently than before T-511: one with a `''` in
+    it, which read as `''`; any other quoted value (`'it's'`, say) is read as it always was."""
     val = val.strip()
+    m = re.match(r"'((?:[^']|'')*)'(?:\s+#.*)?$", val)
+    if m:
+        return m.group(1).replace("''", "'")
     m = re.match(r"""(["'])(.*?)\1(?:\s+#.*)?$""", val)
     if m:
         return m.group(2)
@@ -135,14 +141,45 @@ def parse(path):
     return meta
 
 
+def _reads_back(line, v):
+    """Does the frontmatter line `k: …` read back, by parse_fields, as v?"""
+    meta, bad = parse_fields(line)
+    return not bad and meta.get("k") == v
+
+
+def _text(v):
+    """The string v as frontmatter text that parse_fields reads back as v (T-511), as a field's
+    value or a block list's item: bare when that reads back, so a plain value is written as it
+    always was; else in double quotes when v has no `"` or `\\`; else in single quotes with each
+    `'` doubled (see _scalar). Invariant: for a one-line v the quoted form always reads back, and
+    it also reads as v in YAML (it has no escapes), which Obsidian reads these files as. A v with
+    a line break (anything str.splitlines splits at) can't be written on one line: it goes bare,
+    as before T-511, and doesn't read back."""
+    quoted = f'"{v}"' if '"' not in v and "\\" not in v else "'" + v.replace("'", "''") + "'"
+    for text in (v, quoted):
+        if _reads_back(f"k: {text}", v):  # as a field reads it; an item `- text` reads the same
+            return text
+    return v
+
+
+def _field_lines(k, v):
+    """The frontmatter lines for field k with value v, which parse_fields reads back as v (T-511).
+    A list goes as a flow list `[a, b]` when that reads back, as before T-511, else as a block
+    list, one `- item` line per item (a block list's item may hold ` #`, a comma or `[...]`)."""
+    if isinstance(v, list):  # invariant (T-429): items are strings, never nested lists
+        flow = "[" + ", ".join(v) + "]"
+        if _reads_back(f"k: {flow}", v):
+            return [f"{k}: {flow}"]
+        return [f"{k}:"] + [f"  - {_text(x)}".rstrip() for x in v]
+    return [f"{k}: {_text(str(v))}".rstrip()]
+
+
 def render(meta, keys):
-    """The file text for meta: `keys` first (empty when missing), then any other fields."""
+    """The file text for meta: `keys` first (empty when missing), then any other fields, each
+    written so parse_text reads it back as it is (T-511, see _field_lines)."""
     lines = ["---"]
     for k in keys + [k for k in meta if k not in keys and not k.startswith("_")]:
-        v = meta.get(k, "")
-        if isinstance(v, list):  # invariant (T-429): items are strings, never nested lists
-            v = "[" +", ".join(v) + "]"
-        lines.append(f"{k}: {v}".rstrip())
+        lines += _field_lines(k, meta.get(k, ""))
     lines.append("---")
     return "\n".join(lines) + "\n" + meta["_body"]
 
@@ -220,6 +257,18 @@ def today():
 # before goes unsigned now (a fenced line can only stop a section from ending). A new label
 # was left out because the old reading of such a brief is what was wrong, not something to keep
 # verifying.
+#
+# CommonMark's other rules (T-515). headings also reads a line in an HTML block of type 1 (`<pre>`,
+# ...) or 2 (`<!--`) as text, wants a space or a tab after a heading's #s, and closes a fence
+# only at a line with nothing but spaces or tabs after its run. Before, a `##`+U+00A0 `Notes` line,
+# a `## Notes` in such an HTML block, or one after a fence line followed by a form feed was a
+# Notes heading to the digest and text to CommonMark: the text under it showed in the brief and
+# went unsigned. Again no new label, and a brief with none of these shapes keeps its digest byte
+# for byte (every task file in this repo did). Unlike T-483 this can also make a digest cover
+# less: a fence or `<!--` line read before as opening a fence may now sit in a block, or close the
+# fence, and a heading after it come back. Outside the gaps headings names (container blocks, HTML
+# blocks of types 3 to 7), each heading that comes back is one CommonMark reads, so the text that
+# leaves the digest is text a rendered brief shows under Notes.
 
 DIGEST_SECTIONS = ("what", "done when")
 # The person's answers (E-011). In the digest only when non-empty, so an epic signed before they
@@ -231,33 +280,106 @@ NOTES = "notes"
 V1_SECTIONS = frozenset(DIGEST_SECTIONS + ("options", NOTES))
 EPIC_V1_SECTIONS = frozenset(EPIC_ANSWER_SECTIONS + EPIC_DIGEST_SECTIONS + (NOTES,))
 DIGEST_LABELS = {1: "sha256", 2: "sha256v2"}  # how a signed line names each version
-HEADING = re.compile(r"^#{1,2}\s+(.*?)\s*$")
+# A # or ## heading line: CommonMark wants a space or a tab after the #s (T-515), not any of the
+# characters \s matches (U+00A0, a form feed, ...). Group 1 is its name. It doesn't take 1 to 3
+# leading spaces, a bare `##` or a closing `##` run as CommonMark does: that drops a heading, so
+# the digest covers more text.
+HEADING = re.compile(r"^#{1,2}[ \t]+(.*?)\s*$")
 # A fenced code block's opening or closing line, as CommonMark reads one: at most 3 spaces, then 3
 # or more backticks or tildes (group 1), then the rest of the line (group 2).
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+# The first line of an HTML block of CommonMark's type 1 (group 1: `<pre`, `<script`, `<style` or
+# `<textarea`, then a space, a tab, `>` or the line's end) or type 2 (group 2: `<!--`), after at most
+# 3 spaces; ASCII letters in any case, as CommonMark matches them (re.A keeps `ſ` from matching s).
+HTML_OPEN = re.compile(r"^ {0,3}(?:(<(?:pre|script|style|textarea)(?:[ \t>]|$))|(<!--))", re.I | re.A)
+# What ends each type: the first line, the opening one included, that holds it (T-515).
+HTML_END = {1: re.compile(r"</(?:pre|script|style|textarea)>", re.I | re.A), 2: re.compile(r"-->")}
+
+
+def _closes(run, line):
+    """Does line close a fenced code block opened with run (CommonMark: the same character, at least
+    as long, at most 3 spaces before it and only spaces or tabs after it, not \\s, T-515)?"""
+    m = FENCE.match(line)
+    return bool(m and m.group(1)[0] == run[0] and len(m.group(1)) >= len(run) and not m.group(2).strip(" \t"))
+
+
+def _blocks(lines):
+    """(line, is it in a fenced code block or an HTML block, the block still open after it) for each
+    of lines, reading both blocks as CommonMark does at the top level of a document. The block is
+    ("fence", its run) or ("html", the pattern that ends it), or None.
+
+    A fence opens at a FENCE line (a backtick one with no backtick after its run) and an HTML block
+    at an HTML_OPEN line, each only outside both blocks; the block holds its first and last lines.
+    A fence closes at the line _closes says; an HTML block at its HTML_END line, which may be its
+    first line. One left open runs to the end of the lines."""
+    block = None
+    for l in lines:
+        if block is None:
+            m = FENCE.match(l)
+            if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+                block = ("fence", m.group(1))
+                yield l, True, block
+                continue
+            m = HTML_OPEN.match(l)
+            if not m:
+                yield l, False, None
+                continue
+            block = ("html", HTML_END[1 if m.group(1) else 2])
+        elif block[0] == "fence":
+            if _closes(block[1], l):
+                block = None
+            yield l, True, block
+            continue
+        if block[1].search(l):  # an HTML block's line, its first included
+            block = None
+        yield l, True, block
 
 
 def headings(lines):
-    """(line, the lowercased name of the # or ## heading it is, or None) for each of lines. A line
-    inside a fenced code block, its fence lines included, is no heading (T-483), so a fenced
-    `## Notes` takes no text out of a digest. The block runs as CommonMark's does: it opens at a
-    fence line (a backtick one with no backtick after its run), closes at a line of the same
-    character at least as long with nothing after it but spaces, and one left open runs to the end
-    of the lines. Reading a fence where CommonMark reads none (one in a list item a column-0 line
-    ends) can only drop a heading, so the digest covers more text, never less."""
-    fence = None
-    for l in lines:
-        m = FENCE.match(l)
-        if fence:
-            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
-                fence = None
-            yield l, None
-        elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
-            fence = m.group(1)
-            yield l, None
-        else:
-            h = HEADING.match(l)
-            yield l, h.group(1).strip().lower() if h else None
+    """(line, the lowercased name of the # or ## heading it is, or None) for each of lines. A line in
+    a fenced code block (T-483) or in an HTML block of type 1 or 2 (T-515), its first and last lines
+    included, is no heading (_blocks), so a `## Notes` in one takes no text out of a digest.
+
+    Invariant: at the top level of a document, every heading this reads CommonMark reads too
+    (checked against pandoc's CommonMark reader); it may read fewer (HEADING), which makes a
+    digest cover more text. Two known gaps break it, where a `## Notes` line can be a heading here
+    and text to CommonMark, so the text under it is shown in the brief but left out of the digest:
+    - container blocks: a fence or HTML block opened in a list item is read as if at the top level.
+      CommonMark ends it with the item, at the first line indented less than the item's text, while
+      here it runs to its own end, which can be a line CommonMark reads as opening a new block.
+    - HTML blocks of types 3 to 7 (`<?`, `<!X`, `<![CDATA[`, a block tag such as `<div>`, any other
+      tag alone on its line) aren't read: a line in one can be a heading here, and a fence or an
+      HTML_OPEN line in one opens a block here that CommonMark doesn't."""
+    for l, inside, _ in _blocks(lines):
+        h = None if inside else HEADING.match(l)
+        yield l, h.group(1).strip().lower() if h else None
+
+
+def fence_left_open(body):
+    """Does a fenced code block of body run to its end (headings reads the block as CommonMark)?"""
+    left = None
+    for _, _, left in _blocks(_body_lines(body)):
+        pass
+    return bool(left and left[0] == "fence")
+
+
+def add_note_line(body, line):
+    """body with `line` at the end of its (last) `## Notes` section, found as without_notes finds
+    it (T-510), whatever sections follow; a Notes heading is added at the end when there is none.
+    Invariant: with no fence left open, the brief (without_notes) is unchanged; `line` is one line
+    (callers fold newlines), so it can't start a heading. Under an open fence the note lands inside it."""
+    lines = _body_lines(body)
+    hs = [(i, h) for i, (_, h) in enumerate(headings(lines)) if h is not None]
+    start = next((i for i, h in reversed(hs) if h == NOTES), None)
+    if start is None:
+        return "\n".join(lines).rstrip("\n") + f"\n\n## Notes\n{line}\n"
+    end = next((i for i, _ in hs if i > start), len(lines))
+    at = start
+    for i in range(start + 1, end):
+        if lines[i].strip():
+            at = i
+    out = "\n".join(lines[:at + 1] + [line] + lines[at + 1:])
+    return out if out.endswith("\n") else out + "\n"
 
 
 def sections(body, name):
@@ -2261,7 +2383,12 @@ def _file_new(args, why, when_done):
             raise SystemExit(f"--tier must be one of {TIERS}")
         if args.category and args.category not in CATEGORIES:
             raise SystemExit(f"--category must be one of {CATEGORIES}")
-        opts = [o for o in (" ".join(str(x).split()) for x in getattr(args, "option", None) or []) if o]
+        # The title and --source are written as one frontmatter line each; a line break
+        # (anything str.splitlines splits at) would start a line of its own and break the file.
+        for name, text in (("title", args.title), ("--source", args.source)):
+            if text and text.splitlines() != [text]:
+                raise SystemExit(f"{name} takes one line: no line breaks")
+        opts =[o for o in (" ".join(str(x).split()) for x in getattr(args, "option", None) or []) if o]
         crux = _parse_crux_flag(" ".join(str(getattr(args, "crux", None) or "").split()))
         feature = category({"category": args.category}) == "feature"
         agent_feature = _gates.in_agent_shell() and feature
@@ -2818,6 +2945,9 @@ def lint(warns=None):
         for t in kind.values():
             for n, line in t.get("_bad", []):
                 errs.append(f"{t['_path'].name}:{n}: frontmatter line can't be read: {line.strip()!r}")
+    for t in epics.values():
+        if fence_left_open(t.get("_body")):
+            errs.append(f"{t['id']}: a code fence in its body is never closed; close it before approval")
     for t in tasks.values():
         where = t["id"]
         if t["_path"].parent != task_home(t, epics):
@@ -2832,6 +2962,10 @@ def lint(warns=None):
             errs.append(f"{where}: category {t.get('category')!r} not in {CATEGORIES}")
         if t.get("status") not in TASK_STATUSES:
             errs.append(f"{where}: status {t.get('status')!r} not in {TASK_STATUSES}")
+        if "verify" in t and not isinstance(t["verify"], str):
+            errs.append(f"{where}: verify: is one shell command, not a list; join the commands with `&&`")
+        if fence_left_open(t.get("_body")):
+            errs.append(f"{where}: a code fence in its body is never closed; close it before approval")
         # shared mode or [signing]: an open task's approval must verify (a signed commit from an approver
         # approving its current brief); the approved: stamp is only a copy
         why = apr.approval_problem(t) if apr and t.get("status") in _gitops.GATED else None

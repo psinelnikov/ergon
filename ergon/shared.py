@@ -386,14 +386,38 @@ def merge_file(base, ours, theirs):
     return (r.stdout, True) if r.returncode == 0 else (theirs, False)
 
 
+def _lines_of(body):
+    """(body's lines split at "\n" only, as the digest does; whether it ended with a newline)."""
+    lines = body.split("\n")
+    nl = len(lines) > 1 and lines[-1] == ""
+    return (lines[:-1] if nl else lines), nl
+
+
+def frontmatter_split(text):
+    """(the frontmatter block with its `---` lines, the body) of a task or epic file's text, cut as
+    tasks.parse_text cuts it; ("", text) when it has none. Notes readers given a whole file read
+    the body only, as the digest does: a frontmatter line opening a fence is no fence of the body."""
+    m = re.match(r"---\n.*?\n---\n?", text, re.S)
+    return (text[:m.end()], text[m.end():]) if m else ("", text)
+
+
 def split_notes(body):
-    """(the body with the lines under ## Notes taken out, those lines). The heading stays."""
-    lines = body.splitlines(keepends=True)
-    for i, l in enumerate(lines):
-        if l.rstrip() == NOTES:
-            end = next((j for j in range(i + 1, len(lines)) if lines[j].startswith("## ")), len(lines))
-            return "".join(lines[:i + 1] + lines[end:]), [x.rstrip("\n") for x in lines[i + 1:end]]
-    return body, []
+    """(the body with the lines under every Notes heading taken out, those lines). The headings
+    stay. Notes are found as tasks.without_notes finds them (T-516): a # or ## heading named Notes
+    in any case or spacing, none inside a fenced code block, ending at the next # or ## heading."""
+    lines, nl = _lines_of(body)
+    keep, notes, inside = [], [], False
+    for l, h in _tasks.headings(lines):
+        if h is not None:
+            inside = h == _tasks.NOTES
+            keep.append(l)
+        elif inside:
+            notes.append(l)
+        else:
+            keep.append(l)
+    if not notes and not any(h == _tasks.NOTES for _, h in _tasks.headings(lines)):
+        return body, []
+    return "\n".join(keep) + ("\n" if nl else ""), notes
 
 
 def note_entries(lines):
@@ -432,16 +456,16 @@ def union_notes(ours, theirs, extra=()):
 
 
 def join_notes(brief, notes):
-    """Put Notes lines back under the brief's ## Notes heading (adding the heading if it has none)."""
+    """Put Notes lines back under the brief's first Notes heading (adding `## Notes` if it has none)."""
     if not notes:
         return brief
     text = "\n".join(notes) + "\n"
-    lines = brief.splitlines(keepends=True)
-    for i, l in enumerate(lines):
-        if l.rstrip() == NOTES:
-            rest = "".join(lines[i + 1:])
+    lines, nl = _lines_of(brief)
+    for i, (l, h) in enumerate(_tasks.headings(lines)):
+        if h == _tasks.NOTES:
+            rest = "\n".join(lines[i + 1:]) + ("\n" if nl and lines[i + 1:] else "")
             gap = "\n" if rest.strip() and notes[-1].strip() else ""
-            return "".join(lines[:i]) + l.rstrip("\n") + "\n" + text + gap + rest
+            return "\n".join(lines[:i + 1]) + "\n" + text + gap + rest
     return brief.rstrip("\n") + "\n\n" + NOTES + "\n" + text
 
 

@@ -299,6 +299,12 @@ def _merged(merged):
 
 
 def _run_gate(t, wt, layer, cmd, rnd, merged=False):
+    if not isinstance(cmd, str):
+        # Invariant: a gate is one shell string. A list with shell=True runs only its first item.
+        failed = f"verify ({layer} gate) isn't one shell command (got {type(cmd).__name__}); join the commands with `&&`"
+        _history.record("verify", t, ok=False, cmd=repr(cmd), layer=layer, seconds=0, log=None, exit=None,
+                        **_worker._round(rnd), **_merged(merged))
+        return failed
     start = time.monotonic()
     try:
         r = subprocess.run(cmd, shell=True, cwd=wt, capture_output=True, text=True, errors="replace",

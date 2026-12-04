@@ -238,6 +238,27 @@ class TestSync(Shared):
         self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=self.b / "tasks").stdout.strip(), self.remote_tip())
 
 
+class TestStartUnpublishedEpic(Shared):
+    def test_start_syncs_an_unpublished_epic_then_opens_it(self):  # T-513: start held state_lock while sync took it
+        self.ergon(self.a, "new", "epic", "Widgets", "--why", "Shop staff can't sell widgets, so orders go elsewhere",
+                   "--when-done", "A widget can be ordered and shows up on the orders page")
+        f = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f.write_text(f.read_text().replace("## Goal\n", "## Goal\nShip widgets end to end.\n"))
+        self.ergon(self.a, "sync", "--init", inp="y\n")
+        self.ergon(self.a, "approve", "E-001", inp="y\n")
+        # the remote's copy as last fetched lacks the epic: it counts as unpublished (invariant: ensure_published
+        # reads only remote_paths(), which reads this ref)
+        sh("git", "update-ref", "-d", "refs/ergon/remote/ergon-state", cwd=self.a / "tasks")
+        try:
+            r = subprocess.run([sys.executable, ERGON, "start", "E-001"], cwd=self.a, env=self.env,
+                               capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("ergon start hung: state_lock taken twice")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("not published yet: syncing first", r.stdout)
+        self.assertIn("E-001 is checked out at", r.stdout)
+
+
 class TestMerge(Shared):
     """Both clones change T-001 since they last met; A pushes first, B's sync merges (T-018)."""
 
