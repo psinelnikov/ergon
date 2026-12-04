@@ -29,6 +29,11 @@ def now():
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def iso(epoch):
+    """Epoch seconds as a local ISO timestamp, the form of a row's `at`."""
+    return datetime.datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
+
+
 def row(event, item=None, **fields):
     """The row for `event` about `item`, a task or epic dict (or None). Paths become strings
     relative to the main checkout."""

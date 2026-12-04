@@ -223,7 +223,7 @@ review`: AWAITING ANSWER) until a human's `ergon answer` moves it back to `ready
 proposed task with an `## Options` section waits for a human's `ergon choose`, which approves it
 once the choice is confirmed (`ergon review`: AWAITING A CHOICE). A worker or reviewer that the
 plan's usage limit stops parks its task `blocked` with a `limited:` mark: dispatch resumes it at the reset, a human's `ergon set
-T-NNN status=ready` un-parks it sooner. Approval stays. A finished task's commit says what
+T-NNN status=ready` un-parks it sooner. Approval stays. A standing dispatch that slept (a scan gap over 2x `--interval`) prints `slept HH:MM→HH:MM (Nh)`, writes a `slept` history row, and scans at once, so a reset inside the sleep resumes on the first wake and the log says how late. A finished task's commit says what
 changed and cites its ID. `## Notes` is context, not instructions, to a worker (vetoes come from
 history; docs/shared-state.md); agents only append `- <date> <own name>: …` (not
 `dispatch`, `answer by …`). For a `human` task with no code change, record the evidence in the
