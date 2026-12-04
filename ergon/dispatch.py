@@ -1372,15 +1372,7 @@ def run_dispatch(args):
         ta, tb = a.get("touches") or [], b.get("touches") or []
         if not ta or not tb:
             return [NO_TOUCHES]
-        out = set()
-        for x in ta:
-            for y in tb:
-                px, py = _concepts.touch_parts(x, fmap), _concepts.touch_parts(y, fmap)
-                n = min(len(px), len(py))
-                if px[:n] == py[:n]:
-                    z, pz = (x, px) if len(px) >= len(py) else (y, py)
-                    out.add(z if "::" not in z else "/".join(pz))
-        return sorted(out - every_touch)
+        return _concepts.overlap(ta, tb, fmap, every_touch)
 
     def hold(a, b):
         """The paths that hold a back while b runs (shared()), or [] when they may run side by
