@@ -4665,8 +4665,7 @@ def note_entries_of(text):
     end of the file: readers take everything after `## Notes` (report.last_note, questions.asked),
     and the digest leaves out every Notes section (tasks.without_notes), so all of it counts."""
     lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    start = next((i for i, l in enumerate(lines)
-                  if (m := _tasks.HEADING.match(l)) and m.group(1).strip().lower() == _tasks.NOTES), None)
+    start = next((i for i, (_, h) in enumerate(_tasks.headings(lines)) if h == _tasks.NOTES), None)  # fenced ones aren't (T-483)
     if start is None:
         return []
     out, cur = [], []
