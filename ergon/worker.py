@@ -343,10 +343,10 @@ def brief_and_notes(text):
     split is tasks.without_notes': what an approval's digest covers (T-071) is exactly the first
     part, so Notes never pass for the approved brief, and nothing the digest covers is left out."""
     brief, notes, inside = [], [], False
-    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        m = _tasks.HEADING.match(line)
-        if m:
-            inside = m.group(1).strip().lower() == _tasks.NOTES
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for line, h in _tasks.headings(lines):  # fenced lines are no heading (T-483)
+        if h is not None:
+            inside = h == _tasks.NOTES
             if inside:
                 continue
         (notes if inside else brief).append(line)

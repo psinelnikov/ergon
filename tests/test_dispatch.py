@@ -4084,3 +4084,35 @@ class TestUnit(DispatchProject):
         self.ergon("dispatch", "--stop", env=env)
         wait_dead(sup)
         self.assertEqual(calls().count(mark), 2)              # --stop itself starts nothing
+
+
+class TestSleptGap(unittest.TestCase):
+    """T-499: a wall-clock jump between loop iterations (system sleep) is detected, logged and recorded.
+    Real sleep isn't testable, so the clock jump is simulated by the timestamps handed to the helpers."""
+
+    def test_gap_beyond_twice_the_interval_is_a_sleep(self):
+        from ergon import dispatch as D
+        self.assertEqual(D.slept_gap(1000, 1000.25, 30), 0)
+        self.assertEqual(D.slept_gap(1000, 1060, 30), 0)  # exactly 2x is not over it
+        self.assertEqual(D.slept_gap(1000, 1000 + 7 * 3600, 30), 7 * 3600)
+
+    def test_limit_reset_inside_the_gap_resumes_late_and_says_so(self):
+        from ergon import dispatch as D
+        start = int(time.time()) - 7 * 3600
+        end = start + 7 * 3600
+        lines = D.slept_lines(start, end, paused=start + 3600)
+        self.assertIn("slept", lines[0])
+        self.assertIn("(7.0h)", lines[0])
+        self.assertIn("passed while asleep; resuming 360m late", lines[1])
+
+    def test_no_late_line_when_the_reset_is_outside_the_gap(self):
+        from ergon import dispatch as D
+        lines = D.slept_lines(1000, 1000 + 3600, paused=0)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(len(D.slept_lines(1000, 4600, paused=9000)), 1)
+
+    def test_slept_row_is_recorded_with_start_and_end(self):
+        from ergon import history as H
+        row = H.row("slept", start=H.iso(1000), end=H.iso(4600), seconds=3600)
+        self.assertEqual(row["event"], "slept")
+        self.assertEqual((row["start"], row["end"]), (H.iso(1000), H.iso(4600)))

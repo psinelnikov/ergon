@@ -55,6 +55,29 @@ from . import worker as _worker
 # No code is ever pushed. In shared mode the state branch is, to claim tasks (see "claims").
 
 
+SLEEP_FACTOR = 2  # a loop iteration that took over this many --intervals of wall clock slept or stalled
+SLEEP_FLOOR = 60  # seconds: a tiny --interval (tests) must not make a slow scan look like a sleep
+
+
+def slept_gap(prev, now, interval):
+    """Invariant: the loop iterates every ~0.25s, so a wall-clock gap beyond SLEEP_FACTOR x interval
+    between two iterations (at least SLEEP_FLOOR) can only be a system sleep or a stall. Returns the gap in seconds, else 0."""
+    gap = now - prev
+    return gap if gap > max(SLEEP_FACTOR * interval, SLEEP_FLOOR) else 0
+
+
+def slept_lines(start, end, paused):
+    """The log lines for a gap start..end (epoch). `paused` is the usage-limit reset held (0 = none):
+    one that fell inside the gap resumes late, and says by how much."""
+    hrs = (end - start) / 3600
+    lines = [f"  slept    {time.strftime('%H:%M', time.localtime(start))}→"
+             f"{time.strftime('%H:%M', time.localtime(end))} ({hrs:.1f}h)"]
+    if start < paused <= end:
+        lines.append(f"  limit    reset {_limits.clock(paused, now=end)} passed while asleep; "
+                     f"resuming {int((end - paused) // 60)}m late")
+    return lines
+
+
 def history_size():
     """The history file's size in bytes, 0 if there's none yet. Rows are only ever appended."""
     try:
@@ -1650,8 +1673,19 @@ def run_dispatch(args):
         next_beat = time.monotonic() + args.interval
         try:
             with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+                last_iter = time.time()
                 while True:
                     stopping = bool(stops)
+                    # the monotonic clock stops in system sleep (macOS), so next_scan would lag by the
+                    # sleep: a gap in wall time scans at once, which resumes a limit that reset meanwhile
+                    woke = time.time()
+                    if slept_gap(last_iter, woke, args.interval):
+                        for line in slept_lines(last_iter, woke, paused):
+                            print(line, flush=True)
+                        _history.record("slept", start=_history.iso(last_iter), end=_history.iso(woke),
+                                        seconds=int(woke - last_iter))
+                        scan = True
+                    last_iter = woke
                     if scan and not stopping:
                         # shared mode: see what the team did (approvals, claims) before choosing
                         unsynced = _claims.sync_state() if claims and (launched < args.max or fu_launched < fu_cap) \

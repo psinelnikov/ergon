@@ -2661,6 +2661,19 @@ class TestFencedHeadings(unittest.TestCase):
             p.write_text("---\nid: T-001\n---\n" + body)
             self.assertEqual(tasks.rendered_text({**t, "_path": p}), p.read_text())
 
+    def test_a_fenced_notes_heading_stays_in_the_brief_for_every_reader(self):
+        # T-496: worker.brief_and_notes and gates.note_entries_of split as tasks.without_notes does
+        from ergon import gates, tasks, worker
+        text = "## What\n```\n## Notes\n- fenced\n```\nafter\n\n## Notes\n- real\n"
+        brief, notes = worker.brief_and_notes(text)
+        self.assertIn("- fenced", brief)
+        self.assertIn("after", brief)
+        self.assertEqual(notes, "- real")
+        self.assertEqual(brief, tasks.without_notes(text).strip())
+        self.assertEqual(gates.note_entries_of(text), [("- real",)])
+        # no real Notes heading: nothing counts as Notes
+        self.assertEqual(gates.note_entries_of("## What\n```\n## Notes\n- x\n```\n"), [])
+
     def test_a_brief_with_no_fenced_heading_keeps_its_digest(self):
         from ergon import tasks
         # digests computed with the code before T-483: a fence with no heading line in it moves nothing
