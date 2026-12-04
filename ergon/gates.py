@@ -1355,7 +1355,9 @@ def close(args):
     """HUMAN ONLY: close approved tasks (ready / blocked / doing) whose work already landed
     elsewhere (--as done) or that no longer apply (--as dropped). Skips the epic-branch check
     on purpose: the work isn't happening on the branch. Proposed tasks go through `reject`.
-    Takes the state lock itself (the CLI doesn't), so the shared-mode syncs run outside it."""
+    Takes the state lock itself (the CLI doesn't), so the shared-mode syncs run outside it.
+    A `doing` task's run goes on until dispatch next takes that lock to land or settle it: there
+    it reads the status this wrote and ends, landing nothing and writing no status (T-507)."""
     if _config.SHARED:  # act on the latest state, and publish the result
         sync_for_count(args.ids, what="close")
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)

@@ -1223,6 +1223,22 @@ def run_dispatch(args):
             if verdict == "done":  # back from a fix round, say: its turn again before it lands
                 take_turn(t, tier, base, pubs, info)
             with _gitops.state_lock():  # also serializes every merge into a companion's trunk
+                # T-507: `ergon close` takes a `doing` task, so a human may have closed this one while
+                # it ran, and `t` is the task as it was at launch. Invariant: once a human closes a
+                # task, nothing dispatch does afterwards lands its branch or writes its status. Its
+                # status on disk, read here under the lock `close` takes too, is the one that counts:
+                # done or dropped ends the run before anything below lands, parks or writes (no
+                # status, Notes line, follow-up or epic finish). Branch and worktree stay; a
+                # `closed_while_running` history row says what the run would have done.
+                now = _tasks.load(_config.ITEMS).get(t["id"]) or {}
+                if now.get("status") in ("done", "dropped"):
+                    _history.record("closed_while_running", t, status=now["status"], verdict=verdict,
+                                    reason=why, branch=branch, base=base, log=info.get("log"),
+                                    session=info.get("session"))
+                    verdict, why = "closed", (f"a human closed it as {now['status']} while it ran: nothing "
+                                              f"landed, no status written. {_conflicts.kept_note(wt, branch, pubs)}")
+                    print(f"  closed   {t['id']}  {why}", flush=True)
+                    break
                 # `t` is the task as it was at launch, so nothing the worker did to its file since
                 # (dropping `accept:`, retiering) lets the branch skip a human's acceptance.
                 if verdict == "done" and _tasks.needs_accept(t, *([up] if up else [])):
@@ -2033,9 +2049,11 @@ def run_dispatch(args):
         held = sum(r[1] == "review" for r in results)
         asking = sum(r[1] == "asking" for r in results)
         limited = sum(r[1] == "limited" for r in results)
+        closed = sum(r[1] == "closed" for r in results)  # T-507: a human closed it while it ran
         print(f"\n{done}/{len(results)} done" + (f", {held} awaiting your accept" if held else "")
               + (f", {asking} asking you a question" if asking else "")
               + (f", {limited} stopped by the usage limit" if limited else "")
+              + (f", {closed} closed by you while running (nothing landed)" if closed else "")
               + f", ${cost:.2f}" + (f" (reviews ${rcost:.2f} of it)" if rcost else "")
               + f". Logs in {_config.RUNS.relative_to(_config.HOME)}/")
         _breakdown.print_limit(results, window)

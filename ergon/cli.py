@@ -120,7 +120,9 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
   ergon close ID [ID ...] --as done|dropped --reason R
                                HUMAN ONLY. An approved task whose work landed elsewhere, or that
                                no longer applies; skips the epic-branch check, closes the epic
-                               if it was the last open task
+                               if it was the last open task. A task dispatch is running (`doing`)
+                               closes too: the run sees it before it lands, lands nothing, writes
+                               no status over yours, and keeps its branch and worktree
   ergon audit [--epic E]       read-only staleness leads: dead or unapproved dependencies,
                                commits already citing open tasks, citations that don't resolve,
                                companion-repo paths a task's touches: doesn't name, retired

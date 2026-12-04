@@ -399,6 +399,13 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
       estimate counts, per conflict round, a worker plus the verify fix rounds and the review (with
       its fix rounds) that rerun after it. A conflict round's worker log is
       `<ID>-<time>-fix<N>.json`, like a fix round's.
+- **Closed while it ran.** `ergon close` takes a `doing` task, and the run doesn't stop: its worker,
+  fix rounds and gates go on. But each time dispatch takes the state lock to land or settle the
+  task, it first reads the task's status from disk (`close` writes it under the same lock). A `done`
+  or `dropped` there is a human's decision, and the run ends on it: nothing merges into the base or
+  a companion's trunk, no status, Notes line or follow-up is written over it, and the epic isn't
+  finished by this run. The branches and worktrees stay; a `closed_while_running` history row
+  records what the run would have done, and dispatch prints `closed T-NNN`.
 - **Anything else is `blocked`,** with a line in `## Notes` giving the reason, the log in
   `<state>/runs/`, and the `claude --resume <session>` to inspect it. The worktrees and branches
   stay. Fix it (or merge by hand and set it `done`), or move it back to `ready`; the next dispatch
