@@ -258,8 +258,9 @@ def parse_blocks(text):
 def parse_block(title, lines):
     """(fields, None) or (None, why it's malformed) for one TASK block's title and lines."""
     f, section, seen = {"title": " ".join(title.split())}, None, set()
-    for l in lines:
-        h = _tasks.HEADING.match(l)  # what the brief digest splits sections on
+    # what the brief digest splits sections on (tasks.headings): none in a fence or an HTML block (T-515)
+    for l, name in _tasks.headings(lines):
+        h = _tasks.HEADING.match(l) if name is not None else None
         if h and not l.startswith("##"):
             return None, f"a `# ` heading ({l.strip()[:60]!r}) would end the task's What or Done when"
         if h:

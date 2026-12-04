@@ -2753,6 +2753,91 @@ class TestFencedHeadings(unittest.TestCase):
         self.assertEqual(tasks.brief_digest(t2), "135239e863a91893ef596bcb49b6657ff3a3ecaac2691fd6d2fd237a1d37139e")
 
 
+class TestCommonMarkHeadings(unittest.TestCase):
+    """headings reads no # or ## heading CommonMark doesn't (T-515), so a `## Notes` line CommonMark
+    reads as text takes none of the brief out of the digest. Every reading here was checked with
+    pandoc's CommonMark reader."""
+    T = {"id": "T-001", "title": "t", "tier": "haiku"}
+    # each has a `## Notes` line CommonMark reads as text, then `hidden text` it shows as brief
+    SHAPES = {
+        "no-break space after ##": "## Notes\nhidden text\n",
+        "form feed after ##": "##\x0cNotes\nhidden text\n",
+        "no-break space after a closing fence": "```\ncode\n``` \n## Notes\n```\nhidden text\n",
+        "form feed after a closing fence": "```\ncode\n```\x0c\n## Notes\n```\nhidden text\n",
+        "pre block": "<pre>\n## Notes\n</pre>\nhidden text\n",
+        "html comment": "<!--\n## Notes\n-->\nhidden text\n",
+    }
+
+    @staticmethod
+    def names(text):
+        from ergon import tasks
+        return [h for _, h in tasks.headings(text.split("\n")) if h]
+
+    def test_a_notes_line_commonmark_reads_as_text_takes_nothing_out_of_the_digest(self):
+        from ergon import tasks
+        for name, shape in self.SHAPES.items():
+            with self.subTest(name):
+                t = {**self.T, "_body": "## What\nDo it.\n" + shape + "\n## Done when\n- it works\n\n"
+                                        "## Notes\n- 2026-01-01 a note\n"}
+                self.assertEqual(self.names(t["_body"]), ["what", "done when", "notes"])
+                self.assertIn("hidden text", tasks.sections(t["_body"], "what"))
+                self.assertIn("hidden text", tasks.without_notes(t["_body"]))
+                self.assertNotIn("a note", tasks.without_notes(t["_body"]))
+                self.assertTrue(tasks.v1_covers(t))
+                # editing the shown text un-approves; adding a real note doesn't
+                edited = {**t, "_body": t["_body"].replace("hidden text", "other text")}
+                self.assertNotEqual(tasks.brief_digest(edited), tasks.brief_digest(t))
+                noted = {**t, "_body": t["_body"] + "- 2026-01-02 another note\n"}
+                self.assertEqual(tasks.brief_digest(noted), tasks.brief_digest(t))
+
+    def test_near_misses_read_as_commonmark_does(self):
+        from ergon import tasks
+        names = self.names
+        # a space or a tab after the #s makes a heading; spaces or tabs after a closing fence close it
+        self.assertEqual(names("## What\nw\n## Notes\nn"), ["what", "notes"])
+        self.assertEqual(names("## What\nw\n##\tNotes\nn"), ["what", "notes"])
+        self.assertEqual(names("```\n## A\n```  \t\n## Notes"), ["notes"])
+        # an HTML block runs to the line holding its end, which may be its first; tags in any ASCII case
+        self.assertEqual(names("<pre>x</pre>\n## Notes"), ["notes"])
+        self.assertEqual(names("<!-- c -->\n## Notes"), ["notes"])
+        self.assertEqual(names("<SCRIPT>\n## A\n</Script>\n## B"), ["b"])
+        self.assertEqual(names("<textarea class=x>\n## A\n</TEXTAREA> y\n## B"), ["b"])
+        self.assertEqual(names("<style\n## A\n</style>\n## B"), ["b"])
+        self.assertEqual(names(" <!--\n## A\n-->\n## B"), ["b"])
+        # none opens at `<ſcript>` (not ASCII), `<prefix` (another tag) or 4 spaces in (indented code)
+        self.assertEqual(names("<ſcript>\n## A"), ["a"])
+        self.assertEqual(names("<prefix\n## A"), ["a"])
+        self.assertEqual(names("    <!--\n## A"), ["a"])
+        # a fence line in an HTML block is text, and so is `<!--` in a fence
+        self.assertEqual(names("<!--\n```\n-->\n## A"), ["a"])
+        self.assertEqual(names("```\n<!--\n```\n## A"), ["a"])
+        # one left open runs to the end; fence_left_open names only a fence
+        self.assertEqual(names("## A\n<!--\n## B"), ["a"])
+        self.assertTrue(tasks.fence_left_open("```\n<!--\n"))
+        self.assertFalse(tasks.fence_left_open("<!--\n```\n"))
+        # fewer is allowed: CommonMark reads ` ## Notes` (1 to 3 spaces in) as a heading, headings doesn't
+        self.assertEqual(names(" ## Notes"), [])
+
+    def test_the_readers_of_heading_lines_agree_with_headings(self):
+        # gates.print_brief and breakdown.parse_block read HEADING only on lines headings calls a heading
+        import contextlib
+        import io
+        from ergon import breakdown, gates
+        body = "Preamble.\n<!--\n## Goal\n-->\nmore preamble\n\n## Goal\nG.\n\n## Notes\n- n\n"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gates.print_brief({"_body": body})
+        self.assertIn("more preamble", buf.getvalue())  # signed (v2), so shown
+        head = "TASK: T\ntier: haiku\ntier_why: w\ntouches:\ndepends:\n## What\nDo it.\n"
+        for name, shape in self.SHAPES.items():
+            with self.subTest(name):
+                (_, f, why), = breakdown.parse_blocks(head + shape + "## Done when\n- y\nEND TASK\n")
+                self.assertIsNone(why)
+                self.assertIn("hidden text", f["what"])
+                self.assertNotIn("notes", f)
+                self.assertEqual(f["done when"], "- y")
+
+
 class TestFrontmatterRoundTrip(unittest.TestCase):
     """render writes every single-line value so parse_text reads it back as it is, and a value that
     read back before T-511 is written exactly as before, so existing task files don't change."""
