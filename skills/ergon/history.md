@@ -152,6 +152,11 @@ commits are).
   isn't JSON, an error, a checkout that changed). Fields beyond at / task / epic: `block`,
   `block_id` (its `id`, when the row has one), `reason`, `cost`, `seconds`, `log`, `session`
 - **`closed`**: when `close`. Fields beyond at / task / epic: `by`, `as`, `reason`
+- **`closed_while_running`**: when a dispatch run, about to land or settle its task under the state
+  lock, found a human had closed it meanwhile, and ended without landing or writing anything to
+  it. Fields beyond at / task / epic: `status` (`done` or `dropped`, as the human closed it),
+  `verdict` (what the run had reached: `done`, `review`, `blocked`, `asking` or `limited`),
+  `reason`, `branch` (kept), `base`, `log`, `session`
 - **`status`**: when `set` changed a task's or epic's status: work moved by hand or by an
   interactive agent, outside dispatch (dispatch and the human gates record their own events, never
   this one). Fields beyond at / task / epic: `from`, `to`, `by` (git `user.name`), `agent` (true if

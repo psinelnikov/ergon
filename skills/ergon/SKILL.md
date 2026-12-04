@@ -157,7 +157,7 @@ and a code step, split it into two tasks and link them with `depends:`.
 
 `ergon/priority.py` orders the open work. For each task:
 
-`score = (cod + 25 × unblocks) / size`
+`score = (cod + 60 × unblocks) / size`
 
 - **`cod`**: cost of delay, 0-100, from the task's `cod:` field. A missing or unparseable value
   counts as the neutral 50, and out-of-range values are clamped.

@@ -61,7 +61,7 @@ A task tracker for repos where AI agents do much of the work. **Humans approve, 
 - **Function-level touches**: a `touches:` entry can name one function as `<path>/::<fn>`, e.g. `ergon/gates.py/::guard_reason`. The `/` is there so every file-level rule (`[[protect]]`, `[[accept]]`, `[[evidence]]`, `[[two_person]]`, approval by inheritance) still matches the file; plain `path::fn` is refused by `check`, `set` and dispatch. A function counts only when the concept map's `fns` list it for a component whose `files` match the path. Tasks touching different functions of a file don't overlap.
 - **Companion repos**: a separate repo checked out inside this one (say, a public product repo inside a private install). Each task that touches it gets its own worktree of that repo too. You can also refuse commits there that cite tracker IDs.
 
-**Priority.** Open work is ordered by `(cod + 25 × unblocks) / size`: the cost of delay (`cod:`, 0-100, set by `ergon grade`), plus 25 for each open task it unblocks, divided by the tier's size (haiku 1, sonnet 3, opus 8, human 3). `next`, `dispatch` and the board all use that order. A human can pin a task to the front or back with `ergon pin`, which overrides the score. Grading never un-approves a task.
+**Priority.** Open work is ordered by `(cod + 60 × unblocks) / size`: the cost of delay (`cod:`, 0-100, set by `ergon grade`), plus 60 for each open task it unblocks, divided by the tier's size (haiku 1, sonnet 3, opus 8, human 3). `next`, `dispatch` and the board all use that order. A human can pin a task to the front or back with `ergon pin`, which overrides the score. Grading never un-approves a task.
 
 Commands for the ordering:
 

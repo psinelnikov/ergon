@@ -284,6 +284,50 @@ print("BASE", base, wt)
         self.assertRegex(out, r"doing\s+T-003.*\(approved during this run\)")
         self.assertNotRegex(out, r"doing\s+T-001.*approved during")
 
+    def test_a_task_a_human_closes_while_it_runs_lands_nothing_and_keeps_its_status(self):
+        # T-507: `ergon close` takes a `doing` task. Both runs below are green to the end (the fake worker
+        # commits and says done); dispatch reads the status under the state lock before it lands or writes
+        # one, so the human's dropped (T-001) and done (T-002) stand, nothing reaches either trunk, and
+        # each branch, with its worker's commit, is kept. The invariant the test relies on: each worker is
+        # still running (FAKE_HOLD) when its task is closed.
+        self.ergon("new", "task", "Drop me", "--tier", "sonnet", "--touches", "a.txt")
+        self.ergon("new", "task", "Landed elsewhere", "--tier", "sonnet", "--touches", "b.txt,acme/public")
+        for t in ("T-001", "T-002"):
+            stamp(self.task_file(t))
+        pub = self.root / "pub" / "src"
+        tips = (sh("git", "rev-parse", "main", cwd=self.root).stdout, sh("git", "rev-parse", "main", cwd=pub).stdout)
+        release = Path(self.tmp.name) / "release"
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--jobs", "2"], cwd=self.root,
+                             env=dict(self.env, FAKE_HOLD=str(release)), text=True, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
+        try:
+            self.wait_status("T-001", "doing", p)
+            self.wait_status("T-002", "doing", p)
+            human = dict(self.env, ERGON_ASK_STDIN="1")
+            self.ergon("close", "T-001", "--as", "dropped", "--reason", "re-plan", env=human, inp="y\n")
+            self.ergon("close", "T-002", "--as", "done", "--reason", "landed in abc123", env=human, inp="y\n")
+        finally:
+            release.touch()  # a failed assert above leaves no fake waiting out its bound
+        out = p.communicate(timeout=120)[0]
+        self.assertEqual(p.returncode, 0, out)
+        self.assertEqual(self.status("T-001"), "dropped", out)
+        self.assertEqual(self.status("T-002"), "done", out)
+        self.assertEqual((sh("git", "rev-parse", "main", cwd=self.root).stdout,
+                          sh("git", "rev-parse", "main", cwd=pub).stdout), tips, out)  # nothing merged into a base
+        self.assertFalse((self.root / "T-001.txt").exists())
+        self.assertFalse((self.root / "T-002.txt").exists())
+        for tid, as_ in (("T-001", "dropped"), ("T-002", "done")):
+            self.assertRegex(out, rf"closed\s+{tid}  a human closed it as {as_} while it ran: nothing landed")
+            self.assertTrue((self.root / ".claude" / "worktrees" / tid).is_dir(), out)  # worktree kept
+            ahead = sh("git", "rev-list", "--count", f"main..task/{tid}", cwd=self.root).stdout.strip()
+            self.assertNotEqual(ahead, "0", out)  # the branch is kept, the worker's commit on it
+            self.assertNotIn("landed", events(self.root, tid))
+            row = next(r for r in history(self.root) if r["task"] == tid and r["event"] == "closed_while_running")
+            self.assertEqual((row["status"], row["verdict"], row["branch"]), (as_, "done", f"task/{tid}"))
+        self.assertEqual(sh("git", "rev-list", "--count", "main..task/T-002", cwd=pub).stdout.strip(), "1")
+        self.assertIn("0/2 done, 2 closed by you while running (nothing landed)", out)
+        self.ergon("check")
+
     def test_watch_ctrl_c_lets_workers_finish(self):
         import signal
         for n in "AB":
@@ -969,7 +1013,7 @@ class TestOwnWorkerRules(DispatchProject):
 
     def test_this_repo_rules_print_and_reach_the_worker_prompt(self):
         rules = (REPO_ROOT / ".ergon" / "WORKER.md").read_text()
-        for cmd in ("python3 tests/run_parallel.py test_ergon.", "python3 tests/run_parallel.py 2>&1"):
+        for cmd in ("python3 tests/run_parallel.py test_", "python3 tests/run_parallel.py 2>&1"):
             self.assertIn(cmd, rules)  # the touched-classes run, then the full suite once
         out = subprocess.run([sys.executable, str(ERGON), "rules"], cwd=REPO_ROOT, capture_output=True,
                              text=True, env=clean_env(), check=True).stdout
