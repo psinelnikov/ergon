@@ -31,8 +31,8 @@ from . import tasks as _tasks
 
 
 def add_note(t, note, who="dispatch"):
-    body = t["_body"].rstrip()
-    t["_body"] = (body if "## Notes" in body else body + "\n\n## Notes") + f"\n- {_tasks.today()} {who}: {note}\n"
+    note = re.sub(r"[\r\n]+", " ", str(note))  # one line: a note can't start a heading (T-510)
+    t["_body"] = _tasks.add_note_line(t["_body"], f"- {_tasks.today()} {who}: {note}")
 
 
 def put_status(tid, status, note=None, who="dispatch", drop=()):

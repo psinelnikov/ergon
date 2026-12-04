@@ -246,12 +246,7 @@ def put_section(body, name, text):
 
 def add_note(body, line):
     """body with `line` at the end of its `## Notes` section (added at the end if missing)."""
-    m = re.search(r"^##[ \t]+Notes[ \t]*\n(.*?)(?=^##[ \t]|\Z)", body, re.M | re.S | re.I)
-    if not m:
-        return body.rstrip("\n") + f"\n\n## Notes\n{line}\n"
-    kept = m[1].rstrip("\n")
-    return body[:m.start(1)] + (kept + "\n" if kept else "") + line + "\n" + \
-        ("\n" if body[m.end(1):] else "") + body[m.end(1):]
+    return _tasks.add_note_line(body, line)
 
 
 def apply(text, got, model):
