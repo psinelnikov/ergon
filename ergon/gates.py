@@ -313,6 +313,43 @@ def approve_ready():
         raise SystemExit(f"refused: {why}")
 
 
+def reread(todo, changed, verb):
+    """T-514: each of `todo` as its file reads now, for a command to write onto. Call it holding
+    the state lock, and write only what it returns: the copies in `todo` were read before the
+    human's prompt, and dumping them would undo whatever another writer (a `set`, dispatch's prep
+    running fill, grade and tag, a hand edit) wrote to the file meanwhile. A target that is gone,
+    or for which `changed(shown, now)` gives a reason (what the human confirmed no longer applies to it), is
+    left out, saying why, as approve's check after its sync does; with none left it refuses
+    (SystemExit), having written nothing. Reads each by ID (a file may have moved), not by path."""
+    tasks = _tasks.load(_config.ITEMS)
+    epics = _tasks.load(_config.EPICS) if any(map(_tasks.is_epic, todo)) else {}
+    out, gone = [], []
+    for t in todo:
+        now = (epics if _tasks.is_epic(t) else tasks).get(t["id"])
+        why = "it's gone" if now is None else changed(t, now)
+        if why:
+            gone.append(f"{t['id']} ({why})")
+        else:
+            out.append(now)
+    if gone:
+        print(f"left out, changed since you were shown it: {', '.join(gone)}")
+    if not out:
+        raise SystemExit(f"nothing left to {verb}")
+    return out
+
+
+def approve_changed(shown, now):
+    """reread's `changed` for approve: why approving `shown` doesn't carry over to `now`, its file as
+    it reads under the lock, or "" if it does. It does while the status and the brief digest
+    (approve_value, what the approval signs) are as shown; other writers' fields (cod:, concepts:,
+    tier_why:, Notes) may differ, and are kept."""
+    if now["status"] != shown["status"]:
+        return f"now {now['status']}"
+    if _gitops.approve_value(now) != _gitops.approve_value(shown):
+        return "its brief changed"
+    return ""
+
+
 def stamp_approved(todo, me=None, ratify=frozenset()):
     """Approve `todo`: proposed tasks move to ready, and each gets `approved: <name> <date>`. In
     shared mode the stamp also names its brief digest, and the stamps go in one SSH-signed state
@@ -330,7 +367,13 @@ def stamp_approved(todo, me=None, ratify=frozenset()):
     two-person tasks still waiting for an approval.
 
     `ratify`: the IDs of done or dropped tasks approved after the fact (ratify_due). Each is stamped
-    and signed like any other; its status stays and its `approved` row says `ratified: true`."""
+    and signed like any other; its status stays and its `approved` row says `ratified: true`.
+
+    T-514: under the lock each target is read again from its file (reread), and the stamp is
+    written onto that copy, so a field another writer set while the human read the prompt stays.
+    One whose status or brief digest changed meanwhile is left out: the human approved the brief
+    they were shown, and the digest and signature are of the brief written, which is that one.
+    `todo` is replaced in place by the copies written, so a caller reads what the files say."""
     assert not any(t["id"] in ratify and (t["id"] in two_person_ids(todo) or t["status"] not in ("done", "dropped"))
                    for t in todo), "ratify_due only lets in done or dropped tasks outside a two-person rule"
     me = approver() if me is None else me  # one git config read per approve, passed down (T-459)
@@ -339,10 +382,12 @@ def stamp_approved(todo, me=None, ratify=frozenset()):
         raise SystemExit("refused: " + "; ".join(no_choice))
     shared = _config.SHARED is not None
     signed = _config.signed()
-    two = two_person_ids(todo)
     with _gitops.state_lock():
         if shared:
             _shared.commit_pending()  # hand edits go in a commit of their own, not the signed one
+        # same status and brief digest, so the ratify assert and the choice check above still hold
+        todo[:] = reread(todo, approve_changed, "approve")
+        two = two_person_ids(todo)
         sig = {}
         if signed and not shared:  # local [signing]: sign first, so a failure leaves every file as it was
             sig = {"signature": _gitops.sign_approvals(todo).name}
@@ -665,6 +710,7 @@ def review_brief(e, at, tasks, apr, tally):
                 stamp_approved([e])
             except SystemExit as err:
                 print(err)
+                e = _tasks.parse(e["_path"])  # T-514: it may have changed meanwhile; go on with what its file says
                 continue
             tally["approved"] += 1
             if _config.SHARED and _config.TWO_PERSON:  # publish it, as `approve` does
@@ -806,6 +852,7 @@ def review_interactive(args):
                     waiting = stamp_approved([t])
                 except SystemExit as err:
                     print(err)
+                    t = _tasks.parse(t["_path"])  # T-514: it may have changed meanwhile; show what its file says
                     continue
                 if waiting:  # a two-person task still waiting for its second approver
                     tally["1 of 2"] = tally.get("1 of 2", 0) + 1
@@ -1388,6 +1435,11 @@ def close(args):
     with _gitops.state_lock():
         if sign:
             _shared.commit_pending()  # hand edits go in a commit of their own, not the signed one
+        # T-514: write onto each file as it reads now, not the copy shown at the prompt; one whose
+        # status moved meanwhile (dispatch landed it, a `set`) is left out. Its brief may differ:
+        # the prompt showed the task, not its brief, and the signature below is over the brief written.
+        todo = reread(todo, lambda shown, now: "" if now["status"] == shown["status"] else f"now {now['status']}",
+                      "close")
         for t in todo:
             t["status"] = args.as_
             t.pop("asking", None)
