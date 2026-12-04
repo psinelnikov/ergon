@@ -8,7 +8,12 @@ CLOSED = {"done", "dropped"}
 
 
 def unblocks(t, tasks):
-    """Open tasks that depend on t, directly or transitively. Cycle-safe."""
+    """Open tasks that depend on t, directly or transitively. Cycle-safe.
+
+    The walk stops at done or dropped tasks: a task past a closed link isn't
+    waiting on t (deps_done needs every dependency done, so a dropped link
+    blocks it for good, and a done link no longer waits on t).
+    """
     tid = t.get("id")
     dependents = {}
     for i, o in tasks.items():
@@ -17,10 +22,10 @@ def unblocks(t, tasks):
     seen, stack = set(), [tid]
     while stack:
         for i in dependents.get(stack.pop(), []):
-            if i not in seen and i != tid:
+            if i not in seen and i != tid and tasks[i].get("status") not in CLOSED:
                 seen.add(i)
                 stack.append(i)
-    return sum(1 for i in seen if tasks[i].get("status") not in CLOSED)
+    return len(seen)
 
 
 def cod(t):
