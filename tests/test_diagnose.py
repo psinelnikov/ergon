@@ -460,6 +460,21 @@ class TestDiagnose(DispatchProject):
         self.assertNotIn("moved", step)
         self.assertEqual(self.rows("status"), [])
 
+    def test_a_retry_refusal_names_a_v2_digest(self):
+        # A Constraints section is outside v1, so the brief is v2 when approved and when edited:
+        # both digests in the message carry the sha256v2 label.
+        self.ergon("new", "task", "Make the thing", "--tier", "haiku")
+        f = self.task_file("T-001")
+        f.write_text(f.read_text() + "\n## Constraints\nnone\n")
+        stamp(f)
+        self.ergon("dispatch", env=dict(self.env, FAKE_RESULT="RESULT: blocked — the test db is down",
+                                        FAKE_DIRTY="1"))
+        self.assertEqual(self.status("T-001"), "blocked")
+        f.write_text(f.read_text().replace("## What\n", "## What\nAlso rewrite the parser.\n", 1))
+        out = self.ergon("diagnose", "T-001").stdout
+        self.assertRegex(out, r"diagnosis next: retry refused — its brief changed since it was approved "
+                              r"\(approved sha256v2:\w{8}, now sha256v2:\w{8}\)")
+
     def test_a_retry_is_refused_when_an_auto_approval_no_longer_holds(self):
         self.ergon("new", "task", "Source", "--tier", "sonnet")
         stamp(self.task_file("T-001"))
