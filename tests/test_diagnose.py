@@ -475,6 +475,29 @@ class TestDiagnose(DispatchProject):
         self.assertRegex(out, r"diagnosis next: retry refused — its brief changed since it was approved "
                               r"\(approved sha256v2:\w{8}, now sha256v2:\w{8}\)")
 
+    def test_a_retry_refusal_labels_a_v1_approval_edited_into_v2(self):
+        # Approved as v1, then edited to add a Constraints section (outside v1): the approved side
+        # keeps the label its history row recorded, the current side reads sha256v2.
+        self.block()
+        f = self.task_file("T-001")
+        f.write_text(f.read_text() + "\n## Constraints\nnone\n")
+        out = self.ergon("diagnose", "T-001").stdout
+        self.assertRegex(out, r"diagnosis next: retry refused — its brief changed since it was approved "
+                              r"\(approved sha256:\w{8}, now sha256v2:\w{8}\)")
+
+    def test_a_retry_refusal_reads_a_row_without_a_label(self):
+        # A row from before rows held the label: the approved side takes the current brief's label.
+        self.block()
+        path = self.root / "tasks" / "runs" / "history.jsonl"
+        rows = [json.loads(x) for x in path.read_text().splitlines()]
+        for r in rows:
+            r.pop("digest_label", None)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("## What\n", "## What\nAlso rewrite the parser.\n", 1))
+        out = self.ergon("diagnose", "T-001").stdout
+        self.assertRegex(out, r"\(approved sha256:\w{8}, now sha256:\w{8}\)")
+
     def test_a_retry_is_refused_when_an_auto_approval_no_longer_holds(self):
         self.ergon("new", "task", "Source", "--tier", "sonnet")
         stamp(self.task_file("T-001"))

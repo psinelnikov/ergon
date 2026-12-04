@@ -623,17 +623,18 @@ def gate_check(t, row, base):
 
 
 def approved_digest(t):
-    """The brief digest t's approval recorded: the last `approved` row's `digest`; for an approval
-    whose row has none (from before rows held it), the first `dispatched` row's after it, the
-    brief it was launched on. None if neither recorded one."""
+    """(label, hex) of the brief digest t's approval recorded: the last `approved` row's `digest` and
+    `digest_label`; for an approval whose row has no digest (from before rows held it), the first
+    `dispatched` row's after it, the brief it was launched on. The label is None for a row from
+    before rows held it. None if no row recorded a digest."""
     rec = None
     for r in _history.read():
         if r.get("task") != t.get("id"):
             continue
         if r.get("event") == "approved":
-            rec = r.get("digest")
-        elif r.get("event") == "dispatched" and rec is None:
-            rec = r.get("digest")
+            rec = (r.get("digest_label"), r["digest"]) if r.get("digest") else None
+        elif r.get("event") == "dispatched" and rec is None and r.get("digest"):
+            rec = (r.get("digest_label"), r["digest"])
     return rec
 
 
@@ -651,12 +652,12 @@ def retry_problem(t, tasks, gate):
     rec = approved_digest(t)
     if not rec:
         return "no digest of its approved brief is recorded, so an edit since approval can't be ruled out"
+    old_label, rec = rec
     if rec != _tasks.brief_digest(t):
-        # The approval record keeps only the hex, so both sides take the label of t's current
-        # brief (sha256v2 for a v2 brief). A brief that moved from v1 to v2 shows the approved
-        # side under the new label too; see the FOUND line on storing the label.
+        # The approved side takes the label its row recorded; a row from before rows held the
+        # label takes the label of t's current brief.
         label = _tasks.digest_label(t)
-        return (f"its brief changed since it was approved (approved {label}:{rec[:8]}, now "
+        return (f"its brief changed since it was approved (approved {old_label or label}:{rec[:8]}, now "
                 f"{label}:{_tasks.brief_digest(t)[:8]})")
     if gate and gate[1]:
         return gate[1]

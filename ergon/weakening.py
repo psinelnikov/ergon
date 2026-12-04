@@ -88,7 +88,7 @@ def approval_record(t):
     harden: and suppress_ok: as they are, and its brief digest (diagnose's retry reads it back:
     a task goes back to ready only on the brief that was approved)."""
     return {"touches": list(t.get("touches") or []), "harden": _harden.harden_ids(t), "suppress_ok": suppress_ok_paths(t),
-            "digest": _tasks.brief_digest(t)}
+            "digest": _tasks.brief_digest(t), "digest_label": _tasks.digest_label(t)}
 
 
 def _approved(t, key, rows=None):
