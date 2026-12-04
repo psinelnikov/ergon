@@ -4263,11 +4263,56 @@ def state_git_reason(cmd, cwd=None):
         verb, rest = words[i], words[i + 1:]
         if inside(d) or aimed or any(names_branch.search(w) for w in rest):
             return why
-        if any("refs/ergon/" in w for w in rest):  # e.g. the trunk the approvers file is read from
-            return ("refs/ergon/ holds what ergon fetched from the shared remote (the trunk the approvers "
-                    "file is read from, the state branch as last fetched); only ergon writes it")
         if verb == "worktree" and any(inside(d / os.path.expanduser(w)) for w in rest if not w.startswith("-")):
             return why
+    return None
+
+
+# ---------- refs/ergon/* and the shared-mode marker (T-485) ----------
+# refs/ergon/trunk is the trunk the approvers file and the fetched [shared] are read from, and
+# <git dir>/ergon/shared.json is what keeps a clone in shared mode when that ref or <state>/.git is
+# gone (config.shared_marker). Both are refused to agents in every mode, not only while [shared] is
+# on: deleting the ref or the marker is how a clone would drop to unsigned local mode. A speed bump
+# like the rest of the guard.
+ERGON_REF_MSG = ("refs/ergon/ holds what ergon fetched from the shared remote (the trunk the approvers "
+                 "file is read from, the state branch as last fetched); only ergon writes it")
+ERGON_FILES_MSG = ("this command may write refs/ergon/ or ergon/shared.json in a git directory: they hold what "
+                   "ergon fetched from the shared remote and the marker that keeps this clone in shared mode, "
+                   "so only ergon writes them; ask the user")
+# A file under a git directory's refs/ergon/ or ergon/ (the marker), as a shell word or a tool's path.
+ERGON_GIT_FILE = re.compile(r"(?:^|/)\.git/(?:.*/)?(?:refs/ergon|ergon)(?:/|$)")
+# git verbs that take a ref name as written, so `ergon/...` there is <git dir>/ergon/..., the marker's folder.
+RAW_REF_VERBS = {"update-ref", "symbolic-ref"}
+
+
+def ergon_ref_reason(cmd, cwd=None):
+    """Why a shell command must not run because a git write in it names refs/ergon/ (or, for
+    update-ref / symbolic-ref, a bare ergon/ name), reads the refs it changes from input the guard
+    can't see (`update-ref --stdin`), or it is a shell write naming a file under a git directory's
+    refs/ergon/ or ergon/; or None. Strings run as code and git aliases are checked too."""
+    try:
+        cmds = shell_commands(cmd)[0]
+    except (ValueError, RecursionError):
+        if re.search(r"refs/ergon|update-ref|symbolic-ref", cmd) and GIT_WRITE.search(cmd):
+            return ERGON_REF_MSG
+        return None
+    for words, docs in cmds:
+        if any(CODE_RUNNER.fullmatch(_program(w)) for w in words):  # bash -c "...", a heredoc fed to sh
+            if any(t != cmd and ergon_ref_reason(t, cwd) for t in words + [d for d, _ in docs]):
+                return ERGON_REF_MSG
+        for _, sub, rest in _git_calls(_without_messages(words)):  # a commit message is text
+            if sub not in STATE_GIT_WRITES:
+                continue
+            if any("refs/ergon" in w for w in rest):
+                return ERGON_REF_MSG
+            if sub in RAW_REF_VERBS and any(w.startswith("ergon/") or "--stdin" == w for w in rest):
+                return ERGON_REF_MSG
+        for t in git_commands(words):  # an alias's expansion (`git -c alias.x='update-ref -d ...' x`)
+            if t != cmd and ergon_ref_reason(t, cwd):
+                return ERGON_REF_MSG
+    hit = SHELL_WRITE.search(cmd) or TAR_WRITE.search(cmd)
+    if hit and names_outside_data(cmd, ERGON_GIT_FILE, cwd or str(_config.HOME)):
+        return ERGON_FILES_MSG
     return None
 
 
@@ -4455,7 +4500,7 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
             return why
     if tool == "Bash":
         cmd = inp.get("command", "")
-        why = state_git_reason(cmd, cwd)
+        why = state_git_reason(cmd, cwd) or ergon_ref_reason(cmd, cwd)
         if why:
             return why
         if human_cmd(cmd):
@@ -4494,6 +4539,8 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
         return POLICY_MSG
     if is_runs(path):
         return RUNS_MSG
+    if tool != "Read" and ERGON_GIT_FILE.search(os.path.normpath(os.path.abspath(path)) if path else ""):
+        return ERGON_FILES_MSG
     # Invariant: trunk_edit_reason is for edit tools only; a Read of a tracked file is no edit (T-480).
     why = None if tool == "Read" else trunk_edit_reason(path)
     if why:

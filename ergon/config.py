@@ -264,6 +264,85 @@ def fetched_config():
     return cfg
 
 
+# ---------- the "this clone was shared" marker (T-485) ----------
+# refs/ergon/trunk and <state>/.git are what tell configure() that a clone is in shared mode, and
+# either is easy to lose: `git update-ref -d`, `rm -rf <state>/.git`, a new `state =`. Without them a
+# clone whose working tree has lost [shared] used to read as local mode, where an unsigned `ready`
+# task counts as approved. So the first time a clone runs in shared mode as the fetched trunk has it,
+# it writes [shared] and [[two_person]] to <git common dir>/ergon/shared.json. Invariants:
+# - the marker lives in the repository's own git dir, which no checkout, reset, worktree or state
+#   folder change touches, and no git ref command writes (it isn't a ref; the guard refuses agent
+#   writes to it and to refs/ergon/*, gates.ergon_ref_reason);
+# - while it is there the clone stays in shared mode: with the trunk ref gone it uses the marker's
+#   [shared] and [[two_person]], and approvals verify against nothing (no approvers file) until
+#   `ergon sync` fetches the trunk again, so it fails closed;
+# - only a fetched trunk whose config parses and has no [shared] (shared mode turned off upstream,
+#   then synced) removes it; a human may also delete the file by hand.
+MARKER = Path("ergon") / "shared.json"
+
+
+def marker_path():
+    """<git common dir of HOME>/ergon/shared.json, or None if git can't say where that is."""
+    from . import shared as _shared
+    dirs = _shared.git_dirs(HOME)
+    if dirs:
+        return Path(dirs[1]) / MARKER
+    try:
+        r = subprocess.run(["git", "-C", str(HOME), "rev-parse", "--git-common-dir"],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = r.stdout.strip()
+    return (HOME / out) / MARKER if r.returncode == 0 and out else None
+
+
+def shared_marker():
+    """The marker's {"shared": ..., "two_person": ...}, None if this clone has none. A marker that is
+    there but can't be read is a config error, not local mode (fail closed)."""
+    p = marker_path()
+    if p is None or not p.exists():
+        return None
+    try:
+        m = json.loads(p.read_text())
+        if not isinstance(m, dict) or not isinstance(m.get("shared"), dict):
+            raise ValueError("no [shared] table")
+        return m
+    except (OSError, ValueError) as err:
+        raise NotConfigured(f"{p} marks this clone as one that has synced in shared mode, but it can't be "
+                            f"read ({err}). Run `ergon sync` after fixing or deleting it; deleting it is "
+                            f"leaving shared mode on this clone")
+
+
+def remember_shared(cfg):
+    """Write the marker from cfg (the fetched trunk's config) if it differs. Best effort: a clone whose
+    git dir can't be written (an agent's sandbox) just doesn't get one this time."""
+    p = marker_path()
+    if p is None:
+        return
+    want = {"shared": cfg["shared"], "two_person": cfg.get("two_person") or []}
+    try:
+        if p.exists() and json.loads(p.read_text()) == want:
+            return
+    except (OSError, ValueError):
+        pass
+    try:
+        p.parent.mkdir(exist_ok=True)
+        tmp = p.with_name(f".{p.name}.{os.getpid()}")
+        tmp.write_text(json.dumps(want, sort_keys=True, indent=1) + "\n")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def forget_shared():
+    p = marker_path()
+    try:
+        if p is not None:
+            p.unlink()
+    except OSError:
+        pass
+
+
 def warn_once(msg):
     if msg not in _WARNED:
         _WARNED.add(msg)
@@ -634,22 +713,30 @@ def configure(start=None, need_config=True, pin=False):
     #   whatever the working tree says; a difference is warned about, never obeyed;
     # - a clone whose <state>/ is joined to the fetched [shared] branch stays in shared mode when
     #   the working tree has lost [shared] (it never drops to unsigned local mode); a clone that
-    #   isn't joined has no shared state to verify against and reads its working tree as before.
+    #   isn't joined has no shared state to verify against and reads its working tree as before;
+    # - T-485: a clone that has run in shared mode as the fetched trunk has it keeps a marker in its
+    #   git dir (shared_marker, above), and stays in shared mode while it is there, joined or not, and
+    #   with refs/ergon/trunk gone too (then from the marker's [shared] and [[two_person]]).
     # Leaving shared mode is removing [shared] from the trunk upstream, then syncing.
     SHARED = None
     sh, rules_cfg = CFG.get("shared"), CFG
-    fetched = fetched_config() if (STATE / ".git").exists() or sh is not None else {}
+    marker = shared_marker()
+    fetched = fetched_config() if (STATE / ".git").exists() or sh is not None or marker else {}
     if fetched.get("shared") is not None:
         on_trunk = f"{CONFIG_FILE} on {MAIN} as last fetched"
         SHARED = shared_table(fetched["shared"], on_trunk)
         from . import shared as _shared
-        if sh is None and not _shared.joined():
-            SHARED = None  # never joined here: local mode, as the working tree says
+        joined = _shared.joined()
+        if sh is None and not joined and marker is None:
+            SHARED = None  # never in shared mode here: local mode, as the working tree says
         else:
             rules_cfg = fetched
+            remember_shared(fetched)
             where = f"{MAIN} on {SHARED['remote']}"
             if sh is None:
-                warn_once(f"{CONFIG_FILE} has no [shared], but {STATE.relative_to(HOME).as_posix()}/ is joined to {SHARED['branch']}: "
+                why = (f"{STATE.relative_to(HOME).as_posix()}/ is joined to {SHARED['branch']}" if joined else
+                       "this clone has synced in shared mode")
+                warn_once(f"{CONFIG_FILE} has no [shared], but {why}: "
                           f"staying in shared mode with [shared] and [[two_person]] as {where} has them. "
                           f"Leaving shared mode takes removing [shared] from {where}")
             else:
@@ -659,8 +746,18 @@ def configure(start=None, need_config=True, pin=False):
                     warn_once(f"{' and '.join(differ)} in {CONFIG_FILE} {'differs' if len(differ) == 1 else 'differ'} "
                               f"from {where} as last fetched; "
                               f"using {where}'s. A change counts once it is merged there")
-    elif sh is not None:
-        SHARED = shared_table(sh, CONFIG_FILE)
+    elif marker and not fetched:
+        # refs/ergon/trunk is gone (or its config can't be read): stay shared, as last remembered.
+        # No trunk means no approvers file, so nothing verifies until `ergon sync` fetches it again.
+        SHARED, rules_cfg = shared_table(marker["shared"], str(marker_path())), marker
+        warn_once(f"this clone has synced in shared mode, but {MAIN} as last fetched from {SHARED['remote']} "
+                  f"(refs/ergon/trunk) is missing: staying in shared mode, and no approval verifies until "
+                  f"`ergon sync` fetches it again")
+    else:
+        if marker:  # the fetched trunk parses and has no [shared]: shared mode was turned off upstream
+            forget_shared()
+        if sh is not None:
+            SHARED = shared_table(sh, CONFIG_FILE)
     # Opt-in signed approvals in local mode (T-210): approving writes a detached SSH signature over
     # `<ID> sha256:<digest>` lines into <state>/approvals/, and an approval counts only if one from a
     # key in the approvers file, as committed on the trunk, covers the brief as it is now. The
