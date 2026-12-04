@@ -80,6 +80,15 @@ class TestFillUnits(unittest.TestCase):
                          "\n## What\nx\n\n## Done when\n- a\n\n## Notes\n")
         self.assertEqual(add_note("\n## What\nx\n", "- n"), "\n## What\nx\n\n## Notes\n- n\n")
 
+    def test_put_section_h1_notes_and_fenced_heading(self):
+        from ergon.fill import put_section
+        body = "\n## What\nx\n\n## Done when\n\n# Notes\n- 2026-12-01 Ann: keep this\n"
+        self.assertEqual(put_section(body, "Done when", "- it works"),
+                         "\n## What\nx\n\n## Done when\n- it works\n\n# Notes\n- 2026-12-01 Ann: keep this\n")
+        code = "\n## What\n```\n## Done when\n```\n\n## Done when\n\n"
+        self.assertEqual(put_section(code, "Done when", "- a"),
+                         "\n## What\n```\n## Done when\n```\n\n## Done when\n- a\n\n")
+
     SHAPES = {
         "subheading": "\n## What\n### Notes on the API\nx\n",
         "fenced": "\n## What\n```\n## Notes\n```\n",

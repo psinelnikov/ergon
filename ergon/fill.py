@@ -234,13 +234,27 @@ def protect_floor(tier, touches):
 def put_section(body, name, text):
     """body with `text` as the content of its `## name` section, which is blank; the section is
     added before `## Notes` (else at the end) when there is none."""
-    m = re.search(rf"^##[ \t]+{re.escape(name)}[ \t]*\n(.*?)(?=^##[ \t]|\Z)", body, re.M | re.S | re.I)
-    if m:
-        return body[:m.start(1)] + text.rstrip("\n") + "\n\n" + body[m.end(1):].lstrip("\n")
-    notes = re.search(r"^##[ \t]+Notes[ \t]*$", body, re.M | re.I)
+    # Sections are found with tasks.headings (T-534): a `# Notes` heading ends a section and a
+    # heading inside fenced code is none. Invariant: only text between the named heading line and
+    # the next heading line is replaced.
+    lines = body.splitlines(keepends=True)
+    pos, start, end, notes_at = 0, None, None, None
+    for l, h in _tasks.headings(lines):
+        if h is not None:
+            if start is not None and end is None:
+                end = pos
+            if start is None and h == name.lower() and l.startswith("##") and not l.startswith("###"):
+                start = pos + len(l)
+            if notes_at is None and h == "notes":
+                notes_at = pos
+        pos += len(l)
+    if start is not None:
+        if end is None:
+            end = len(body)
+        return body[:start] + text.rstrip("\n") + "\n\n" + body[end:].lstrip("\n")
     block = f"## {name}\n{text.rstrip()}\n\n"
-    if notes:
-        return body[:notes.start()] + block + body[notes.start():]
+    if notes_at is not None:
+        return body[:notes_at] + block + body[notes_at:]
     return body.rstrip("\n") + "\n\n" + block.rstrip("\n") + "\n"
 
 
