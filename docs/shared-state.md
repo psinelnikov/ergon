@@ -66,7 +66,8 @@ touches = ["server/auth/**"]
 
 - its `[shared]` (remote, branch, approvers) and its `[[two_person]]` rules are the ones used. If the working tree's differ, each command prints one warning and goes on with the fetched ones. A rule merged upstream applies from the command after the next sync, even in a clone whose working tree lacks it.
 - a clone whose `<state>/` is joined to the state branch stays in shared mode if its working tree loses `[shared]`, and prints why. It doesn't drop to unsigned local mode, where a `ready` task with no signature would count as approved. A clone that never joined reads its working tree as before.
-- leaving shared mode takes removing `[shared]` from the trunk upstream, then a sync.
+- the first command a clone runs in shared mode this way writes a marker, `ergon/shared.json` in the repository's git directory (`.git/ergon/shared.json`), holding the fetched `[shared]` and `[[two_person]]` (T-485). While it is there the clone stays in shared mode even if `refs/ergon/trunk` is deleted, `<state>/.git` is removed or `state =` points somewhere else. With the trunk ref gone it uses the marker's tables, says so, and no approval verifies (there is no approvers file to check against) until `ergon sync` fetches the trunk again. The guard refuses agent commands that write or delete `refs/ergon/*` or the marker, in local mode too.
+- leaving shared mode takes removing `[shared]` from the trunk upstream, then a sync: once the fetched trunk's config has no `[shared]`, the marker goes. Deleting the marker by hand also leaves shared mode on that clone.
 
 `[signing]` (local mode, below) is read from the committed local trunk in the same spirit.
 

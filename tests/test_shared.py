@@ -604,6 +604,10 @@ class TestLocalOnly(unittest.TestCase):
         # and the guard's state-worktree refusal stays off
         event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git -C tasks commit -m x"}, "cwd": str(root)})
         self.assertEqual(run("hook", "guard", inp=event).stdout, "")
+        # but refs/ergon/* and the shared-mode marker are refused in local mode too (T-485)
+        for cmd in ["git update-ref -d refs/ergon/trunk", "rm -f .git/ergon/shared.json"]:
+            event = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(root)})
+            self.assertIn("only ergon writes", run("hook", "guard", inp=event).stdout, cmd)
 
 
 if __name__ == "__main__":
@@ -1228,7 +1232,7 @@ class TestSignedApprovals(Shared):
         """next leaves tid out, check reports it with `why`, dispatch skips it."""
         r = self.ergon(where, "next")
         self.assertNotIn(f"  {tid}  ", r.stdout)
-        self.assertIn(f"left out because their approval doesn't verify: {tid}", r.stdout)
+        self.assertRegex(r.stdout, rf"left out because their approval doesn.t verify: [^;]*\b{tid}\b")
         r = self.ergon(where, "check", check=False)
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn(f"{tid}: ready, but its approval doesn't verify: {why}", r.stdout)
@@ -1881,6 +1885,74 @@ class TestTrunkConfig(Shared):
         # an unsigned ready task isn't approved: no drop to unsigned local mode
         stamp(self.task(self.a, "T-002"))
         self.doesnt_count(self.a, "T-002", "no signed approval")
+
+    def lose_shared(self):
+        """A's T-001 approved and signed, T-002 stamped by hand, and [shared] gone from A's working tree."""
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.ergon(self.a, "new", "task", "Two", "--tier", "haiku")
+        self.ergon(self.a, "board")  # any command in shared mode leaves the marker (T-485)
+        self.assertTrue((self.a / ".git" / "ergon" / "shared.json").exists())
+        cfg = (self.a / ".ergon.toml").read_text()
+        (self.a / ".ergon.toml").write_text(cfg[:cfg.index("[shared]")])
+        stamp(self.task(self.a, "T-002"))
+
+    def test_deleting_the_trunk_ref_keeps_a_shared_clone_in_shared_mode(self):
+        # T-485: with refs/ergon/trunk gone there is no fetched [shared]; the marker keeps shared mode
+        self.lose_shared()
+        sh("git", "update-ref", "-d", "refs/ergon/trunk", cwd=self.a)
+        r = self.ergon(self.a, "board")
+        self.assertIn("warning: this clone has synced in shared mode, but main as last fetched", r.stderr)
+        # no trunk, no approvers file: nothing verifies, the hand-stamped task least of all
+        self.doesnt_count(self.a, "T-002", "no approvers file")
+        self.doesnt_count(self.a, "T-001", "no approvers file")
+        self.ergon(self.a, "sync")  # fetches the trunk again: signed approvals verify again
+        self.assertIn("  T-001  ", self.ergon(self.a, "next").stdout)
+        self.doesnt_count(self.a, "T-002", "no signed approval")
+
+    def test_unjoining_the_state_folder_keeps_a_shared_clone_in_shared_mode(self):
+        # T-485: <state>/.git removed, or `state =` pointed at a folder that was never joined
+        self.lose_shared()
+        (self.a / "tasks" / ".git").unlink()
+        r = self.ergon(self.a, "board")
+        self.assertIn("warning: .ergon.toml has no [shared], but this clone has synced in shared mode", r.stderr)
+        self.doesnt_count(self.a, "T-002", "")
+        self.doesnt_count(self.a, "T-001", "")
+        shutil.copytree(self.a / "tasks", self.a / "elsewhere")
+        cfg = (self.a / ".ergon.toml").read_text()
+        (self.a / ".ergon.toml").write_text(cfg.replace('state = "tasks"', 'state = "elsewhere"'))
+        sh("git", "update-ref", "-d", "refs/ergon/trunk", cwd=self.a)
+        self.doesnt_count(self.a, "T-002", "")
+
+    def test_shared_mode_turned_off_upstream_drops_the_marker(self):
+        self.lose_shared()
+        sh("git", "commit", "-qam", "leave shared mode", "--no-verify", cwd=self.a)
+        sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
+        sh("git", "fetch", "-q", str(self.remote), "+main:refs/ergon/trunk", cwd=self.a)
+        r = self.ergon(self.a, "next")
+        self.assertIn("  T-002  ", r.stdout)  # local mode, as the trunk upstream now says
+        self.assertFalse((self.a / ".git" / "ergon" / "shared.json").exists())
+
+    def test_agents_cant_delete_the_trunk_ref_or_the_marker_in_any_mode(self):
+        self.lose_shared()
+        sh("git", "update-ref", "-d", "refs/ergon/trunk", cwd=self.a)
+        marker = self.a / ".git" / "ergon" / "shared.json"
+        for cmd in ["git update-ref -d refs/ergon/trunk", "git update-ref -d refs/ergon/remote/ergon-state",
+                    "git update-ref --stdin", "git -C . update-ref ergon/shared.json HEAD",
+                    "bash -c 'git update-ref -d refs/ergon/trunk'", "git branch -f refs/ergon/trunk HEAD",
+                    "rm .git/ergon/shared.json", "rm -rf .git/refs/ergon", f"rm {marker}",
+                    "cd .git && rm -r ergon"]:
+            event = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(self.a)})
+            out = self.ergon(self.a, "hook", "guard", inp=event).stdout
+            self.assertIn("ergon guard: ", out, cmd)
+        event = json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(marker), "content": "{}"},
+                            "cwd": str(self.a)})
+        self.assertIn("only ergon writes", self.ergon(self.a, "hook", "guard", inp=event).stdout)
+        # reads and commit messages that mention them pass
+        for cmd in ["git log refs/ergon/trunk", "cat .git/ergon/shared.json",
+                    "git commit -m 'keep refs/ergon/trunk'"]:
+            event = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(self.a)})
+            self.assertNotIn("only ergon writes", self.ergon(self.a, "hook", "guard", inp=event).stdout, cmd)
 
     def test_a_local_shared_that_differs_is_warned_about_once_and_not_used(self):
         self.start()
