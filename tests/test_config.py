@@ -118,15 +118,15 @@ class TestAgentPinnedConfig(unittest.TestCase):
         self.assertEqual(self.made(self.root / "tasks"), ["T-001-hi.md"], r.stdout)
         self.assertFalse(self.elsewhere.exists())
         self.assertIn("reads", r.stderr)  # says the worktree's differing config was ignored
-        # A relative path out of the project (an absolute one fails the config) redirects a human
-        # shell, which still reads the worktree's config (an epic branch's change works before it
-        # merges), and not an agent's.
+        # A path out of the project (absolute or `../`) fails the config (T-489), for a human
+        # shell too, which reads the worktree's config; an agent still reads the main checkout's.
         (self.wt / ".ergon.toml").write_text('state = "../elsewhere"\n')
         self.new(self.wt, self.agent)
         self.assertEqual(self.made(self.root / "tasks"), ["T-001-hi.md", "T-002-hi.md"])
         self.assertFalse(self.elsewhere.exists())
-        self.new(self.wt, clean_env())
-        self.assertEqual(self.made(self.elsewhere), ["T-001-hi.md"])
+        r = self.new(self.wt, clean_env(), check=False)
+        self.assertIn("state must be a path inside the main checkout", r.stderr + r.stdout)
+        self.assertFalse(self.elsewhere.exists())
 
     def test_nested_repo_config_doesnt_redirect_agent_new_or_set(self):
         (self.root / ".ergon.toml").write_text('state = "tasks"\n')

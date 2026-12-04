@@ -529,6 +529,18 @@ print("BASE", base, wt)
                 self.assertIn("overlap is a whole number", r.stderr + r.stdout)
                 self.setUp()
 
+    def test_check_refuses_state_and_worktrees_outside_the_checkout(self):
+        for key in ("state", "worktrees"):
+            for bad in ("/tmp/elsewhere", "../sibling"):
+                with self.subTest(key=key, bad=bad):
+                    (self.root / ".ergon.toml").write_text(f'{key} = "{bad}"\n' + (self.root / ".ergon.toml").read_text())
+                    r = self.ergon("check", check=False)
+                    out = r.stderr + r.stdout
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn(f"{key} must be a path inside the main checkout", out)
+                    self.assertNotIn("Traceback", out)
+                    self.setUp()
+
     def test_companion_name_alone_does_not_hold(self):
         for title in ("One", "Two"):
             self.ergon("new", "task", title, "--tier", "sonnet", "--touches", "acme/public")

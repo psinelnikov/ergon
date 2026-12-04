@@ -571,6 +571,11 @@ def configure(start=None, need_config=True, pin=False):
     LOCK = ITEMS / ".lock"
     RUNS = STATE / "runs"  # dispatch: worker logs
     WORKTREES = HOME / CFG.get("worktrees", ".claude/worktrees")  # <ID> per task, E-NNN per epic
+    # Invariant: state and worktrees live inside the main checkout (state_rel below, and the
+    # hook patterns built from it, are relative to HOME). `../x` and absolute paths outside fail here.
+    for key, p in (("state", STATE), ("worktrees", WORKTREES)):
+        if not p.resolve().is_relative_to(HOME.resolve()):
+            raise NotConfigured(f"{CONFIG_FILE}: {key} must be a path inside the main checkout ({HOME}), got {CFG.get(key)!r}")
     AGENTS = HOME / ".claude" / "agents"  # project overrides of the plugin's task-<tier>.md
     MAIN = CFG.get("trunk", "main")
     MAP = REPO / opt("map") if opt("map") else None
