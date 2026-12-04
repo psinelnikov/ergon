@@ -4,6 +4,7 @@ Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discove
 """
 import json
 import re
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -1565,6 +1566,39 @@ class TestSignedLocal(DispatchProject):
         self.assertNotIn("tasks/approvals", sh("git", "status", "--porcelain", cwd=self.root).stdout)  # it ignores itself
         self.counts("T-001", run=True)
 
+    def test_an_approval_signs_the_brief_it_writes_onto_a_file_changed_meanwhile(self):
+        """T-514: the stamp goes onto the file as it reads under the lock, and what is signed is that
+        brief; a task whose brief changed meanwhile is left out, so nothing signs a brief unseen."""
+        self.ergon("new", "task", "Two", "--tier", "haiku")
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        r = meanwhile(self, [(one, *PREP_FIELD), (one, None, PREP_NOTE),
+                             (two, "## What\n", "## What\nRewritten meanwhile.\n")], "approve", "T-001", "T-002")
+        self.assertIn("left out, changed since you were shown it: T-002 (its brief changed)", r.stdout)
+        self.assertIn("approved 1", r.stdout)
+        self.assertIn("\ncod: 42\n", one.read_text())
+        self.assertIn(PREP_NOTE.strip(), one.read_text())
+        d = self.digest("T-001")
+        self.assertRegex(one.read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256:{d[:8]}\n")
+        msgs = list((self.root / "tasks" / "approvals").glob("*.txt"))
+        self.assertEqual([m.read_text() for m in msgs], [f"T-001 sha256:{d}\n"])
+        self.assertEqual(self.status("T-002"), "proposed")
+        self.counts("T-001")
+
+    def test_a_close_signs_the_brief_it_writes_onto_a_file_changed_meanwhile(self):
+        """T-514: close writes onto the file as it reads under the lock, even if its brief changed (the
+        prompt showed the task, not its brief), and its signed decision is over the brief written."""
+        self.approve("T-001")
+        f = self.task_file("T-001")
+        r = meanwhile(self, [(f, "## What\n", "## What\nRewritten meanwhile.\n"), (f, None, PREP_NOTE)],
+                      "close", "T-001", "--as", "dropped", "--reason", "moot")
+        self.assertIn("closed 1", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.status("T-001"), "dropped")
+        self.assertIn("Rewritten meanwhile.", f.read_text())
+        self.assertIn(PREP_NOTE.strip(), f.read_text())
+        self.assertEqual([m.splitlines()[1].split()[:2] for m in self.decisions()], [["close", "T-001"]])
+        out = self.ergon("check", check=False).stdout
+        self.assertNotIn("T-001:", out)
+
     def test_one_signature_covers_every_task_one_approve_names(self):
         self.ergon("new", "task", "Two", "--tier", "haiku")
         self.approve("T-001", "T-002")
@@ -2332,3 +2366,202 @@ class TestCloseFinishesEpicUnderLock(DispatchProject):
         self.assertEqual(self.status("T-001"), "dropped")
         epic = next((self.root / "tasks/epics").glob("E-001-*"))
         self.assertIn("status: done", (epic / "EPIC.md").read_text())
+
+
+# T-514: runs ergon with gates.human_gate wrapped, so that once the human has answered, each edit in
+# argv[2] (JSON [[path, old, new]]: replace old's first match by new, or append new when old is null)
+# is made to the task files, as another writer (dispatch's prep running fill, grade and tag; a `set`;
+# a hand edit) would make it while the human reads the prompt, before the command takes the lock.
+MEANWHILE = textwrap.dedent('''
+    import json, sys
+    from pathlib import Path
+    sys.path.insert(0, sys.argv[1])
+    edits = json.loads(sys.argv[2])
+    sys.argv = ["ergon"] + sys.argv[3:]
+    from ergon import cli, gates
+    real = gates.human_gate
+    def gate(prompt):
+        ok = real(prompt)
+        for path, old, new in edits:
+            text = Path(path).read_text()
+            assert old is None or old in text, (old, text)
+            Path(path).write_text(text + new if old is None else text.replace(old, new, 1))
+        return ok
+    gates.human_gate = gate
+    cli.main()
+''')
+PREP_FIELD = ("\nstatus: ", "\ncod: 42\nstatus: ")  # a field fill or grade writes, outside the brief digest
+PREP_NOTE = "\n- 2026-12-04 prep: written while the human read the prompt\n"
+
+
+def meanwhile(test, edits, *args, check=True):
+    """test's `ergon *args`, answering y, with `edits` [(path, old, new)] made just after the prompt."""
+    plan = json.dumps([[str(p), old, new] for p, old, new in edits])
+    return sh(sys.executable, "-c", MEANWHILE, str(ERGON.parent), plan, *args, cwd=test.root, env=test.env,
+              inp="y\n", check=check)
+
+
+class TestWriteBackUnderLock(Project):
+    """T-514: approve and close read each target again under the state lock and write onto that
+    copy, so what another writer wrote to its file while the human read the prompt stays. One whose
+    status changed meanwhile, or (approve) whose brief did, is left out, as approve's sync check does."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["ERGON_ASK_STDIN"] = "1"
+        for title in ("One", "Two", "Three"):
+            self.ergon("new", "task", title, "--tier", "haiku")
+
+    def test_approve_keeps_fields_and_notes_written_meanwhile(self):
+        f = self.task_file("T-001")
+        r = meanwhile(self, [(f, *PREP_FIELD), (f, None, PREP_NOTE)], "approve", "T-001")
+        self.assertIn("approved 1", r.stdout, r.stdout + r.stderr)
+        text = f.read_text()
+        self.assertEqual(self.status("T-001"), "ready")
+        self.assertRegex(text, r"\napproved: \S+.* \d{4}-\d\d-\d\d\n")
+        self.assertIn("\ncod: 42\n", text)
+        self.assertIn(PREP_NOTE.strip(), text)
+
+    def test_approve_leaves_out_a_task_whose_brief_or_status_changed_meanwhile(self):
+        one, two, three = (self.task_file(t) for t in ("T-001", "T-002", "T-003"))
+        r = meanwhile(self, [(one, "## What\n", "## What\nRewritten meanwhile.\n"),
+                             (two, "\nstatus: proposed\n", "\nstatus: dropped\n"),
+                             (three, None, PREP_NOTE)], "approve", "T-001", "T-002", "T-003")
+        self.assertIn("left out, changed since you were shown it: T-001 (its brief changed), T-002 (now dropped)",
+                      r.stdout)
+        self.assertIn("approved 1", r.stdout)
+        self.assertEqual([self.status(t) for t in ("T-001", "T-002", "T-003")], ["proposed", "dropped", "ready"])
+        self.assertIn("Rewritten meanwhile.", one.read_text())
+        self.assertNotRegex(one.read_text(), r"\napproved: \S")
+        self.assertIn(PREP_NOTE.strip(), three.read_text())
+        rows = [x["task"] for x in history(self.root) if x["event"] == "approved"]
+        self.assertEqual(rows, ["T-003"])
+
+    def test_approve_refuses_when_every_target_changed_meanwhile(self):
+        f = self.task_file("T-001")
+        r = meanwhile(self, [(f, "## What\n", "## What\nRewritten meanwhile.\n")], "approve", "T-001", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("nothing left to approve", r.stderr)
+        self.assertEqual(self.status("T-001"), "proposed")
+        self.assertIn("Rewritten meanwhile.", f.read_text())
+        self.assertFalse([x for x in history(self.root) if x["event"] == "approved"])
+
+    def test_close_keeps_fields_and_notes_written_meanwhile(self):
+        f = self.task_file("T-001")
+        stamp(f)
+        r = meanwhile(self, [(f, *PREP_FIELD), (f, None, PREP_NOTE)],
+                      "close", "T-001", "--as", "dropped", "--reason", "moot")
+        self.assertIn("closed 1", r.stdout, r.stdout + r.stderr)
+        text = f.read_text()
+        self.assertEqual(self.status("T-001"), "dropped")
+        self.assertIn("\ncod: 42\n", text)
+        self.assertIn(PREP_NOTE.strip(), text)
+        self.assertRegex(text, r"\nClosed \d{4}-\d\d-\d\d as dropped: moot\n")
+
+    def test_close_leaves_out_a_task_whose_status_changed_meanwhile(self):
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        stamp(one)
+        stamp(two)
+        # dispatch landed T-001 while the human read the prompt; T-002's prep wrote a note
+        # (T-541: and its Notes, written in the same window, stay)
+        r = meanwhile(self, [(one, "\nstatus: ready\n", "\nstatus: done\n"), (one, None, PREP_NOTE),
+                             (two, None, PREP_NOTE)],
+                      "close", "T-001", "T-002", "--as", "dropped", "--reason", "moot")
+        self.assertIn(PREP_NOTE.strip(), one.read_text())
+        self.assertIn("left out, changed since you were shown it: T-001 (now done)", r.stdout)
+        self.assertIn("closed 1", r.stdout)
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "dropped"])
+        self.assertNotIn("Closed ", one.read_text())
+        self.assertIn(PREP_NOTE.strip(), two.read_text())
+        self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "closed"], ["T-002"])
+
+
+def claude_code_reads(r):
+    """What Claude Code makes of a PreToolUse hook's result (its hooks reference): exit 2 refuses the
+    call; exit 0 refuses it if stdout is a JSON deny and runs it otherwise; any other status is a
+    non-blocking error, and the call runs."""
+    if r.returncode == 2:
+        return "deny"
+    if r.returncode == 0 and r.stdout.strip():
+        try:
+            return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"]
+        except (ValueError, KeyError, TypeError):
+            return "allow"
+    return "allow"
+
+
+class TestGuardFailsClosed(Project):
+    """T-521: Claude Code runs a call whose PreToolUse hook exits with anything but 0 or 2, so a guard
+    whose process was killed (RansomWhere's kill, T-503) or crashed let a refused call through. The
+    dispatched guards' command (worker.fail_closed) turns that death into exit 2: worker and
+    read-only alike."""
+
+    # Stands in for `python3` on PATH: the real interpreter running the real guard, which dies as
+    # $GUARD_DEATH says the moment it writes its history row (where RansomWhere killed it): "kill"
+    # (SIGKILL) or "crash" (exit 1, past every except). Unset, the guard runs as it is.
+    DIE = textwrap.dedent('''\
+        import os, runpy, signal, sys
+        sys.argv = sys.argv[1:]  # what follows is `python3`'s own argv: the ergon package folder, then its args
+        sys.path.insert(0, ROOT)
+        from ergon import history
+        record = history.record
+        def die(*args, **kw):
+            death = os.environ.get("GUARD_DEATH")
+            if death == "kill":
+                os.kill(os.getpid(), signal.SIGKILL)
+            if death == "crash":
+                os._exit(1)
+            return record(*args, **kw)
+        history.record = die
+        runpy.run_path(sys.argv[0], run_name="__main__")
+        ''')
+
+    def setUp(self):
+        super().setUp()
+        bin_ = Path(self.tmp.name) / "bin"
+        bin_.mkdir()
+        (bin_ / "die.py").write_text(f"ROOT = {str(ERGON.parent)!r}\n" + self.DIE)
+        shim = bin_ / "python3"
+        shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(bin_ / "die.py"))} "$@"\n')
+        shim.chmod(0o755)
+        self.env["PATH"] = f"{bin_}:{self.env['PATH']}"
+
+    def hook_command(self, read_only):
+        code = (f"import sys; sys.path.insert(0, {str(ERGON.parent)!r}); from ergon import config, worker; "
+                f"config.configure({str(self.root)!r}); print(worker.worker_settings(read_only={read_only}))")
+        hooks = json.loads(sh(sys.executable, "-c", code, cwd=self.root, env=self.env).stdout)["hooks"]
+        return hooks["PreToolUse"][0]["hooks"][0]["command"]
+
+    def run_hook(self, cmd, tool, tool_input, death=None):
+        """cmd run as Claude Code runs a hook: through a shell, the call's payload on stdin."""
+        env = dict(self.env, GUARD_DEATH=death or "")
+        event = json.dumps({"tool_name": tool, "tool_input": tool_input, "cwd": str(self.root)})
+        return subprocess.run(cmd, shell=True, cwd=self.root, env=env, input=event, capture_output=True,
+                              text=True, timeout=60)
+
+    def test_a_guard_killed_or_crashed_mid_run_refuses_the_call(self):
+        refused = {True: ("Write", {"file_path": str(self.root / "README.md"), "content": "x\n"}),
+                   False: ("Bash", {"command": "ergon approve T-001"})}
+        allowed = {True: ("Read", {"file_path": str(self.root / "README.md")}),
+                   False: ("Bash", {"command": "ls"})}
+        for read_only in (True, False):
+            cmd = self.hook_command(read_only)
+            with self.subTest(read_only=read_only):
+                # alive, it judges as before: its own refusal (JSON on stdout, exit 0), and silence for a call it allows
+                r = self.run_hook(cmd, *refused[read_only])
+                self.assertEqual((r.returncode, claude_code_reads(r)), (0, "deny"), r.stderr)
+                self.assertIn("ergon guard: ", r.stdout)
+                self.assertNotIn("guard process ended", r.stderr)
+                for death in (None, "kill"):  # an allowed call writes no history row, so it never reaches the death
+                    r = self.run_hook(cmd, *allowed[read_only], death)
+                    self.assertEqual((r.returncode, r.stdout, claude_code_reads(r)), (0, "", "allow"), r.stderr)
+                for death, status in (("kill", 137), ("crash", 1)):
+                    # the bare command, as worker_settings wrote it before T-521: Claude Code would run the call
+                    bare = self.run_hook(cmd.split(" || ")[0], *refused[read_only], death)
+                    self.assertNotIn(bare.returncode, (0, 2))
+                    self.assertEqual(claude_code_reads(bare), "allow")
+                    # wrapped, the same death refuses it, with the reason on stderr where Claude Code reads it
+                    r = self.run_hook(cmd, *refused[read_only], death)
+                    self.assertEqual((r.returncode, claude_code_reads(r)), (2, "deny"), r.stdout + r.stderr)
+                    self.assertIn(f"ergon guard: the guard process ended with status {status} (killed or crashed)",
+                                  r.stderr)

@@ -642,6 +642,24 @@ print("BASE", base, wt)
             self.assertEqual(parse_found(f"FOUND: {t}\nRESULT: done"), [], t)
         self.assertEqual(len(parse_found("FOUND: none\nFOUND: Real — why\nDONE WHEN: x")), 1)
 
+    def test_parse_found_ignores_no_op_sentinel_with_prose(self):
+        # T-533 ended with this prose after `FOUND: none` and no em dash: it was filed as T-535
+        from ergon.found import parse_found
+        t533 = ("FOUND: none. The task file's note about the SKILL.md wording is already covered by "
+                "T-517, so I filed nothing.\nRESULT: done")
+        for text in (t533, t533.replace("none.", "None,"), "FOUND: NONE; covered elsewhere\nRESULT: done",
+                     "FOUND: No! Nothing to file\nRESULT: done", "FOUND: n/a: covered\nRESULT: done"):
+            self.assertEqual(parse_found(text), [], text)
+
+    def test_parse_found_keeps_titles_that_start_with_a_sentinel_word(self):
+        from ergon.found import parse_found
+        for title in ("NoneType errors crash the parser — bad input",
+                      "none of the cache entries expire — stale reads",
+                      "nothing-to-file helper is dead code — remove it",
+                      "Nonexistent config key is read — drop it"):
+            [(got, _, _)] = parse_found(f"FOUND: {title}\nRESULT: done")
+            self.assertEqual(got, title.split(" — ")[0])
+
     def test_found_category_line(self):
         self.ergon("new", "task", "Source", "--tier", "sonnet")
         stamp(self.task_file("T-001"))
@@ -1013,7 +1031,7 @@ class TestOwnWorkerRules(DispatchProject):
 
     def test_this_repo_rules_print_and_reach_the_worker_prompt(self):
         rules = (REPO_ROOT / ".ergon" / "WORKER.md").read_text()
-        for cmd in ("python3 tests/run_parallel.py test_", "python3 tests/run_parallel.py 2>&1"):
+        for cmd in ("python3 tests/run_parallel.py test_dispatch.", "python3 tests/run_parallel.py 2>&1"):
             self.assertIn(cmd, rules)  # the touched-classes run, then the full suite once
         out = subprocess.run([sys.executable, str(ERGON), "rules"], cwd=REPO_ROOT, capture_output=True,
                              text=True, env=clean_env(), check=True).stdout
