@@ -224,10 +224,20 @@ def reset_time(text, now=None):
         if at < now_dt - datetime.timedelta(days=30):
             at = at.replace(year=at.year + 1)
         return int(at.timestamp())
-    at = now_dt.replace(hour=h, minute=mi, second=0, microsecond=0)
-    if at < now_dt - datetime.timedelta(hours=1):
-        at += datetime.timedelta(days=1)
-    return int(at.timestamp())
+    # Invariant: the answer is the earliest wall-clock h:mi on yesterday/today/tomorrow (in tz, or
+    # local time when tz is None) that is >= now - 1h. Each candidate gets the UTC offset in force on
+    # its own date (a naive datetime's .timestamp() is local; a tz-aware one uses tz).
+    floor = now_dt.timestamp() - 3600
+    best = None
+    for off in (-1, 0, 1):
+        day = now_dt.date() + datetime.timedelta(days=off)
+        cand = datetime.datetime.combine(day, datetime.time(h, mi))
+        if tz is not None:
+            cand = cand.replace(tzinfo=tz)
+        ts = cand.timestamp()
+        if ts >= floor and (best is None or ts < best):
+            best = ts
+    return int(best)
 
 
 def resets_at(lim, now=None):
