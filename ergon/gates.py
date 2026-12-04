@@ -1402,12 +1402,15 @@ def close(args):
         for t in todo:
             _history.record("closed", t, by=approver(), reason=args.reason, **{"as": args.as_}, **sig)
     print(f"closed {len(todo)} as {args.as_}")
-    for eid in sorted({t["epic"] for t in todo if t.get("epic") in epics}):
-        if epics[eid]["status"] == "open" and _gitops.epic_complete(eid, _tasks.load(_config.ITEMS)):
-            try:
-                _gitops.finish_epic(eid)
-            except _gitops.GitError as err:
-                print(f"{eid} is complete but not merged: {err}")
+    # finish_epic() expects state_lock (like accept and dispatch's scan); the shared-mode
+    # sync below must stay outside it.
+    with _gitops.state_lock():
+        for eid in sorted({t["epic"] for t in todo if t.get("epic") in epics}):
+            if epics[eid]["status"] == "open" and _gitops.epic_complete(eid, _tasks.load(_config.ITEMS)):
+                try:
+                    _gitops.finish_epic(eid)
+                except _gitops.GitError as err:
+                    print(f"{eid} is complete but not merged: {err}")
     if _config.SHARED:
         sync_for_count(args.ids, after=True, what="close")
 

@@ -87,6 +87,21 @@ class TestPriority(unittest.TestCase):
             self.assertEqual(brief_digest({**t, **extra}), base)
 
 
+class TestUnknownTier(unittest.TestCase):
+    def test_sort_key_does_not_raise_and_valid_order_unchanged(self):
+        from ergon.priority import sort_key
+        from ergon.tasks import TIERS
+        mk =TestPriority.mk
+        base = mk({"id": "A", "tier": "opus"}, {"id": "B", "tier": "haiku"}, {"id": "C"})
+        want = sorted(base, key=lambda i: sort_key(base[i], base))
+        for bad in ("Sonnet", None, ""):
+            ts = mk({"id": "A", "tier": "opus"}, {"id": "B", "tier": "haiku"}, {"id": "C"},
+                    {"id": "X", "tier": bad})
+            got = sorted(ts, key=lambda i: sort_key(ts[i], ts))
+            self.assertEqual([i for i in got if i != "X"], want)
+            self.assertEqual(sort_key(ts["X"], ts)[2], len(TIERS))
+
+
 class TestPriorityOrder(Project):
     def setcod(self, tid, cod, pin=None):
         f = self.task_file(tid)
@@ -125,6 +140,17 @@ class TestPriorityOrder(Project):
         self.setcod("T-003", 100, "last")
         self.assertEqual(self.order("dispatch", "--dry-run"), ["T-002", "T-001", "T-003"])
         self.assertIn("pinned last", self.ergon("next").stdout)
+
+    def test_dry_run_survives_unknown_tier_task(self):
+        self.ergon("new", "task", "Good", "--tier", "haiku")
+        self.ergon("new", "task", "Bad", "--tier", "haiku")
+        for i in (1, 2):
+            stamp(self.task_file(f"T-00{i}"))
+        f = self.task_file("T-002")
+        f.write_text(f.read_text().replace("tier: haiku", "tier: Sonnet", 1))
+        r = self.ergon("dispatch", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        self.assertIn("T-001", self.order("dispatch", "--dry-run"))
 
     def test_ungraded_keeps_old_order_within_tier_and_cheaper_tiers_first(self):
         for title, tier in (("O", "opus"), ("S1", "sonnet"), ("H1", "haiku"), ("S2", "sonnet"), ("H2", "haiku")):
