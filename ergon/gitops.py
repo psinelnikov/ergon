@@ -174,6 +174,10 @@ def merge_into(base, branch, msg, no_ff=False, repo=None):
     tree = merge_check(base, branch, repo)
     where = worktrees(repo).get(base)
     if where:  # base is checked out (e.g. your main checkout): merge there so its tree follows
+        # Invariant: we only abort a merge we started. One already under way is the person's.
+        if merging(where):
+            raise GitError(f"merge in {where} refused: a merge is under way there (MERGE_HEAD "
+                           f"exists); conclude or abort it first")
         r = subprocess.run(["git", "-C", where, "merge", *(["--no-ff"] if no_ff else []),
                             "--no-edit", "-m", msg, branch], capture_output=True, text=True)
         if r.returncode:
