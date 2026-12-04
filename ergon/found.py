@@ -303,6 +303,7 @@ def file_gate_fix(t, layer, base, why, log, epics):
                 "epic": t.get("epic") or "", "depends": [], "touches": [],
                 "source": t["id"], "created": _tasks.today(), "approved": "", "tier_why": "",
                 "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
+        _tasks.preset_follow_ups(meta)  # T-506: no category reads as a feature
         _tasks.dump(meta, _tasks.TASK_KEYS)
         _history.record("created", meta, tier="sonnet", title=title, source=t["id"], by="blocked")
     cur = _tasks.load(_config.ITEMS)[t["id"]]

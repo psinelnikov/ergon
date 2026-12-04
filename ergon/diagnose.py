@@ -698,6 +698,7 @@ def file_fix(t, b, epics, tasks):
             "epic": t.get("epic") or "", "depends": list(b["depends"]), "touches": list(b["touches"]),
             "source": t["id"], "created": _tasks.today(), "approved": "", "tier_why": b["tier_why"],
             "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(b['title'])}.md", "_body": body}
+    _tasks.preset_follow_ups(meta)  # T-506: a fix block can be a feature
     auto = _tasks.auto_approval(meta, t, tasks)
     if auto:
         meta["status"], meta["approved"] = "ready", auto[0]
