@@ -1430,6 +1430,24 @@ def delegated(t):
     return sorted({str(x).strip() for x in v if str(x).strip()})
 
 
+def preset_follow_ups(meta, opt_out=False):
+    """T-498: write follow_ups_default (.ergon.toml) as `follow_ups:` into meta, a task about to be
+    filed, when that list is non-empty, meta is a feature (category feature or empty) and opt_out
+    (`ergon new task --no-follow-ups`) isn't given. Every filing path that files a feature calls it:
+    new task, import, breakdown, FOUND lines, learn. Returns meta.
+    Invariants: the config only presets what is written, the field in the brief digest is what a
+    signature delegates by, so a human who narrows or deletes it before approving signs that, and
+    the field is written in unsigned local mode too (inert there, kept for a later switch to
+    signing). A preset task is a feature, which auto_problem never lets inherit approval, so a
+    preset never lands on an auto-stamped task (what `check` flags); one filed with no category
+    that fill later labels and found.inherit_after_fill approves loses the preset then. The list
+    holds only AUTO_CATEGORIES (configure refuses anything else)."""
+    if opt_out or category(meta) != "feature" or not _config.FOLLOW_UPS_DEFAULT:
+        return meta
+    meta[FOLLOW_UPS_KEY] = list(_config.FOLLOW_UPS_DEFAULT)
+    return meta
+
+
 def signed_mode():
     """`shared mode` or `[signing]` when approvals are signed, else None (unsigned local mode)."""
     return "shared mode" if _config.SHARED else "[signing]" if _config.SIGNING else None
@@ -2290,6 +2308,7 @@ def _file_new(args, why, when_done):
                 "_body": TASK_BODY.replace("\n## Notes", section + "\n## Notes") if section else TASK_BODY}
         if single:
             meta[SINGLE_KEY] = single
+        preset_follow_ups(meta, opt_out=getattr(args, "no_follow_ups", False))
         dump(meta, TASK_KEYS)
         _history.record("created", meta, tier=args.tier, title=args.title, source=args.source or None, by="new")
     else:
@@ -2387,6 +2406,7 @@ def import_issue(args):
                 "source": ref, "created": today(), "approved": "",
                 "tier_why": "" if args.tier else "imported, not sized: pick the tier before approving",
                 "_path": home / f"{tid}-{slug(title)}.md", "_body": import_body(ref, issue)}
+        preset_follow_ups(meta)
         dump(meta, TASK_KEYS)
         _history.record("created", meta, tier=meta["tier"], title=title, source=ref, by="import")
     print(f"{meta['_path'].relative_to(_config.HOME)}  ({tid}, proposed, tier {meta['tier']})")

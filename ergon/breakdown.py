@@ -514,6 +514,7 @@ def file_blocks(e, blocks, info):
                 "_path": e["_path"].parent / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
         if f.get("_single"):
             meta[_tasks.SINGLE_KEY] = f["_single"]
+        _tasks.preset_follow_ups(meta)  # T-498: a feature block gets follow_ups_default
         _tasks.dump(meta, _tasks.TASK_KEYS)
         _history.record("created", meta, tier=meta["tier"], title=title, source=source, by="breakdown")
         tasks[tid] = meta

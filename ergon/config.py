@@ -94,6 +94,11 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # follow_ups = 10               # how many such auto-approved follow-ups one dispatch run works itself (they
 #                               # don't count toward --max, they do count toward --budget-total); past it
 #                               # they stay ready for the next run
+# follow_ups_default = ["bugfix", "refactor", "chore"]  # written as `follow_ups:` into every new feature task
+#                               # (category feature or empty) that `new task`, a breakdown, a FOUND line,
+#                               # `learn` or `import` files, so your approval of it delegates its follow-ups
+#                               # in these categories (signed modes; inert, kept, unsigned). Delete or narrow
+#                               # the line before approving; `new task --no-follow-ups` leaves it out
 # nested_skip = ["vendor/upstream"]   # nested repos (gitlinks) dispatch must never work: every other one is a
 #                               # companion with no config (its path as name, its checkout's branch as trunk)
 
@@ -205,6 +210,7 @@ EVIDENCE = []  # [[evidence]] rules: {tiers, touches}; a matching task's done ne
 TWO_PERSON = []  # [[two_person]] rules: {tiers, touches}; shared mode only
 FOLLOW_UP_DEPTH = 3  # follow_up_depth: see tasks.auto_approval
 FOLLOW_UPS = 10  # follow_ups: auto-approved follow-ups one dispatch run works
+FOLLOW_UPS_DEFAULT = []  # follow_ups_default: the `follow_ups:` a new feature task is filed with (T-498)
 BUDGET_CAP = None  # budget_cap, as budget_cap() reads it: dispatch's spend cap across runs (T-329)
 BUDGET_CALL = None  # budget_call: USD per claude -p call under --watch when --budget isn't given
 STANDING = None  # [standing], as standing() reads it: what `ergon dispatch --standing` runs with (T-332)
@@ -570,7 +576,7 @@ def configure(start=None, need_config=True, pin=False):
     global REPO, HOME, CFG, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
-        FOLLOW_UP_DEPTH, FOLLOW_UPS, BUDGET_CAP, BUDGET_CALL, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
+        FOLLOW_UP_DEPTH, FOLLOW_UPS, FOLLOW_UPS_DEFAULT, BUDGET_CAP, BUDGET_CALL, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
     start = Path(start or os.getcwd()).resolve()
     REPO, HOME = git_toplevels(start)
     if pin:
@@ -678,6 +684,19 @@ def configure(start=None, need_config=True, pin=False):
     # 0 turns that off. tasks.auto_approval has the rule.
     FOLLOW_UP_DEPTH = count("follow_up_depth", 3)
     FOLLOW_UPS = count("follow_ups", 10)  # auto-approved follow-ups one dispatch run works (T-137)
+    # T-498: the `follow_ups:` list tasks.preset_follow_ups writes into each new feature task. It only
+    # presets what is written: the field in the signed digest is what delegates, so a human who edits
+    # it before approving gets what they signed. Unset or [] writes nothing. Only the categories a
+    # follow-up can inherit approval in (tasks.AUTO_CATEGORIES), so a preset never writes what `check`
+    # flags. The guard refuses an agent's edit of this file, and an agent shell's `ergon new` reads
+    # the main checkout's (pinned_home), so only a human sets it.
+    FOLLOW_UPS_DEFAULT = CFG.get("follow_ups_default") or []
+    if not isinstance(FOLLOW_UPS_DEFAULT, list) or any(
+            not isinstance(x, str) or x.strip() not in _tasks.AUTO_CATEGORIES for x in FOLLOW_UPS_DEFAULT):
+        raise NotConfigured(f"{CONFIG_FILE}: follow_ups_default lists the categories a new feature task's "
+                            f"follow-ups may inherit its approval in (`follow_ups:`), from "
+                            f"{list(_tasks.AUTO_CATEGORIES)}; got {CFG.get('follow_ups_default')!r}")
+    FOLLOW_UPS_DEFAULT = list(dict.fromkeys(x.strip() for x in FOLLOW_UPS_DEFAULT))
     JOURNAL = CFG.get("journal", True)  # write an epic's journal entry (`ergon journal`) when it finishes
     if not isinstance(JOURNAL, bool):
         raise NotConfigured(f"{CONFIG_FILE}: journal is true or false")

@@ -198,6 +198,9 @@ def file_found(t, found, epics, vouch=True):
                 "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
         if single:
             meta[_tasks.SINGLE_KEY] = single
+        # T-498: a feature (CATEGORY feature or none) gets follow_ups_default; auto_approval below
+        # never approves a feature, so the field never lands on an auto stamp here
+        _tasks.preset_follow_ups(meta)
         auto = _tasks.auto_approval(meta, t, tasks) if vouch else None
         if auto:
             meta["status"], meta["approved"] = "ready", auto[0]
@@ -249,6 +252,12 @@ def inherit_after_fill(tid):
     t["status"], t["approved"] = "ready", auto[0]
     if "size it before approving" in str(t.get("tier_why") or ""):  # as file_found: nobody sizes it then
         t["tier_why"] = f"tier of the task that found it ({parent['id']})"
+    # T-498: filed with no category, it read as a feature and may carry follow_ups_default's preset;
+    # fill has since labelled it a non-feature, and an auto stamp holds no key to delegate with
+    # (`check` flags the field on one), so the preset goes with the approval by inheritance. Only
+    # the preset: a list a human wrote that differs from it stays, for `check` to flag, as before.
+    if _tasks.delegated(t) and _tasks.delegated(t) == sorted(set(_config.FOLLOW_UPS_DEFAULT)):
+        t.pop(_tasks.FOLLOW_UPS_KEY, None)
     _tasks.dump(t, _tasks.TASK_KEYS)
     _history.record("approved", t, by="auto", tier=t["tier"], category=t["category"],
                     parent=parent["id"], root=auto[1], depth=auto[2], **auto[3], **_weakening.approval_record(t))

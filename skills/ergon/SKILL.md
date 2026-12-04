@@ -98,7 +98,8 @@ The full rule, every case included, is in `approval.md`. In short:
   `refactor` or `chore`, not `human`, has non-empty `touches:` outside every `[[protect]]` rule, is
   within `follow_up_depth` (default 3), approvals are unsigned or the finder's signed `follow_ups:`
   lists its category, its `## Done when` isn't empty, and the run that found it finished `done`.
-  `check` holds `auto` stamps to them. Details: `approval.md`.
+  `check` holds `auto` stamps to them. `follow_ups_default` in `.ergon.toml` presets that list on
+  every new feature any path files (`new task --no-follow-ups` skips it). Details: `approval.md`.
 - **Agents never write `approved:`, never set `status: ready` on a proposed task, and never work a
   task that isn't `ready`.** The guard hook (`ergon hook guard`) refuses agent edits of a task
   file's `status:`, `approved:`, `asking:`, `answered:`, `pin:` or `Chosen:` line or an

@@ -28,6 +28,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
   ergon show ID
   ergon new task "Title" --tier sonnet [--epic E-001] [--touches a,b] [--source LOG.md:42]
                       [--category C] [--single "<why>" | --crux "<text>" --option "<lens>: <approach> | <optimizes for> | <gives up> | <regret if>" ...]
+                      [--no-follow-ups]
                                A feature is judged by the smallest-thing rule: "Build the smallest
                                thing that meets the real requirements, and make its invariants
                                explicit so it can be hardened or replaced later." If one variant meets
@@ -45,6 +46,12 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                behind, Undo cost, Upgrade path, Assumes, Checked, Precedent, You'll
                                notice, Done when changes, Combines with), and the crux's Settled by
                                as --crux "<text> | Settled by: <fact>"
+                               With follow_ups_default in .ergon.toml, a new feature (category
+                               feature or empty) is filed with that `follow_ups:` list, as one a
+                               breakdown, a FOUND line, learn or import files is: approving it
+                               delegates its follow-ups in those categories (signed modes; kept,
+                               inert, unsigned). Narrow or delete the line before you approve;
+                               --no-follow-ups leaves it out
   ergon new epic "Title" [--why "<text>"] [--when-done "<text>"]
                                writes each answer word for word under ## Why / ## When it's done
                                of the brief. In a person's terminal it asks for each one not given:
@@ -82,7 +89,8 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                A task's `follow_ups: [bugfix, chore]` (shown with its brief) is
                                signed with it: in shared mode or with [signing], its FOUND
                                follow-ups in those categories inherit the approval (direct
-                               ones only; a human writes the field, set and the guard refuse it)
+                               ones only; a human writes the field, or follow_ups_default in
+                               .ergon.toml presets it on new features; set and the guard refuse it)
   ergon reject ID --reason R   HUMAN ONLY. proposed -> dropped; review -> ready (the reason is
                                what the next worker is shown; branch and worktree are kept).
                                An epic ID drops its brief when it's proposed (its tasks stay
@@ -800,6 +808,10 @@ def main():
                          "line and no ## Options, and a human approves it as usual. Refused beside --crux or "
                          "--option, and on a bugfix, refactor or chore; in an agent shell a feature needs it or "
                          "options")
+    nw.add_argument("--no-follow-ups", action="store_true",
+                    help="task: file it without the `follow_ups:` line follow_ups_default in .ergon.toml writes into "
+                         "a new feature (its signed approval would delegate its follow-ups in those categories); the "
+                         "list itself is a human's, in .ergon.toml or the task file")
     nw.add_argument("--why", metavar="TEXT",
                     help="epic: why the person wants it, written word for word under ## Why (refused for a task). Not given: "
                          "asked for in a person's terminal, with up to 4 suggestions (pick one or several) or your own words, until it names "

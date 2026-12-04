@@ -425,6 +425,7 @@ def file_class(c, inc):
         meta["harden_layer"] = gate
     if single_of(c):
         meta[_tasks.SINGLE_KEY] = single_of(c)
+    _tasks.preset_follow_ups(meta)  # T-498: a harden task has no category, so it reads as a feature
     _tasks.dump(meta, _tasks.TASK_KEYS)
     _history.record("created", meta, tier=meta["tier"], title=c["title"], source=SOURCE, by="learn")
     return tid

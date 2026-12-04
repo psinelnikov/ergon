@@ -17,8 +17,8 @@ import time
 import unittest
 from pathlib import Path
 
-from test_ergon import (ERGON, FAKE_CLAUDE, FAKE_SHEBANG, DispatchProject, clean_env, cli, dispatch_json, git_init,
-                        sh, stamp)
+from test_ergon import (BREAKDOWN_REPLY, ERGON, FAKE_CLAUDE, FAKE_GH, FAKE_LEARN_CLAUDE, FAKE_SHEBANG, DispatchProject,
+                        approve_epic, clean_env, cli, dispatch_json, git_init, sh, stamp)
 
 SHARED_CONFIG = """\
 trunk = "main"
@@ -2331,3 +2331,189 @@ class TestFollowUpsShared(Shared):
         self.follow_up(tier="opus")
         self.doesnt_count(self.a, "T-002", "no signed approval, and its auto stamp doesn't hold by delegation: "
                                            "shared mode: it matches a [[two_person]] rule, so its own approvers sign it")
+
+
+class TestFollowUpsDefault(DispatchProject):
+    """T-498, unsigned local mode: follow_ups_default in .ergon.toml writes `follow_ups:` into every new
+    feature task (category feature or empty) from every filing path, inert here but kept for a later
+    switch to signing; a bugfix, refactor or chore never gets it, nor `new task --no-follow-ups`."""
+    config = '''
+        follow_ups_default = ["chore", "bugfix"]
+        limit_probe = false''' + DispatchProject.config
+    LINE = "\nfollow_ups: [chore, bugfix]\n"
+
+    def text(self, tid):
+        return self.task_file(tid).read_text()
+
+    def bin(self, name, script, **env):
+        """`name` on PATH ahead of the fake claude, running `script`; env added to self.env."""
+        d = Path(self.tmp.name) / f"bin-{name}"
+        d.mkdir()
+        (d / name).write_text(script.replace("#!PYTHON", f"#!{sys.executable}")
+                              .replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+        (d / name).chmod(0o755)
+        self.env.update(PATH=f"{d}:{self.env['PATH']}", **env)
+
+    def test_new_task_writes_it_on_a_feature_and_approve_shows_it(self):
+        self.ergon("new", "task", "Plain", "--tier", "sonnet")
+        self.ergon("new", "task", "Feature", "--tier", "sonnet", "--category", "feature")
+        self.ergon("new", "task", "Fix", "--tier", "sonnet", "--category", "bugfix")
+        self.ergon("new", "task", "Mine", "--tier", "sonnet", "--no-follow-ups")
+        self.assertIn(self.LINE, self.text("T-001"))
+        self.assertIn(self.LINE, self.text("T-002"))
+        self.assertNotIn("follow_ups:", self.text("T-003"))
+        self.assertNotIn("follow_ups:", self.text("T-004"))  # the opt-out
+        self.ergon("check")
+        r = self.ergon("approve", "T-001", env=dict(self.env, ERGON_ASK_STDIN="1"), inp="y\n")
+        self.assertIn("follow_ups: bugfix, chore  (its follow-ups in these categories inherit this approval)", r.stdout)
+        self.assertEqual(self.status("T-001"), "ready")
+
+    def test_a_bad_entry_is_refused_and_an_empty_list_writes_nothing(self):
+        cfg = self.root / ".ergon.toml"
+        good = cfg.read_text()
+        self.assertIn('follow_ups_default = ["chore", "bugfix"]\n', good)
+        for bad in ('["feature"]', '["bugfix", "wish"]', '"bugfix"', "[1]"):
+            with self.subTest(bad):
+                cfg.write_text(good.replace('["chore", "bugfix"]', bad, 1))
+                r = self.ergon("new", "task", "X", "--tier", "sonnet", check=False)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("follow_ups_default lists the categories a new feature task's follow-ups may inherit "
+                              "its approval in (`follow_ups:`), from ['bugfix', 'refactor', 'chore']",
+                              r.stdout + r.stderr)
+        self.assertFalse(list((self.root / "tasks").rglob("T-*.md")))
+        cfg.write_text(good.replace('["chore", "bugfix"]', "[]", 1))
+        self.ergon("new", "task", "X", "--tier", "sonnet")
+        self.assertNotIn("follow_ups:", self.text("T-001"))
+
+    def test_found_lines_write_it_on_features_and_never_on_an_inherited_follow_up(self):
+        self.ergon("new", "task", "Source", "--tier", "sonnet", "--no-follow-ups")
+        stamp(self.task_file("T-001"))
+        self.env.update(FAKE_FOUND="Fix X — y breaks\nTOUCHES: a.py\nDONE WHEN: ok\nCATEGORY: bugfix"
+                                   "|Add Y — users want y\nDONE WHEN: ok\nCATEGORY: feature"
+                                   "|Tidy Z — z is odd\nDONE WHEN: ok"
+                                   "|Tidy W — w is odd\nDONE WHEN: ok")
+        out = self.ergon("dispatch", "--ids", "T-001").stdout
+        self.assertEqual(self.status("T-002"), "ready", out)  # approved by inheritance: no preset
+        self.assertNotIn("follow_ups:", self.text("T-002"))
+        for tid in ("T-003", "T-004", "T-005"):  # a feature, and two with no CATEGORY (read as features)
+            self.assertEqual(self.status(tid), "proposed")
+            self.assertIn(self.LINE, self.text(tid))
+        self.ergon("check")
+        from ergon import config as _config
+        from ergon import found as _found
+        _config.configure(self.root)
+
+        def fill(tid, touches, follow_ups=None):
+            """What fill does: label tid a chore, write its touches, then ask for a second chance."""
+            f = self.task_file(tid)
+            text = re.sub(r"(?m)^category:.*$", "category: chore", f.read_text(), count=1)
+            text = re.sub(r"(?m)^touches:.*$", f"touches: [{touches}]", text, count=1)
+            if follow_ups:  # what a human wrote by hand in place of the preset
+                text = re.sub(r"(?m)^follow_ups:.*$", f"follow_ups: {follow_ups}", text, count=1)
+            f.write_text(text)
+            return _found.inherit_after_fill(tid)
+
+        # T-004 inherits, and the preset goes with it, as an auto stamp holds no key to delegate
+        # with (check would flag the field)
+        self.assertTrue(fill("T-004", "z.py"))
+        self.assertEqual(self.status("T-004"), "ready")
+        self.assertNotIn("follow_ups:", self.text("T-004"))
+        self.ergon("check")
+        # a list a human wrote isn't the preset: it stays, and check flags it, as it did before T-498
+        self.assertTrue(fill("T-005", "w.py", follow_ups="[refactor]"))
+        self.assertEqual(self.status("T-005"), "ready")
+        self.assertIn("\nfollow_ups: [refactor]\n", self.text("T-005"))
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("T-005: follow_ups: on a task approved by inheritance delegates nothing", r.stdout)
+
+    def test_breakdown_writes_it_on_its_feature_blocks(self):
+        self.ergon("new", "epic", "Widgets", "--why", "Customers can't see their widgets today",
+                   "--when-done", "- GET /widgets lists a customer's widgets")
+        f = next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f.write_text(f.read_text().replace("## Goal\n", "## Goal\nShip widgets end to end.\n"))
+        approve_epic(self)
+        self.env["FAKE_BREAKDOWN"] = BREAKDOWN_REPLY
+        self.ergon("breakdown", "E-001")
+        self.assertIn("title: Sign widget exports\n", self.text("T-003"))
+        self.assertIn("category: feature\n", self.text("T-003"))
+        self.assertIn(self.LINE, self.text("T-003"))
+        for tid in ("T-001", "T-002", "T-004"):  # the chores
+            self.assertIn("category: chore\n", self.text(tid))
+            self.assertNotIn("follow_ups:", self.text(tid))
+
+    def test_import_writes_it_unless_a_category_says_otherwise(self):
+        self.bin("gh", FAKE_GH, FAKE_GH_LOG=str(Path(self.tmp.name) / "gh.log"))
+        self.ergon("import", "gh#5")
+        self.ergon("import", "gh#6", "--category", "chore")
+        self.assertIn(self.LINE, self.text("T-001"))
+        self.assertNotIn("follow_ups:", self.text("T-002"))
+
+    def test_learn_writes_it_on_a_harden_task(self):
+        self.ergon("new", "task", "Parse dates", "--tier", "sonnet", "--no-follow-ups")
+        ids = ["T-001-20261101-120000", "T-001-20261102-120000"]  # learn files a class of two or more
+        d = self.root / "tasks" / "runs" / "incidents"
+        d.mkdir(parents=True)
+        for iid in ids:
+            (d / f"{iid}.json").write_text(json.dumps({"task": "T-001", "layer": "review", "reason": "bare except",
+                                                       "log": None, "base": "x", "tip": "y", "tier": "sonnet"}))
+            (d / f"{iid}.patch").write_text("+++ b/x.py\n+try:\n+    parse()\n+except:\n+    pass\n")
+        reply = {"classes": [{"title": "Lint for bare except clauses", "incidents": ids, "layer": "static",
+                              "check": "a lint rule that flags `except:`", "why": "Workers swallow errors.",
+                              "task": None, "tier": "sonnet", "tier_why": "one lint rule", "touches": ["ruff.toml"],
+                              "prose": None}]}
+        self.bin("claude", FAKE_LEARN_CLAUDE, LEARN_TMP=self.tmp.name, LEARN_REPLY=json.dumps(reply))
+        self.assertIn("proposed T-002  (learn)", self.ergon("learn").stdout)
+        self.assertIn(self.LINE, self.text("T-002"))
+        self.ergon("check")
+
+    def test_written_unsigned_it_delegates_once_signing_is_on(self):
+        self.ergon("new", "task", "Source", "--tier", "sonnet")  # unsigned: written, inert
+        self.assertIn(self.LINE, self.text("T-001"))
+        # a human turns [signing] on, then approves T-001: the preset is part of what they sign
+        keys = Path(self.tmp.name) / "keys"
+        shutil.copytree(throwaway_keys(), keys)
+        (self.root / ".ergon").mkdir()
+        (self.root / ".ergon" / "approvers").write_text(
+            f'a@example.com namespaces="ergon" {(keys / "a.pub").read_text().strip()}\n')
+        with open(self.root / ".ergon.toml", "a") as f:
+            f.write('\n[signing]\napprovers = ".ergon/approvers"\n')
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "signing", cwd=self.root)
+        sh("git", "config", "user.signingkey", str(keys / "a.pub"), cwd=self.root)
+        r = self.ergon("approve", "T-001", env=dict(self.env, ERGON_ASK_STDIN="1"), inp="y\n")
+        self.assertIn("follow_ups: bugfix, chore  (its follow-ups in these categories inherit this approval)", r.stdout)
+        self.env.update(FAKE_FOUND="Fix X — y breaks\nTOUCHES: a.py\nDONE WHEN: ok\nCATEGORY: bugfix"
+                                   "|Move Q — q is tangled\nTOUCHES: b.py\nDONE WHEN: ok\nCATEGORY: refactor")
+        out = self.ergon("dispatch", "--ids", "T-001").stdout
+        self.assertEqual(self.status("T-002"), "ready", out)
+        self.assertIn(", delegated bugfix by follow_ups: of sha256:", self.text("T-002"))
+        self.assertEqual(self.status("T-003"), "proposed")  # refactor isn't in the list
+
+
+class TestFollowUpsDefaultShared(Shared):
+    """T-498 in shared mode: a task filed under follow_ups_default carries the list to the other clone,
+    its signed approval covers it, and narrowing it afterwards needs approving again."""
+
+    def test_the_preset_travels_and_is_signed_with_the_brief(self):
+        self.start()
+        cfg = self.a / ".ergon.toml"
+        cfg.write_text('follow_ups_default = ["bugfix"]\n' + cfg.read_text())
+        sh("git", "commit", "-qam", "follow_ups_default", "--no-verify", cwd=self.a)
+        self.ergon(self.a, "new", "task", "Two", "--tier", "haiku")
+        self.ergon(self.a, "new", "task", "Three", "--tier", "haiku", "--no-follow-ups")
+        self.assertIn("\nfollow_ups: [bugfix]\n", self.task(self.a, "T-002").read_text())
+        self.assertNotIn("follow_ups:", self.task(self.a, "T-003").read_text())
+        r = self.ergon(self.a, "approve", "T-002", inp="y\n")
+        self.assertIn("follow_ups: bugfix  (its follow-ups in these categories inherit this approval)", r.stdout)
+        self.ergon(self.a, "sync")
+        self.ergon(self.b, "sync")
+        self.assertIn("\nfollow_ups: [bugfix]\n", self.task(self.b, "T-002").read_text())
+        r = self.ergon(self.b, "check", check=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # the human deletes the line after signing: the digest moved, so it needs approving again
+        f = self.task(self.b, "T-002")
+        f.write_text(f.read_text().replace("follow_ups: [bugfix]\n", ""))
+        r = self.ergon(self.b, "check", check=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("T-002: ready, but its approval doesn't verify", r.stdout)
