@@ -180,3 +180,15 @@ class TestObsidian(Project):
         r = self.ergon("obsidian", check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("/nonexistent/vault", r.stderr)
+
+
+class TestObsidianFollowUps(TestObsidian):
+    """T-506: the import files an empty category, which reads as a feature, so it gets follow_ups_default."""
+
+    def test_import_presets_follow_ups(self):
+        v = self.vault()
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('follow_ups_default = ["chore", "bugfix"]\n' + cfg.read_text()
+                       + f'\n[obsidian]\nvault = "{v}"\nexclude = ["Archive"]\n')
+        self.ergon("obsidian")
+        self.assertIn("\nfollow_ups: [chore, bugfix]\n", self.task_file("T-001").read_text())

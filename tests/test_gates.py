@@ -2296,3 +2296,39 @@ class TestAutoApproveReview(DispatchProject):
         self.ergon("dispatch")
         self.assertEqual(self.status("T-001"), "blocked")
         self.assertEqual(self.status("T-002"), "proposed")
+
+
+class TestCloseFinishesEpicUnderLock(DispatchProject):
+    """T-508: close runs epic_complete and finish_epic inside state_lock, like accept and dispatch's scan."""
+
+    DRIVER = textwrap.dedent('''
+        import errno, fcntl, sys
+        sys.path.insert(0, sys.argv[1])
+        sys.argv = ["ergon"] + sys.argv[2:]
+        from ergon import cli, config, gitops
+        real = gitops.finish_epic
+        def spy(eid):
+            with open(config.LOCK, "w") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held = False
+                except OSError as e:
+                    held = e.errno in (errno.EAGAIN, errno.EACCES)
+            print("LOCK-HELD-DURING-FINISH" if held else "LOCK-FREE-DURING-FINISH")
+            return real(eid)
+        gitops.finish_epic = spy
+        cli.main()
+    ''')
+
+    def test_closing_the_last_task_finishes_the_epic_with_the_lock_held(self):
+        self.env["ERGON_ASK_STDIN"] = "1"
+        self.ergon("new", "epic", "Big thing")
+        approve_epic(self)
+        self.ergon("new", "task", "Only", "--tier", "sonnet", "--epic", "E-001", "--touches", "q.py")
+        stamp(self.task_file("T-001"))
+        r = sh(sys.executable, "-c", self.DRIVER, str(ERGON.parent), "close", "T-001", "--as", "dropped",
+               "--reason", "moot", cwd=self.root, env=self.env, inp="y\n")
+        self.assertIn("LOCK-HELD-DURING-FINISH", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.status("T-001"), "dropped")
+        epic = next((self.root / "tasks/epics").glob("E-001-*"))
+        self.assertIn("status: done", (epic / "EPIC.md").read_text())
