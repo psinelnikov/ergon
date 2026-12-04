@@ -2463,8 +2463,11 @@ class TestWriteBackUnderLock(Project):
         stamp(one)
         stamp(two)
         # dispatch landed T-001 while the human read the prompt; T-002's prep wrote a note
-        r = meanwhile(self, [(one, "\nstatus: ready\n", "\nstatus: done\n"), (two, None, PREP_NOTE)],
+        # (T-541: and its Notes, written in the same window, stay)
+        r = meanwhile(self, [(one, "\nstatus: ready\n", "\nstatus: done\n"), (one, None, PREP_NOTE),
+                             (two, None, PREP_NOTE)],
                       "close", "T-001", "T-002", "--as", "dropped", "--reason", "moot")
+        self.assertIn(PREP_NOTE.strip(), one.read_text())
         self.assertIn("left out, changed since you were shown it: T-001 (now done)", r.stdout)
         self.assertIn("closed 1", r.stdout)
         self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "dropped"])
