@@ -5058,7 +5058,9 @@ def guard_event(harness, ev, worker=False, read_only=False):
     RULE_TOOLS or not a dict, and an unknown --harness are all refused (the unknown harness with exit
     status 2 and the reason on stderr, which Claude Code, Codex and Gemini CLI read as a block, since
     there's no edge to write its refusal). Only a tool mapped as READ passes unmapped. The rule itself
-    keeps the hook's fail-open on a crash (but for the read-only guard), as before.
+    keeps the hook's fail-open on an exception it catches (but for the read-only guard), as before;
+    a dispatched guard whose process dies (a signal, an uncaught crash) refuses the call all the
+    same, as worker.fail_closed wraps its command (T-521).
     A `guard` history row records the harness's tool name as `tool` and, for any harness but Claude
     Code's, the edge's name as `harness`: a row without `harness` is Claude Code's, as every row from
     before edges existed is.
@@ -5128,7 +5130,8 @@ def guard_hook(args):
     """`ergon hook guard [--harness NAME]`: read the payload through the harness's edge, configure
     the project, judge the call (guard_event) and write the edge's refusal. Outside an ergon project
     it stays silent, but for the read-only guard (the breakdown and diagnose agents'), which fails
-    closed: with no project, or on a crash, it refuses."""
+    closed: with no project, or on a crash, it refuses. This process can't refuse once it is killed:
+    the dispatched guards' command (worker.fail_closed) turns its death into Claude Code's exit 2."""
     harness = getattr(args, "harness", None) or DEFAULT_HARNESS
     edge = EDGES.get(harness)
     if edge is None:

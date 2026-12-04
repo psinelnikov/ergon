@@ -4,6 +4,7 @@ Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discove
 """
 import json
 import re
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -2332,3 +2333,94 @@ class TestCloseFinishesEpicUnderLock(DispatchProject):
         self.assertEqual(self.status("T-001"), "dropped")
         epic = next((self.root / "tasks/epics").glob("E-001-*"))
         self.assertIn("status: done", (epic / "EPIC.md").read_text())
+
+
+def claude_code_reads(r):
+    """What Claude Code makes of a PreToolUse hook's result (its hooks reference): exit 2 refuses the
+    call; exit 0 refuses it if stdout is a JSON deny and runs it otherwise; any other status is a
+    non-blocking error, and the call runs."""
+    if r.returncode == 2:
+        return "deny"
+    if r.returncode == 0 and r.stdout.strip():
+        try:
+            return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"]
+        except (ValueError, KeyError, TypeError):
+            return "allow"
+    return "allow"
+
+
+class TestGuardFailsClosed(Project):
+    """T-521: Claude Code runs a call whose PreToolUse hook exits with anything but 0 or 2, so a guard
+    whose process was killed (RansomWhere's kill, T-503) or crashed let a refused call through. The
+    dispatched guards' command (worker.fail_closed) turns that death into exit 2: worker and
+    read-only alike."""
+
+    # Stands in for `python3` on PATH: the real interpreter running the real guard, which dies as
+    # $GUARD_DEATH says the moment it writes its history row (where RansomWhere killed it): "kill"
+    # (SIGKILL) or "crash" (exit 1, past every except). Unset, the guard runs as it is.
+    DIE = textwrap.dedent('''\
+        import os, runpy, signal, sys
+        sys.argv = sys.argv[1:]  # what follows is `python3`'s own argv: the ergon package folder, then its args
+        sys.path.insert(0, ROOT)
+        from ergon import history
+        record = history.record
+        def die(*args, **kw):
+            death = os.environ.get("GUARD_DEATH")
+            if death == "kill":
+                os.kill(os.getpid(), signal.SIGKILL)
+            if death == "crash":
+                os._exit(1)
+            return record(*args, **kw)
+        history.record = die
+        runpy.run_path(sys.argv[0], run_name="__main__")
+        ''')
+
+    def setUp(self):
+        super().setUp()
+        bin_ = Path(self.tmp.name) / "bin"
+        bin_.mkdir()
+        (bin_ / "die.py").write_text(f"ROOT = {str(ERGON.parent)!r}\n" + self.DIE)
+        shim = bin_ / "python3"
+        shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(bin_ / "die.py"))} "$@"\n')
+        shim.chmod(0o755)
+        self.env["PATH"] = f"{bin_}:{self.env['PATH']}"
+
+    def hook_command(self, read_only):
+        code = (f"import sys; sys.path.insert(0, {str(ERGON.parent)!r}); from ergon import config, worker; "
+                f"config.configure({str(self.root)!r}); print(worker.worker_settings(read_only={read_only}))")
+        hooks = json.loads(sh(sys.executable, "-c", code, cwd=self.root, env=self.env).stdout)["hooks"]
+        return hooks["PreToolUse"][0]["hooks"][0]["command"]
+
+    def run_hook(self, cmd, tool, tool_input, death=None):
+        """cmd run as Claude Code runs a hook: through a shell, the call's payload on stdin."""
+        env = dict(self.env, GUARD_DEATH=death or "")
+        event = json.dumps({"tool_name": tool, "tool_input": tool_input, "cwd": str(self.root)})
+        return subprocess.run(cmd, shell=True, cwd=self.root, env=env, input=event, capture_output=True,
+                              text=True, timeout=60)
+
+    def test_a_guard_killed_or_crashed_mid_run_refuses_the_call(self):
+        refused = {True: ("Write", {"file_path": str(self.root / "README.md"), "content": "x\n"}),
+                   False: ("Bash", {"command": "ergon approve T-001"})}
+        allowed = {True: ("Read", {"file_path": str(self.root / "README.md")}),
+                   False: ("Bash", {"command": "ls"})}
+        for read_only in (True, False):
+            cmd = self.hook_command(read_only)
+            with self.subTest(read_only=read_only):
+                # alive, it judges as before: its own refusal (JSON on stdout, exit 0), and silence for a call it allows
+                r = self.run_hook(cmd, *refused[read_only])
+                self.assertEqual((r.returncode, claude_code_reads(r)), (0, "deny"), r.stderr)
+                self.assertIn("ergon guard: ", r.stdout)
+                self.assertNotIn("guard process ended", r.stderr)
+                for death in (None, "kill"):  # an allowed call writes no history row, so it never reaches the death
+                    r = self.run_hook(cmd, *allowed[read_only], death)
+                    self.assertEqual((r.returncode, r.stdout, claude_code_reads(r)), (0, "", "allow"), r.stderr)
+                for death, status in (("kill", 137), ("crash", 1)):
+                    # the bare command, as worker_settings wrote it before T-521: Claude Code would run the call
+                    bare = self.run_hook(cmd.split(" || ")[0], *refused[read_only], death)
+                    self.assertNotIn(bare.returncode, (0, 2))
+                    self.assertEqual(claude_code_reads(bare), "allow")
+                    # wrapped, the same death refuses it, with the reason on stderr where Claude Code reads it
+                    r = self.run_hook(cmd, *refused[read_only], death)
+                    self.assertEqual((r.returncode, claude_code_reads(r)), (2, "deny"), r.stdout + r.stderr)
+                    self.assertIn(f"ergon guard: the guard process ended with status {status} (killed or crashed)",
+                                  r.stderr)
