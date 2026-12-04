@@ -1094,9 +1094,11 @@ def run(args):
         _tasks.board(args)
     elif args.cmd == "finish":  # the resolver and the gates on the merge run for minutes: the lock is taken only to merge
         _epic_conflict.finish_resolve(args)
-    elif args.cmd in ("set", "start", "finish", "tidy"):  # read, then write state: one at a time
+    elif args.cmd == "start":  # takes the lock itself, after the sync that publishes the epic (not reentrant)
+        _gitops.start(args)
+    elif args.cmd in ("set", "finish", "tidy"):  # read, then write state: one at a time
         with _gitops.state_lock():
-            {"set": _gates.setf, "start": _gitops.start, "finish": _gitops.finish,
+            {"set": _gates.setf, "finish": _gitops.finish,
              "tidy": _tasks.tidy}[args.cmd](args)
     else:  # dispatch takes the lock itself, around each step (it runs for hours); grade around its
         # (and tag) around their writes only, not the minutes claude takes to answer; new around its
