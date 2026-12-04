@@ -842,8 +842,7 @@ def _body_of(text):
 
 def has_options(t):
     """Has t's body a `## Options` heading?"""
-    return any((m := HEADING.match(l)) and m.group(1).strip().lower() == "options"
-               for l in (t.get("_body") or "").splitlines())
+    return any(h == "options" for _, h in headings((t.get("_body") or "").splitlines()))
 
 
 def chosen_lines(text):
@@ -1041,10 +1040,9 @@ def set_chosen(body, line):
     """body with every `Chosen:` line under `## Options` taken out and `line` written as the
     first line of its first `## Options` section."""
     out, on, done = [], False, False
-    for l in body.split("\n"):
-        m = HEADING.match(l)
-        if m:
-            on = m.group(1).strip().lower() == "options"
+    for l, h in headings(body.split("\n")):
+        if h is not None:
+            on = h == "options"
             out.append(l)
             if on and not done:
                 out.append(line)
@@ -1094,10 +1092,9 @@ def rendered_text(t):
         return text
     chosen = next(iter(chosen_lines(text)), None)
     out, on, done = [], False, False
-    for l in text.split("\n"):
-        m = HEADING.match(l)
-        if m:
-            on = m.group(1).strip().lower() == "options"
+    for l, h in headings(text.split("\n")):
+        if h is not None:
+            on = h == "options"
             if on:
                 out.append(l)
                 if not done:

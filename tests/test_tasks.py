@@ -2641,6 +2641,26 @@ class TestFencedHeadings(unittest.TestCase):
         t = {**self.T, "_body": "## What\n```\n## Notes\nx\n"}
         self.assertIn("x", tasks.without_notes(t["_body"]))
 
+    def test_a_fenced_options_heading_is_not_options(self):
+        from ergon import tasks
+        body = "## What\nDo it.\n```markdown\n## Options\nChosen: old\n```\n\n## Done when\n- ok\n"
+        t = {**self.T, "_body": body}
+        self.assertFalse(tasks.has_options(t))
+        self.assertEqual(tasks.set_chosen(body, "Chosen: minimal by x 2026-01-01"), body)
+        # a real section after the fence still takes the line, once
+        t2 = {**t, "_body": body + "\n## Options\nCrux: c\n"}
+        self.assertTrue(tasks.has_options(t2))
+        out = tasks.set_chosen(t2["_body"], "Chosen: minimal by x 2026-01-01")
+        self.assertEqual(out.count("Chosen: minimal"), 1)
+        self.assertIn("```markdown\n## Options\nChosen: old\n```", out)
+        self.assertTrue(out.endswith("## Options\nChosen: minimal by x 2026-01-01\nCrux: c\n"))
+        # rendering leaves a task with only a fenced heading untouched
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "T-001.md"
+            p.write_text("---\nid: T-001\n---\n" + body)
+            self.assertEqual(tasks.rendered_text({**t, "_path": p}), p.read_text())
+
     def test_a_brief_with_no_fenced_heading_keeps_its_digest(self):
         from ergon import tasks
         # digests computed with the code before T-483: a fence with no heading line in it moves nothing
