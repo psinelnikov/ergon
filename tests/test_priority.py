@@ -31,6 +31,14 @@ class TestPriority(unittest.TestCase):
                      {"id": "C", "depends": ["A"], "status": "dropped"}, {"id": "D", "depends": ["A"]})
         self.assertEqual(unblocks(ts["A"], ts), 1)
 
+    def test_unblocks_stops_at_closed_link(self):
+        # C waits on B, not on A: a done or dropped B means finishing A unblocks nothing.
+        from ergon.priority import unblocks
+        for status, want in (("done", 0), ("dropped", 0), ("ready", 2)):
+            ts = self.mk({"id": "A"}, {"id": "B", "depends": ["A"], "status": status},
+                         {"id": "C", "depends": ["B"]})
+            self.assertEqual(unblocks(ts["A"], ts), want, status)
+
     def test_unblocks_cycle_terminates(self):
         from ergon.priority import unblocks
         ts = self.mk({"id": "A", "depends": ["B"]}, {"id": "B", "depends": ["A"]})
