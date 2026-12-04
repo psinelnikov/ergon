@@ -77,6 +77,9 @@ def park_limited(t, info, wt, branch, pubs, tier, at, escalated=None):
                     found=[[a, b, c] for a, b, c in info.get("found") or []],
                     evidence=[list(e) for e in info.get("evidence") or []],
                     decided=[list(d) for d in info.get("decided") or []], escalated=escalated,
+                    # the fix loop's counts, so the restart goes on from them (T-527)
+                    rnd=info.get("rnd"), vfixes=info.get("vfixes"), vetoes=info.get("vetoes"),
+                    gate_fails=info.get("gate_fails"),
                     # a conflict round's context, so the restart's merge gets that round's checks (T-185)
                     **({"conflict": info["conflict"]} if info.get("conflict") and str(step).startswith("conflict ")
                        else {}))

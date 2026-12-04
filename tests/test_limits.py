@@ -671,6 +671,39 @@ class TestUsageLimit(DispatchProject):
                          [("SONNET", None), ("REVIEW", None), ("SONNET", "s-1"), ("SONNET", "s-1"), ("REVIEW", None)])
         self.assertIn("during review fix round 1", calls[3]["prompt"])
 
+    def test_restart_keeps_the_verify_fix_rounds_used(self):  # T-527
+        """The limit stops verify fix round 2 of 2: after the reset that round runs as the resumed
+        one, then the task blocks with no round left: 4 worker calls, not 6."""
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('verify = "false"\nverify_rounds = 2\n' + cfg.read_text())
+        self.limit_at(3600)
+        self.env["FAKE_STOPS"] = "ok|ok|limit|ok"
+        self.ergon("dispatch", "--max", "6")
+        self.assertTrue(self.mark().endswith(" verify 2"), self.mark())
+        self.reset_passes()
+        next_second()  # run logs are named to the second
+        out = self.ergon("dispatch", "--max", "6").stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertIn("no verify fix rounds left (verify_rounds = 2)", self.text())
+        self.assertEqual(len(self.calls()), 4, [c["agent"] for c in self.calls()])
+
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
+    def test_restart_keeps_the_review_fix_rounds_used(self):  # T-527
+        """The limit stops review fix round 1 of 1: after the reset that round is the resumed
+        one, and a second veto blocks with no fix round left."""
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('review = ["sonnet"]\nverify = "true"\nreview_rounds = 1\n' + cfg.read_text())
+        self.limit_at(3600)
+        self.env.update(FAKE_STOPS="ok|limit|ok", FAKE_REVIEWS="REPRO: false\nREVIEW: fail — name it better")
+        self.ergon("dispatch", "--max", "6")
+        self.assertTrue(self.mark().endswith(" fix 1"), self.mark())
+        self.reset_passes()
+        next_second()
+        out = self.ergon("dispatch", "--max", "6").stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertIn("no fix rounds left (review_rounds = 1)", self.text())
+        self.assertEqual([c["agent"] for c in self.calls()], ["SONNET", "REVIEW", "SONNET", "SONNET", "REVIEW"])
+
     def test_only_dispatch_writes_the_mark(self):
         self.limit_at(3600)
         self.env["FAKE_STOPS"] = "limit"

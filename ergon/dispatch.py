@@ -615,6 +615,8 @@ def run_dispatch(args):
         count on from info["vfixes"], the dispatch's earlier ones, so they share verify_rounds."""
         kept, vetoes, rnd = _conflicts.kept_note(wt, branch, pubs), [], info.get("rnd", 1)
         vfixes, outside = (info.get("vfixes", 0) if first else 0), None
+        if info.pop("limit_restart", None):  # T-527: the rounds the stopped run used count on (the stopped one once)
+            vfixes, vetoes = info.get("vfixes", 0), list(info.get("vetoes") or [])
         vstart = vfixes
         on_merge = f" (red since dispatch merged {merged[1]} into {branch}; it was green alone)" if merged else ""
         repos = [None] + [c["path"] for c, _ in pubs]
@@ -690,7 +692,8 @@ def run_dispatch(args):
             with live_lock:
                 live[t["id"]] = info["cost"]
             if isinstance(fixable, dict):  # the reviewer hit the usage limit: park, to review again
-                info.update(limited=fixable["limited"], step="review", kind=None, fixing=None)
+                info.update(limited=fixable["limited"], step="review", kind=None, fixing=None,
+                            vfixes=vfixes, vetoes=list(vetoes))
                 return "limited", failed
             if not failed:
                 if vetoes or vfixes > vstart or outside:
@@ -723,6 +726,7 @@ def run_dispatch(args):
                     return "blocked", f"{failed}{on_merge}{stop}. {kept}"
                 v, w = fix(failed, (vfixes + 1, _config.VERIFY_ROUNDS), kind=fixable)
                 if v == "limited":  # uses up no round: the task parks at this one
+                    info["vfixes"] = vfixes + 1  # the restart's resumed round is this one; it counts once
                     return v, w
                 if fixable == "verify" and v == "blocked" and w.lower().startswith("outside:"):
                     outside, info["asked"] = w, False
@@ -752,6 +756,7 @@ def run_dispatch(args):
             vetoes.append(failed)
             v, w = fix(failed, n=len(vetoes))
             if v == "limited":  # uses up no round: the task parks at this one
+                info.update(vfixes=vfixes, vetoes=list(vetoes))  # vetoes holds this round: the resumed one
                 return v, w
             if v != "done":
                 info["rounds"] = (f" (fix round {len(vetoes)}, after "
@@ -990,7 +995,10 @@ def run_dispatch(args):
         if step == "review":
             print(f"  limit    {t['id']}  the limit has reset: reviewing again (the worker's commits are on {branch})",
                   flush=True)
-            return "done", "", dict(carried, session=session, log=lim.get("log") or "(none)", cost=0), up
+            return "done", "", dict(carried, session=session, log=lim.get("log") or "(none)", cost=0,
+                                    limit_restart=True, rnd=lim.get("rnd") or 1, vfixes=lim.get("vfixes") or 0,
+                                    vetoes=list(lim.get("vetoes") or []),
+                                    gate_fails=dict(lim.get("gate_fails") or {})), up
         what, text = _usage_limit.limit_step_text(step), lim.get("text") or "the usage limit"
         conflict = _questions.limited_conflict(lim)
         resume, fresh_because = _fix_rounds.resume_choice(session, wt)
@@ -1011,6 +1019,9 @@ def run_dispatch(args):
             info[k] = carried[k] + (info.get(k) or [])
         info.update(step=step, kind=lim.get("kind"), fixing=lim.get("fixing"),
                     session=info.get("session") or session)
+        # T-527: fix_loop goes on from the stopped run's counts, as conflict rounds do (`conflicts`)
+        info.update(limit_restart=True, rnd=lim.get("rnd") or 1, vfixes=lim.get("vfixes") or 0,
+                    vetoes=list(lim.get("vetoes") or []), gate_fails=dict(lim.get("gate_fails") or {}))
         return v, w, info, up
 
     def answered_conflict(t, wt, branch, pubs, info, conflict, verdict, why, after="the answer"):
