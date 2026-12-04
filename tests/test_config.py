@@ -10,6 +10,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -148,6 +149,70 @@ class TestAgentPinnedConfig(unittest.TestCase):
         self.assertIn("refused", r.stderr)
         self.assertFalse(self.elsewhere.exists())
         self.assertFalse((self.root / "tasks").exists())
+
+    def evil_repo(self):
+        """A project of the worker's choosing, with a config of its own, to aim a `.git` file at."""
+        evil = self.root.parent / "evil"
+        git_init(evil)
+        (evil / ".ergon.toml").write_text('state = "tasks"\n')
+        return evil
+
+    def test_rewritten_git_file_of_outside_worktree(self):
+        # T-490: outside its main checkout a worktree is the outermost checkout, and only its `.git`
+        # file names its main checkout. Aimed at another project, it sent an agent's new there.
+        (self.root / ".ergon.toml").write_text('state = "tasks"\n')
+        out = self.root.parent / "out"
+        sh("git", "worktree", "add", "-q", "-b", "task/T-002", str(out), cwd=self.root)
+        evil = self.evil_repo()
+        r = self.new(out, self.agent, check=False)  # as git wrote it: still only a `.git` file's word
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("only its `.git` file names", r.stderr)
+        (out / ".git").write_text(f"gitdir: {evil / '.git'}\n")
+        r = self.new(out, self.agent, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refused", r.stderr)
+        self.assertEqual((self.made(evil / "tasks"), self.made(self.root / "tasks")), ([], []))
+        # Dispatch names the main checkout in its agents' environment: that wins over the `.git` file.
+        dispatched = dict(self.agent, ERGON_MAIN_CHECKOUT=str(self.root))
+        self.new(out, dispatched)
+        sh(sys.executable, str(ERGON), "set", "T-001", "title=Renamed", cwd=out, env=dispatched)
+        self.assertIn("Renamed", (self.root / "tasks" / "items" / "T-001-hi.md").read_text())
+        self.assertEqual(self.made(evil / "tasks"), [])
+        self.assertFalse((evil / "tasks").exists())
+
+    def test_rewritten_git_file_of_inside_worktree(self):
+        # T-490: inside the main checkout too, a gitdir whose core.worktree points out of every repo ends
+        # the walk there, with a main checkout the worker made (its config, its state).
+        (self.root / ".ergon.toml").write_text('state = "tasks"\n')
+        fake = self.wt / "fake"
+        git_init(fake)
+        (fake / ".ergon.toml").write_text('state = "tasks"\n')
+        sh("git", "config", "core.worktree", str(self.root.parent), cwd=fake)
+        (self.wt / ".git").write_text(f"gitdir: {fake / '.git'}\n")
+        r = self.new(self.wt, self.agent, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refused", r.stderr)
+        self.assertEqual((self.made(fake / "tasks"), self.made(self.root / "tasks")), ([], []))
+        self.new(self.wt, dict(self.agent, ERGON_MAIN_CHECKOUT=str(self.root)))
+        self.assertEqual((self.made(fake / "tasks"), self.made(self.root / "tasks")), ([], ["T-001-hi.md"]))
+
+    def test_main_checkout_env_must_be_absolute(self):
+        (self.root / ".ergon.toml").write_text('state = "tasks"\n')
+        r = self.new(self.wt, dict(self.agent, ERGON_MAIN_CHECKOUT="."), check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("must be an absolute path", r.stderr)
+        self.assertEqual(self.made(self.root / "tasks"), [])
+
+    def test_run_proc_names_the_main_checkout_to_agents(self):
+        # T-490: every agent dispatch starts (worker, reviewer, breakdown, diagnosis) gets HOME in its
+        # environment, overriding any it inherited (a dispatch run inside another worker's shell).
+        from ergon import config, worker
+        (self.root / ".ergon.toml").write_text('state = "tasks"\n')
+        config.configure(self.root)
+        with mock.patch.dict(os.environ, {config.MAIN_CHECKOUT_ENV: "/somewhere/else"}):
+            out, err = worker.run_proc([sys.executable, "-c", f"import os; print(os.environ[{config.MAIN_CHECKOUT_ENV!r}])"],
+                                       self.wt, 60)
+        self.assertEqual(out.strip(), str(self.root), err)
 
     def test_pinned_commands_are_the_sandbox_exempt_ones(self):
         from ergon import config, worker

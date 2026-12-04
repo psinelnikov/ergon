@@ -502,7 +502,10 @@ def cli(*args, cwd, check=True, env=None, inp=None):
 
 
 def clean_env(**extra):
-    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "AI_AGENT", "CLAUDE_PROJECT_DIR")}
+    # ERGON_MAIN_CHECKOUT (config.MAIN_CHECKOUT_ENV): a dispatched worker running this suite has it, naming
+    # its own project; left in, an agent-shell set/new in a test's project would read that one (T-490).
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CLAUDECODE", "AI_AGENT", "CLAUDE_PROJECT_DIR", "ERGON_MAIN_CHECKOUT")}
     env.update(GIT_AUTHOR_NAME="Tester", GIT_AUTHOR_EMAIL="t@example.com",
                GIT_COMMITTER_NAME="Tester", GIT_COMMITTER_EMAIL="t@example.com")
     env.update(extra)

@@ -48,7 +48,8 @@ def sh(*cmd, cwd):
     return r.stdout
 
 
-ENV = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "AI_AGENT", "CLAUDE_PROJECT_DIR")}
+ENV = {k: v for k, v in os.environ.items()
+       if k not in ("CLAUDECODE", "AI_AGENT", "CLAUDE_PROJECT_DIR", "ERGON_MAIN_CHECKOUT")}
 ENV.update(GIT_AUTHOR_NAME="Probe", GIT_AUTHOR_EMAIL="p@example.com", GIT_COMMITTER_NAME="Probe",
            GIT_COMMITTER_EMAIL="p@example.com")
 

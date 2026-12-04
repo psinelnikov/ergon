@@ -500,21 +500,46 @@ def git_toplevels(start):
 
 
 # The commands a worker's Bash runs outside its sandbox (worker.SANDBOX_EXCLUDED, T-472): in an agent
-# shell they take config and state from enclosing_main's checkout, never the cwd's (T-475).
+# shell they take config and state from pinned_home's checkout, never the cwd's (T-475).
 AGENT_PINNED = ("set", "new")
+# The main checkout, as an absolute path, in the environment of every agent dispatch starts
+# (worker.run_proc, T-490). An agent can't change it for an exempt `ergon set`/`new`: the sandbox runs
+# a command that sets a variable (`VAR=… ergon set`, `export …; ergon set`) sandboxed whole, and a Bash
+# call's environment doesn't carry over to the next one. It is as trusted as CLAUDECODE, which pinning
+# itself rests on (gates.in_agent_shell).
+MAIN_CHECKOUT_ENV = "ERGON_MAIN_CHECKOUT"
+
+
+def pinned_home(start):
+    """The main checkout an agent shell's `ergon set`/`new` take config and state from (T-475, T-490):
+    MAIN_CHECKOUT_ENV when dispatch set it (its workers, wherever their worktree is), else
+    enclosing_main's pick, which refuses when only a `.git` file names it."""
+    env = os.environ.get(MAIN_CHECKOUT_ENV)
+    if env:
+        if not os.path.isabs(env):
+            raise NotConfigured(f"refused: ${MAIN_CHECKOUT_ENV} must be an absolute path, got {env!r}")
+        return Path(env).resolve()
+    return enclosing_main(start)
 
 
 def enclosing_main(start):
-    """The main checkout of the outermost git checkout around `start` (T-475): where an agent shell's
-    `ergon set`/`new` read config and state, since a worker can write any file in its worktree (its
-    .ergon.toml, its `.git` file, a repo it nests there) but nothing above it.
+    """The main checkout of the outermost git checkout around `start` (T-475): where an undispatched
+    agent shell's `ergon set`/`new` read config and state (pinned_home), since a worker can write any
+    file in its worktree (its .ergon.toml, its `.git` file, a repo it nests there) but nothing above it.
 
-    Invariants: the walk goes up through the real parent directories, so from a task worktree inside
-    the main checkout (the default .claude/worktrees) or a repo nested in one it ends at the main
-    checkout itself, whose path no file in the worktree can change. Not covered: a worktree outside
-    its main checkout (`worktrees = "../x"`) is its own top, and its main checkout is found from its
-    `.git` file, which the worker can rewrite; a project inside another git checkout (a git-tracked
-    home) takes that outer checkout's config, so a set/new there needs one or a human shell."""
+    The walk asks git, and git reads the `.git` file of the checkout it starts in, which the worker
+    can rewrite: a gitdir whose core.worktree names another directory moves the walk there, even from
+    a worktree inside its main checkout. So it refuses (NotConfigured, T-490) when the outermost
+    checkout is a linked worktree, whose main checkout only its `.git` file names: a worktree outside
+    its main checkout (`git worktree add ../x`), or a rewritten `.git` file.
+
+    Invariants: from a task worktree inside the main checkout (the default .claude/worktrees) or a
+    repo nested in one, with its `.git` file as git wrote it, the walk ends at the main checkout
+    itself. Not covered, which is why dispatch sets MAIN_CHECKOUT_ENV for its workers: a `.git`
+    file that git can't read stops the walk below the main checkout, at a repo the worker nested
+    there; a `.git` file replaced by a repository makes a worktree outside its main checkout a main
+    checkout of its own. A project inside another git checkout (a git-tracked home) takes that outer
+    checkout's config, so a set/new there needs one or a human shell."""
     repo, home = git_toplevels(start)
     while repo.parent != repo:
         up = subprocess.run(["git", "-C", str(repo.parent), "rev-parse", "--show-toplevel"],
@@ -522,6 +547,11 @@ def enclosing_main(start):
         if up.returncode:
             break
         repo, home = git_toplevels(repo.parent)
+    if repo.resolve() != home.resolve():
+        raise NotConfigured(f"refused: in an agent shell `ergon set`/`ergon new` find the main checkout from the "
+                            f"outermost checkout around {start}, and that is a worktree ({repo}) whose main checkout "
+                            f"only its `.git` file names, a file a worker can write. Run it from the main checkout, "
+                            f"or from a human shell")
     return home
 
 
@@ -533,9 +563,10 @@ def configure(start=None, need_config=True, pin=False):
     the main checkout: task state, worktrees, run logs and companion checkouts live there, so
     every worktree shares one set of task files. Config paths resolve the same way.
 
-    pin (an agent shell's AGENT_PINNED command, T-475): HOME is enclosing_main's and only its config
-    counts, so a worktree's or a nested repo's .ergon.toml can't send the command's writes elsewhere.
-    With no config there (an epic branch still adopting ergon) it refuses: a human runs it."""
+    pin (an agent shell's AGENT_PINNED command, T-475): HOME is pinned_home's and only its config
+    counts, so a worktree's or a nested repo's .ergon.toml, or its `.git` file (T-490), can't send
+    the command's writes elsewhere. With no config there (an epic branch still adopting ergon) it
+    refuses: a human runs it."""
     global REPO, HOME, CFG, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
@@ -543,7 +574,7 @@ def configure(start=None, need_config=True, pin=False):
     start = Path(start or os.getcwd()).resolve()
     REPO, HOME = git_toplevels(start)
     if pin:
-        HOME = enclosing_main(start)
+        HOME = pinned_home(start)
         path = HOME / CONFIG_FILE
         if not path.exists():
             raise NotConfigured(f"refused: in an agent shell `ergon set`/`ergon new` read their config only from the "
