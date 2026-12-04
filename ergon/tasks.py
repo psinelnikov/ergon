@@ -68,8 +68,14 @@ EPIC_KEYS = ["id", "title", "status", "created", "approved"]
 
 def _scalar(val):
     """A frontmatter scalar or flow list: a quoted value loses its quotes (a ` #` inside is text),
-    a bare one loses a trailing ` # comment`."""
+    a bare one loses a trailing ` # comment`. In a single-quoted value made of `''` pairs and other
+    characters, `''` is one `'`, as in YAML (T-511): render writes that form for a value no other
+    form reads back as. Only such a value reads differently than before T-511: one with a `''` in
+    it, which read as `''`; any other quoted value (`'it's'`, say) is read as it always was."""
     val = val.strip()
+    m = re.match(r"'((?:[^']|'')*)'(?:\s+#.*)?$", val)
+    if m:
+        return m.group(1).replace("''", "'")
     m = re.match(r"""(["'])(.*?)\1(?:\s+#.*)?$""", val)
     if m:
         return m.group(2)
@@ -135,14 +141,45 @@ def parse(path):
     return meta
 
 
+def _reads_back(line, v):
+    """Does the frontmatter line `k: …` read back, by parse_fields, as v?"""
+    meta, bad = parse_fields(line)
+    return not bad and meta.get("k") == v
+
+
+def _text(v):
+    """The string v as frontmatter text that parse_fields reads back as v (T-511), as a field's
+    value or a block list's item: bare when that reads back, so a plain value is written as it
+    always was; else in double quotes when v has no `"` or `\\`; else in single quotes with each
+    `'` doubled (see _scalar). Invariant: for a one-line v the quoted form always reads back, and
+    it also reads as v in YAML (it has no escapes), which Obsidian reads these files as. A v with
+    a line break (anything str.splitlines splits at) can't be written on one line: it goes bare,
+    as before T-511, and doesn't read back."""
+    quoted = f'"{v}"' if '"' not in v and "\\" not in v else "'" + v.replace("'", "''") + "'"
+    for text in (v, quoted):
+        if _reads_back(f"k: {text}", v):  # as a field reads it; an item `- text` reads the same
+            return text
+    return v
+
+
+def _field_lines(k, v):
+    """The frontmatter lines for field k with value v, which parse_fields reads back as v (T-511).
+    A list goes as a flow list `[a, b]` when that reads back, as before T-511, else as a block
+    list, one `- item` line per item (a block list's item may hold ` #`, a comma or `[...]`)."""
+    if isinstance(v, list):  # invariant (T-429): items are strings, never nested lists
+        flow = "[" + ", ".join(v) + "]"
+        if _reads_back(f"k: {flow}", v):
+            return [f"{k}: {flow}"]
+        return [f"{k}:"] + [f"  - {_text(x)}".rstrip() for x in v]
+    return [f"{k}: {_text(str(v))}".rstrip()]
+
+
 def render(meta, keys):
-    """The file text for meta: `keys` first (empty when missing), then any other fields."""
+    """The file text for meta: `keys` first (empty when missing), then any other fields, each
+    written so parse_text reads it back as it is (T-511, see _field_lines)."""
     lines = ["---"]
     for k in keys + [k for k in meta if k not in keys and not k.startswith("_")]:
-        v = meta.get(k, "")
-        if isinstance(v, list):  # invariant (T-429): items are strings, never nested lists
-            v = "[" +", ".join(v) + "]"
-        lines.append(f"{k}: {v}".rstrip())
+        lines += _field_lines(k, meta.get(k, ""))
     lines.append("---")
     return "\n".join(lines) + "\n" + meta["_body"]
 
