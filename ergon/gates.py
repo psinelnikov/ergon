@@ -495,21 +495,20 @@ def print_brief(e):
     show = lambda label, text: print(f"      {label}: " + ("\n        ".join(text.split("\n")) if text else "(empty)"))
     for name in _tasks.EPIC_ANSWER_SECTIONS + _tasks.EPIC_DIGEST_SECTIONS:
         show(name.capitalize(), _tasks.normalised(_tasks.sections(body, name)))
-    lines = _tasks._body_lines(body)
+    # the digest's headings (tasks.headings): a `## X` line in a fence or an HTML block is text (T-515)
+    hs = list(_tasks.headings(_tasks._body_lines(body)))
     top = []
-    for l in lines:
-        if _tasks.HEADING.match(l):
+    for l, h in hs:
+        if h is not None:
             break
         top.append(l)
     if "".join(top).strip():
         show("Above the first heading", _tasks.normalised("\n".join(top)))
     shown = set(_tasks.EPIC_V1_SECTIONS)
-    for l in lines:
-        m = _tasks.HEADING.match(l)
-        name = m.group(1).strip() if m else ""
-        if m and name.lower() not in shown:
-            shown.add(name.lower())
-            show(name, _tasks.normalised(_tasks.sections(body, name.lower())))
+    for l, h in hs:
+        if h is not None and h not in shown:
+            shown.add(h)
+            show(_tasks.HEADING.match(l).group(1).strip(), _tasks.normalised(_tasks.sections(body, h)))
 
 
 def approve(args):
