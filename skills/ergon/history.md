@@ -161,6 +161,11 @@ commits are).
   (epoch seconds), `cost` (the run's workers, reviewers and probes, USD), `same` (false if the
   window reset in between: no rate from it); when both probes read the weekly window too,
   `week_before`, `week_after`, `week_resets_at` and `week_same`, the same for it
+- **`slept`**: when a dispatch run's loop found a wall-clock gap between two passes beyond its
+  threshold (`SLEEP_FACTOR` × the interval, at least `SLEEP_FLOOR`: the machine slept or stalled), so
+  it scans at once (`task` and `epic` are null). Fields beyond at / task / epic:
+  `start` and `end` (ISO-8601 local time, as `at`: the last loop pass and the wake-up), `seconds`
+  (the whole gap, whole seconds)
 - **`epic_finished`**: when the epic merged into the trunk and closed (`task` is null). Fields
   beyond at / task / epic: `branch`, `commit` (the merge commit; both null if it never had a branch)
 - **`graded`**: when `ergon grade` wrote cost-of-delay grades (`task` is null). Fields beyond at /
