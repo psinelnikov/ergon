@@ -2867,6 +2867,8 @@ def lint(warns=None):
             errs.append(f"{where}: category {t.get('category')!r} not in {CATEGORIES}")
         if t.get("status") not in TASK_STATUSES:
             errs.append(f"{where}: status {t.get('status')!r} not in {TASK_STATUSES}")
+        if "verify" in t and not isinstance(t["verify"], str):
+            errs.append(f"{where}: verify: is one shell command, not a list; join the commands with `&&`")
         if fence_left_open(t.get("_body")):
             errs.append(f"{where}: a code fence in its body is never closed; close it before approval")
         # shared mode or [signing]: an open task's approval must verify (a signed commit from an approver
