@@ -1013,7 +1013,7 @@ class TestOwnWorkerRules(DispatchProject):
 
     def test_this_repo_rules_print_and_reach_the_worker_prompt(self):
         rules = (REPO_ROOT / ".ergon" / "WORKER.md").read_text()
-        for cmd in ("python3 tests/run_parallel.py test_", "python3 tests/run_parallel.py 2>&1"):
+        for cmd in ("python3 tests/run_parallel.py test_dispatch.", "python3 tests/run_parallel.py 2>&1"):
             self.assertIn(cmd, rules)  # the touched-classes run, then the full suite once
         out = subprocess.run([sys.executable, str(ERGON), "rules"], cwd=REPO_ROOT, capture_output=True,
                              text=True, env=clean_env(), check=True).stdout
