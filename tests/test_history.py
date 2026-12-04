@@ -42,7 +42,10 @@ class TestHistory(DispatchProject):
                        ["created", "approved", "dispatched", "worker_end", "verify", "review", "merged_base", "verify",
                         "landed"]])
         self.assertEqual(events(self.root, "T-004"), ["created"])  # the human task T-002 asked for
-        self.assertEqual([r["event"] for r in rows if r["task"] is None], ["created", "approved", "epic_finished"])
+        # the epic verifies again when it merges main in first (T-196), so both orders are fine
+        self.assertIn([r["event"] for r in rows if r["task"] is None],
+                      [["created", "approved", "epic_finished"],
+                       ["created", "approved", "verify", "epic_finished"]])
 
         one = lambda tid, ev: next(r for r in rows if r["task"] == tid and r["event"] == ev)
         for r in rows:
