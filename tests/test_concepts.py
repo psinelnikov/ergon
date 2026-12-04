@@ -1026,6 +1026,23 @@ class TestFunctionTouches(unittest.TestCase):
         self.assertEqual(parts("ergon/gates.py::hook"), ["ergon", "gates.py"])  # malformed: the whole file
         self.assertEqual(parts("ergon/gates.py/::hook", None), ["ergon", "gates.py"])  # no map: the whole file
 
+    def test_overlap_is_decided_on_normalised_paths(self):
+        # T-532: spelling and task order make no difference
+        for spelling in ("./src/x.py", "src//x.py", "src/../src/x.py", "src/x.py/"):
+            self.assertEqual(C.overlap([spelling], ["src/x.py"], None), ["src/x.py"], spelling)
+            self.assertEqual(C.overlap(["src/x.py"], [spelling], None), ["src/x.py"], spelling)
+        self.assertEqual(C.overlap(["src/y.py"], ["src/../src/x.py"], None), [])
+        # a companion's name isn't shared, in either order
+        for a, b in ((["org/product"], ["org/product/"]), (["org/product/"], ["org/product"])):
+            self.assertEqual(C.overlap(a, b, None, {"org/product"}), [])
+        self.assertEqual(C.overlap(["org/product/a.py"], ["org/product/"], None, {"org/product"}),
+                         ["org/product/a.py"])
+        # a function-level entry keeps its behaviour
+        self.assertEqual(C.overlap(["ergon/gates.py/::hook"], ["ergon/gates.py/::hook"], self.cmap),
+                         ["ergon/gates.py/::hook"])
+        self.assertEqual(C.overlap(["ergon/gates.py/::hook"], ["./ergon/gates.py"], self.cmap),
+                         ["ergon/gates.py/::hook"])
+
     def test_touch_components(self):
         # T-304: each touches: entry and the components it falls in, for the /review card's picture
         got = lambda touches, tags=None: C.touch_components(  # noqa: E731
