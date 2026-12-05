@@ -191,6 +191,85 @@ class TestBudgetCap(DispatchProject):
         self.assertAlmostEqual(st["frees"], time.time() + 36, delta=10)  # when that row is 24 hours old
         self.assertTrue(D.cap_state(need=0.1, now=time.time() + 60)["ok"])
 
+    def test_running_calls_hold_their_limits(self):
+        """T-509: jobs 3, cap 100, 95 spent: the three calls running at once get $5 between them,
+        not $5 (with a per-call budget) or $100 (without) each. A call's cost reaches the history
+        only as it ends, so meanwhile its limit counts as held."""
+        import argparse
+        import threading
+        from ergon import budget as D, config as C
+        self.cfg("budget_cap = 100")
+        self.rows((1, "worker_end", {"cost": 95.0}))
+        C.configure(self.root)
+        for per_call in (None, 5):
+            holds = D.Holds(3)
+            state = lambda: D.cap_state(need=per_call or 0, held=holds.total())
+            args = argparse.Namespace(budget=per_call, holds=holds, left=lambda: state()["left"])
+            self.assertTrue(state()["ok"])  # one scan launches all three
+            got, together = [], threading.Barrier(3)
+
+            def call():
+                got.append(D.call_budget(args))
+                together.wait(timeout=10)  # all three hold at once, as three running workers do
+            threads = [threading.Thread(target=call) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(len(got), 3, per_call)
+            self.assertTrue(all(g >= 0.01 for g in got), got)
+            self.assertLessEqual(sum(got), 5.0 + 1e-9, (per_call, got))
+            self.assertAlmostEqual(holds.total(), sum(got))
+            st = state()
+            self.assertFalse(st["ok"])  # nothing more launches while they run
+            line = D.cap_line(st)  # the $95 row leaves the span in 23 hours; a call ending frees sooner
+            self.assertIn(f"spent $95.00, held ${sum(got):.2f} by running calls, left $0.00; nothing launches "
+                          "until about ", line)
+            self.assertTrue(line.endswith(", as old spend leaves the span, or a running call ends"), line)
+        # held alone covers the cap: no spend can age out, so only a call ending frees any
+        self.assertTrue(D.cap_line(D.cap_state(held=100, rows=[])).endswith(
+            "spent $0.00, held $100.00 by running calls, left $0.00; nothing launches until a running call ends"))
+        holds = D.Holds(3)
+        args = argparse.Namespace(budget=None, holds=holds, left=lambda: D.cap_state(held=holds.total())["left"])
+        self.assertEqual(D.call_budget(args), 1.66)  # a third of $5
+        self.assertEqual(D.call_budget(args), 1.66)  # the same thread's next call: its last one has ended
+        holds.release()  # its job ended
+        self.assertEqual(holds.total(), 0)
+
+    def test_jobs_share_what_budget_cap_has_left(self):
+        """T-509: a dispatch with jobs 3, cap 100 and 95 spent launches three workers, and the
+        --max-budget-usd of the three, running at once, adds up to no more than the $5 left."""
+        self.cfg("budget_cap = 100")
+        self.tasks(3)
+        self.rows((1, "worker_end", {"cost": 95.0}))
+        bindir = Path(self.tmp.name) / "bin"
+        (bindir / "claude").rename(bindir / "claude-fake")
+        (bindir / "claude").write_text(ARGV_LOG_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+        (bindir / "claude").chmod(0o755)
+        log, gate = Path(self.tmp.name) / "argv.jsonl", Path(self.tmp.name) / "go"
+        self.env.update(ARGV_LOG=str(log), FAKE_HOLD=str(gate))  # each agent call waits for the gate
+        workers = lambda: [a for a in (json.loads(l)["argv"] for l in (log.read_text().splitlines()
+                                                                         if log.exists() else []))
+                           if "--agent" in a and a[a.index("--agent") + 1] == "task-sonnet"]
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--jobs", "3"], stdin=subprocess.DEVNULL,
+                             cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            end = time.time() + 60
+            while len(workers()) < 3:  # all three running at once
+                if time.time() > end or p.poll() is not None:
+                    p.kill()
+                    self.fail(f"saw {len(workers())} workers: {p.communicate()[0]}")
+                time.sleep(0.1)
+            running = workers()
+        finally:
+            gate.touch()
+        out = p.communicate(timeout=60)[0]
+        for a in running:
+            self.assertIn("--max-budget-usd", a, out)
+        limits = [float(a[a.index("--max-budget-usd") + 1]) for a in running]
+        self.assertLessEqual(sum(limits), 5.0, (limits, out))
+        self.assertEqual(self.statuses(3), ["done"] * 3, out)
+
     def window(self, before, after, cost, week=None):
         fields = {"before": before, "after": after, "resets_at": 1, "cost": cost, "same": True}
         if week:
