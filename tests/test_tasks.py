@@ -2429,6 +2429,15 @@ class TestCategory(Project):
         self.assertEqual(brief_digest({**t, "category": "bugfix"}), brief_digest(t))
 
 
+class TestReportOnlyDigest(unittest.TestCase):
+    def test_report_only_is_in_the_digest_only_when_set(self):
+        from ergon.tasks import brief_digest
+        t = {"id": "T-1", "title": "x", "tier": "sonnet", "touches": [], "_body": "\n## What\na\n"}
+        self.assertEqual(brief_digest({**t, "report_only": ""}), brief_digest(t))
+        self.assertEqual(brief_digest({**t, "report_only": "no"}), brief_digest(t))
+        self.assertNotEqual(brief_digest({**t, "report_only": "yes"}), brief_digest(t))
+
+
 class TestApprovedTouchesAndTier(Project):
     """A task's touches: and tier: are part of what a human approved: past proposed, the guard and
     `set` refuse an agent's change to either (T-117)."""
