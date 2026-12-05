@@ -153,6 +153,16 @@ class TestFill(Project):
         self.assertIn("T-001: a code fence in its body is never closed", r.stdout)
         self.assertNotEqual(r.returncode, 0)
 
+    def test_check_reports_an_unclosed_html_block(self):
+        for n, opener in (("T-001", "<!-- never closed"), ("T-002", "<pre>")):
+            f = self.task_file(n)
+            f.write_text(f.read_text() + "\n" + opener + "\nmore\n")
+        r = self.ergon("check", check=False)
+        self.assertIn("T-001: an HTML block", r.stdout)
+        self.assertIn("T-002: an HTML block", r.stdout)
+        self.assertNotIn("T-003: an HTML block", r.stdout)
+        self.assertNotEqual(r.returncode, 0)
+
     def snapshot(self):
         return {p.name: p.read_text() for p in sorted((self.root / "tasks").rglob("T-*.md"))}
 

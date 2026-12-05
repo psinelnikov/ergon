@@ -355,12 +355,23 @@ def headings(lines):
         yield l, h.group(1).strip().lower() if h else None
 
 
-def fence_left_open(body):
-    """Does a fenced code block of body run to its end (headings reads the block as CommonMark)?"""
+def _left_open(body, kind):
+    """Does a block of this kind ("fence" or "html") of body run to its end (as headings reads them)?"""
     left = None
     for _, _, left in _blocks(_body_lines(body)):
         pass
-    return bool(left and left[0] == "fence")
+    return bool(left and left[0] == kind)
+
+
+def fence_left_open(body):
+    """Does a fenced code block of body run to its end (headings reads the block as CommonMark)?"""
+    return _left_open(body, "fence")
+
+
+def html_left_open(body):
+    """Does an HTML block of type 1 or 2 (`<!--`, `<pre>`, ...) of body run to its end (T-555)? Like
+    an open fence, it swallows add_note_line's notes into the brief."""
+    return _left_open(body, "html")
 
 
 def add_note_line(body, line):
@@ -3035,6 +3046,8 @@ def lint(warns=None):
     for t in epics.values():
         if fence_left_open(t.get("_body")):
             errs.append(f"{t['id']}: a code fence in its body is never closed; close it before approval")
+        if html_left_open(t.get("_body")):
+            errs.append(f"{t['id']}: an HTML block (`<!--`, `<pre>`, ...) in its body is never closed; close it before approval")
     for t in tasks.values():
         where = t["id"]
         if t["_path"].parent != task_home(t, epics):
@@ -3053,6 +3066,8 @@ def lint(warns=None):
             errs.append(f"{where}: verify: is one shell command, not a list; join the commands with `&&`")
         if fence_left_open(t.get("_body")):
             errs.append(f"{where}: a code fence in its body is never closed; close it before approval")
+        if html_left_open(t.get("_body")):
+            errs.append(f"{where}: an HTML block (`<!--`, `<pre>`, ...) in its body is never closed; close it before approval")
         # shared mode or [signing]: an open task's approval must verify (a signed commit from an approver
         # approving its current brief); the approved: stamp is only a copy
         why = apr.approval_problem(t) if apr and t.get("status") in _gitops.GATED else None
