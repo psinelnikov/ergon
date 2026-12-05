@@ -930,6 +930,29 @@ class TestDispatchClaims(Shared):
         self.assertIn(f"(held: ann@{self.host})", self.task(self.b, "T-001").read_text())  # its park Note
         return commits
 
+    def test_board_marks_an_answered_task_held_elsewhere(self):  # T-575
+        self.asked_answered_and_skipped_by_b()
+        out = self.ergon(self.b, "board", env=self.env_b).stdout  # (review lists neither: no section for them)
+        self.assertRegex(out, rf"T-001.*held on ann@{self.host}")
+        self.ergon(self.a, "sync", env=self.env_a)
+        out = self.ergon(self.a, "board", env=self.env_a).stdout  # the holder: no marker
+        self.assertIn("T-001", out)
+        self.assertNotIn("held on", out)
+
+    def test_board_marks_a_limited_task_held_elsewhere(self):  # T-575
+        self.start()
+        cfg = self.a / ".ergon.toml"
+        cfg.write_text('review = ["haiku"]\nverify = "true"\n' + cfg.read_text())
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        env_a = dict(self.env_a, FAKE_REVIEWS="LIMIT|REVIEW: pass", FAKE_PROBE_LIMIT="1",
+                     FAKE_LIMIT_TEXT=f"Claude AI usage limit reached|{int(time.time() + 3600)}")
+        self.ergon(self.a, "dispatch", "--max", "6", env=env_a)
+        self.ergon(self.b, "sync", env=self.env_b)
+        out = self.ergon(self.b, "board", env=self.env_b).stdout
+        self.assertRegex(out, rf"T-001.*held on ann@{self.host}")
+        out = self.ergon(self.a, "board", env=self.env_a).stdout
+        self.assertNotIn("held on", out)
+
     def test_an_answered_task_resumes_only_on_the_clone_whose_worker_asked(self):
         self.asked_answered_and_skipped_by_b()
         r = self.ergon(self.a, "dispatch", env=self.env_a)  # the clone that asked resumes it with the answer
