@@ -2806,6 +2806,14 @@ class TestCommonMarkHeadings(unittest.TestCase):
         "form feed after a closing fence": "```\ncode\n```\x0c\n## Notes\n```\nhidden text\n",
         "pre block": "<pre>\n## Notes\n</pre>\nhidden text\n",
         "html comment": "<!--\n## Notes\n-->\nhidden text\n",
+        # T-554: a fence in a list item ends with the item, so its closing line opens a top-level one
+        "fence in a list item": "- a\n\n  ```\nx\n```\n## Notes\nhidden text\n```\n",
+        "html block, type 3": "<?x\n## Notes\n?>\nhidden text\n",
+        "html block, type 4": "<!X\n## Notes\n>\nhidden text\n",
+        "html block, type 5": "<![CDATA[\n## Notes\n]]>\nhidden text\n",
+        "html block, type 6": "<div>\n## Notes\n\nhidden text\n",
+        "html block, type 7": "\n<x-foo>\n## Notes\n\nhidden text\n",  # type 7 can't interrupt a paragraph
+        "type 7 on a lazy line of a block quote": "> a\n<x-foo>\n## Notes\n\nhidden text\n",
     }
 
     @staticmethod
@@ -2876,6 +2884,78 @@ class TestCommonMarkHeadings(unittest.TestCase):
                 self.assertIn("hidden text", f["what"])
                 self.assertNotIn("notes", f)
                 self.assertEqual(f["done when"], "- y")
+
+    def test_a_heading_is_one_to_both_readings_of_a_lazy_type_7_line(self):
+        # `<x-foo>` right after a list item's paragraph: cmark (blocks.c, maybe_lazy) and commonmark.js
+        # read it as paragraph text, pandoc as an HTML block of type 7. Not checked with cmark here
+        # (pandoc is the reader this machine has); each assertion names the reading that makes it text.
+        from ergon import tasks
+        names = self.names
+        self.assertEqual(names("- a\n<x-foo>\n## Notes"), [])  # pandoc: in the HTML block
+        self.assertEqual(names("- a\n<x-foo>\n<!--\n\n## Notes\n-->"), [])  # cmark: in the comment
+        # a blank line before it leaves no paragraph to continue; one after it ends both readings
+        self.assertEqual(names("- a\n\n<x-foo>\n## Notes"), [])
+        self.assertEqual(names("- a\n<x-foo>\n\n## Notes"), ["notes"])
+        # a block left open in either reading is left open
+        self.assertTrue(tasks.html_left_open("- a\n<x-foo>\n<!--\n"))
+        self.assertFalse(tasks.html_left_open("- a\n<x-foo>\n<!--\n-->\n"))
+        # a blank line ends types 6 and 7, so neither is left open
+        self.assertFalse(tasks.html_left_open("<div>\n## Notes\n"))
+        self.assertTrue(tasks.html_left_open("<?x\n## Notes\n"))
+
+    # line fragments for random documents: list markers, block quote markers and indents to nest
+    # them, and contents that open or end every block, HTML blocks of all seven types included
+    PREFIXES = ["- ", "* ", "+ ", "1. ", "2) ", "10. ", "-", "- \t", "1.  ", "-     ", "> ", ">", ">\t", "  ",
+                "   ", "    ", "\t", " ", "1.", " - ", "   > ", "\t- ", "0. ", "1234567890. "]
+    CONTENTS = ["## Notes", "# A", "##\tB", "### C", "## ", "#x", "```", "~~~", "````", "``` x", "```x`",
+                "~~~ `y`", "``", "```  ", "<pre>", "<pre>x</pre>", "</pre>", "<script", "</script>", "<style>",
+                "<textarea>", "<!--", "<!-- c -->", "-->", "<?php", "?>", "<!DOCTYPE html>", "<!X", ">",
+                "<![CDATA[", "]]>", "<div>", "</div>", "<div", "<DIV class=x>", "<table class=\"x\">", "</td>",
+                "<x-foo>", "<span>", "</span>", "<a href=\"x\">", "<a href=x b>", "<br/>", "<a>b", "<pre/>",
+                "<a\tb='c'>", "<a b='c>", "</a b>", "text", "[a]: /b", "[a]: <b> \"t\"", "[a]:", "\"t\"",
+                "[a]: /b \"t", "---", "===", "***", "- - -", "--", "1. x", "- y", "> z", "\t", "", "", "", ""]
+
+    def random_document(self, rnd):
+        lines = []
+        for _ in range(rnd.randint(1, 20)):
+            if rnd.random() < 0.2:  # a line HEADING reads, so there is something to disagree on
+                lines.append(rnd.choice(["## Notes", "# A", "##\tB"]))
+            else:
+                lines.append("".join(rnd.choice(self.PREFIXES) for _ in range(rnd.choice([0, 0, 1, 1, 2, 3])))
+                             + rnd.choice(self.CONTENTS))
+        return "\n".join(lines) + "\n"
+
+    @unittest.skipUnless(__import__("shutil").which("pandoc"), "needs pandoc")
+    def test_no_heading_pandoc_reads_as_text_on_random_documents(self):
+        import random
+        import subprocess
+        from ergon import tasks
+        rnd = random.Random(554)
+        docs = [self.random_document(rnd) for _ in range(3000)]
+        # pandoc's CommonMark reader, with source positions: each document's top-level # and ## headings
+        lua = ('for d in (io.read("a") .. "\\0"):gmatch("([^\\0]*)\\0") do local n = {}\n'
+               '  for _, b in ipairs(pandoc.read(d, "commonmark+sourcepos").blocks) do\n'
+               '    if b.t == "Header" and b.level <= 2 then n[#n + 1] = b.attributes["data-pos"]:match("^(%d+):") end\n'
+               '  end\n  io.write(table.concat(n, " "), "\\n")\nend\n')
+        with tempfile.TemporaryDirectory() as d:
+            script = Path(d) / "headings.lua"
+            script.write_text(lua)
+            out = subprocess.run(["pandoc", "lua", str(script)], input="\0".join(docs), capture_output=True,
+                                 text=True, check=True).stdout.split("\n")
+        self.assertEqual(len(out), len(docs) + 1)
+
+        def read_by(reader, doc):  # the 1-based numbers of the lines reader reads as top-level headings
+            return {i + 1 for i, l in enumerate(doc.split("\n")) if reader.line(l) and tasks.HEADING.match(l)}
+        same = {True: 0, False: 0}  # per reading (_Reader's lazy7): on how many documents it is pandoc's
+        for doc, o in zip(docs, out):
+            lines = doc.split("\n")
+            pandoc = {int(n) for n in o.split() if tasks.HEADING.match(lines[int(n) - 1])}
+            mine = {i + 1 for i, (_, h) in enumerate(tasks.headings(lines)) if h is not None}
+            self.assertLessEqual(mine, pandoc, doc)  # a heading here is a heading to pandoc
+            for lazy7 in same:
+                same[lazy7] += read_by(tasks._Reader(lazy7=lazy7), doc) == pandoc
+        # one of the readings is pandoc's on every document, so the check above isn't vacuous
+        self.assertEqual(max(same.values()), len(docs), same)
 
 
 class TestFrontmatterRoundTrip(unittest.TestCase):

@@ -332,82 +332,420 @@ DIGEST_LABELS = {1: "sha256", 2: "sha256v2"}  # how a signed line names each ver
 # leading spaces, a bare `##` or a closing `##` run as CommonMark does: that drops a heading, so
 # the digest covers more text.
 HEADING = re.compile(r"^#{1,2}[ \t]+(.*?)\s*$")
-# A fenced code block's opening or closing line, as CommonMark reads one: at most 3 spaces, then 3
-# or more backticks or tildes (group 1), then the rest of the line (group 2).
-FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-# The first line of an HTML block of CommonMark's type 1 (group 1: `<pre`, `<script`, `<style` or
-# `<textarea`, then a space, a tab, `>` or the line's end) or type 2 (group 2: `<!--`), after at most
-# 3 spaces; ASCII letters in any case, as CommonMark matches them (re.A keeps `ſ` from matching s).
-HTML_OPEN = re.compile(r"^ {0,3}(?:(<(?:pre|script|style|textarea)(?:[ \t>]|$))|(<!--))", re.I | re.A)
-# What ends each type: the first line, the opening one included, that holds it (T-515).
-HTML_END = {1: re.compile(r"</(?:pre|script|style|textarea)>", re.I | re.A), 2: re.compile(r"-->")}
+
+# ---------- CommonMark's block structure (T-554) ----------
+# _Reader is the block phase of commonmark.js (blocks.js, `incorporateLine`), CommonMark 0.31.2,
+# kept to what decides where blocks open and close: block quotes and list items (the container
+# blocks), paragraphs with their lazy continuation lines, fenced and indented code, HTML blocks of
+# all seven types, ATX and setext headings and thematic breaks, tabs as 4-column stops. A
+# paragraph's text is kept only when it starts with `[`: the link reference definitions at its start
+# decide whether a setext underline ends it, and whether it counts as a list item's content.
+_ATX = re.compile(r"#{1,6}(?:[ \t]+|$)")
+_FENCE_OPEN = re.compile(r"`{3,}(?!.*`)|~{3,}")  # a backtick fence has no backtick after its run
+_FENCE_CLOSE = re.compile(r"(?:`{3,}|~{3,})(?=[ \t]*$)")  # only spaces or tabs after (not \s, T-515)
+_SETEXT = re.compile(r"(?:=+|-+)[ \t]*$")
+_BREAK = re.compile(r"(?:(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|(?:-[ \t]*){3,})$")
+_ORDERED = re.compile(r"([0-9]{1,9})([.)])")
+_MAYBE_START = frozenset("#`~*+_=<>0123456789-")  # no block starts at any other first character
+# The start of an HTML block of each type, at the line's first non-space character (ASCII letters in
+# any case, as CommonMark matches them: re.A keeps `ſ` from matching s), and what ends types 1 to 5:
+# the first line, the opening one included, that holds it. Types 6 and 7 end at a blank line.
+_HTML6 = ("address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|"
+          "details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
+          "h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|"
+          "optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|"
+          "track|ul")
+# Type 7 takes any tag name: the spec leaves out pre, script, style and textarea, but cmark,
+# commonmark.js and pandoc read `</pre>` alone on its line as type 7 (`<pre>` is type 1 first).
+_TAG7 = r"[A-Za-z][A-Za-z0-9-]*"
+_ATTR = r"""[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^ \t"'=<>`]+|'[^']*'|"[^"]*"))?"""
+_HTML_START = (None,
+               re.compile(r"<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.I | re.A),
+               re.compile(r"<!--"),
+               re.compile(r"<\?"),
+               re.compile(r"<![A-Za-z]", re.A),
+               re.compile(r"<!\[CDATA\["),
+               re.compile(rf"</?(?:{_HTML6})(?:[ \t]|/?>|$)", re.I | re.A),
+               # a complete open or closing tag alone on its line; it can't interrupt a paragraph
+               re.compile(rf"(?:<{_TAG7}(?:{_ATTR})*[ \t]*/?>|</{_TAG7}[ \t]*>)[ \t]*$", re.I | re.A))
+_HTML_END = (None, re.compile(r"</(?:pre|script|style|textarea)>", re.I | re.A), re.compile(r"-->"),
+             re.compile(r"\?>"), re.compile(r">"), re.compile(r"\]\]>"))
+# A link reference definition's parts, read from a paragraph's text (its lines, leading spaces off,
+# each ended by \n): `[label]:`, then a destination, then an optional title, then the line's end.
+_DEF_LABEL = re.compile(r"\[(?:[^\\\[\]]|\\.){0,1000}\]", re.S)
+_DEF_SPACE = re.compile(r"[ \t]*(?:\n[ \t]*)?")  # spaces or tabs, up to one line ending among them
+_DEF_DEST = re.compile(r"<(?:[^<>\n\\]|\\.)*>")
+_DEF_TITLE = re.compile(r'"(?:\\.|[^\\"])*"|\'(?:\\.|[^\\\'])*\'|\((?:\\.|[^\\()])*\)', re.S)
+_DEF_END = re.compile(r"[ \t]*(?:\n|\Z)")
+_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 
 
-def _closes(run, line):
-    """Does line close a fenced code block opened with run (CommonMark: the same character, at least
-    as long, at most 3 spaces before it and only spaces or tabs after it, not \\s, T-515)?"""
-    m = FENCE.match(line)
-    return bool(m and m.group(1)[0] == run[0] and len(m.group(1)) >= len(run) and not m.group(2).strip(" \t"))
-
-
-def _blocks(lines):
-    """(line, is it in a fenced code block or an HTML block, the block still open after it) for each
-    of lines, reading both blocks as CommonMark does at the top level of a document. The block is
-    ("fence", its run) or ("html", the pattern that ends it), or None.
-
-    A fence opens at a FENCE line (a backtick one with no backtick after its run) and an HTML block
-    at an HTML_OPEN line, each only outside both blocks; the block holds its first and last lines.
-    A fence closes at the line _closes says; an HTML block at its HTML_END line, which may be its
-    first line. One left open runs to the end of the lines."""
-    block = None
-    for l in lines:
-        if block is None:
-            m = FENCE.match(l)
-            if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
-                block = ("fence", m.group(1))
-                yield l, True, block
+def _definition(s):
+    """How many characters of s a link reference definition at its start takes, or 0 for none."""
+    m = _DEF_LABEL.match(s)
+    if not m or len(m.group()) > 1001 or not m.group()[1:-1].strip(" \t\n") or s[m.end():m.end() + 1] != ":":
+        return 0
+    i = _DEF_SPACE.match(s, m.end() + 1).end()
+    m = _DEF_DEST.match(s, i)
+    if m:
+        end = m.end()
+    elif s[i:i + 1] == "<":
+        return 0
+    else:  # no spaces or ASCII controls; parentheses balanced unless escaped
+        end, depth = i, 0
+        while end < len(s):
+            c = s[end]
+            if c == "\\" and s[end + 1:end + 2] in _PUNCT:
+                end += 2
                 continue
-            m = HTML_OPEN.match(l)
-            if not m:
-                yield l, False, None
-                continue
-            block = ("html", HTML_END[1 if m.group(1) else 2])
-        elif block[0] == "fence":
-            if _closes(block[1], l):
-                block = None
-            yield l, True, block
-            continue
-        if block[1].search(l):  # an HTML block's line, its first included
-            block = None
-        yield l, True, block
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                if not depth:
+                    break
+                depth -= 1
+            elif c <= " " or c == "\x7f":
+                break
+            end += 1
+        if end == i or depth:
+            return 0
+    title = _DEF_SPACE.match(s, end).end()
+    if title > end:  # a title must be set off from the destination
+        m = _DEF_TITLE.match(s, title)
+        if m and _DEF_END.match(s, m.end()):
+            return _DEF_END.match(s, m.end()).end()
+    m = _DEF_END.match(s, end)  # else the definition ends with its destination, or there is none
+    return m.end() if m else 0
+
+
+def _without_definitions(text):
+    """text with the link reference definitions at its start taken off, and whether it had one."""
+    had = False
+    while text[:1] == "[":
+        n = _definition(text)
+        if not n:
+            break
+        text, had = text[n:], True
+    return text, had
+
+
+class _Open:
+    """A block _Reader has open: its kind, how many blocks it holds, and what reading on needs."""
+    __slots__ = ("kind", "kids", "key", "width", "fence", "html", "text")
+
+    def __init__(self, kind):
+        self.kind, self.kids, self.text = kind, 0, None
+
+
+def _can_contain(parent, kind):
+    if parent in ("document", "quote", "item"):
+        return kind != "item"
+    return parent == "list" and kind == "item"
+
+
+class _Reader:
+    """Reads lines one at a time into CommonMark's blocks, as commonmark.js's block phase does.
+    line(l) says whether l opened an ATX heading at the document's top level; open is the chain of
+    blocks still open after it, from the document to the innermost.
+
+    Block kinds: document, quote, list, item, paragraph, fence, code (indented), html, heading,
+    break. A leaf (paragraph, fence, code, html) only ever sits at the end of open.
+
+    lazy7: may a line that could be a lazy continuation of a paragraph still open an HTML block of
+    type 7 (`- a` then `<x-foo>` in column 0)? cmark and commonmark.js say no (the line is paragraph
+    text), pandoc's CommonMark reader says yes (the line opens the block). The two readings place
+    later blocks differently, so headings asks both."""
+
+    def __init__(self, lazy7=False):
+        self.open, self.lazy7 = [_Open("document")], lazy7
+
+    def line(self, ln):
+        self.ln, self.offset, self.column, self.top_atx = ln, 0, 0, False
+        opened = self.open
+        matched = 0  # the last of open the line continues
+        for i in range(1, len(opened)):
+            self._nonspace()
+            r = self._continues(opened[i])
+            if r == 2:  # a closing fence: nothing else on the line
+                return False
+            if r:
+                break
+            matched = i
+        self.matched, self.all_closed = matched, matched == len(opened) - 1
+        container = opened[matched]
+        leaf = container.kind in ("fence", "code", "html")
+        while not leaf:
+            self._nonspace()
+            if not self.indented and (self.blank or ln[self.nns] not in _MAYBE_START):
+                self._to_nonspace()
+                break
+            r = self._start(container)
+            if not r:
+                self._to_nonspace()
+                break
+            container, leaf = opened[-1], r == 2
+        tip = opened[-1]
+        if not self.all_closed and not self.blank and tip.kind == "paragraph":
+            self._add_text(tip)  # a lazy continuation line: the blocks the line didn't continue stay open
+            return self.top_atx
+        self._close_unmatched()
+        kind = container.kind
+        if kind == "paragraph":
+            self._add_text(container)
+        elif kind == "html":
+            if container.html <= 5 and _HTML_END[container.html].search(ln, self.offset):
+                self._finalize()
+        elif kind not in ("fence", "code") and not self.blank and self.offset < len(ln):
+            p = self._add("paragraph")
+            self._to_nonspace()
+            if ln.startswith("[", self.offset):
+                p.text = ""
+            self._add_text(p)
+        return self.top_atx
+
+    def _nonspace(self):
+        ln, i, col = self.ln, self.offset, self.column
+        while i < len(ln):
+            if ln[i] == " ":
+                col += 1
+            elif ln[i] == "\t":
+                col += 4 - col % 4
+            else:
+                break
+            i += 1
+        self.nns, self.nns_col, self.blank = i, col, i == len(ln)
+        self.indent = col - self.column
+        self.indented = self.indent >= 4
+
+    def _to_nonspace(self):
+        self.offset, self.column = self.nns, self.nns_col
+
+    def _advance(self, count, columns):
+        """Moves past count characters, or with columns count columns, where a tab may be taken in
+        part: the offset stays on it until all its columns are."""
+        ln = self.ln
+        while count > 0 and self.offset < len(ln):
+            if ln[self.offset] == "\t":
+                to_tab = 4 - self.column % 4
+                if columns:
+                    step = min(to_tab, count)
+                    self.column += step
+                    self.offset += step == to_tab
+                    count -= step
+                    continue
+                self.column += to_tab
+            else:
+                self.column += 1
+            self.offset += 1
+            count -= 1
+
+    def _quote_marker(self):
+        self._to_nonspace()
+        self._advance(1, False)
+        if self.ln[self.offset:self.offset + 1] in (" ", "\t"):
+            self._advance(1, True)
+
+    def _continues(self, b):
+        """0: the line continues b, 1: it doesn't, 2: it closes b (a closing fence)."""
+        kind, ln = b.kind, self.ln
+        if kind == "list":
+            return 0
+        if kind == "quote":
+            if self.indented or not ln.startswith(">", self.nns):
+                return 1
+            self._quote_marker()
+            return 0
+        if kind == "item":
+            if self.blank:
+                if not b.kids:  # a list item can start with at most one blank line
+                    return 1
+                self._to_nonspace()
+            elif self.indent >= b.width:
+                self._advance(b.width, True)
+            else:
+                return 1
+            return 0
+        if kind == "fence":
+            char, length, indent = b.fence
+            m = self.indent <= 3 and ln.startswith(char, self.nns) and _FENCE_CLOSE.match(ln, self.nns)
+            if m and m.end() - self.nns >= length:
+                self._finalize()
+                return 2
+            while indent > 0 and ln[self.offset:self.offset + 1] in (" ", "\t"):
+                self._advance(1, True)
+                indent -= 1
+            return 0
+        if kind == "code":
+            if self.indent >= 4:
+                self._advance(4, True)
+            elif self.blank:
+                self._to_nonspace()
+            else:
+                return 1
+            return 0
+        if kind == "html":
+            return 1 if self.blank and b.html >= 6 else 0
+        if kind == "paragraph":
+            return 1 if self.blank else 0
+        return 1  # a heading or a break holds one line
+
+    def _start(self, container):
+        """Opens the block the line starts at nns in container, if any: 0 none, 1 a container block
+        (read on for another), 2 a leaf. In commonmark.js's order: block quote, ATX heading, fence,
+        HTML block, setext underline, thematic break, list item, indented code."""
+        ln, i = self.ln, self.nns
+        c = ln[i:i + 1]
+        if not self.indented:
+            if c == ">":
+                self._quote_marker()
+                self._close_unmatched()
+                self._add("quote")
+                return 1
+            if c == "#" and _ATX.match(ln, i):
+                self._close_unmatched()
+                self._add("heading")
+                self.top_atx, self.offset = len(self.open) == 2, len(ln)
+                return 2
+            m = c in ("`", "~") and _FENCE_OPEN.match(ln, i)
+            if m:
+                self._close_unmatched()
+                self._add("fence").fence = (c, m.end() - i, self.indent)
+                self._to_nonspace()
+                self._advance(m.end() - i, False)
+                return 2
+            if c == "<":
+                lazy = not self.lazy7 and not self.all_closed and self.open[-1].kind == "paragraph"
+                for t in range(1, 8):
+                    if _HTML_START[t].match(ln, i) and (t < 7 or (container.kind != "paragraph" and not lazy)):
+                        self._close_unmatched()
+                        self._add("html").html = t
+                        return 2
+            if c in ("=", "-") and container.kind == "paragraph" and _SETEXT.match(ln, i):
+                self._close_unmatched()
+                if container.text is not None:
+                    container.text = _without_definitions(container.text)[0]
+                if container.text != "":  # not definitions only: the paragraph is a heading's text
+                    self.open[-1] = _Open("heading")
+                    self.offset = len(ln)
+                    return 2
+            if c in ("*", "_", "-") and _BREAK.match(ln, i):
+                self._close_unmatched()
+                self._add("break")
+                self.offset = len(ln)
+                return 2
+        if not self.indented or container.kind == "list":
+            item = self._list_marker(container)
+            if item:
+                self._close_unmatched()
+                if self.open[-1].kind != "list" or self.open[-1].key != item[0]:
+                    self._add("list").key = item[0]
+                self._add("item").width = item[1]
+                return 1
+        if self.indented and self.open[-1].kind != "paragraph" and not self.blank:
+            self._advance(4, True)
+            self._close_unmatched()
+            self._add("code")
+            return 2
+        return 0
+
+    def _list_marker(self, container):
+        """(the marker's kind, the item's content column) for a list item starting at nns, or None."""
+        ln, i = self.ln, self.nns
+        if self.indent >= 4:
+            return None
+        if ln[i:i + 1] in ("*", "+", "-"):
+            key, n = ln[i], 1
+        else:
+            m = _ORDERED.match(ln, i)
+            if not m or (container.kind == "paragraph" and int(m.group(1)) != 1):
+                return None
+            key, n = m.group(2), m.end() - i
+        if ln[i + n:i + n + 1] not in ("", " ", "\t"):
+            return None
+        if container.kind == "paragraph" and not ln[i + n:].strip(" \t"):
+            return None  # an empty item can't interrupt a paragraph
+        at = self.indent
+        self._to_nonspace()
+        self._advance(n, True)
+        column, offset = self.column, self.offset
+        while True:
+            self._advance(1, True)
+            if self.column - column >= 5 or ln[self.offset:self.offset + 1] not in (" ", "\t"):
+                break
+        spaces = self.column - column
+        if spaces >= 5 or spaces < 1 or self.offset >= len(ln):
+            n += 1  # the content starts one space after the marker (indented code may follow)
+            self.column, self.offset = column, offset
+            if ln[offset:offset + 1] in (" ", "\t"):
+                self._advance(1, True)
+        else:
+            n += spaces
+        return key, at + n
+
+    def _close_unmatched(self):
+        if not self.all_closed:
+            while len(self.open) - 1 > self.matched:
+                self._finalize()
+            self.all_closed = True
+
+    def _add(self, kind):
+        while not _can_contain(self.open[-1].kind, kind):
+            self._finalize()
+        self.open[-1].kids += 1
+        self.open.append(_Open(kind))
+        return self.open[-1]
+
+    def _add_text(self, p):
+        if p.text is not None:
+            p.text += self.ln[self.offset:] + "\n"
+
+    def _finalize(self):
+        b = self.open.pop()
+        if b.kind == "paragraph" and b.text:
+            rest, had = _without_definitions(b.text)
+            if had and not rest.strip(" \t\n"):  # definitions only: no block at all
+                self.open[-1].kids -= 1
 
 
 def headings(lines):
-    """(line, the lowercased name of the # or ## heading it is, or None) for each of lines. A line in
-    a fenced code block (T-483) or in an HTML block of type 1 or 2 (T-515), its first and last lines
-    included, is no heading (_blocks), so a `## Notes` in one takes no text out of a digest.
+    """(line, the lowercased name of the # or ## heading it is, or None) for each of lines. A line is
+    a heading only where CommonMark reads an ATX heading at the document's top level (_Reader), so
+    a `## Notes` in a fenced code block (T-483), an HTML block (T-515, T-554) or inside a list item
+    or block quote takes no text out of a digest.
 
-    Invariant: at the top level of a document, every heading this reads CommonMark reads too
-    (checked against pandoc's CommonMark reader); it may read fewer (HEADING), which makes a
-    digest cover more text. Two known gaps break it, where a `## Notes` line can be a heading here
-    and text to CommonMark, so the text under it is shown in the brief but left out of the digest:
-    - container blocks: a fence or HTML block opened in a list item is read as if at the top level.
-      CommonMark ends it with the item, at the first line indented less than the item's text, while
-      here it runs to its own end, which can be a line CommonMark reads as opening a new block.
-    - HTML blocks of types 3 to 7 (`<?`, `<!X`, `<![CDATA[`, a block tag such as `<div>`, any other
-      tag alone on its line) aren't read: a line in one can be a heading here, and a fence or an
-      HTML_OPEN line in one opens a block here that CommonMark doesn't."""
-    for l, inside, _ in _blocks(lines):
-        h = None if inside else HEADING.match(l)
+    Invariant: every heading this reads CommonMark reads too: on random documents with list items,
+    block quotes, fences and HTML blocks of every type, checked against pandoc's CommonMark reader
+    (TestCommonMarkHeadings). It may read fewer (HEADING: a `#` in column 0, then a space or a tab),
+    which makes a digest cover more text. A `#` line in column 0 continues no container block (a
+    block quote line starts with `>`, a list item's lines are indented), so every ATX heading in
+    column 0 is a top-level one, and one is text only inside a top-level fence or HTML block.
+    Where pandoc parts from cmark and commonmark.js on a lazy line (_Reader's lazy7), a line is a
+    heading only if it is one in both readings. Only pandoc's is tested; cmark and commonmark.js
+    also take whitespace other than spaces and tabs in an HTML block's start tag, which _Reader
+    doesn't."""
+    lines = list(lines)
+    readers = _readers(lines)
+    for l in lines:
+        tops = [r.line(l) for r in readers]  # every reader reads every line: each keeps its own state
+        h = HEADING.match(l) if all(tops) else None
         yield l, h.group(1).strip().lower() if h else None
 
 
+def _readers(lines):
+    """A _Reader for each reading of lines headings takes. The two lazy7 readings part only where a
+    line opens an HTML block of type 7, which starts with `<`, so lines with no `<` need one."""
+    return (_Reader(lazy7=False), _Reader(lazy7=True)) if any("<" in l for l in lines) else (_Reader(),)
+
+
 def _left_open(body, kind):
-    """Does a block of this kind ("fence" or "html") of body run to its end (as headings reads them)?"""
-    left = None
-    for _, _, left in _blocks(_body_lines(body)):
-        pass
-    return bool(left and left[0] == kind)
+    """Does a block of this kind ("fence" or "html") of body run to its end in either of headings'
+    readings? Only a fence, or an HTML block of types 1 to 5, does: a blank line ends types 6 and 7."""
+    lines = _body_lines(body)
+    readers = _readers(lines)
+    for l in lines:
+        for r in readers:
+            r.line(l)
+    return any(r.open[-1].kind == kind and (kind == "fence" or r.open[-1].html <= 5) for r in readers)
 
 
 def fence_left_open(body):
@@ -416,8 +754,8 @@ def fence_left_open(body):
 
 
 def html_left_open(body):
-    """Does an HTML block of type 1 or 2 (`<!--`, `<pre>`, ...) of body run to its end (T-555)? Like
-    an open fence, it swallows add_note_line's notes into the brief."""
+    """Does an HTML block of types 1 to 5 (`<!--`, `<pre>`, `<?`, ...) of body run to its end (T-555,
+    T-554)? Like an open fence, it swallows add_note_line's notes into the brief."""
     return _left_open(body, "html")
 
 
