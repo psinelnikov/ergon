@@ -402,12 +402,23 @@ def headings(lines):
         yield l, h.group(1).strip().lower() if h else None
 
 
-def fence_left_open(body):
-    """Does a fenced code block of body run to its end (headings reads the block as CommonMark)?"""
+def _left_open(body, kind):
+    """Does a block of this kind ("fence" or "html") of body run to its end (as headings reads them)?"""
     left = None
     for _, _, left in _blocks(_body_lines(body)):
         pass
-    return bool(left and left[0] == "fence")
+    return bool(left and left[0] == kind)
+
+
+def fence_left_open(body):
+    """Does a fenced code block of body run to its end (headings reads the block as CommonMark)?"""
+    return _left_open(body, "fence")
+
+
+def html_left_open(body):
+    """Does an HTML block of type 1 or 2 (`<!--`, `<pre>`, ...) of body run to its end (T-555)? Like
+    an open fence, it swallows add_note_line's notes into the brief."""
+    return _left_open(body, "html")
 
 
 def add_note_line(body, line):
@@ -1000,6 +1011,91 @@ def lens_section(crux, entries):
         lines.append(f"- {e.lens}: {e.approach}")
         lines += [f"  {label}: {text}" for label, text in e.field_lines()]
     return "\n".join(lines) + "\n"
+
+
+MEASURED = tuple(f for f in OPTION_FIELDS if f.measure)  # size, complexity, uncertainty, reuse
+
+
+def proposed_lens_options(t):
+    """The LensOptions of a proposed task's lens-format `## Options` section, [] for any other task."""
+    if t.get("status") != "proposed" or not has_options(t):
+        return []
+    opts = options(t)[0]
+    return list(opts) if opts.crux is not None else []
+
+
+def unmeasured_lenses(t):
+    """The lenses of a proposed task's lens options that have no `Size:` line (T-549): the gap
+    `ergon fill` backfills. [] when every option has one, or t has no lens section. Complexity,
+    Uncertainty and Reuse stay optional: their absence is no gap."""
+    return [o.lens for o in proposed_lens_options(t) if "size" not in o.given]
+
+
+def no_measures_warning(t):
+    """A warning for a proposed task whose lens options carry no measured field at all, or ''. It
+    warns only (E-014: no padding); a malformed measure is an error in lens_problems."""
+    opts = proposed_lens_options(t)
+    if opts and not any(getattr(o, f.key) for o in opts for f in MEASURED):
+        return ("## Options has no measured fields (`Size:`, `Complexity:`, ...): `ergon fill` can backfill "
+                "`Size:`; without it /review has no bars to compare the options by")
+    return ""
+
+
+def add_option_measures(body, add):
+    """body with the measured fields of `add` ({lens: {key: text}}) written under the matching lens
+    options of its `## Options` section, each line in OPTION_FIELDS order. Invariants: only whole
+    lines are inserted; a field the option already has (written, even empty) is never touched; a
+    text that `measure` doesn't accept is dropped; every other line, `Chosen:` included, is kept."""
+    lines = body.splitlines(keepends=True)
+    pos, start, end = 0, None, None
+    for l, h in headings(lines):
+        if h is not None:
+            if start is not None and end is None:
+                end = pos
+            if start is None and h == "options" and l.startswith("##") and not l.startswith("###"):
+                start = pos + len(l)
+        pos += len(l)
+    if start is None:
+        return body
+    head, sect, tail = body[:start], body[start:end if end is not None else len(body)], \
+        body[end:] if end is not None else ""
+    out, cur = [], None  # cur: (lens, lines) of the option being read
+    def flush():
+        nonlocal cur
+        if cur is None:
+            return
+        lens, block = cur
+        have = {FIELD_BY_LABEL[_label_key(m[1])].key for l in block if (m := LENS_FIELD.match(l.rstrip("\n")))}
+        for f in OPTION_FIELDS:
+            text = _one((add.get(lens) or {}).get(f.key))
+            if not f.measure or f.key in have or not text or measure(f, text) is None:
+                continue
+            target, last, at = OPTION_FIELDS.index(f), -1, 1
+            for i, l in enumerate(block):  # a continuation line belongs to the field before it
+                if i and (m := LENS_FIELD.match(l.rstrip("\n"))):
+                    last = OPTION_FIELDS.index(FIELD_BY_LABEL[_label_key(m[1])])
+                if last < target:
+                    at = i + 1
+            if block and not block[at - 1].endswith("\n"):
+                block[at - 1] += "\n"
+            block.insert(at, f"  {f.label}: {text}\n")
+        out.extend(block)
+        cur = None
+    for l in sect.splitlines(keepends=True):
+        bare = l.rstrip("\n")
+        if LENS_ITEM.match(bare) and not LENS_FIELD.match(bare):
+            flush()
+            cur = (LENS_ITEM.match(bare)[1].lower(), [l])
+        elif cur is not None and (not bare.strip() or bare.strip().startswith(("Chosen:", "Crux:"))
+                                  or not bare[:1].isspace() and not LENS_FIELD.match(bare)):
+            flush()
+            out.append(l)
+        elif cur is not None:
+            cur[1].append(l)
+        else:
+            out.append(l)
+    flush()
+    return head + "".join(out) + tail
 
 
 def _body_of(text):
@@ -3078,6 +3174,8 @@ def lint(warns=None):
     for t in epics.values():
         if fence_left_open(t.get("_body")):
             errs.append(f"{t['id']}: a code fence in its body is never closed; close it before approval")
+        if html_left_open(t.get("_body")):
+            errs.append(f"{t['id']}: an HTML block (`<!--`, `<pre>`, ...) in its body is never closed; close it before approval")
     for t in tasks.values():
         where = t["id"]
         if t["_path"].parent != task_home(t, epics):
@@ -3096,6 +3194,8 @@ def lint(warns=None):
             errs.append(f"{where}: verify: is one shell command, not a list; join the commands with `&&`")
         if fence_left_open(t.get("_body")):
             errs.append(f"{where}: a code fence in its body is never closed; close it before approval")
+        if html_left_open(t.get("_body")):
+            errs.append(f"{where}: an HTML block (`<!--`, `<pre>`, ...) in its body is never closed; close it before approval")
         # shared mode or [signing]: an open task's approval must verify (a signed commit from an approver
         # approving its current brief); the approved: stamp is only a copy
         why = apr.approval_problem(t) if apr and t.get("status") in _gitops.GATED else None
@@ -3167,6 +3267,8 @@ def lint(warns=None):
                 # T-320: refused at filing; afterwards code moves on, so a stale one only warns
                 warns += [f"{where}: ## Options: {why}" for why in precedent_problems(options(t)[0], _config.HOME)]
                 warns += [f"{where}: ## Options: {why}" for why in checked_problems(options(t)[0])]
+                if no_measures_warning(t):  # T-549: the human sees the missing decision data before approving
+                    warns.append(f"{where}: {no_measures_warning(t)}")
             if t.get("status") in NEEDS_APPROVAL and has_options(t) and options(t)[1] is None:
                 errs.append(f"{where}: {t['status']}, but its ## Options has no `Chosen:` line: a human chooses "
                             f"(`{choose_hint(t)}`) before a task is approved, so edit it back to proposed "
