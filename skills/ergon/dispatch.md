@@ -251,6 +251,16 @@ ergon board / ergon review               # both start with dispatch's state line
   the board show `limited until HH:MM`. Only dispatch writes the mark: the guard refuses agent edits
   to it, `ergon set` refuses to write it or to move a `limited` task, `ergon check` fails a mark on
   a task that isn't `blocked`, and a human's close clears it. `approved:` is never touched.
+- **The API outage pause.** Not a usage limit: when a worker, fix or conflict round, or reviewer
+  can't reach the API at all (a call with no HTTP status and a connection failure,
+  `limits.unreachable`), its task goes back to `ready`, not `blocked`. No diagnosis, no human task,
+  no round used up; worktree, branch and session stay. It adds an `offline:` Notes line and records
+  an `offline` history row (`after: "outage"` on the restart). The run then launches nothing that calls the API (tasks,
+  rounds, review, conflict and until-done rounds, breakdown, diagnosis, prep, epic finish) until a
+  probe (`limits.reachable`) gets an answer: the first probe one `--interval` later (at least 1s),
+  each next wait twice the last, up to `limits.OUTAGE_MAX`. A run that starts while such a task
+  waits probes before it launches. The task's next launch restarts the step it stopped at, resuming
+  its session where `resume_choice` allows, else a fresh worker told to carry on.
 - **Questions.** A worker that needs a decision, rather than giving up with `RESULT: blocked`, ends
   with one `QUESTION: <text>` line per question, each optionally followed by `OPTIONS: a | b | c`,
   then `RESULT: asking`. It can do this on its first run or in any fix round. Dispatch keeps the
@@ -334,9 +344,16 @@ ergon board / ergon review               # both start with dispatch's state line
   No launch, breakdown, learn or prep job, fix round or resolver starts once it would cross the cap:
   with `--budget` (or `budget_call`) set, a launch needs one call's budget left. A run that isn't
   `--watch` then stops launching; a `--watch` run prints `capped   budget_cap …` with when old spend
-  leaves the span, and launches again then. Under `--watch` each call is also capped at what's left
-  (`--max-budget-usd`). `ergon dispatch --dry-run` prints the cap's period, its amount in both
-  units, what was spent and what's left.
+  leaves the span, and launches again then. Running calls count too: a call's cost reaches the
+  history only as it ends, so until then its `--max-budget-usd` is held, taken off what's left for
+  every check above. Under `budget_cap` every call gets one, in any run: its job's share of what's
+  left after the other calls' holds, that left split evenly among the `--jobs` slots holding
+  nothing, and never above `--budget` or `budget_call`. So the calls running at once never add up
+  past what the cap had left: with `--jobs 3` and $5 left, three workers launched together get
+  about $1.66 each, as does a worker running alone. A hold lasts until its job makes its next
+  call or ends; a job ending frees its hold, and dispatch looks again then. `ergon dispatch
+  --dry-run` prints the cap's period, its amount in both units, what was spent and what's left; a
+  running dispatch's `capped` line also names what its calls hold.
 - **Approver signals.** `ergon stats` prints a `red-on-base proof` section once the proof has run
   (runs, red, green on the base, waived, its time, and the count, cost and time of the fix rounds it
   sent back), then a `trust pyramid` section (catches per layer per week from the history: failed

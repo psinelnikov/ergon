@@ -57,6 +57,35 @@ class TestForkCli(Project):
         self.assertEqual(self.status("T-001"), "proposed", r.stdout)
 
 
+class TestDispatchInheritanceSeam(DispatchProject):
+    """T-562: dispatch holds an auto stamp to tasks.decide_inheritance (through approval_of), the same
+    ordered decision `check` uses: a stamped feature that also touches a protected path is skipped for
+    the hard exclusion, which runs before the category (the pre-T-562 rules named the category)."""
+    config = DispatchProject.config + '''
+        [[protect]]
+        touches = ["secrets/**"]
+        min_tier = "haiku"
+    '''
+
+    def test_dispatch_and_check_skip_a_stamp_the_seam_doesnt_hold(self):
+        self.ergon("new", "task", "Source", "--tier", "sonnet", "--touches", "src.py")
+        stamp(self.task_file("T-001"))
+        self.ergon("new", "task", "Fix", "--tier", "sonnet", "--category", "bugfix", "--touches", "a.py",
+                   "--source", "T-001")
+        f = self.task_file("T-002")
+        text = f.read_text().replace("status: proposed", "status: ready").replace("## Done when\n", "## Done when\n- ok\n", 1)
+        f.write_text(re.sub(r"(?m)^approved:.*$", "approved: auto bugfix follow-up of T-001 (root T-001, Tester 2026-01-01)",
+                            text))
+        self.assertIn("would run  T-002", self.ergon("dispatch", "--dry-run").stdout)
+        f.write_text(f.read_text().replace("bugfix", "feature").replace("touches: [a.py]", "touches: [secrets/k.py]"))
+        why = "touches secrets/k.py (protect secrets/**)"
+        out = self.ergon("dispatch", "--dry-run").stdout
+        self.assertIn(f"skipped  T-002  its auto approval doesn't hold: {why}", out)
+        self.assertNotIn("is a feature", out)
+        r = self.ergon("check", check=False)
+        self.assertIn(f"T-002: its `approved: auto …` stamp doesn't hold: {why}", r.stdout)
+
+
 class TestDispatch(DispatchProject):
     def test_dispatch_lands_on_both_sides(self):
         self.ergon("new", "task", "Private only", "--tier", "haiku")
@@ -642,6 +671,24 @@ print("BASE", base, wt)
             self.assertEqual(parse_found(f"FOUND: {t}\nRESULT: done"), [], t)
         self.assertEqual(len(parse_found("FOUND: none\nFOUND: Real — why\nDONE WHEN: x")), 1)
 
+    def test_parse_found_ignores_no_op_sentinel_with_prose(self):
+        # T-533 ended with this prose after `FOUND: none` and no em dash: it was filed as T-535
+        from ergon.found import parse_found
+        t533 = ("FOUND: none. The task file's note about the SKILL.md wording is already covered by "
+                "T-517, so I filed nothing.\nRESULT: done")
+        for text in (t533, t533.replace("none.", "None,"), "FOUND: NONE; covered elsewhere\nRESULT: done",
+                     "FOUND: No! Nothing to file\nRESULT: done", "FOUND: n/a: covered\nRESULT: done"):
+            self.assertEqual(parse_found(text), [], text)
+
+    def test_parse_found_keeps_titles_that_start_with_a_sentinel_word(self):
+        from ergon.found import parse_found
+        for title in ("NoneType errors crash the parser — bad input",
+                      "none of the cache entries expire — stale reads",
+                      "nothing-to-file helper is dead code — remove it",
+                      "Nonexistent config key is read — drop it"):
+            [(got, _, _)] = parse_found(f"FOUND: {title}\nRESULT: done")
+            self.assertEqual(got, title.split(" — ")[0])
+
     def test_found_category_line(self):
         self.ergon("new", "task", "Source", "--tier", "sonnet")
         stamp(self.task_file("T-001"))
@@ -817,11 +864,10 @@ print("BASE", base, wt)
         self.assertIn("single: one process serves reads", self.ergon("review").stdout)
         self.assertIsNone(ergon.tasks.choice_problem(t))  # approved as usual: no choice to wait on
 
-    def test_found_single_that_would_not_survive_frontmatter_is_named(self):
+    def test_found_single_with_a_hash_is_kept_as_written(self):  # T-544
         self.found_run(self.SINGLE_FOUND.replace("one process serves reads", "see issue #12"))
         t = ergon.tasks.parse(self.task_file("T-002"))
-        self.assertNotIn("single", t)
-        self.assertIn("SINGLE line from T-001 not filed: `single:` would not survive frontmatter", t["_body"])
+        self.assertIn("see issue #12", t["single"])
         self.ergon("check")
 
     def test_found_options_win_over_a_single_line(self):
@@ -1013,7 +1059,7 @@ class TestOwnWorkerRules(DispatchProject):
 
     def test_this_repo_rules_print_and_reach_the_worker_prompt(self):
         rules = (REPO_ROOT / ".ergon" / "WORKER.md").read_text()
-        for cmd in ("python3 tests/run_parallel.py test_", "python3 tests/run_parallel.py 2>&1"):
+        for cmd in ("python3 tests/run_parallel.py test_dispatch.", "python3 tests/run_parallel.py 2>&1"):
             self.assertIn(cmd, rules)  # the touched-classes run, then the full suite once
         out = subprocess.run([sys.executable, str(ERGON), "rules"], cwd=REPO_ROOT, capture_output=True,
                              text=True, env=clean_env(), check=True).stdout
@@ -1247,6 +1293,24 @@ class TestVerifyRounds(DispatchProject):
         self.assertEqual([r["ok"] for r in self.rows("verify")], [False, True])
         self.assertIn("outside: the flaky network test", self.task_file("T-001").read_text())
         self.assertEqual(len(list((self.root / "tasks" / "items").glob("T-002*"))), 0)
+
+    def test_a_task_closed_during_the_first_red_verify_starts_no_fix_worker(self):
+        # T-542: the verify is red and, as it runs, the task's file on disk goes to dropped (what
+        # `ergon close` leaves). Invariant: the status on disk is read before each round, so no fix
+        # worker starts; the run ends as in T-507 (no status written, branch kept, history row).
+        tf = self.task_file("T-001")
+        script = Path(self.tmp.name) / "close.py"
+        script.write_text(f"import pathlib\np = pathlib.Path({str(tf)!r})\n"
+                          "p.write_text(p.read_text().replace('status: doing', 'status: dropped', 1))\n")
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(re.sub(r'verify = ".*"', f'verify = "{sys.executable} {script}; exit 1"', cfg.read_text()))
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "dropped", out)
+        self.assertEqual(len(self.calls()), 1, out)  # the first worker only: no fix round
+        self.assertRegex(out, r"closed\s+T-001  a human closed it as dropped while it ran")
+        self.assertTrue(any(r["task"] == "T-001" and r["event"] == "closed_while_running" for r in history(self.root)))
+        ahead = sh("git", "rev-list", "--count", "main..task/T-001", cwd=self.root).stdout.strip()
+        self.assertNotEqual(ahead, "0", out)
 
     def red_outside(self, verify):
         cfg = self.root / ".ergon.toml"
@@ -2847,6 +2911,233 @@ class TestAccept(DispatchProject):
         (self.root / ".ergon.toml").write_text('[[accept]]\ntiers = ["human"]\n')
         r = self.ergon("board", check=False)
         self.assertIn("[[accept]] #1 needs tiers", r.stderr)
+
+
+OUTAGE_CLAUDE = r'''#!PYTHON
+"""Stands in for `claude` through a network outage (T-552). While the file $NET_DOWN exists, a call
+by an agent named in $NET_DOWN_FOR (comma-separated --agent values, `probe` for a call with none;
+unset: every call) ends as Claude Code ends a call that can't reach the API: an error with no HTTP
+status, `api_error: connection_failed`, no cost. With $NET_MID set, a task worker ended so does its
+work first (the fake claude next to it runs and commits), as if the network dropped under it. Each
+call appends `<up|down> <agent> <epoch>` to $NET_CALLS. Otherwise the fake claude next to it runs."""
+import json, os, subprocess, sys, time
+agent = sys.argv[sys.argv.index("--agent") + 1] if "--agent" in sys.argv else "probe"
+only = [a for a in os.environ.get("NET_DOWN_FOR", "").split(",") if a]
+down = os.path.exists(os.environ["NET_DOWN"]) and (not only or agent in only)
+with open(os.environ["NET_CALLS"], "a") as f:
+    f.write(f"{'down' if down else 'up'} {agent} {time.time()}\n")
+fake = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude-fake")] + sys.argv[1:]
+if down:
+    if os.environ.get("NET_MID") and agent not in ("probe", "task-review", "task-diagnose", "task-breakdown"):
+        subprocess.run(fake, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": True, "terminal_reason": "api_error",
+                      "api_error_status": None, "api_error": "connection_failed", "total_cost_usd": 0,
+                      "session_id": "s-1", "num_turns": 1,
+                      "result": "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"}))
+    sys.exit()
+r = subprocess.run(fake, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+sys.stdout.write(r.stdout)
+sys.stderr.write(r.stderr)
+sys.exit(r.returncode)
+'''
+
+
+class TestApiOutage(DispatchProject):
+    """T-552: a call that can't reach the API is neither the task's fault nor the usage limit. Its task
+    goes back to ready with its branch and worktree, dispatch launches nothing that calls the API until
+    a probe gets an answer, and then carries the task on from where it stopped."""
+    diagnose = True
+    ENOTFOUND = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+
+    def setUp(self):
+        super().setUp()
+        bindir = Path(self.tmp.name) / "bin"
+        (bindir / "claude").rename(bindir / "claude-fake")
+        (bindir / "claude").write_text(OUTAGE_CLAUDE.replace("#!PYTHON", FAKE_SHEBANG))
+        (bindir / "claude").chmod(0o755)
+        home = Path(self.tmp.name) / "home"
+        home.mkdir()
+        self.down, self.net = Path(self.tmp.name) / "net_down", Path(self.tmp.name) / "net_calls"
+        self.seen, self.diags = Path(self.tmp.name) / "seen.jsonl", Path(self.tmp.name) / "diagnose.jsonl"
+        self.env.update(NET_DOWN=str(self.down), NET_CALLS=str(self.net), FAKE_SEEN=str(self.seen),
+                        FAKE_DIAGNOSE_SEEN=str(self.diags), FAKE_DIAGNOSE="DIAGNOSIS: the test db was down",
+                        HOME=str(home), FAKE_TRANSCRIPT_AGE="0")
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
+        for n, touch in enumerate(("a.py", "b.py", "c.py"), 1):
+            self.ergon("new", "task", f"Job {n}", "--tier", "sonnet", "--touches", touch)
+            stamp(self.task_file(f"T-00{n}"))
+
+    def calls(self):
+        """[(up|down, agent, epoch)] of each `claude` call so far."""
+        return [(s, a, float(t)) for s, a, t in (l.split() for l in self.net.read_text().splitlines())] \
+            if self.net.exists() else []
+
+    def rows(self, event, tid="T-001"):
+        return [r for r in history(self.root) if r["task"] == tid and r["event"] == event]
+
+    def workers(self):
+        return [json.loads(l) for l in self.seen.read_text().splitlines()] if self.seen.exists() else []
+
+    def test_an_outage_puts_the_task_back_to_ready_and_launches_nothing_more(self):
+        self.down.touch()
+        out = self.ergon("dispatch", "--jobs", "1").stdout
+        launched = [r["task"] for r in history(self.root) if r["event"] == "dispatched"]
+        self.assertEqual(len(launched), 1, out)  # the first failure stops the queue: one launch, not three
+        tid = launched[0]
+        self.assertEqual([self.status(f"T-00{n}") for n in (1, 2, 3)], ["ready"] * 3, out)
+        self.assertEqual([a for _, a, _ in self.calls() if a != "probe"], ["task-sonnet"])
+        self.assertIn(f"offline  {tid}  its run: couldn't reach the API: {self.ENOTFOUND}; back to ready", out)
+        self.assertIn(f"outage   couldn't reach the API ({self.ENOTFOUND}): nothing launches until a probe", out)
+        self.assertIn("0/1 done, 1 back to ready after an API outage", out)
+        self.assertIn(f"paused: dispatch can't reach the API ({self.ENOTFOUND}), so it launched nothing more. "
+                      f"Back at ready with their branches: {tid}", out)
+        # neither a fault nor the usage limit: no block (so no diagnosis, no human task), no `limited:` mark
+        self.assertEqual([r["verdict"] for r in self.rows("worker_end", tid)], ["offline"])
+        for event in ("blocked", "limited", "diagnosed", "diagnose_failed", "escalated"):
+            self.assertEqual(self.rows(event, tid), [], event)
+        (off,) = self.rows("offline", tid)
+        self.assertEqual((off["step"], off["session"], off["tier"], off["text"]), ("worker", "s-1", "sonnet", self.ENOTFOUND))
+        text = self.task_file(tid).read_text()
+        self.assertNotRegex(text, r"(?m)^limited:")
+        self.assertIn(f"offline: dispatch couldn't reach the API during its run ({self.ENOTFOUND}); back to ready", text)
+        self.assertTrue((self.root / ".claude" / "worktrees" / tid).is_dir())
+        self.assertEqual(sh("git", "rev-parse", "-q", "--verify", f"task/{tid}", cwd=self.root, check=False).returncode, 0)
+        rec = dispatch_json(self.root)
+        self.assertEqual((rec["state"], rec["why"]), ("stopped", "API unreachable"))
+        self.assertIn(f"would run  {tid}", self.ergon("dispatch", "--dry-run").stdout)
+        self.assertIn("carries on its run (an API outage stopped it; a probe first)", self.ergon("dispatch", "--dry-run").stdout)
+        self.ergon("check")
+
+        # still down: the next run probes before it launches anything, so it launches nothing
+        n = len(self.calls())
+        out = self.ergon("dispatch", "--jobs", "1").stdout
+        self.assertIn(f"outage   {tid} wait at ready after an API outage: the first scan probes the API", out)
+        self.assertIn("outage   probe: still can't reach the API", out)
+        self.assertEqual({a for _, a, _ in self.calls()[n:]}, {"probe"}, out)
+        self.assertEqual(len([r for r in history(self.root) if r["event"] == "dispatched"]), 1)
+
+        # back up: the probe answers, the task carries on from its run, the rest follow
+        self.down.unlink()
+        next_second()  # run logs are named to the second
+        out = self.ergon("dispatch", "--jobs", "1").stdout
+        self.assertIn("outage   probe: the API answers again; launches resume", out)
+        self.assertIn(f"(after an API outage: its run)", out)
+        self.assertEqual([self.status(f"T-00{n}") for n in (1, 2, 3)], ["done"] * 3, out)
+        self.assertEqual([(r["after"], r["step"]) for r in self.rows("dispatched", tid) if r.get("after")],
+                         [("outage", "worker")])
+        self.assertEqual(self.rows("blocked", tid), [])
+        self.ergon("check")
+
+    def test_a_worker_the_network_drops_under_keeps_its_work_and_carries_on(self):
+        self.env["NET_MID"] = "1"
+        self.down.touch()
+        out = self.ergon("dispatch", "--ids", "T-001").stdout
+        self.assertEqual(self.status("T-001"), "ready", out)
+        before = sh("git", "log", "--format=%s", "main..task/T-001", cwd=self.root).stdout.split("\n")
+        self.assertIn("Do the thing (T-001)", before)  # what it did before the drop stays on its branch
+        self.down.unlink()
+        next_second()
+        out = self.ergon("dispatch", "--ids", "T-001").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        first, again = self.workers()
+        self.assertEqual([(c["agent"], c["resume"]) for c in (first, again)], [("SONNET", None), ("SONNET", "s-1")])
+        self.assertIn("Your work on T-001 during its run stopped because dispatch couldn't reach the API "
+                      f"({self.ENOTFOUND}). It can again now.", again["prompt"])
+        self.assertEqual([(r["after"], r["session"]) for r in self.rows("resumed")], [("outage", "s-1")])
+        self.assertEqual([r.get("after") for r in self.rows("worker_end")], [None, "outage"])
+        landed = sh("git", "log", "--format=%s", "main", cwd=self.root).stdout.split("\n")
+        self.assertEqual(landed.count("Do the thing (T-001)"), 2, landed)  # the work from before the drop landed too
+
+    def test_watch_pauses_probes_with_backoff_and_goes_on_once_the_api_answers(self):
+        # a block that waits for its diagnosis, made while the network was up and diagnoses were off
+        self.ergon("new", "task", "Blocker", "--tier", "haiku", "--touches", "d.py")
+        stamp(self.task_file("T-004"))
+        cfg = self.root / ".ergon.toml"
+        conf = cfg.read_text()
+        cfg.write_text("diagnose = false\n" + conf)
+        self.ergon("dispatch", "--ids", "T-004", env=dict(self.env, FAKE_RESULT="RESULT: blocked — the db is down"))
+        cfg.write_text(conf)
+        self.assertEqual(self.status("T-004"), "blocked")
+        self.net.unlink()  # from here on, only the watch's calls
+        self.down.touch()
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2", "--jobs", "1",
+                              "--budget-total", "5"], cwd=self.root, env=self.env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            rec = wait_dispatch_json(self.root, lambda r: r.get("why") == "API unreachable", p)
+            self.assertEqual(rec["state"], "paused")
+            self.assertGreater(rec["until"], time.time() - 5)  # the next probe's time
+            end = time.time() + 30
+            while sum(a == "probe" for s, a, _ in self.calls() if s == "down") < 3 and time.time() < end:
+                time.sleep(0.05)  # the window probe at the start, then two of the outage's
+            self.down.unlink()
+            for tid in ("T-001", "T-002", "T-003"):
+                TestDispatch.wait_status(self, tid, "done", p, secs=60)
+            end = time.time() + 30
+            while not self.diags.exists() and time.time() < end:
+                time.sleep(0.05)
+        finally:
+            p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=30)[0]
+        calls = self.calls()
+        down = [(a, t) for s, a, t in calls if s == "down"]
+        # while the API couldn't be reached: one worker, then only probes; no diagnosis, no other worker
+        self.assertEqual([a for a, _ in down if a != "probe"], ["task-sonnet"], out)
+        worker = next(t for a, t in down if a == "task-sonnet")
+        probes = [t for a, t in down if a == "probe" and t > worker]
+        self.assertGreaterEqual(len(probes), 2, out)
+        self.assertGreaterEqual(probes[0] - worker, 1, out)  # the first probe one --interval (at least 1s) later
+        self.assertGreaterEqual(probes[1] - probes[0], 2, out)  # then twice that
+        self.assertIn("outage   probe: still can't reach the API", out)
+        self.assertIn("outage   probe: the API answers again; launches resume", out)
+        # once it answers: the stopped task carries on, the others launch, and the block gets its diagnosis
+        self.assertEqual(len([r for r in history(self.root) if r["event"] == "dispatched"
+                              and r["task"] in ("T-001", "T-002", "T-003")]), 4, out)
+        self.assertEqual([s for s, a, _ in calls if a == "task-diagnose"], ["up"], out)
+        self.assertEqual((dispatch_json(self.root)["state"], dispatch_json(self.root)["why"]), ("stopped", "Ctrl-C"))
+
+    def test_a_reviewer_that_cant_reach_the_api_reviews_again_after_it(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('review = ["sonnet"]\n' + cfg.read_text())
+        self.env["NET_DOWN_FOR"] = "task-review,probe"
+        self.down.touch()
+        out = self.ergon("dispatch", "--ids", "T-001").stdout
+        self.assertEqual(self.status("T-001"), "ready", out)
+        self.assertIn("outage   couldn't reach the API (review (opus) failed: reviewer errored", out)
+        (off,) = self.rows("offline")
+        self.assertEqual(off["step"], "review")
+        self.assertEqual(self.rows("blocked"), [])
+        self.assertEqual([r["verdict"] for r in self.rows("review")], ["offline"])  # T-558
+        self.down.unlink()
+        next_second()
+        out = self.ergon("dispatch", "--ids", "T-001").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertIn("outage   T-001  the API answers again: reviewing again (the worker's commits are on task/T-001)", out)
+        self.assertEqual(len(self.rows("worker_end")), 1)  # the review ran again, the worker didn't
+        self.assertEqual([r["verdict"] for r in self.rows("review")][-1], "pass")
+
+    def test_a_review_due_during_an_outage_waits_for_it(self):
+        """Another task's call found the outage while this one's worker ran: its review is held back,
+        not launched into the outage, and runs alone once a probe answers."""
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('review = ["sonnet"]\n' + cfg.read_text())
+        self.ergon("new", "task", "Quick", "--tier", "haiku", "--touches", "d.py")
+        stamp(self.task_file("T-004"))
+        self.env.update(NET_DOWN_FOR="task-haiku,task-review,probe", FAKE_SLEEP_SONNET="3")
+        self.down.touch()
+        out = self.ergon("dispatch", "--ids", "T-001,T-004", "--jobs", "2").stdout
+        self.assertEqual((self.status("T-001"), self.status("T-004")), ("ready", "ready"), out)
+        self.assertEqual([a for _, a, _ in self.calls() if a == "task-review"], [], out)  # no reviewer launched
+        self.assertEqual([(r["step"], r["text"]) for r in self.rows("offline")], [("review", self.ENOTFOUND)])
+        self.assertEqual([r["step"] for r in self.rows("offline", "T-004")], ["worker"])
+        self.assertIn("offline  T-001  the review: held back: dispatch can't reach the API", out)
+        self.down.unlink()
+        next_second()
+        self.env.pop("FAKE_SLEEP_SONNET")
+        out = self.ergon("dispatch", "--ids", "T-001,T-004", "--jobs", "2").stdout
+        self.assertEqual((self.status("T-001"), self.status("T-004")), ("done", "done"), out)
+        self.assertEqual(len(self.rows("worker_end")), 1, out)  # T-001's worker isn't run again
+        self.assertEqual([r["verdict"] for r in self.rows("review")], ["pass"])
 
 
 class TestDispatchDiagnose(DispatchProject):

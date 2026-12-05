@@ -66,6 +66,49 @@ EPIC_KEYS = ["id", "title", "status", "created", "approved"]
 
 # ---------- file format ----------
 
+def _quoted_flow_list(val):
+    """The items of a flow list `[a, "b # c", 'd,e'] # comment` that has a quote in it, read
+    quote-aware (a quoted item may hold ` #`, `,` or `]`), or None when it isn't one this reads
+    cleanly (an unclosed quote, a quote not followed by `,` or `]`, a bare item with a `[`): the
+    caller then reads it as it did before T-545. Invariant: a list with no quote never gets here."""
+    items, i, n = [], 1, len(val)
+    while True:
+        while i < n and val[i] in " \t":
+            i += 1
+        if i >= n:
+            return None
+        if val[i] in "'\"":
+            q, j = val[i], i + 1
+            while j < n:
+                if val[j] == q:
+                    if q == "'" and val[j + 1:j + 2] == "'":
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j >= n:
+                return None
+            items.append(_scalar(val[i:j + 1]))
+            i = j + 1
+            while i < n and val[i] in " \t":
+                i += 1
+            if i >= n or val[i] not in ",]":
+                return None
+        else:
+            j = i
+            while j < n and val[j] not in ",]":
+                j += 1
+            if j >= n or "[" in val[i:j]:
+                return None
+            if val[i:j].strip():
+                items.append(val[i:j].strip())
+            i = j
+        if val[i] == ",":
+            i += 1
+            continue
+        return items if re.match(r"(?:\s+#.*)?$", val[i + 1:]) else None
+
+
 def _scalar(val):
     """A frontmatter scalar or flow list: a quoted value loses its quotes (a ` #` inside is text),
     a bare one loses a trailing ` # comment`. In a single-quoted value made of `''` pairs and other
@@ -73,6 +116,10 @@ def _scalar(val):
     form reads back as. Only such a value reads differently than before T-511: one with a `''` in
     it, which read as `''`; any other quoted value (`'it's'`, say) is read as it always was."""
     val = val.strip()
+    if val.startswith("[") and ("'" in val or '"' in val):
+        items = _quoted_flow_list(val)  # T-545: `["a # b", 'c,d', e]`; None: read it the old way
+        if items is not None:
+            return items
     m = re.match(r"'((?:[^']|'')*)'(?:\s+#.*)?$", val)
     if m:
         return m.group(1).replace("''", "'")
@@ -257,6 +304,18 @@ def today():
 # before goes unsigned now (a fenced line can only stop a section from ending). A new label
 # was left out because the old reading of such a brief is what was wrong, not something to keep
 # verifying.
+#
+# CommonMark's other rules (T-515). headings also reads a line in an HTML block of type 1 (`<pre>`,
+# ...) or 2 (`<!--`) as text, wants a space or a tab after a heading's #s, and closes a fence
+# only at a line with nothing but spaces or tabs after its run. Before, a `##`+U+00A0 `Notes` line,
+# a `## Notes` in such an HTML block, or one after a fence line followed by a form feed was a
+# Notes heading to the digest and text to CommonMark: the text under it showed in the brief and
+# went unsigned. Again no new label, and a brief with none of these shapes keeps its digest byte
+# for byte (every task file in this repo did). Unlike T-483 this can also make a digest cover
+# less: a fence or `<!--` line read before as opening a fence may now sit in a block, or close the
+# fence, and a heading after it come back. Outside the gaps headings names (container blocks, HTML
+# blocks of types 3 to 7), each heading that comes back is one CommonMark reads, so the text that
+# leaves the digest is text a rendered brief shows under Notes.
 
 DIGEST_SECTIONS = ("what", "done when")
 # The person's answers (E-011). In the digest only when non-empty, so an epic signed before they
@@ -268,46 +327,98 @@ NOTES = "notes"
 V1_SECTIONS = frozenset(DIGEST_SECTIONS + ("options", NOTES))
 EPIC_V1_SECTIONS = frozenset(EPIC_ANSWER_SECTIONS + EPIC_DIGEST_SECTIONS + (NOTES,))
 DIGEST_LABELS = {1: "sha256", 2: "sha256v2"}  # how a signed line names each version
-HEADING = re.compile(r"^#{1,2}\s+(.*?)\s*$")
+# A # or ## heading line: CommonMark wants a space or a tab after the #s (T-515), not any of the
+# characters \s matches (U+00A0, a form feed, ...). Group 1 is its name. It doesn't take 1 to 3
+# leading spaces, a bare `##` or a closing `##` run as CommonMark does: that drops a heading, so
+# the digest covers more text.
+HEADING = re.compile(r"^#{1,2}[ \t]+(.*?)\s*$")
 # A fenced code block's opening or closing line, as CommonMark reads one: at most 3 spaces, then 3
 # or more backticks or tildes (group 1), then the rest of the line (group 2).
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+# The first line of an HTML block of CommonMark's type 1 (group 1: `<pre`, `<script`, `<style` or
+# `<textarea`, then a space, a tab, `>` or the line's end) or type 2 (group 2: `<!--`), after at most
+# 3 spaces; ASCII letters in any case, as CommonMark matches them (re.A keeps `ſ` from matching s).
+HTML_OPEN = re.compile(r"^ {0,3}(?:(<(?:pre|script|style|textarea)(?:[ \t>]|$))|(<!--))", re.I | re.A)
+# What ends each type: the first line, the opening one included, that holds it (T-515).
+HTML_END = {1: re.compile(r"</(?:pre|script|style|textarea)>", re.I | re.A), 2: re.compile(r"-->")}
+
+
+def _closes(run, line):
+    """Does line close a fenced code block opened with run (CommonMark: the same character, at least
+    as long, at most 3 spaces before it and only spaces or tabs after it, not \\s, T-515)?"""
+    m = FENCE.match(line)
+    return bool(m and m.group(1)[0] == run[0] and len(m.group(1)) >= len(run) and not m.group(2).strip(" \t"))
+
+
+def _blocks(lines):
+    """(line, is it in a fenced code block or an HTML block, the block still open after it) for each
+    of lines, reading both blocks as CommonMark does at the top level of a document. The block is
+    ("fence", its run) or ("html", the pattern that ends it), or None.
+
+    A fence opens at a FENCE line (a backtick one with no backtick after its run) and an HTML block
+    at an HTML_OPEN line, each only outside both blocks; the block holds its first and last lines.
+    A fence closes at the line _closes says; an HTML block at its HTML_END line, which may be its
+    first line. One left open runs to the end of the lines."""
+    block = None
+    for l in lines:
+        if block is None:
+            m = FENCE.match(l)
+            if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+                block = ("fence", m.group(1))
+                yield l, True, block
+                continue
+            m = HTML_OPEN.match(l)
+            if not m:
+                yield l, False, None
+                continue
+            block = ("html", HTML_END[1 if m.group(1) else 2])
+        elif block[0] == "fence":
+            if _closes(block[1], l):
+                block = None
+            yield l, True, block
+            continue
+        if block[1].search(l):  # an HTML block's line, its first included
+            block = None
+        yield l, True, block
 
 
 def headings(lines):
-    """(line, the lowercased name of the # or ## heading it is, or None) for each of lines. A line
-    inside a fenced code block, its fence lines included, is no heading (T-483), so a fenced
-    `## Notes` takes no text out of a digest. The block runs as CommonMark's does: it opens at a
-    fence line (a backtick one with no backtick after its run), closes at a line of the same
-    character at least as long with nothing after it but spaces, and one left open runs to the end
-    of the lines. Reading a fence where CommonMark reads none (one in a list item a column-0 line
-    ends) can only drop a heading, so the digest covers more text, never less."""
-    fence = None
-    for l in lines:
-        m = FENCE.match(l)
-        if fence:
-            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
-                fence = None
-            yield l, None
-        elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
-            fence = m.group(1)
-            yield l, None
-        else:
-            h = HEADING.match(l)
-            yield l, h.group(1).strip().lower() if h else None
+    """(line, the lowercased name of the # or ## heading it is, or None) for each of lines. A line in
+    a fenced code block (T-483) or in an HTML block of type 1 or 2 (T-515), its first and last lines
+    included, is no heading (_blocks), so a `## Notes` in one takes no text out of a digest.
+
+    Invariant: at the top level of a document, every heading this reads CommonMark reads too
+    (checked against pandoc's CommonMark reader); it may read fewer (HEADING), which makes a
+    digest cover more text. Two known gaps break it, where a `## Notes` line can be a heading here
+    and text to CommonMark, so the text under it is shown in the brief but left out of the digest:
+    - container blocks: a fence or HTML block opened in a list item is read as if at the top level.
+      CommonMark ends it with the item, at the first line indented less than the item's text, while
+      here it runs to its own end, which can be a line CommonMark reads as opening a new block.
+    - HTML blocks of types 3 to 7 (`<?`, `<!X`, `<![CDATA[`, a block tag such as `<div>`, any other
+      tag alone on its line) aren't read: a line in one can be a heading here, and a fence or an
+      HTML_OPEN line in one opens a block here that CommonMark doesn't."""
+    for l, inside, _ in _blocks(lines):
+        h = None if inside else HEADING.match(l)
+        yield l, h.group(1).strip().lower() if h else None
+
+
+def _left_open(body, kind):
+    """Does a block of this kind ("fence" or "html") of body run to its end (as headings reads them)?"""
+    left = None
+    for _, _, left in _blocks(_body_lines(body)):
+        pass
+    return bool(left and left[0] == kind)
 
 
 def fence_left_open(body):
     """Does a fenced code block of body run to its end (headings reads the block as CommonMark)?"""
-    fence = None
-    for l in _body_lines(body):
-        m = FENCE.match(l)
-        if fence:
-            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
-                fence = None
-        elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
-            fence = m.group(1)
-    return fence is not None
+    return _left_open(body, "fence")
+
+
+def html_left_open(body):
+    """Does an HTML block of type 1 or 2 (`<!--`, `<pre>`, ...) of body run to its end (T-555)? Like
+    an open fence, it swallows add_note_line's notes into the brief."""
+    return _left_open(body, "html")
 
 
 def add_note_line(body, line):
@@ -528,7 +639,7 @@ def _digest_fields(t):
 # audited. Only when two or more variants meet it, and the pick is a human's, does it carry a crux
 # and those variants as lens options (still peers, none recommended). The invariants:
 #   - a task never has both `single:` and `## Options` (lint, and every filing path, refuse it);
-#   - `single:` is one line of text that survives frontmatter (single_problems);
+#   - `single:` is one line of text (single_problems);
 #   - an agent-filed feature has one or the other: filing requires it, `ergon check` warns on one
 #     that lacks both (a human's own feature needs neither).
 SMALLEST_RULE = ("Build the smallest thing that meets the real requirements, and make its invariants "
@@ -537,13 +648,11 @@ SINGLE_KEY = "single"  # the frontmatter key; written only when given, after TAS
 
 
 def single_problems(text):
-    """What is wrong with a `single:` value, one line each, or []: no text, or text that wouldn't
-    survive frontmatter (a ` #` starts a comment, `[...]` reads as a list)."""
+    """What is wrong with a `single:` value, one line each, or []: no text. A value holding
+    ` #` or `[...]` is fine: render quotes it, so it reads back (T-544)."""
     text = " ".join(str(text or "").split())
     if not text:
         return ["`single:` has no text: say in one line why no second variant meets the smallest-thing rule"]
-    if re.search(r"(?:^|\s)#", text) or (text.startswith("[") and text.endswith("]")):
-        return ["`single:` would not survive frontmatter (a ` #` starts a comment, `[...]` a list)"]
     return []
 
 
@@ -904,6 +1013,91 @@ def lens_section(crux, entries):
     return "\n".join(lines) + "\n"
 
 
+MEASURED = tuple(f for f in OPTION_FIELDS if f.measure)  # size, complexity, uncertainty, reuse
+
+
+def proposed_lens_options(t):
+    """The LensOptions of a proposed task's lens-format `## Options` section, [] for any other task."""
+    if t.get("status") != "proposed" or not has_options(t):
+        return []
+    opts = options(t)[0]
+    return list(opts) if opts.crux is not None else []
+
+
+def unmeasured_lenses(t):
+    """The lenses of a proposed task's lens options that have no `Size:` line (T-549): the gap
+    `ergon fill` backfills. [] when every option has one, or t has no lens section. Complexity,
+    Uncertainty and Reuse stay optional: their absence is no gap."""
+    return [o.lens for o in proposed_lens_options(t) if "size" not in o.given]
+
+
+def no_measures_warning(t):
+    """A warning for a proposed task whose lens options carry no measured field at all, or ''. It
+    warns only (E-014: no padding); a malformed measure is an error in lens_problems."""
+    opts = proposed_lens_options(t)
+    if opts and not any(getattr(o, f.key) for o in opts for f in MEASURED):
+        return ("## Options has no measured fields (`Size:`, `Complexity:`, ...): `ergon fill` can backfill "
+                "`Size:`; without it /review has no bars to compare the options by")
+    return ""
+
+
+def add_option_measures(body, add):
+    """body with the measured fields of `add` ({lens: {key: text}}) written under the matching lens
+    options of its `## Options` section, each line in OPTION_FIELDS order. Invariants: only whole
+    lines are inserted; a field the option already has (written, even empty) is never touched; a
+    text that `measure` doesn't accept is dropped; every other line, `Chosen:` included, is kept."""
+    lines = body.splitlines(keepends=True)
+    pos, start, end = 0, None, None
+    for l, h in headings(lines):
+        if h is not None:
+            if start is not None and end is None:
+                end = pos
+            if start is None and h == "options" and l.startswith("##") and not l.startswith("###"):
+                start = pos + len(l)
+        pos += len(l)
+    if start is None:
+        return body
+    head, sect, tail = body[:start], body[start:end if end is not None else len(body)], \
+        body[end:] if end is not None else ""
+    out, cur = [], None  # cur: (lens, lines) of the option being read
+    def flush():
+        nonlocal cur
+        if cur is None:
+            return
+        lens, block = cur
+        have = {FIELD_BY_LABEL[_label_key(m[1])].key for l in block if (m := LENS_FIELD.match(l.rstrip("\n")))}
+        for f in OPTION_FIELDS:
+            text = _one((add.get(lens) or {}).get(f.key))
+            if not f.measure or f.key in have or not text or measure(f, text) is None:
+                continue
+            target, last, at = OPTION_FIELDS.index(f), -1, 1
+            for i, l in enumerate(block):  # a continuation line belongs to the field before it
+                if i and (m := LENS_FIELD.match(l.rstrip("\n"))):
+                    last = OPTION_FIELDS.index(FIELD_BY_LABEL[_label_key(m[1])])
+                if last < target:
+                    at = i + 1
+            if block and not block[at - 1].endswith("\n"):
+                block[at - 1] += "\n"
+            block.insert(at, f"  {f.label}: {text}\n")
+        out.extend(block)
+        cur = None
+    for l in sect.splitlines(keepends=True):
+        bare = l.rstrip("\n")
+        if LENS_ITEM.match(bare) and not LENS_FIELD.match(bare):
+            flush()
+            cur = (LENS_ITEM.match(bare)[1].lower(), [l])
+        elif cur is not None and (not bare.strip() or bare.strip().startswith(("Chosen:", "Crux:"))
+                                  or not bare[:1].isspace() and not LENS_FIELD.match(bare)):
+            flush()
+            out.append(l)
+        elif cur is not None:
+            cur[1].append(l)
+        else:
+            out.append(l)
+    flush()
+    return head + "".join(out) + tail
+
+
 def _body_of(text):
     """A task file's text without its frontmatter (the text itself when it has none)."""
     return re.sub(r"\A---\n.*?\n---\n?", "", text or "", count=1, flags=re.S)
@@ -911,7 +1105,9 @@ def _body_of(text):
 
 def has_options(t):
     """Has t's body a `## Options` heading?"""
-    return any(h == "options" for _, h in headings((t.get("_body") or "").splitlines()))
+    # Lines split as sections() splits them (_body_lines), so a form feed or U+2028 in a line
+    # can't hide a heading from one and show it to the other.
+    return any(h == "options" for _, h in headings(_body_lines(t.get("_body"))))
 
 
 def chosen_lines(text):
@@ -1463,29 +1659,42 @@ def two_person(t):
     return bool(_config.SHARED) and not is_epic(t) and any(rule_hit(rule, t) for rule in _config.TWO_PERSON)
 
 
-# ---------- approval by inheritance (T-136) ----------
-# A worker's FOUND follow-up that isn't a feature is approved by the human approval of the task
-# that found it: it goes straight to ready with an `auto` stamp instead of waiting at proposed.
-# All of these must hold when it is filed, and `check` holds the stamp to them for as long as
-# the task is open:
-#   1. category: is bugfix, refactor or chore (empty or unknown reads as feature);
-#   2. its tier isn't human;
-#   3. its touches: is non-empty and no entry falls under a [[protect]] rule, whatever min_tier;
-#   4. its depth, the length of its source: chain of auto-approved tasks back to a human-approved
-#      root, is at most follow_up_depth (a follow-up of a human-approved task is depth 1; 0: off);
-#   5. approvals aren't signed (neither shared mode nor [signing]): a signed approval covers one
-#      task's digest, and a parent's signature can't vouch for a task that didn't exist when it
-#      was signed. Unless (T-486) the parent's signed brief delegates: its `follow_ups:` lists
-#      the follow-up's category, so the signature covers that intent. Then also: the parent is
-#      human-approved and its own approval verifies (every signature [[two_person]] asks for),
-#      so delegation reaches direct children only (an auto stamp holds no key to delegate with),
-#      and the follow-up itself matches no [[two_person]] rule;
-#   6. its Done when section isn't empty: nothing to work or review against otherwise.
+# ---------- approval by inheritance (T-136; one decision seam, T-562) ----------
+# A follow-up of a human-approved task (a worker's FOUND line, a diagnosis's fix, one fill gives
+# touches: to) may be covered by the human approval behind the task it came from: it then goes
+# straight to ready with an `auto` stamp instead of waiting at proposed. decide_inheritance is
+# the only place that decides whether it is, both when it is filed and, through approval_of, for
+# as long as its stamp is held to it (dispatch, `check`, the commit hook, signed verification, a
+# retry). It runs four rule classes in this order and stops at the first one that fails:
+#   1. structure (verdict invalid): the input can be judged at all. The tier is a known one, the
+#      parent exists and its source: chain doesn't loop, and an `auto` stamp the task already
+#      carries names its category: and its source:.
+#   2. exclusion (hard exclusions, needs_human): tier human; no touches: declared; a touches:
+#      entry under a [[protect]] rule, whatever min_tier; an empty Done when (nothing to work or
+#      review against); in shared mode a [[two_person]] rule (its own approvers sign it).
+#   3. authority (needs_human): the mandate reaches it. Where approvals are signed (shared mode or
+#      [signing]) a signature covers one task's digest and can't vouch for a task that didn't exist
+#      when it was signed, unless (T-486) the parent's signed brief delegates: its `follow_ups:`
+#      lists the follow-up's category, and the parent was approved by a human (an auto stamp holds
+#      no key to delegate with, so delegation reaches direct children only). Then the parent's own
+#      approval holds (approval_of), in a signed mode its signed approval verifies (every signature
+#      [[two_person]] asks for), and the follow-up is at most follow_up_depth follow-ups from its
+#      human-approved root (a follow-up of a human-approved task is depth 1; 0: off).
+#   4. intent (needs_human): category: is bugfix, refactor or chore (empty or unknown reads as
+#      feature, which a human approves).
+# Invariants: `needs_human` only says no existing mandate covers the task. It is never a ban: the
+# task waits at proposed for a human, as any new task does. The decision is deterministic over the
+# task, its parent chain, the config and verified signatures. Category, the one intent class today,
+# is an agent's label (as a richer intent class may be later): it is input to the decision, never
+# authority. It runs last, so it can't override an exclusion, and like every class it can only stop
+# inheritance; nothing but a human approval up the chain grants it.
 # The guard refuses an agent's edit to category: or touches: of an auto-approved task, so a
 # follow-up can't be relabelled or widened after it was approved, and any agent write of
 # `follow_ups:`, so only a human delegates (and, being in the digest, re-signs to change it).
 
 AUTO_CATEGORIES = ("bugfix", "refactor", "chore")
+INHERIT, NEEDS_HUMAN, INVALID = "inherit", "needs_human", "invalid"  # decide_inheritance's verdicts
+RULE_CLASSES = ("structure", "exclusion", "authority", "intent")  # the order it runs them in
 AUTO_STAMP = re.compile(r"^auto (\S+) follow-up of (T-\d+) \(root (T-\d+), (.*)\)$")
 FOLLOW_UPS_KEY = "follow_ups"  # T-486: the frontmatter key; written by a human only
 
@@ -1507,7 +1716,7 @@ def preset_follow_ups(meta, opt_out=False):
     Invariants: the config only presets what is written, the field in the brief digest is what a
     signature delegates by, so a human who narrows or deletes it before approving signs that, and
     the field is written in unsigned local mode too (inert there, kept for a later switch to
-    signing). A preset task is a feature, which auto_problem never lets inherit approval, so a
+    signing). A preset task is a feature, which decide_inheritance never lets inherit approval, so a
     preset never lands on an auto-stamped task (what `check` flags); one filed with no category
     that fill later labels and found.inherit_after_fill approves loses the preset then. The list
     holds only AUTO_CATEGORIES (configure refuses anything else)."""
@@ -1536,43 +1745,157 @@ def is_auto(t):
     return str(t.get("approved") or "").startswith("auto ")
 
 
-def auto_problem(t, parent=None):
-    """Why t, as filed, can't be approved by inheritance (conditions 1, 2, 3, 5 and 6), or None.
-    parent: the task its source: names, whose `follow_ups:` may delegate in a signed mode (5);
-    whether the parent's own approval holds is approval_of's and auto_approval's to check."""
+class Reason(collections.namedtuple("Reason", "code rule text")):
+    """One rule that stopped inheritance: a stable machine-readable `code` (e.g. `protected_touch`),
+    the `rule` class it belongs to (one of RULE_CLASSES) and the `text` a human reads."""
+    __slots__ = ()
+
+
+class Inheritance(collections.namedtuple(
+        "Inheritance", "verdict reasons parent category mode delegated protect root depth max_depth stamp record")):
+    """What decide_inheritance decided about one follow-up.
+    verdict: INHERIT, NEEDS_HUMAN (no existing mandate covers it: it waits at proposed, not a ban) or
+      INVALID (malformed: it can't be judged, so it waits at proposed too).
+    reasons: the Reasons that stopped it, all of one rule class, in rule order; () when it inherits.
+    The rest explain the rule dimensions as far as the decision read them, None where it didn't get
+    that far: parent (its ID), category (as written), mode (signed_mode()), delegated (the parent's
+    `follow_ups:`), protect ((touch, pattern) of every [[protect]] hit), root and depth (its
+    human-approved root and its depth below it), max_depth (follow_up_depth).
+    stamp and record, set only when it inherits: the `approved:` text it is filed with now, and the
+    extra fields of its `approved` history row (in a signed mode: which category the parent's
+    `follow_ups:` delegated under which signed digest)."""
+    __slots__ = ()
+
+    def __bool__(self):
+        # A tuple of 12 fields is always truthy, so `if decide_inheritance(...)` would approve
+        # everything. Callers read .inherits (or .verdict); this makes the slip fail loudly.
+        raise TypeError("an Inheritance has no truth value: read .inherits or .verdict")
+
+    @property
+    def inherits(self):
+        return self.verdict == INHERIT
+
+    @property
+    def rule(self):
+        """The rule class that stopped it, or None when it inherits."""
+        return self.reasons[0].rule if self.reasons else None
+
+    @property
+    def codes(self):
+        return tuple(r.code for r in self.reasons)
+
+    @property
+    def explanation(self):
+        """Why, for a human: its reasons joined, or what it inherits."""
+        if self.reasons:
+            return "; ".join(r.text for r in self.reasons)
+        return (f"a {self.category} follow-up of {self.parent} at depth {self.depth} of {self.max_depth} "
+                f"from {self.root}" + (f", delegated by {self.parent}'s `follow_ups:`" if self.mode else ""))
+
+
+def decide_inheritance(t, parent, tasks, apr=None, _seen=()):
+    """Does the human approval behind `parent` already cover follow-up t (T-562)? The one place
+    that decides approval by inheritance; see the rules above. Returns an Inheritance.
+    t: the follow-up, as it is filed or as it stands (an `auto` stamp it carries must name it);
+    parent: the task its source: names, or None when there is none; tasks: the tasks its parent's
+    source: chain runs through; apr: an Approvals to verify signatures with in a signed mode, or
+    None to read them only once the decision needs them. Reads nothing an agent writes as
+    authority. Malformed input (an unknown tier, no parent, a source: loop, an unreadable stamp or
+    one that names another category or parent) is INVALID."""
     cat = str(t.get("category") or "").strip()
     mode = signed_mode()
-    if mode and (parent is None or cat not in delegated(parent)):
-        return f"{mode}: approvals must be signed by an approver" + (
-            f", and {parent['id']}'s brief delegates no {cat or '(empty)'} follow-ups (`follow_ups:`)"
-            if parent is not None else "")
-    if mode and is_auto(parent):
-        return (f"{mode}: its parent {parent['id']} was approved by inheritance, so its `follow_ups:` "
-                f"delegates nothing (only a signed approval does)")
-    if mode and two_person(t):
-        return f"{mode}: it matches a [[two_person]] rule, so its own approvers sign it"
-    if cat not in AUTO_CATEGORIES:
-        return f"category {cat or '(empty)'} is a feature: a human approves it"
-    if t.get("tier") not in TIERS or t.get("tier") == "human":
-        return f"tier {t.get('tier')}"
+    known = dict(parent=parent.get("id") if parent else None, category=cat, mode=mode,
+                 delegated=tuple(delegated(parent)) if parent else (), protect=None, root=None, depth=None,
+                 max_depth=_config.FOLLOW_UP_DEPTH, stamp=None, record=None)
+
+    def stop(verdict, rule, *reasons):  # every refusal names at least one rule of one class
+        assert verdict != INHERIT and reasons and rule in RULE_CLASSES
+        return Inheritance(verdict, tuple(Reason(code, rule, text) for code, text in reasons), **known)
+
+    # 1. structure: each rule reads what the one before it established, so the first failure stops it
+    source = str(t.get("source") or "").strip()
+    stamp = str(t.get("approved") or "").strip()
+    m = AUTO_STAMP.match(stamp) if is_auto(t) else None
+    if is_auto(t) and not m:
+        return stop(INVALID, "structure", ("unreadable_stamp", f"can't read the auto stamp {stamp!r}"))
+    if t.get("id") in _seen:
+        return stop(INVALID, "structure", ("source_loop", "its source: chain loops"))
+    if m and m[1] != cat:
+        return stop(INVALID, "structure", ("stamp_category", f"stamped as a {m[1]} follow-up, but category is "
+                                                             f"{t.get('category') or '(empty)'}"))
+    if m and m[2] != source:
+        return stop(INVALID, "structure", ("stamp_parent", f"stamped as a follow-up of {m[2]}, but source is "
+                                                           f"{t.get('source') or '(empty)'}"))
+    if parent is None:
+        return stop(INVALID, "structure", ("no_parent", f"its parent {source or '(none)'} doesn't exist"))
+    if t.get("tier") not in TIERS:
+        return stop(INVALID, "structure", ("unknown_tier", f"tier {t.get('tier')}"))
+
+    # 2. hard exclusions: every one that applies; nothing after them can override them
     touches = [str(x).strip() for x in t.get("touches") or [] if str(x).strip()]
+    known["protect"] = tuple((x, p) for pr in _config.PROTECT for x in touches for p in pr["touches"]
+                             if _config.protect_hit(x, p))
+    out = []
+    if t.get("tier") == "human":
+        out.append(("human_tier", "tier human"))
     if not touches:
-        return "no touches: declared"
-    for pr in _config.PROTECT:
-        hit = next(((x, p) for x in touches for p in pr["touches"] if _config.protect_hit(x, p)), None)
-        if hit:
-            return f"touches {hit[0]} (protect {hit[1]})"
+        out.append(("no_touches", "no touches: declared"))
+    if known["protect"]:  # the first hit, in [[protect]] rule order, as before T-562
+        out.append(("protected_touch", "touches {} (protect {})".format(*known["protect"][0])))
     if not sections(t.get("_body") or "", "done when").strip():
-        return "no Done when: a human writes or approves one"
-    return None
+        out.append(("no_done_when", "no Done when: a human writes or approves one"))
+    if mode and two_person(t):
+        out.append(("two_person", f"{mode}: it matches a [[two_person]] rule, so its own approvers sign it"))
+    if out:
+        return stop(NEEDS_HUMAN, "exclusion", *out)
+
+    # 3. authority, delegation and depth: each rule reads what the one before it established
+    pid = parent["id"]
+    if mode and cat not in delegated(parent):
+        return stop(NEEDS_HUMAN, "authority", ("undelegated", f"{mode}: approvals must be signed by an approver, "
+                                               f"and {pid}'s brief delegates no {cat or '(empty)'} follow-ups (`follow_ups:`)"))
+    if mode and is_auto(parent):
+        return stop(NEEDS_HUMAN, "authority", ("inherited_parent", f"{mode}: its parent {pid} was approved by "
+                                               f"inheritance, so its `follow_ups:` delegates nothing (only a signed approval does)"))
+    root, depth, why = approval_of(parent, tasks, _seen + (t.get("id"),), apr)
+    if why:
+        return stop(NEEDS_HUMAN, "authority", ("parent_unapproved", f"its parent {pid} isn't approved ({why})"))
+    known.update(root=root, depth=depth + 1)
+    if mode:
+        apr = apr or _gitops.approvals()
+        why = signed_problem(parent, apr)  # T-486: a human-approved parent, so no recursion
+        if why:
+            return stop(NEEDS_HUMAN, "authority", ("parent_unverified",
+                                                   f"its parent {pid}'s signed approval doesn't verify ({why})"))
+    if depth + 1 > _config.FOLLOW_UP_DEPTH:
+        return stop(NEEDS_HUMAN, "authority", ("depth", f"depth {depth + 1} is past follow_up_depth = "
+                                                        f"{_config.FOLLOW_UP_DEPTH}"))
+
+    # 4. intent: the category an agent labelled it with; it can only stop inheritance, never grant it
+    if cat not in AUTO_CATEGORIES:
+        return stop(NEEDS_HUMAN, "intent", ("feature", f"category {cat or '(empty)'} is a feature: a human approves it"))
+
+    record = {}
+    if mode:
+        who = apr.signers(parent)
+        key = _gitops.brief_key(parent)
+        by = f"{' and '.join(n for _, n, _ in who)} {max(d for _, _, d in who)}"
+        by += f", delegated {cat} by follow_ups: of {_gitops.shown(key)}"
+        record = {"delegated": cat, "parent_digest": key}
+    else:
+        root_task = parent if root == pid else tasks.get(root) or {}
+        by = re.sub(r"\s*sha256(?:v2)?:\S+\s*$", "", str(root_task.get("approved") or "")).strip()
+    return Inheritance(INHERIT, (), **{**known, "stamp": f"auto {cat} follow-up of {pid} (root {root}, {by})",
+                                         "record": record})
 
 
 def approval_of(t, tasks, _seen=(), apr=None):
     """How t's approval stands: (root ID, depth, None) when it holds, depth 0 for a human stamp
     and n for an `auto` stamp n follow-ups from its human-approved root; else (None, None, why).
-    An auto stamp holds only if the task as filed meets conditions 1-6, it names the task's
-    source: as its parent and category: as its category, and that parent's approval holds too
-    (in a signed mode: its signed approval verifies, asked of `apr` or of approvals read now)."""
+    A stamp on a proposed task approves nothing. An auto stamp holds exactly while
+    decide_inheritance says t, as it stands, inherits from the parent its stamp and source: name
+    (asking `apr`, or approvals read now, in a signed mode): this is how dispatch, `check`, the
+    commit hook, signed verification and a retry hold the stamp to that one decision."""
     stamp = str(t.get("approved") or "").strip()
     if not stamp:
         return None, None, "not approved"
@@ -1580,57 +1903,8 @@ def approval_of(t, tasks, _seen=(), apr=None):
         return None, None, "it is proposed"
     if not is_auto(t):
         return t.get("id"), 0, None
-    m = AUTO_STAMP.match(stamp)
-    if not m:
-        return None, None, f"can't read the auto stamp {stamp!r}"
-    if t.get("id") in _seen:
-        return None, None, "its source: chain loops"
-    cat, parent = m[1], m[2]
-    if cat != str(t.get("category") or "").strip():
-        return None, None, f"stamped as a {cat} follow-up, but category is {t.get('category') or '(empty)'}"
-    if parent != str(t.get("source") or "").strip():
-        return None, None, f"stamped as a follow-up of {parent}, but source is {t.get('source') or '(empty)'}"
-    why = auto_problem(t, tasks.get(parent))
-    if why:
-        return None, None, why
-    if parent not in tasks:
-        return None, None, f"its parent {parent} doesn't exist"
-    root, depth, why = approval_of(tasks[parent], tasks, _seen + (t.get("id"),), apr)
-    if why:
-        return None, None, f"its parent {parent} isn't approved ({why})"
-    why = signed_problem(tasks[parent], apr)  # T-486: a human-approved parent, so no recursion
-    if why:
-        return None, None, f"its parent {parent}'s signed approval doesn't verify ({why})"
-    if depth + 1 > _config.FOLLOW_UP_DEPTH:
-        return None, None, f"depth {depth + 1} is past follow_up_depth = {_config.FOLLOW_UP_DEPTH}"
-    return root, depth + 1, None
-
-
-def auto_approval(t, parent, tasks, apr=None):
-    """Is t, a follow-up `parent` found, approved by inheritance as it is filed? (stamp, root ID,
-    depth, extra history fields), or None when it waits at proposed for a human. tasks: the
-    ancestors to walk. In a signed mode the stamp names the approvers whose signatures verify on
-    the parent and the parent's signed digest, and the extra fields say which category the
-    parent's `follow_ups:` delegated under which digest, so a review can hold what landed to it."""
-    if auto_problem(t, parent):
-        return None
-    root, depth, why = approval_of(parent, tasks, apr=apr)
-    if why or depth + 1 > _config.FOLLOW_UP_DEPTH:
-        return None
-    extra = {}
-    if signed_mode():
-        apr = apr or _gitops.approvals()
-        if signed_problem(parent, apr):
-            return None
-        who = apr.signers(parent)
-        key = _gitops.brief_key(parent)
-        by = f"{' and '.join(n for _, n, _ in who)} {max(d for _, _, d in who)}"
-        by += f", delegated {t['category']} by follow_ups: of {_gitops.shown(key)}"
-        extra = {"delegated": t["category"], "parent_digest": key}
-    else:
-        root_task = parent if root == parent.get("id") else tasks.get(root) or {}
-        by = re.sub(r"\s*sha256(?:v2)?:\S+\s*$", "", str(root_task.get("approved") or "")).strip()
-    return f"auto {t['category']} follow-up of {parent['id']} (root {root}, {by})", root, depth + 1, extra
+    d = decide_inheritance(t, tasks.get(str(t.get("source") or "").strip()), tasks, apr, _seen)
+    return (d.root, d.depth, None) if d.inherits else (None, None, d.explanation)
 
 
 def follow_ups(t, tasks, open_only=True):
@@ -2314,11 +2588,19 @@ def _parse_crux_flag(text):
     return Crux(" ".join(" | ".join(head).split()), settled)
 
 
+def _refuse_breaks(name, text):
+    """Refuse text that isn't one line: a frontmatter value is written as one line, and a line break
+    (anything str.splitlines splits at) would start a line of its own and break the file (T-543, T-557)."""
+    if text and text.splitlines() != [text]:
+        raise SystemExit(f"{name} takes one line: no line breaks")
+
+
 def new(args):
     why, when_done = getattr(args, "why", None), getattr(args, "when_done", None)
     if args.kind == "task" and (why is not None or when_done is not None):
         raise SystemExit("--why and --when-done are for `ergon new epic` only: a task has no Why or When it's done")
-    if args.kind == "epic":  # asked before the lock: a person at a prompt must not hold up dispatch
+    if args.kind == "epic":  # checked before the prompt below, so a refused title asks nothing and writes nothing
+        _refuse_breaks("title", args.title)
         why, when_done = ask_epic(args.title, why, when_done)
     with _gitops.state_lock():  # read, then write state: one at a time
         _file_new(args, why, when_done)
@@ -2330,7 +2612,11 @@ def _file_new(args, why, when_done):
             raise SystemExit(f"--tier must be one of {TIERS}")
         if args.category and args.category not in CATEGORIES:
             raise SystemExit(f"--category must be one of {CATEGORIES}")
-        opts = [o for o in (" ".join(str(x).split()) for x in getattr(args, "option", None) or []) if o]
+        # The title and --source are written as one frontmatter line each; a line break
+        # (anything str.splitlines splits at) would start a line of its own and break the file.
+        _refuse_breaks("title", args.title)
+        _refuse_breaks("--source", args.source)
+        opts =[o for o in (" ".join(str(x).split()) for x in getattr(args, "option", None) or []) if o]
         crux = _parse_crux_flag(" ".join(str(getattr(args, "crux", None) or "").split()))
         feature = category({"category": args.category}) == "feature"
         agent_feature = _gates.in_agent_shell() and feature
@@ -2458,9 +2744,7 @@ def import_issue(args):
     if str(issue.get("state", "")).upper() == "CLOSED":
         print(f"note: {ref} is closed on GitHub")
     title = re.sub(r"\s+", " ", issue.get("title") or f"Issue {ref}").strip()
-    title = re.sub(r"(?<=\s)#", "", title)  # ` #` starts a comment in frontmatter
-    if title.startswith("[") and title.endswith("]"):  # would parse as a list
-        title = title[1:-1].strip()
+    # `#` and a leading `[` stay: render quotes the value, so it reads back as written (T-544)
     if len(title) > 70:
         title = title[:69].rstrip() + "…"
     with _gitops.state_lock():
@@ -2797,8 +3081,8 @@ def record_problem(t, trail):
     """Why history (`trail`: t's own rows, in order) has no record of t's stamp or of its ending, or
     None. A tripwire for local mode without [signing], not proof: anyone with a shell can append a row
     as easily as write a stamp (signing is the real fix). Invariants: a task with no `created` row
-    predates history and is never flagged; an `auto` stamp is checked elsewhere (auto_problem /
-    approval_of), not here. A done or dropped task's approval is recorded after the fact by
+    predates history and is never flagged; an `auto` stamp is checked elsewhere (approval_of /
+    decide_inheritance), not here. A done or dropped task's approval is recorded after the fact by
     `ergon approve <ID>` (gates.ratify_due, T-452)."""
     if t.get("status") == "proposed" or not any(r.get("event") == "created" for r in trail):
         return None
@@ -2890,6 +3174,8 @@ def lint(warns=None):
     for t in epics.values():
         if fence_left_open(t.get("_body")):
             errs.append(f"{t['id']}: a code fence in its body is never closed; close it before approval")
+        if html_left_open(t.get("_body")):
+            errs.append(f"{t['id']}: an HTML block (`<!--`, `<pre>`, ...) in its body is never closed; close it before approval")
     for t in tasks.values():
         where = t["id"]
         if t["_path"].parent != task_home(t, epics):
@@ -2908,6 +3194,8 @@ def lint(warns=None):
             errs.append(f"{where}: verify: is one shell command, not a list; join the commands with `&&`")
         if fence_left_open(t.get("_body")):
             errs.append(f"{where}: a code fence in its body is never closed; close it before approval")
+        if html_left_open(t.get("_body")):
+            errs.append(f"{where}: an HTML block (`<!--`, `<pre>`, ...) in its body is never closed; close it before approval")
         # shared mode or [signing]: an open task's approval must verify (a signed commit from an approver
         # approving its current brief); the approved: stamp is only a copy
         why = apr.approval_problem(t) if apr and t.get("status") in _gitops.GATED else None
@@ -2979,6 +3267,8 @@ def lint(warns=None):
                 # T-320: refused at filing; afterwards code moves on, so a stale one only warns
                 warns += [f"{where}: ## Options: {why}" for why in precedent_problems(options(t)[0], _config.HOME)]
                 warns += [f"{where}: ## Options: {why}" for why in checked_problems(options(t)[0])]
+                if no_measures_warning(t):  # T-549: the human sees the missing decision data before approving
+                    warns.append(f"{where}: {no_measures_warning(t)}")
             if t.get("status") in NEEDS_APPROVAL and has_options(t) and options(t)[1] is None:
                 errs.append(f"{where}: {t['status']}, but its ## Options has no `Chosen:` line: a human chooses "
                             f"(`{choose_hint(t)}`) before a task is approved, so edit it back to proposed "
