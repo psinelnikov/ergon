@@ -281,6 +281,7 @@ harden: [T-050-20261101-120000]   # optional: a harden task; incident ids (stems
 harden_layer: static    # optional, with harden: the gate the proof runs (static, the default, or runtime); `learn` or a human writes it
 suppress_ok: [pkg/__init__.py]   # optional: files this task may add a suppression marker to (a re-export's `# noqa: F401`); a human writes it
 verify: make test       # optional: replaces the runtime gate's command for this task; a human writes it
+report_only: yes  # optional: may end done, no commit
 prove: no               # optional: skip the red-on-base proof (mechanical tasks); a human writes it
 cod: 60                 # optional, 0-100 cost of delay: written by `ergon grade` (absent counts as 50)
 cod_why: one line       # optional, why that grade: written by `ergon grade`

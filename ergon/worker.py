@@ -362,6 +362,7 @@ def gates_text(t):
                                          f"it, or this is a harden task whose approved touches: names it") if sup else "")
     return (weak + (_prompts.WORKER_GATES.format(cmds="\n".join(f"- {layer}: `{cmd}`" for layer, cmd in cmds)) if cmds else "")
             + (_prompts.WORKER_PROVE.format(patterns=", ".join(f"`{p}`" for p in _config.TESTS)) if not _prove.prove_skip(t) else "")
+            + (_prompts.WORKER_REPORT_ONLY if str(t.get("report_only", "")).strip().lower() in _tasks.YES else "")
             + _harden.harden_text(t))
 
 

@@ -76,6 +76,11 @@ Before landing, dispatch runs these gates in the worktree, in order, stopping at
 Run them yourself before `RESULT: done`.
 """
 
+WORKER_REPORT_ONLY = """
+This task is `report_only: yes`: its output is your report, not a change. You may end `RESULT: done`
+with nothing committed. If you do commit, the subject must still end with this task's ID.
+"""
+
 WORKER_PROVE = """
 After the gates pass, if this branch adds or changes test files ({patterns}), dispatch runs the
 runtime gate on the base with only those files from the branch overlaid: it must go red. A test

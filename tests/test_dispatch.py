@@ -3745,6 +3745,25 @@ class TestReportOnly(DispatchProject):
         self.assertNotIn("task/T-001", sh("git", "branch", "--list", "task/T-001", cwd=self.root).stdout)
         self.assertFalse((self.root / ".claude" / "worktrees" / "T-001").exists())
 
+    def prompt_of(self, report_only):
+        """The prompt the worker got: REPORT_WORKER is replaced by one that saves argv[-1]."""
+        bindir = Path(self.tmp.name) / "bin"
+        out = Path(self.tmp.name) / "prompt.txt"
+        (bindir / "claude").write_text(f"#!{sys.executable}\nimport sys, json\n"
+                                       f"open({str(out)!r}, 'w').write(sys.argv[-1])\n"
+                                       "print(json.dumps({'result': 'RESULT: blocked — testing'}))\n")
+        self.task(report_only=report_only)
+        self.ergon("dispatch")
+        return out.read_text()
+
+    def test_the_prompt_tells_a_report_only_worker_it_may_commit_nothing(self):
+        text = self.prompt_of(report_only=True)
+        self.assertIn("may end `RESULT: done`\nwith nothing committed", text)
+        self.assertIn("subject must still end with this task's ID", text)
+
+    def test_the_prompt_of_an_ordinary_task_has_no_report_only_text(self):
+        self.assertNotIn("report_only", self.prompt_of(report_only=False))
+
     def test_an_ordinary_task_without_a_commit_is_refused(self):
         self.task(report_only=False)
         out = self.ergon("dispatch").stdout
