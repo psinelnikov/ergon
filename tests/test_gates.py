@@ -2777,6 +2777,15 @@ class TestTaskFileShellWrites(Project):
                              f"echo x >& {F}", f"exec 3<>{F}", f"bash -c 'cat x 1> {F}'",
                              f"cd tasks/items && cat x 1> T-1-x.md"])
 
+    def test_sed_in_place_in_any_spelling_is_refused_and_reads_pass(self):
+        F = self.F
+        self.assert_refused([f"sed -Ei 's/a/b/' {F}", f"sed -e 's/a/b/' -i {F}",
+                             f"sed --in-place 's/a/b/' {F}", f"sed --in-place=.bak 's/a/b/' {F}",
+                             f"sed -i 's/a/b/' {F}"])
+        for cmd in (f"sed -n 1p {F}", f"sed -E 's/a/b/' {F}", f"sed -n '/-i/p' {F}"):
+            with self.subTest(cmd=cmd):
+                self.assertNotIn(self.MSG, self.reason(cmd))
+
     def test_writers_missing_from_the_list_are_refused(self):
         F = self.F
         self.assert_refused([f"dd if=new.md of={F}", f"sort -o {F} new.md", f"sort new.md -uo {F}",
