@@ -2608,6 +2608,24 @@ class TestPluginGuardMatcher(unittest.TestCase):
         self.assertEqual(len(guard), 1)
         self.assertEqual(guard[0]["matcher"], GUARD_TOOLS)
 
+    def test_plugin_guard_fails_open_and_its_docs_say_so(self):
+        """T-548: the plugin's interactive guard runs bare, so when its process dies (a kill, a crash:
+        any exit but 0 or 2, which Claude Code reads as a non-blocking error) the call runs. A human
+        chose that over worker.fail_closed's wrapper (T-521): in their own session a broken Python
+        must not refuse every edit. Invariant pinned here: the command and skills/ergon/approval.md
+        agree, so wrapping the command, or dropping the doc's words, fails until the other follows."""
+        from ergon.worker import GUARD_DIED
+        hooks = json.loads((ERGON.parent / "hooks" / "hooks.json").read_text())["hooks"]["PreToolUse"]
+        cmd = next(h["command"] for m in hooks for h in m["hooks"] if "hook guard" in h["command"])
+        for wrapper in ("||", "exit 2", GUARD_DIED):
+            self.assertNotIn(wrapper, cmd)
+        doc = (ERGON.parent / "skills" / "ergon" / "approval.md").read_text()
+        rule = next(b for b in doc.split("\n- ") if "PreToolUse hook (`ergon hook guard`)" in b)
+        rule = " ".join(rule.split())
+        self.assertIn("fails open", rule)
+        self.assertIn("killed", rule)
+        self.assertIn("worker.fail_closed", rule)
+
 
 class TestWorkerSandbox(Project):
     """T-464: a worker's --settings turn on Claude Code's sandboxed Bash, with a write allowlist (cwd is

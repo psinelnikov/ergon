@@ -97,8 +97,10 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   `pushurl`, `url.<base>.insteadOf`, by `git config`, `-c`, `--config-env` or `GIT_CONFIG_*`), or change `branch.<trunk>.remote` / `merge` (`git branch -u`, `git push -u`, `git config`, `-c` / `GIT_CONFIG_*`),
   `approve`/`reject`/`close`/`accept`/`answer`/`pin`/`choose`/`review -i`, and touching
   `CLAUDECODE`/`AI_AGENT`.
-  Its Stop hook runs `check` once before a session ends. All of it is a speed bump, not security.
-  Bypassing it breaks this rule. (The guard refuses edits to `pin:` as well.)
+  Its Stop hook runs `check` once before a session ends. All of it is a speed bump, not security,
+  and it fails open: if the guard crashes, or its process is killed or exits with any status but 0
+  or 2, Claude Code runs the call it would have refused (T-548). The guard dispatch gives a worker
+  fails closed instead (`worker.fail_closed`, T-521). Bypassing it breaks this rule. (The guard refuses edits to `pin:` as well.)
 - **An agent never edits code outside an approved task's worktree.** Code changes through a task:
   file it with `ergon new task`, wait for a human to approve it, and it is worked in its own
   worktree (dispatch makes one per task, `ergon start` one per epic). In the trunk's checkout the
