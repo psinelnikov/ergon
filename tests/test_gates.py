@@ -1599,6 +1599,29 @@ class TestSignedLocal(DispatchProject):
         out = self.ergon("check", check=False).stdout
         self.assertNotIn("T-001:", out)
 
+    def test_a_reject_signs_what_it_writes_onto_files_changed_meanwhile(self):
+        """T-553: reject writes onto each file as it reads under the lock, even a brief changed meanwhile,
+        and its signed decisions (the drop's ended_digest, the send-back's sent_back_digest) are over what
+        it wrote, so both verify."""
+        self.ergon("new", "task", "Two", "--tier", "haiku")
+        self.held("T-001")
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        r = meanwhile(self, [(one, *PREP_FIELD), (one, None, PREP_NOTE), (two, None, PREP_NOTE),
+                             (two, "## What\n", "## What\nRewritten meanwhile.\n")],
+                      "reject", "T-001", "T-002", "--reason", "add a test")
+        self.assertIn("dropped 1, sent 1 back to ready", r.stdout, r.stdout + r.stderr)
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["ready", "dropped"])
+        self.assertIn("\ncod: 42\n", one.read_text())
+        self.assertIn("Rewritten meanwhile.", two.read_text())
+        for f in (one, two):
+            self.assertIn(PREP_NOTE.strip(), f.read_text())
+        (msg,) = self.decisions()  # one signature over the whole rejection: drops first, then send-backs
+        self.assertEqual([x.split()[:2] for x in msg.splitlines()[1:]], [["reject", "T-002"], ["reject", "T-001"]])
+        out = self.ergon("check", check=False).stdout
+        self.assertNotIn("T-001:", out)
+        self.assertNotIn("T-002:", out)
+        self.counts("T-001")
+
     def test_one_signature_covers_every_task_one_approve_names(self):
         self.ergon("new", "task", "Two", "--tier", "haiku")
         self.approve("T-001", "T-002")
@@ -2368,37 +2391,41 @@ class TestCloseFinishesEpicUnderLock(DispatchProject):
         self.assertIn("status: done", (epic / "EPIC.md").read_text())
 
 
-# T-514: runs ergon with gates.human_gate wrapped, so that once the human has answered, each edit in
-# argv[2] (JSON [[path, old, new]]: replace old's first match by new, or append new when old is null)
-# is made to the task files, as another writer (dispatch's prep running fill, grade and tag; a `set`;
-# a hand edit) would make it while the human reads the prompt, before the command takes the lock.
+# T-514: runs ergon with gates.ask wrapped, so that once the human has answered the first prompt
+# containing argv[3] (human_gate's "[y/N]"; T-553: review -i's "reason: "), each edit in argv[2] (JSON
+# [[path, old, new]]: replace old's first match by new, or append new when old is null) is made to the
+# task files, as another writer (dispatch's prep running fill, grade and tag; a `set`; a hand edit)
+# would make it while the human reads the prompt, before the command takes the lock.
 MEANWHILE = textwrap.dedent('''
     import json, sys
     from pathlib import Path
     sys.path.insert(0, sys.argv[1])
-    edits = json.loads(sys.argv[2])
-    sys.argv = ["ergon"] + sys.argv[3:]
+    edits, after = json.loads(sys.argv[2]), sys.argv[3]
+    sys.argv = ["ergon"] + sys.argv[4:]
     from ergon import cli, gates
-    real = gates.human_gate
-    def gate(prompt):
-        ok = real(prompt)
-        for path, old, new in edits:
-            text = Path(path).read_text()
-            assert old is None or old in text, (old, text)
-            Path(path).write_text(text + new if old is None else text.replace(old, new, 1))
-        return ok
-    gates.human_gate = gate
+    real = gates.ask  # human_gate asks through it too
+    def ask(prompt):
+        answer = real(prompt)
+        if after in prompt:
+            for path, old, new in edits:
+                text = Path(path).read_text()
+                assert old is None or old in text, (old, text)
+                Path(path).write_text(text + new if old is None else text.replace(old, new, 1))
+            edits.clear()  # once
+        return answer
+    gates.ask = ask
     cli.main()
 ''')
 PREP_FIELD = ("\nstatus: ", "\ncod: 42\nstatus: ")  # a field fill or grade writes, outside the brief digest
 PREP_NOTE = "\n- 2026-12-04 prep: written while the human read the prompt\n"
 
 
-def meanwhile(test, edits, *args, check=True):
-    """test's `ergon *args`, answering y, with `edits` [(path, old, new)] made just after the prompt."""
+def meanwhile(test, edits, *args, check=True, inp="y\n", after="[y/N]"):
+    """test's `ergon *args`, answering `inp`, with `edits` [(path, old, new)] made just after the
+    first prompt containing `after`."""
     plan = json.dumps([[str(p), old, new] for p, old, new in edits])
-    return sh(sys.executable, "-c", MEANWHILE, str(ERGON.parent), plan, *args, cwd=test.root, env=test.env,
-              inp="y\n", check=check)
+    return sh(sys.executable, "-c", MEANWHILE, str(ERGON.parent), plan, after, *args, cwd=test.root, env=test.env,
+              inp=inp, check=check)
 
 
 class TestWriteBackUnderLock(Project):
@@ -2474,6 +2501,63 @@ class TestWriteBackUnderLock(Project):
         self.assertNotIn("Closed ", one.read_text())
         self.assertIn(PREP_NOTE.strip(), two.read_text())
         self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "closed"], ["T-002"])
+
+    def test_reject_keeps_fields_and_notes_written_meanwhile(self):
+        """T-553: reject writes onto each file as it reads under the lock: a dropped proposed task and
+        one sent back from review keep what was written to them while the human read the prompt."""
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        stamp(two)
+        two.write_text(two.read_text().replace("\nstatus: ready\n", "\nstatus: review\n"))
+        r = meanwhile(self, [(f, *PREP_FIELD) for f in (one, two)] + [(f, None, PREP_NOTE) for f in (one, two)],
+                      "reject", "T-001", "T-002", "--reason", "not this way")
+        self.assertIn("dropped 1, sent 1 back to ready", r.stdout, r.stdout + r.stderr)
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["dropped", "ready"])
+        for f in (one, two):
+            self.assertIn("\ncod: 42\n", f.read_text())
+            self.assertIn(PREP_NOTE.strip(), f.read_text())
+        self.assertRegex(one.read_text(), r"\nRejected \d{4}-\d\d-\d\d: not this way\n")
+        self.assertIn("review: rejected by Tester: not this way", two.read_text())
+
+    def test_reject_leaves_out_a_task_whose_status_changed_meanwhile(self):
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        # T-001 was approved (a `set`, another terminal) while the human read the prompt
+        r = meanwhile(self, [(one, "\nstatus: proposed\n", "\nstatus: ready\n"), (two, None, PREP_NOTE)],
+                      "reject", "T-001", "T-002", "--reason", "no")
+        self.assertIn("left out, changed since you were shown it: T-001 (now ready)", r.stdout)
+        self.assertIn("dropped 1", r.stdout)
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["ready", "dropped"])
+        self.assertNotIn("Rejected ", one.read_text())
+        self.assertIn(PREP_NOTE.strip(), two.read_text())
+        self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "rejected"], ["T-002"])
+
+    def test_review_i_reject_writes_onto_the_file_as_it_reads_after_the_reason(self):
+        """T-553: review -i's reject does the same once the reason is given; a task whose status moved
+        meanwhile is left as its file says, and the walk goes on."""
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        r = meanwhile(self, [(one, *PREP_FIELD), (one, None, PREP_NOTE)], "review", "-i",
+                      inp="r\nnot now\nq\n", after="reason: ", check=False)
+        self.assertEqual(self.status("T-001"), "dropped", r.stdout + r.stderr)
+        self.assertIn("\ncod: 42\n", one.read_text())
+        self.assertIn(PREP_NOTE.strip(), one.read_text())
+        self.assertRegex(one.read_text(), r"\nRejected \d{4}-\d\d-\d\d: not now\n")
+        r = meanwhile(self, [(two, "\nstatus: proposed\n", "\nstatus: ready\n")], "review", "-i",
+                      inp="r\nnot now\nq\n", after="reason: ", check=False)
+        self.assertIn("left out, changed since you were shown it: T-002 (now ready)", r.stdout, r.stdout + r.stderr)
+        self.assertIn("nothing left to reject", r.stdout)
+        self.assertIn("T-003", r.stdout)  # it went on to the next one
+        self.assertEqual(self.status("T-002"), "ready")
+        self.assertNotIn("Rejected ", two.read_text())
+        self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "rejected"], ["T-001"])
+
+    def test_review_i_reject_of_an_epic_brief_keeps_its_notes_written_meanwhile(self):
+        self.ergon("new", "epic", "Unwanted")
+        epic = next((self.root / "tasks" / "epics").glob("E-001-*")) / "EPIC.md"
+        r = meanwhile(self, [(epic, None, PREP_NOTE)], "review", "-i", "--epic", "E-001",
+                      inp="r\nnot now\nq\n", after="reason: ", check=False)
+        text = epic.read_text()
+        self.assertIn("\nstatus: dropped\n", text, r.stdout + r.stderr)
+        self.assertIn(PREP_NOTE.strip(), text)
+        self.assertRegex(text, r"\nRejected \d{4}-\d\d-\d\d: not now\n")
 
 
 def claude_code_reads(r):

@@ -338,6 +338,13 @@ def reread(todo, changed, verb):
     return out
 
 
+def same_status(shown, now):
+    """reread's `changed` for close and reject: a decision on `shown` carries over to `now` while its
+    status is as shown. Its brief may differ (the prompt showed the task's line, or a brief whose
+    change doesn't undo dropping it): what the decision signs is the brief written, read under the lock."""
+    return "" if now["status"] == shown["status"] else f"now {now['status']}"
+
+
 def approve_changed(shown, now):
     """reread's `changed` for approve: why approving `shown` doesn't carry over to `now`, its file as
     it reads under the lock, or "" if it does. It does while the status and the brief digest
@@ -686,14 +693,16 @@ def review_brief(e, at, tasks, apr, tally):
             if not reason:
                 print("give a reason: a dropped brief keeps why it was dropped")
                 continue
-            e["status"] = "dropped"
-            e["_body"] = e["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
             with _gitops.state_lock():
                 if sign:
                     _shared.commit_pending()  # hand edits go in a commit of their own
-                try:  # [signing]: signed before it's written (T-229)
+                try:  # T-553: onto its file as it reads now, unless its status moved meanwhile
+                    e, = reread([e], same_status, "reject")
+                    e["status"] = "dropped"
+                    e["_body"] = e["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
+                    # [signing]: signed before it's written (T-229)
                     sig = _gitops.sign_decisions([("reject", e["id"], _gitops.ended_digest("reject", e))])
-                except SystemExit as err:  # nothing written: the brief is as it was
+                except SystemExit as err:  # nothing written: the brief is as its file says
                     e = _tasks.parse(e["_path"])
                     print(err)
                     continue
@@ -870,14 +879,16 @@ def review_interactive(args):
                 if not reason:
                     print("give a reason: a dropped task keeps why it was dropped")
                     continue
-                t["status"] = "dropped"
-                t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
                 with _gitops.state_lock():
                     if sign:
                         _shared.commit_pending()  # hand edits go in a commit of their own
-                    try:  # [signing]: signed before it's written (T-229)
+                    try:  # T-553: onto its file as it reads now, unless its status moved meanwhile
+                        t, = reread([t], same_status, "reject")
+                        t["status"] = "dropped"
+                        t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
+                        # [signing]: signed before it's written (T-229)
                         sig = _gitops.sign_decisions([("reject", t["id"], _gitops.ended_digest("reject", t))])
-                    except SystemExit as err:  # nothing written: the task is as it was
+                    except SystemExit as err:  # nothing written: the task is as its file says
                         t = _tasks.parse(t["_path"])
                         print(err)
                         continue
@@ -996,6 +1007,11 @@ def reject(args):
     with _gitops.state_lock():  # in shared mode, commits the change on the state branch, signed
         if sign:
             _shared.commit_pending()  # hand edits go in a commit of their own, not the signed one
+        # T-553 (as T-514 for approve and close): write onto each file as it reads now, not the copy
+        # shown at the prompt; one whose status moved meanwhile (dispatch landed it, a `set`) is left
+        # out. Its brief may differ: the signed decision below is over the brief written.
+        fresh = {t["id"]: t for t in reread(briefs + todo + back, same_status, "reject")}
+        briefs, todo, back = ([fresh[t["id"]] for t in ts if t["id"] in fresh] for ts in (briefs, todo, back))
         for t in briefs + todo:
             t["status"] = "dropped"
             t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {args.reason}\n"
@@ -1437,8 +1453,7 @@ def close(args):
         # T-514: write onto each file as it reads now, not the copy shown at the prompt; one whose
         # status moved meanwhile (dispatch landed it, a `set`) is left out. Its brief may differ:
         # the prompt showed the task, not its brief, and the signature below is over the brief written.
-        todo = reread(todo, lambda shown, now: "" if now["status"] == shown["status"] else f"now {now['status']}",
-                      "close")
+        todo = reread(todo, same_status, "close")
         for t in todo:
             t["status"] = args.as_
             t.pop("asking", None)
