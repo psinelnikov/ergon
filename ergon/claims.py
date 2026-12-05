@@ -87,6 +87,77 @@ def unclaim(tid, answered=None, push=False, limited=None):
             say_sync(f"{tid} back at {cur['status']}, not pushed yet: {err}")
 
 
+# ---------- parked tasks (T-526) ----------
+# A task the usage limit parked (`limited:`) or whose worker asked (`asking:`, then `answered:`)
+# resumes from what stays in the clone that ran it: its task branch and worktree, the worker's
+# session transcript, and its `limited` / `question` history rows (runs/ is local). The marks sync
+# to every clone, so in shared mode dispatch's Note names the clone that parked it, as a review
+# hold's does (`held: <user>@<host>`, T-065), and every other clone's dispatch leaves it alone.
+# Invariants:
+# - the hold is the `(held: …)` at the end of the task's latest park Note (`dispatch: limited: …`
+#   or `dispatch: asking: …`), added under the lock the park is written under, so it reaches other
+#   clones in the same state commit as the mark. An older Note's `held:` (a review hold's) never
+#   holds a later park, and a park Note without one (local mode, or before T-526) holds nothing:
+#   any clone may resume that task, as before.
+# - only a `limited:` or `answered:` task is held, so dropping its mark releases it to any clone,
+#   which starts it afresh: a human's `ergon set T-N status=ready` for a limited one (T-379), and
+#   for an answered one deleting the `answered:` line by hand and syncing (no command writes or
+#   drops that mark but `answer`, a launch and `close`; the answer stays in the Notes).
+# - clone_id() tells the clones apart (two checkouts of one user on one host share it), as it
+#   must for review holds.
+
+PARK_NOTE = re.compile(r"^- \d{4}-\d\d-\d\d dispatch: (?:limited|asking): .*$", re.M)
+PARK_HELD = re.compile(r" \(held: ([^\s)]+)\)\s*$")  # the end of a park Note, as hold_parked writes it
+
+
+def hold_parked(tid):
+    """Shared mode, under the state lock, right after dispatch parked tid (usage_limit.park_limited
+    or questions.park wrote its park Note): end that Note with `(held: <this clone>)`, which
+    parked_by reads back."""
+    cur = _tasks.load(_config.ITEMS)[tid]
+    body = cur["_body"]
+    parks = list(PARK_NOTE.finditer(body))
+    assert parks, f"{tid} has no park Note to name its clone in"  # the park was written under this lock
+    end = parks[-1].end()
+    cur["_body"] = body[:end].rstrip() + f" (held: {_tasks.clone_id()})" + body[end:]
+    _tasks.dump(cur, _tasks.TASK_KEYS)
+
+
+def release_text(tid, answered):
+    """How a human lets any clone start parked task tid afresh (see the invariants above)."""
+    if answered:
+        return (f"a human who deletes the `answered:` line from {tid}'s file and syncs lets any clone start it "
+                "afresh (the answer stays in its Notes)")
+    return f"a human's `ergon set {tid} status=ready` lets any clone start it afresh"
+
+
+def parked_by(t):
+    """The clone t's latest park Note names (`held: …`), or None (see the invariants above)."""
+    parks = list(PARK_NOTE.finditer(t.get("_body") or ""))
+    m = PARK_HELD.search(parks[-1][0]) if parks else None
+    return m[1] if m else None
+
+
+def parked_elsewhere(t):
+    """In shared mode, the other clone that holds task t, parked there by the usage limit or
+    answered after its worker asked there; None when any clone (or only this one) may resume it."""
+    if not _config.SHARED or not (_tasks.limited(t) or (t.get("status") == "ready" and t.get("answered"))):
+        return None
+    who = parked_by(t)
+    return who if who and who != _tasks.clone_id() else None
+
+
+def held_text(t, who):
+    """Why dispatch here leaves t alone: it is held on clone `who` (parked_elsewhere), and how a
+    human releases it."""
+    lim = _tasks.limited(t)
+    where = (f"the usage limit stopped {_usage_limit.limit_step_text(lim[1])} there" if lim
+             else "its worker asked there")
+    return (f"held on {who}: {where}, and its branch, worktree and session are in that clone, so only that "
+            f"clone's dispatch resumes it" + ("" if lim else " with the answer") + "; "
+            + release_text(t["id"], not lim))
+
+
 # A breakdown has no status to move, so its claim is a field on the epic: `breakdown: <user>@<host>
 # until <UTC deadline> (<nonce>)`, written and pushed before the agent launches, the way claim()
 # pushes a task's ready -> doing. The nonce makes each claim a different value, so when two clones

@@ -206,6 +206,7 @@ def run_dispatch(args):
     breaks, broken = [], set()  # this run's breakdowns (their info), and the epics they ran on
     bheld = {}  # shared mode: epic id -> the other dispatcher's breakdown claim last reported
     dheld = {}  # task id -> the other dispatcher's diagnosis claim last reported (T-373; local mode too, T-377)
+    pheld = {}  # shared mode: task id -> the other clone a parked task is held on, last reported (T-526)
     learns, learn_asked = [], set()  # this run's learn runs (their info), and the incidents they sent
     diags, diag_asked = [], set()  # this run's diagnoses (their info), and the blocks (diag_key) sent to one
     preps, prep_asked = [], set()  # this run's prep runs (their info), and the (step, id, brief digest) they saw stale
@@ -249,7 +250,7 @@ def run_dispatch(args):
         """A task is parked `blocked` with a `limited:` mark whose reset is still ahead."""
         for t in _tasks.load(_config.ITEMS).values():
             lim = _tasks.limited(t)
-            if lim and lim[0] > now:
+            if lim and lim[0] > now and not _claims.parked_elsewhere(t):  # one held elsewhere isn't ours to resume
                 return True
         return False
 
@@ -277,6 +278,14 @@ def run_dispatch(args):
             if (t["id"] in tried or (t["status"] != "ready" and not lim) or not _tasks.deps_done(t, tasks)
                     or (ids and t["id"] not in ids) or (args.tier and t["tier"] != args.tier)
                     or (args.epic and t.get("epic") != args.epic)):
+                continue
+            who = _claims.parked_elsewhere(t)
+            if who:  # T-526: parked or asked on another clone, which keeps what its resume needs
+                why = _claims.held_text(t, who)
+                if pheld.get(t["id"]) != who:  # once per holder, not per scan
+                    pheld[t["id"]] = who
+                    print(f"  held     {t['id']}  {why}", flush=True)
+                skipped[t["id"]] = why  # not in limited_until: it neither keeps --drain waiting nor counts as ours
                 continue
             if lim and lim[0] > now and not limit_free:  # limit_free: this scan's probe cleared it
                 limited_until[t["id"]] = lim[0]
@@ -1275,9 +1284,13 @@ def run_dispatch(args):
                         verdict, why = _landing.land(t, base, wt, branch, pubs)
                 if verdict == "asking":
                     _questions.park(t, info, wt, branch, pubs)
+                    if claims:  # T-526: the park Note names this clone, which keeps what the answer resumes
+                        _claims.hold_parked(t["id"])
                     print(f"  asking   {t['id']}  {why}: `ergon answer {t['id']}`")
                 elif verdict == "limited":
                     _usage_limit.park_limited(t, info, wt, branch, pubs, tier, info["resets_at"], escalated=why1 if up else None)
+                    if claims:  # T-526: and only this clone resumes it, from its branch, session and history row
+                        _claims.hold_parked(t["id"])
                     print(f"  limited  {t['id']}  {_usage_limit.limit_step_text(info.get('step'))} {why}; resumes at or after "
                           f"{_limits.clock(info['resets_at'])}")
                 elif verdict in ("done", "review"):
@@ -2104,7 +2117,8 @@ def run_dispatch(args):
         print(f"\npaused by low battery ({battery_wait[0]}%, discharging): launched nothing more. "
               "The next `ergon dispatch` once it charges or reaches "
               f"{_awake.BATTERY_LOW}% goes on")
-    held_back = sorted(i for i, t in _tasks.load(_config.ITEMS).items() if _tasks.limited(t)) if paused else []
+    held_back = sorted(i for i, t in _tasks.load(_config.ITEMS).items()
+                       if _tasks.limited(t) and not _claims.parked_elsewhere(t)) if paused else []
     if held_back:
         print(f"\npaused by the 5-hour limit until {_limits.clock(paused)}: {', '.join(held_back)}. "
               "The next `ergon dispatch` at or after then resumes them")
