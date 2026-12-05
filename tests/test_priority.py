@@ -71,6 +71,16 @@ class TestPriority(unittest.TestCase):
         order = sorted(ts.values(), key=lambda t: sort_key(t, ts))
         self.assertEqual([t["id"] for t in order], ["T-3", "T-4", "T-2", "T-1"])
 
+    def test_ids_order_numerically_past_999(self):
+        from ergon.priority import sort_key
+        from ergon.tasks import id_key
+        ts = self.mk({"id": "T-1000", "cod": 50}, {"id": "T-999", "cod": 50})
+        order = sorted(ts.values(), key=lambda t: sort_key(t, ts))
+        self.assertEqual([t["id"] for t in order], ["T-999", "T-1000"])
+        # Listings use id_key directly.
+        self.assertEqual(sorted(["E-1000", "E-999", "E-2"], key=id_key), ["E-2", "E-999", "E-1000"])
+        self.assertEqual(sorted(["T-x", "T-10", None], key=id_key), [None, "T-10", "T-x"])
+
     def test_equal_score_tie_breaks_on_tier_then_id(self):
         from ergon.priority import sort_key
         # haiku cod 20 -> 20; sonnet cod 60 -> 20
