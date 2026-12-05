@@ -673,6 +673,12 @@ print("BASE", base, wt)
             self.assertEqual(parse_found(f"FOUND: {t}\nRESULT: done"), [], t)
         self.assertEqual(len(parse_found("FOUND: none\nFOUND: Real — why\nDONE WHEN: x")), 1)
 
+    def test_parse_found_ignores_no_found_lines_sentinel(self):
+        from ergon.found import parse_found
+        for t in ("No FOUND lines.", "no found line", "No FOUND lines. Nothing to file"):
+            self.assertEqual(parse_found(f"FOUND: {t}\nRESULT: done"), [], t)
+        self.assertEqual(len(parse_found("FOUND: No FOUND lines in the log parse — x\nDONE WHEN: y")), 1)
+
     def test_parse_found_ignores_no_op_sentinel_with_prose(self):
         # T-533 ended with this prose after `FOUND: none` and no em dash: it was filed as T-535
         from ergon.found import parse_found
