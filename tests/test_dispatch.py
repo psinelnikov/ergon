@@ -57,6 +57,35 @@ class TestForkCli(Project):
         self.assertEqual(self.status("T-001"), "proposed", r.stdout)
 
 
+class TestDispatchInheritanceSeam(DispatchProject):
+    """T-562: dispatch holds an auto stamp to tasks.decide_inheritance (through approval_of), the same
+    ordered decision `check` uses: a stamped feature that also touches a protected path is skipped for
+    the hard exclusion, which runs before the category (the pre-T-562 rules named the category)."""
+    config = DispatchProject.config + '''
+        [[protect]]
+        touches = ["secrets/**"]
+        min_tier = "haiku"
+    '''
+
+    def test_dispatch_and_check_skip_a_stamp_the_seam_doesnt_hold(self):
+        self.ergon("new", "task", "Source", "--tier", "sonnet", "--touches", "src.py")
+        stamp(self.task_file("T-001"))
+        self.ergon("new", "task", "Fix", "--tier", "sonnet", "--category", "bugfix", "--touches", "a.py",
+                   "--source", "T-001")
+        f = self.task_file("T-002")
+        text = f.read_text().replace("status: proposed", "status: ready").replace("## Done when\n", "## Done when\n- ok\n", 1)
+        f.write_text(re.sub(r"(?m)^approved:.*$", "approved: auto bugfix follow-up of T-001 (root T-001, Tester 2026-01-01)",
+                            text))
+        self.assertIn("would run  T-002", self.ergon("dispatch", "--dry-run").stdout)
+        f.write_text(f.read_text().replace("bugfix", "feature").replace("touches: [a.py]", "touches: [secrets/k.py]"))
+        why = "touches secrets/k.py (protect secrets/**)"
+        out = self.ergon("dispatch", "--dry-run").stdout
+        self.assertIn(f"skipped  T-002  its auto approval doesn't hold: {why}", out)
+        self.assertNotIn("is a feature", out)
+        r = self.ergon("check", check=False)
+        self.assertIn(f"T-002: its `approved: auto …` stamp doesn't hold: {why}", r.stdout)
+
+
 class TestDispatch(DispatchProject):
     def test_dispatch_lands_on_both_sides(self):
         self.ergon("new", "task", "Private only", "--tier", "haiku")

@@ -2,6 +2,7 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import itertools
 import json
 import os
 import re
@@ -2927,3 +2928,473 @@ class TestFrontmatterRoundTrip(unittest.TestCase):
         self.assertEqual(read("'a # b' # c"), "a # b")
         self.assertEqual(read('"a # b"'), "a # b")
         self.assertEqual(read("'Don''t'"), "Don't")
+
+
+# ---------- T-562: decide_inheritance, the one seam that decides approval by inheritance ----------
+
+from unittest import mock  # noqa: E402
+
+from ergon import config as C, gitops as G, tasks as T  # noqa: E402
+
+PROTECT_SECRETS = [{"touches": ["secrets/**"], "min_tier": "haiku", "note": ""}]
+TWO_PERSON_SONNET = [{"tiers": ["sonnet"], "touches": []}]
+MODES = {"unsigned": dict(SHARED=None, SIGNING=None),
+         "signing": dict(SHARED=None, SIGNING={"approvers": ".ergon/approvers"}),
+         "shared": dict(SHARED={"remote": "r", "branch": "b", "approvers": "a"}, SIGNING=None)}
+
+
+def follow_up(tid="T-9", source="T-1", category="bugfix", tier="sonnet", touches=("a.py",), done="- ok",
+              approved="", status="proposed", follow_ups=None):
+    t = {"id": tid, "title": f"Task {tid}", "category": category, "tier": tier, "touches": list(touches),
+         "source": source, "approved": approved, "status": status,
+         "_body": f"\n## What\nx\n\n## Done when\n{done}\n\n## Notes\n"}
+    if follow_ups is not None:
+        t["follow_ups"] = list(follow_ups)
+    return t
+
+
+def chain(follow_ups=()):
+    """T-1 human-approved (follow_ups as given); T-2 its auto bugfix follow-up (depth 1), carrying the
+    same follow_ups (as `check` would flag); T-3 T-2's auto chore follow-up (depth 2); T-4 proposed
+    and unapproved; T-5 proposed with a stamp, which approves nothing."""
+    return {"T-1": follow_up("T-1", source="", category="feature", approved="Tester 2026-01-01 sha256:1a2b3c4d",
+                             status="done", follow_ups=follow_ups),
+            "T-2": follow_up("T-2", approved="auto bugfix follow-up of T-1 (root T-1, Tester 2026-01-01)",
+                             status="done", follow_ups=follow_ups),
+            "T-3": follow_up("T-3", source="T-2", category="chore", status="ready",
+                             approved="auto chore follow-up of T-2 (root T-1, Tester 2026-01-01)"),
+            "T-4": follow_up("T-4", source=""),
+            "T-5": follow_up("T-5", source="", approved="Tester 2026-01-01")}
+
+
+class FakeApprovals:
+    """Signed approvals as the seam asks them: the IDs in `good` have a verifying signature."""
+
+    def __init__(self, good=("T-1",)):
+        self.good = set(good)
+
+    def approval_problem(self, t):
+        return None if t["id"] in self.good else "no signed approval"
+
+    def signers(self, t):
+        return [("key", "Tester", "2026-01-01")] if t["id"] in self.good else []
+
+
+# The rules as they stood before T-562 (commit 7de63e7, tasks.auto_problem / approval_of / auto_approval),
+# frozen here with their prose cut to a word, so TestInheritanceParity can hold the seam to the same verdicts.
+def _old_auto_problem(t, parent=None):
+    cat = str(t.get("category") or "").strip()
+    mode = T.signed_mode()
+    if mode and (parent is None or cat not in T.delegated(parent)):
+        return "undelegated"
+    if mode and T.is_auto(parent):
+        return "inherited parent"
+    if mode and T.two_person(t):
+        return "two person"
+    if cat not in T.AUTO_CATEGORIES:
+        return "feature"
+    if t.get("tier") not in T.TIERS or t.get("tier") == "human":
+        return "tier"
+    touches = [str(x).strip() for x in t.get("touches") or [] if str(x).strip()]
+    if not touches:
+        return "no touches"
+    for pr in C.PROTECT:
+        if any(C.protect_hit(x, p) for x in touches for p in pr["touches"]):
+            return "protect"
+    if not T.sections(t.get("_body") or "", "done when").strip():
+        return "no done when"
+    return None
+
+
+def _old_approval_of(t, tasks, _seen=(), apr=None):
+    stamp = str(t.get("approved") or "").strip()
+    if not stamp:
+        return None, None, "not approved"
+    if t.get("status") == "proposed":
+        return None, None, "proposed"
+    if not T.is_auto(t):
+        return t.get("id"), 0, None
+    m = T.AUTO_STAMP.match(stamp)
+    if not m:
+        return None, None, "unreadable"
+    if t.get("id") in _seen:
+        return None, None, "loop"
+    cat, parent = m[1], m[2]
+    if cat != str(t.get("category") or "").strip():
+        return None, None, "category"
+    if parent != str(t.get("source") or "").strip():
+        return None, None, "source"
+    why = _old_auto_problem(t, tasks.get(parent))
+    if why:
+        return None, None, why
+    if parent not in tasks:
+        return None, None, "no parent"
+    root, depth, why = _old_approval_of(tasks[parent], tasks, _seen + (t.get("id"),), apr)
+    if why:
+        return None, None, "parent " + why
+    if T.signed_problem(tasks[parent], apr):
+        return None, None, "unverified"
+    if depth + 1 > C.FOLLOW_UP_DEPTH:
+        return None, None, "depth"
+    return root, depth + 1, None
+
+
+def _old_auto_approval(t, parent, tasks, apr=None):
+    if _old_auto_problem(t, parent):
+        return None
+    root, depth, why = _old_approval_of(parent, tasks, apr=apr)
+    if why or depth + 1 > C.FOLLOW_UP_DEPTH:
+        return None
+    extra = {}
+    if T.signed_mode():
+        if T.signed_problem(parent, apr):
+            return None
+        who = apr.signers(parent)
+        key = G.brief_key(parent)
+        by = f"{' and '.join(n for _, n, _ in who)} {max(d for _, _, d in who)}"
+        by += f", delegated {t['category']} by follow_ups: of {G.shown(key)}"
+        extra = {"delegated": t["category"], "parent_digest": key}
+    else:
+        root_task = parent if root == parent.get("id") else tasks.get(root) or {}
+        by = re.sub(r"\s*sha256(?:v2)?:\S+\s*$", "", str(root_task.get("approved") or "")).strip()
+    return f"auto {t['category']} follow-up of {parent['id']} (root {root}, {by})", root, depth + 1, extra
+
+
+class Seam(unittest.TestCase):
+    """Runs the seam in-process against in-memory tasks, with the config each test patches in."""
+    mode = "unsigned"
+
+    def setUp(self):
+        self.config(PROTECT=PROTECT_SECRETS, TWO_PERSON=[], FOLLOW_UP_DEPTH=3, **MODES[self.mode])
+        self.tasks = chain(["bugfix"])
+        self.apr = FakeApprovals() if self.mode != "unsigned" else None
+
+    def config(self, **kw):
+        p = mock.patch.multiple(C, **kw)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def decide(self, parent="T-1", **kw):
+        t = follow_up(source=parent, **kw)
+        return T.decide_inheritance(t, self.tasks.get(parent), self.tasks, self.apr)
+
+    def assert_stops(self, d, verdict, rule, *codes):
+        self.assertEqual((d.verdict, d.rule, d.codes), (verdict, rule, codes), d.explanation)
+        self.assertFalse(d.inherits)
+        self.assertIsNone(d.stamp)
+        self.assertEqual(d.explanation, "; ".join(r.text for r in d.reasons))
+
+
+class TestDecideInheritance(Seam):
+    """Unsigned local mode: the verdicts the T-136 rules give, as one structured decision."""
+
+    def test_a_bugfix_refactor_or_chore_inherits_and_says_what_it_inherits(self):
+        for cat in T.AUTO_CATEGORIES:
+            d = self.decide(category=cat)
+            self.assertEqual((d.verdict, d.reasons, d.rule), (T.INHERIT, (), None))
+            self.assertTrue(d.inherits)
+            self.assertEqual(d.stamp, f"auto {cat} follow-up of T-1 (root T-1, Tester 2026-01-01)")
+            self.assertEqual((d.parent, d.root, d.depth, d.max_depth, d.record), ("T-1", "T-1", 1, 3, {}))
+            self.assertEqual(d.explanation, f"a {cat} follow-up of T-1 at depth 1 of 3 from T-1")
+        for d in (self.decide(), self.decide(category="feature")):  # `if decision:` would always pass
+            with self.assertRaises(TypeError):
+                bool(d)
+
+    def test_a_feature_needs_a_human_whatever_it_is_called(self):
+        for cat in ("feature", "", "hotfix", "Bugfix"):
+            d = self.decide(category=cat)
+            self.assert_stops(d, T.NEEDS_HUMAN, "intent", "feature")
+            self.assertEqual(d.explanation, f"category {cat or '(empty)'} is a feature: a human approves it")
+            self.assertEqual((d.root, d.depth), ("T-1", 1))  # authority ran before intent and read them
+
+    def test_each_hard_exclusion_and_all_of_them_at_once(self):
+        for kw, code, text in (
+                (dict(tier="human"), "human_tier", "tier human"),
+                (dict(touches=()), "no_touches", "no touches: declared"),
+                (dict(touches=(" ",)), "no_touches", "no touches: declared"),
+                (dict(touches=("a.py", "secrets/k.py")), "protected_touch", "touches secrets/k.py (protect secrets/**)"),
+                (dict(done=""), "no_done_when", "no Done when: a human writes or approves one")):
+            with self.subTest(code=code):
+                d = self.decide(**kw)
+                self.assert_stops(d, T.NEEDS_HUMAN, "exclusion", code)
+                self.assertEqual(d.explanation, text)
+                self.assertIsNone(d.depth)  # it stopped before authority read the chain
+        d = self.decide(tier="human", touches=(), done="")
+        self.assert_stops(d, T.NEEDS_HUMAN, "exclusion", "human_tier", "no_touches", "no_done_when")
+
+    def test_protect_lists_every_hit_and_names_the_first(self):
+        self.config(PROTECT=PROTECT_SECRETS + [{"touches": ["db/*"], "min_tier": "opus", "note": ""}])
+        d = self.decide(touches=("db/x.sql", "secrets/a", "a.py"))
+        self.assertEqual(d.protect, (("secrets/a", "secrets/**"), ("db/x.sql", "db/*")))
+        self.assertEqual(d.explanation, "touches secrets/a (protect secrets/**)")
+        self.assertEqual(self.decide().protect, ())
+
+    def test_a_classification_never_overrides_a_hard_exclusion(self):
+        # intent runs last and only after every exclusion passed: a category that would inherit
+        # can't carry a protected, human-tier or Done-when-less task past its exclusion, and a
+        # feature that is also excluded reports the exclusion, not the category
+        for cat in T.AUTO_CATEGORIES:
+            for kw in (dict(tier="human"), dict(touches=("secrets/k.py",)), dict(done="")):
+                self.assertEqual(self.decide(category=cat, **kw).rule, "exclusion", (cat, kw))
+        d = self.decide(category="feature", touches=("secrets/k.py",))
+        self.assertEqual((d.rule, d.codes), ("exclusion", ("protected_touch",)))
+
+    def test_rule_classes_run_in_their_order(self):
+        self.assertEqual(T.RULE_CLASSES, ("structure", "exclusion", "authority", "intent"))
+        # one task that fails a rule of every class: structure stops it first, then each in turn
+        kw = dict(tier="bogus", touches=(), category="feature")
+        self.assertEqual(self.decide(parent="T-4", **kw).rule, "structure")
+        kw["tier"] = "sonnet"
+        self.assertEqual(self.decide(parent="T-4", **kw).rule, "exclusion")
+        kw["touches"] = ("a.py",)
+        self.assertEqual(self.decide(parent="T-4", **kw).rule, "authority")
+        self.assertEqual(self.decide(parent="T-1", **kw).rule, "intent")
+
+    def test_depth_counts_from_the_human_approved_root_and_expires(self):
+        d = self.decide(parent="T-3")  # T-3 is two auto follow-ups below T-1
+        self.assertTrue(d.inherits, d.explanation)
+        self.assertEqual((d.root, d.depth), ("T-1", 3))
+        self.assertEqual(d.stamp, "auto bugfix follow-up of T-3 (root T-1, Tester 2026-01-01)")
+        self.config(FOLLOW_UP_DEPTH=2)
+        d = self.decide(parent="T-3")
+        self.assert_stops(d, T.NEEDS_HUMAN, "authority", "depth")
+        self.assertEqual(d.explanation, "depth 3 is past follow_up_depth = 2")
+        self.assertEqual((d.depth, d.max_depth), (3, 2))
+        self.config(FOLLOW_UP_DEPTH=0)  # 0: off, even for a direct follow-up of a human-approved task
+        self.assert_stops(self.decide(), T.NEEDS_HUMAN, "authority", "depth")
+
+    def test_a_parent_whose_approval_doesnt_hold_passes_nothing_on(self):
+        d = self.decide(parent="T-4")
+        self.assert_stops(d, T.NEEDS_HUMAN, "authority", "parent_unapproved")
+        self.assertEqual(d.explanation, "its parent T-4 isn't approved (not approved)")
+        d = self.decide(parent="T-5")
+        self.assertEqual(d.explanation, "its parent T-5 isn't approved (it is proposed)")
+
+    def test_malformed_input_is_invalid_not_needs_human(self):
+        d = self.decide(tier="bogus")
+        self.assert_stops(d, T.INVALID, "structure", "unknown_tier")
+        self.assertEqual(d.explanation, "tier bogus")
+        d = T.decide_inheritance(follow_up(source="T-77"), None, self.tasks)
+        self.assert_stops(d, T.INVALID, "structure", "no_parent")
+        self.assertEqual(d.explanation, "its parent T-77 doesn't exist")
+        self.assertIsNone(d.parent)
+        stamped = lambda stamp, **kw: T.decide_inheritance(follow_up(approved=stamp, status="ready", **kw),
+                                                           self.tasks["T-1"], self.tasks)
+        for stamp, kw, code, text in (
+                ("auto ???", {}, "unreadable_stamp", "can't read the auto stamp 'auto ???'"),
+                ("auto chore follow-up of T-1 (root T-1, x)", {}, "stamp_category",
+                 "stamped as a chore follow-up, but category is bugfix"),
+                ("auto bugfix follow-up of T-2 (root T-1, x)", {}, "stamp_parent",
+                 "stamped as a follow-up of T-2, but source is T-1")):
+            with self.subTest(code=code):
+                d = stamped(stamp, **kw)
+                self.assert_stops(d, T.INVALID, "structure", code)
+                self.assertEqual(d.explanation, text)
+
+    def test_a_source_chain_that_loops_holds_no_stamp(self):
+        self.tasks["T-1"] = follow_up("T-1", source="T-2", approved="auto bugfix follow-up of T-2 (root T-2, x)",
+                                      status="done")
+        _, _, why = T.approval_of(self.tasks["T-2"], self.tasks)
+        self.assertIn("its source: chain loops", why)
+        d = self.decide(parent="T-2")
+        self.assertEqual((d.verdict, d.codes), (T.NEEDS_HUMAN, ("parent_unapproved",)))
+        self.assertIn("its source: chain loops", d.explanation)
+
+    def test_an_auto_stamp_holds_exactly_while_the_seam_says_it_inherits(self):
+        t3 = self.tasks["T-3"]
+        self.assertEqual(T.approval_of(t3, self.tasks), ("T-1", 2, None))
+        d = T.decide_inheritance(t3, self.tasks["T-2"], self.tasks)
+        self.assertEqual((d.verdict, d.root, d.depth), (T.INHERIT, "T-1", 2))
+        t3["touches"] = ["secrets/k.py"]
+        self.assertEqual(T.approval_of(t3, self.tasks), (None, None, "touches secrets/k.py (protect secrets/**)"))
+        t3["status"] = "proposed"  # a stamp on a proposed task approves nothing, before the seam is asked
+        self.assertEqual(T.approval_of(t3, self.tasks), (None, None, "it is proposed"))
+
+
+class TestDecideInheritanceSigned(Seam):
+    """[signing] (and below, shared mode): a parent's signature vouches only for what its signed
+    brief delegates in `follow_ups:`, to its direct follow-ups (T-486)."""
+    mode = "signing"
+
+    def test_a_delegated_category_inherits_with_the_parent_digest(self):
+        d = self.decide()
+        self.assertTrue(d.inherits, d.explanation)
+        key = G.brief_key(self.tasks["T-1"])
+        self.assertEqual(d.stamp, f"auto bugfix follow-up of T-1 (root T-1, Tester 2026-01-01, delegated bugfix by "
+                                  f"follow_ups: of {G.shown(key)})")
+        self.assertEqual(d.record, {"delegated": "bugfix", "parent_digest": key})
+        self.assertEqual((d.mode, d.delegated), ("[signing]", ("bugfix",)))
+        self.assertIn("delegated by T-1's `follow_ups:`", d.explanation)
+
+    def test_an_undelegated_category_needs_a_human(self):
+        d = self.decide(category="chore")
+        self.assert_stops(d, T.NEEDS_HUMAN, "authority", "undelegated")
+        self.assertEqual(d.explanation, "[signing]: approvals must be signed by an approver, and T-1's brief delegates "
+                                        "no chore follow-ups (`follow_ups:`)")
+        self.tasks["T-1"].pop("follow_ups")
+        self.assert_stops(self.decide(), T.NEEDS_HUMAN, "authority", "undelegated")
+
+    def test_delegation_is_not_transitive(self):
+        # T-2 carries follow_ups: [bugfix] too, but its own approval is an auto stamp: no key to delegate with
+        d = self.decide(parent="T-2")
+        self.assert_stops(d, T.NEEDS_HUMAN, "authority", "inherited_parent")
+        self.assertIn("its parent T-2 was approved by inheritance", d.explanation)
+
+    def test_a_parent_whose_signature_doesnt_verify_delegates_nothing(self):
+        self.apr = FakeApprovals(good=())
+        d = self.decide()
+        self.assert_stops(d, T.NEEDS_HUMAN, "authority", "parent_unverified")
+        self.assertEqual(d.explanation, "its parent T-1's signed approval doesn't verify (no signed approval)")
+
+    def test_exclusions_hold_under_delegation(self):
+        for kw, code in ((dict(tier="human"), "human_tier"), (dict(touches=("secrets/x",)), "protected_touch"),
+                         (dict(done=""), "no_done_when"), (dict(touches=()), "no_touches")):
+            self.assert_stops(self.decide(**kw), T.NEEDS_HUMAN, "exclusion", code)
+
+    def test_a_delegated_feature_still_needs_a_human(self):
+        self.tasks["T-1"]["follow_ups"] = ["feature"]  # `check` refuses it; the seam doesn't count on that
+        self.assert_stops(self.decide(category="feature"), T.NEEDS_HUMAN, "intent", "feature")
+
+
+class TestDecideInheritanceShared(Seam):
+    mode = "shared"
+
+    def test_a_two_person_follow_up_cant_inherit_by_delegation(self):
+        self.assertTrue(self.decide().inherits)
+        self.config(TWO_PERSON=TWO_PERSON_SONNET)
+        d = self.decide()
+        self.assert_stops(d, T.NEEDS_HUMAN, "exclusion", "two_person")
+        self.assertEqual(d.explanation, "shared mode: it matches a [[two_person]] rule, so its own approvers sign it")
+        self.assertTrue(self.decide(tier="opus").inherits)
+
+
+class TestInheritanceParity(unittest.TestCase):
+    """The migration widens and narrows nothing: over a grid of modes, categories, tiers, touches,
+    Done whens, parents, delegations, depths, two-person rules and signatures, the seam gives the
+    verdict, stamp, root, depth and history fields the pre-T-562 rules gave, both for a follow-up
+    being filed and for an auto stamp being held to them."""
+
+    def test_same_verdicts_as_before(self):
+        n, inherited = 0, {}
+        for mode, depth, two, good, follow in itertools.product(
+                MODES, (0, 1, 3), ([], TWO_PERSON_SONNET), (("T-1",), ()), ([], ["bugfix"], ["bugfix", "chore"])):
+            if mode == "unsigned" and (two or not good):
+                continue  # neither reads anything there
+            tasks = chain(follow)
+            apr = FakeApprovals(good) if mode != "unsigned" else None
+            with mock.patch.multiple(C, PROTECT=PROTECT_SECRETS, TWO_PERSON=two, FOLLOW_UP_DEPTH=depth, **MODES[mode]):
+                for cat, tier, touches, done, pid in itertools.product(
+                        ("bugfix", "chore", "feature", "", "Bugfix"), ("sonnet", "human", "huge"),
+                        ((), ("a.py",), ("a.py", "secrets/k.py")), ("- ok", ""), ("T-1", "T-2", "T-3", "T-4", "T-5")):
+                    case = (mode, depth, two, good, follow, cat, tier, touches, done, pid)
+                    t = follow_up(source=pid, category=cat, tier=tier, touches=touches, done=done)
+                    old = _old_auto_approval(t, tasks[pid], tasks, apr)
+                    new = T.decide_inheritance(t, tasks[pid], tasks, apr)
+                    self.assertEqual(old is not None, new.inherits, (case, new.explanation))
+                    self.assertEqual(new.verdict == T.INVALID, tier == "huge", case)
+                    if old:
+                        self.assertEqual(old, (new.stamp, new.root, new.depth, new.record), case)
+                    inherited[mode] = inherited.get(mode, 0) + bool(old)
+                    # held: the same task with an auto stamp, readable or not, on file among the tasks
+                    for stamp in (f"auto {cat or 'none'} follow-up of {pid} (root T-1, Tester 2026-01-01)",
+                                  f"auto {cat or 'none'} follow-up of T-8 (root T-1, x)", "auto ???", None):
+                        held = dict(t, approved=stamp, status="ready") if stamp else dict(
+                            t, source="T-77", approved=f"auto {cat} follow-up of T-77 (root T-1, x)", status="ready")
+                        both = dict(tasks, **{"T-9": held})
+                        old_root, old_depth, old_why = _old_approval_of(held, both, apr=apr)
+                        root, depth_, why = T.approval_of(held, both, apr=apr)
+                        self.assertEqual((old_root, old_depth, old_why is None), (root, depth_, why is None),
+                                         (case, stamp, why))
+                    n += 1
+        self.assertTrue(all(inherited.values()), inherited)  # it reaches inheritance in every mode, not only refusals
+        self.assertGreater(n, 5000)
+
+
+class TestInheritanceCallers(Project):
+    """Every path that files a follow-up or holds an auto stamp asks decide_inheritance, and does
+    what it says: FOUND lines, a diagnosis's fix, fill's second chance, `check` and the commit hook
+    (dispatch's own check: test_dispatch.TestDispatchInheritanceSeam). Each is run in-process with
+    the seam spied on, then with it saying needs_human to a follow-up the rules would let inherit."""
+    FIX = "Fix X"
+
+    def setUp(self):
+        super().setUp()
+        self.ergon("new", "task", "Source", "--tier", "sonnet", "--touches", "src.py")
+        stamp(self.task_file("T-001"))
+        from ergon import found, diagnose, gates
+        self.found, self.diagnose, self.gates = found, diagnose, gates
+        C.configure(self.root)
+        self.calls = []
+        real = T.decide_inheritance
+
+        def spy(t, parent, tasks, apr=None, _seen=()):
+            self.calls.append((t.get("id"), (parent or {}).get("id")))
+            return real(t, parent, tasks, apr, _seen)
+        self.spy = spy
+
+    def seam(self, fn=None):
+        """Patch the seam with the spy, or with one that always says needs_human."""
+        no = T.Inheritance(T.NEEDS_HUMAN, (T.Reason("spy", "intent", "the seam says no"),), *[None] * 10)
+        return mock.patch.object(T, "decide_inheritance", fn or (lambda *a, **kw: self.calls.append(a[0]["id"]) or no))
+
+    def file_found(self, **extra):
+        t = T.load(C.ITEMS)["T-001"]
+        extra = {"touches": ["a.py"], "done": ["ok"], "category": "bugfix", **extra}
+        return self.found.file_found(t, [(self.FIX, "y breaks", extra)], T.load(C.EPICS))
+
+    def test_found_lines(self):
+        with self.seam(self.spy):
+            self.assertEqual(self.file_found(), [("T-002", self.FIX, "ready")])
+        self.assertEqual(self.calls, [("T-002", "T-001")])
+        self.assertIn("\napproved: auto bugfix follow-up of T-001 (root T-001, Tester 2026-01-01)\n",
+                      self.task_file("T-002").read_text())
+        with self.seam():
+            self.assertEqual(self.file_found(), [("T-003", self.FIX, "proposed")])
+        self.assertEqual(self.status("T-003"), "proposed")  # needs_human is no ban: it waits, as filed
+
+    def test_a_diagnosis_fix(self):
+        t, tasks = T.load(C.ITEMS)["T-001"], T.load(C.ITEMS)
+        b = {"title": self.FIX, "tier": "sonnet", "category": "bugfix", "what": "x", "done_when": "- ok",
+             "depends": [], "touches": ["a.py"], "tier_why": ""}
+        with self.seam(self.spy):
+            self.assertEqual(self.diagnose.file_fix(t, b, T.load(C.EPICS), tasks), ("T-002", "ready", None))
+        self.assertEqual(self.calls, [("T-002", "T-001")])
+        with self.seam():
+            self.assertEqual(self.diagnose.file_fix(t, b, T.load(C.EPICS), tasks),
+                             ("T-003", "proposed", "the seam says no"))
+        # the explanation says why, where it used to fall back to "its parent's approval doesn't carry over"
+        self.assertEqual(self.diagnose.file_fix(t, dict(b, category="feature"), T.load(C.EPICS), tasks)[1:],
+                         ("proposed", "category feature is a feature: a human approves it"))
+
+    def fill(self, tid):
+        f = self.task_file(tid)
+        f.write_text(re.sub(r"(?m)^touches:.*$", "touches: [a.py]", f.read_text(), count=1))
+        return self.found.inherit_after_fill(tid)
+
+    def test_fills_second_chance(self):
+        self.file_found(touches=[])
+        self.file_found(touches=[])
+        self.assertEqual([self.status("T-002"), self.status("T-003")], ["proposed", "proposed"])
+        self.calls.clear()
+        with self.seam(self.spy):
+            self.assertTrue(self.fill("T-002"))
+        self.assertEqual(self.calls, [("T-002", "T-001")])
+        with self.seam():
+            self.assertFalse(self.fill("T-003"))
+        self.assertEqual(self.status("T-003"), "proposed")
+
+    def test_check_and_the_commit_hook(self):
+        self.file_found()
+        self.assertEqual(self.status("T-002"), "ready")
+        tasks = T.load(C.ITEMS)
+        msg = "Fix it (T-002)"
+        with self.seam(self.spy):
+            self.assertEqual([e for e in T.lint()[0] if "T-002" in e], [])
+            self.assertIsNone(self.gates.commit_msg_reason(msg, tasks))
+        self.assertIn(("T-002", "T-001"), self.calls)
+        with self.seam():
+            errs = [e for e in T.lint()[0] if "T-002" in e]
+            self.assertEqual(len(errs), 1, errs)
+            self.assertIn("its `approved: auto …` stamp doesn't hold: the seam says no", errs[0])
+            self.assertIn("T-002: its auto approval doesn't hold: the seam says no",
+                          self.gates.commit_msg_reason(msg, tasks))

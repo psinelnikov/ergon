@@ -100,6 +100,13 @@ The full rule, every case included, is in `approval.md`. In short:
   lists its category, its `## Done when` isn't empty, and the run that found it finished `done`.
   `check` holds `auto` stamps to them. `follow_ups_default` in `.ergon.toml` presets that list on
   every new feature any path files (`new task --no-follow-ups` skips it). Details: `approval.md`.
+  One function decides all of it, for FOUND lines, diagnosis fixes, fill, dispatch and `check`
+  alike: `tasks.decide_inheritance(task, parent, tasks)`, a deterministic policy over the task,
+  its parent chain, the config and verified signatures. It runs structure (malformed input:
+  `invalid`), hard exclusions, authority (delegation, depth), then intent (category), and returns
+  `inherit` or `needs_human` with reason codes and a sentence. `needs_human` only means no human
+  approval already covers the task: it waits at `proposed`, it isn't refused. Your `CATEGORY:` is
+  input to that policy, never authority, and runs last, so it can't lift an exclusion.
 - **Agents never write `approved:`, never set `status: ready` on a proposed task, and never work a
   task that isn't `ready`.** The guard hook (`ergon hook guard`) refuses agent edits of a task
   file's `status:`, `approved:`, `asking:`, `answered:`, `pin:` or `Chosen:` line or an

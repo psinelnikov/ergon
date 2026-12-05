@@ -208,7 +208,7 @@ PROTECT = []  # [[protect]] rules: {touches, min_tier, note}
 ACCEPT = []  # [[accept]] rules: {tiers, touches}
 EVIDENCE = []  # [[evidence]] rules: {tiers, touches}; a matching task's done needs EVIDENCE: files
 TWO_PERSON = []  # [[two_person]] rules: {tiers, touches}; shared mode only
-FOLLOW_UP_DEPTH = 3  # follow_up_depth: see tasks.auto_approval
+FOLLOW_UP_DEPTH = 3  # follow_up_depth: see tasks.decide_inheritance
 FOLLOW_UPS = 10  # follow_ups: auto-approved follow-ups one dispatch run works
 FOLLOW_UPS_DEFAULT = []  # follow_ups_default: the `follow_ups:` a new feature task is filed with (T-498)
 BUDGET_CAP = None  # budget_cap, as budget_cap() reads it: dispatch's spend cap across runs (T-329)
@@ -683,7 +683,7 @@ def configure(start=None, need_config=True, pin=False):
     RESUME_SECS = count("review_resume_secs", 3300)
     RESUME_TOKENS = count("review_resume_tokens", 80000)
     # How many FOUND follow-ups deep a non-feature follow-up is approved by inheritance (T-136);
-    # 0 turns that off. tasks.auto_approval has the rule.
+    # 0 turns that off. tasks.decide_inheritance has the rule.
     FOLLOW_UP_DEPTH = count("follow_up_depth", 3)
     FOLLOW_UPS = count("follow_ups", 10)  # auto-approved follow-ups one dispatch run works (T-137)
     # T-498: the `follow_ups:` list tasks.preset_follow_ups writes into each new feature task. It only
