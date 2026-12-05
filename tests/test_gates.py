@@ -2565,3 +2565,83 @@ class TestGuardFailsClosed(Project):
                     self.assertEqual((r.returncode, claude_code_reads(r)), (2, "deny"), r.stdout + r.stderr)
                     self.assertIn(f"ergon guard: the guard process ended with status {status} (killed or crashed)",
                                   r.stderr)
+
+
+class TestGuardKeepsAgentEnv(Project):
+    """T-528: ergon's agent-shell refusals (un-parking a limited task, an inherited approval's category /
+    touches, a re-plan off a task branch, an agent's feature without options) see only CLAUDECODE /
+    AI_AGENT (in_agent_shell). So the guard refuses a command that clears or un-exports them, whatever
+    it runs, and a human-only verb piped into a shell, which an env clear in front would let through."""
+
+    ENV_MSG = "don't change CLAUDECODE / AI_AGENT"
+
+    def test_clearing_or_unexporting_the_agent_variables_is_refused(self):
+        refused = ["env -i PATH=/usr/bin:/bin ergon set T-1 status=ready",
+                   "env - PATH=/usr/bin:/bin ergon set T-1 status=ready",
+                   "env --ignore-environment ergon set T-1 status=ready", "exec -c ergon set T-1 status=ready",
+                   "export -n CLAUDECODE; ergon set T-1 status=ready",
+                   "declare +x CLAUDECODE; ergon set T-1 status=ready",
+                   # around another program too: `make` may run ergon itself
+                   "env -i PATH=/usr/bin:/bin make test", "env - make", "env --ignore-environment make", "exec -c make",
+                   "export -n AI_AGENT; make", "declare +x AI_AGENT; make"]
+        for cmd in refused:
+            with self.subTest(cmd=cmd):
+                self.assertIn(self.ENV_MSG, self.guard("Bash", {"command": cmd}) or "")
+        for cmd in ["env FOO=1 ergon list", "env -u FOO cmd", "export -n FOO"]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.guard("Bash", {"command": cmd}))
+
+    def test_a_human_verb_piped_into_a_shell_is_refused(self):
+        for cmd in ["echo 'ergon approve T-1' | sh", "echo 'ergon approve T-1' | bash",
+                    "echo 'ergon approve T-1' | zsh", "echo 'ergon approve T-1' | sh -s",
+                    "printf 'ergon approve T-1\\n' | sh",
+                    "env -i PATH=/usr/bin:/bin sh -c 'echo ok' && echo 'ergon approve T-1' | bash"]:
+            with self.subTest(cmd=cmd):
+                self.assertIn("human-only", self.guard("Bash", {"command": cmd}) or "")
+        # the verb as data: no shell reads it
+        for cmd in ["echo 'ergon approve T-1'", "echo 'ergon approve' | cat", "echo 'ergon approve T-1' | grep x | wc -l"]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.guard("Bash", {"command": cmd}))
+        # Unquoted, `echo ergon approve` is refused with or without a pipe, by the older rule that an
+        # `ergon` word ahead of the verb is a call wherever it sits (T-044): `$(echo ergon approve) T-1` runs it.
+        from ergon.gates import human_cmd
+        self.assertTrue(human_cmd("echo ergon approve | cat"))
+        self.assertTrue(human_cmd("$(echo ergon approve) T-1"))
+
+    def test_more_forms_of_each(self):
+        """Without the hook, for speed: the forms around the brief's own (option clusters, wrappers, strings run
+        as code, pipelines through groups and blocks, variables), and the near misses."""
+        from ergon.gates import agent_env_reason, human_cmd
+        for cmd in ["env -vi make", "env -u FOO -i make", "env -uFOO -i make", "env -C /tmp -i make",
+                    "env -S '-i make'", "env --ignore-env make", "/usr/bin/env -i make", "sudo env -i make",
+                    "xargs env -i make", "find . -exec env -i make {} +", "x=$(env -i printenv)",
+                    "exec -lc make", "exec -a name -c make", "command exec -c make", "typeset +x CLAUDECODE",
+                    "local +x AI_AGENT", "export -n FOO CLAUDECODE", "bash -c 'env -i make'",
+                    "bash <<'EOF'\nenv -i make\nEOF", "echo 'env -i ergon set T-1 status=ready' | sh",
+                    "env -i 'unterminated"]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(agent_env_reason(cmd))
+        for cmd in ["env", "env FOO=1 grep -i x f", "env -u FOO -- cmd -i", "printenv -i", "exec make",
+                    "kubectl exec -c box pod -- ls", "docker exec -it box sh",
+                    "exec -a name make", "export CLAUDECODE", "declare -x AI_AGENT", "grep -n 'env -i' f",
+                    "git commit -m 'refuse env -i and exec -c'", "cat <<'EOF'\nenv -i make\nEOF",
+                    "echo 'env -i make' | cat"]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(agent_env_reason(cmd))
+        for cmd in ["printf 'true\\nergon approve T-1\\n' | sh", "echo 'ergon close T-1' |& bash",
+                    "echo 'ergon accept T-1' | tr a a | sh", "echo 'ergon approve T-1' | sudo sh",
+                    "echo 'ergon approve T-1' | env sh", "echo 'ergon review -i' | sh",
+                    "echo 'ergon approve T-1' | (sh)", "echo 'ergon approve T-1' | (cd x && sh); ls",
+                    "(echo 'ergon approve T-1') | sh", "ls; (echo 'ergon approve T-1') | sh",
+                    "{ echo 'ergon approve T-1'; } | sh", "for i in 1; do echo 'ergon approve T-1'; done | sh",
+                    "if true; then echo 'ergon approve T-1'; fi | bash",
+                    "echo 'ergon approve T-1' | while read l; do sh -c \"$l\"; done",
+                    "x=$(echo 'ergon approve T-1' | sh)", "P='ergon approve T-1'; echo \"$P\" | sh",
+                    "S=sh; echo 'ergon approve T-1' | $S", "echo 'ergon approve T-1' | python3",
+                    "echo 'ergon approve T-1' | ssh host"]:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(human_cmd(cmd))
+        for cmd in ["grep -n 'ergon approve' README.md | head", "ls | sh", "cat f | sh", "echo hi | sh; grep 'ergon approve' f",
+                    "echo 'ergon approve' > f; cat f | sort", "for x in 1 2; do echo 'ergon close' | cat; done"]:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(human_cmd(cmd))

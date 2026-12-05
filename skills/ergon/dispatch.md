@@ -344,9 +344,16 @@ ergon board / ergon review               # both start with dispatch's state line
   No launch, breakdown, learn or prep job, fix round or resolver starts once it would cross the cap:
   with `--budget` (or `budget_call`) set, a launch needs one call's budget left. A run that isn't
   `--watch` then stops launching; a `--watch` run prints `capped   budget_cap …` with when old spend
-  leaves the span, and launches again then. Under `--watch` each call is also capped at what's left
-  (`--max-budget-usd`). `ergon dispatch --dry-run` prints the cap's period, its amount in both
-  units, what was spent and what's left.
+  leaves the span, and launches again then. Running calls count too: a call's cost reaches the
+  history only as it ends, so until then its `--max-budget-usd` is held, taken off what's left for
+  every check above. Under `budget_cap` every call gets one, in any run: its job's share of what's
+  left after the other calls' holds, that left split evenly among the `--jobs` slots holding
+  nothing, and never above `--budget` or `budget_call`. So the calls running at once never add up
+  past what the cap had left: with `--jobs 3` and $5 left, three workers launched together get
+  about $1.66 each, as does a worker running alone. A hold lasts until its job makes its next
+  call or ends; a job ending frees its hold, and dispatch looks again then. `ergon dispatch
+  --dry-run` prints the cap's period, its amount in both units, what was spent and what's left; a
+  running dispatch's `capped` line also names what its calls hold.
 - **Approver signals.** `ergon stats` prints a `red-on-base proof` section once the proof has run
   (runs, red, green on the base, waived, its time, and the count, cost and time of the fix rounds it
   sent back), then a `trust pyramid` section (catches per layer per week from the history: failed

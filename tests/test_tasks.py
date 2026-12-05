@@ -2289,7 +2289,8 @@ class TestImport(Project):
         out = self.ergon("import", "gh#123", "--epic", "E-001").stdout
         self.assertIn("T-001, proposed, tier human", out)
         text = self.task_file("T-001").read_text()
-        self.assertIn("title: Widget 123 crashes on save", text)  # ` #` would start a comment
+        self.assertIn('title: "Widget #123 crashes on save"', text)  # kept as written, quoted (T-544)
+        self.assertEqual(ergon.tasks.parse(self.task_file("T-001"))["title"], "Widget #123 crashes on save")
         self.assertIn("source: gh#123", text)
         self.assertIn("status: proposed", text)
         self.assertRegex(text, r"(?m)^approved:$")
@@ -2317,7 +2318,7 @@ class TestImport(Project):
         out = self.ergon("set", "T-002", "status=done", cwd=wt).stdout
         self.assertIn("E-001 done: merged", out)
         merge = sh("git", "rev-parse", "--short", "main", cwd=self.root).stdout.strip()
-        self.assertIn(f"gh issue comment 123 --body 'Done in E-001 (merge {merge}): T-001 Widget 123 crashes on save'", out)
+        self.assertIn(f"gh issue comment 123 --body 'Done in E-001 (merge {merge}): T-001 Widget #123 crashes on save'", out)
         self.assertIn("gh issue close 123\n", out)
         self.assertIn("gh issue close 7 -R acme/other", out)
         self.assertTrue(all(c[:2] == ["issue", "view"] for c in self.gh_calls()))  # printed, never run
@@ -2890,6 +2891,18 @@ class TestFrontmatterRoundTrip(unittest.TestCase):
     def roundtrip(self, meta):
         from ergon import tasks
         return tasks.parse_text(tasks.render({**meta, "_body": "## What\nx\n"}, tasks.TASK_KEYS))
+
+    def test_hand_written_flow_list_with_quoted_items(self):
+        """T-545: a quoted item of a `[a, b]` list may hold ` #`, a comma or `]`; a trailing comment goes."""
+        from ergon import tasks
+        for line, want in [('["a # b", \'c,d\', e]', ["a # b", "c,d", "e"]),
+                           ('["x]y", \'it\'\'s\'] # note', ["x]y", "it's"]),
+                           ('[a, b] # c, "d"', ["a", "b"]),
+                           ('["a, b]', ['"a', 'b']),  # unclosed quote: read as before
+                           ]:
+            with self.subTest(line=line):
+                got = tasks.parse_text(f"---\ntouches: {line}\n---\n")
+                self.assertEqual((got["touches"], got["_bad"]), (want, []))
 
     def test_scalars_read_back_as_written(self):
         for v in self.SCALARS:

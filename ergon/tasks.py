@@ -66,6 +66,49 @@ EPIC_KEYS = ["id", "title", "status", "created", "approved"]
 
 # ---------- file format ----------
 
+def _quoted_flow_list(val):
+    """The items of a flow list `[a, "b # c", 'd,e'] # comment` that has a quote in it, read
+    quote-aware (a quoted item may hold ` #`, `,` or `]`), or None when it isn't one this reads
+    cleanly (an unclosed quote, a quote not followed by `,` or `]`, a bare item with a `[`): the
+    caller then reads it as it did before T-545. Invariant: a list with no quote never gets here."""
+    items, i, n = [], 1, len(val)
+    while True:
+        while i < n and val[i] in " \t":
+            i += 1
+        if i >= n:
+            return None
+        if val[i] in "'\"":
+            q, j = val[i], i + 1
+            while j < n:
+                if val[j] == q:
+                    if q == "'" and val[j + 1:j + 2] == "'":
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j >= n:
+                return None
+            items.append(_scalar(val[i:j + 1]))
+            i = j + 1
+            while i < n and val[i] in " \t":
+                i += 1
+            if i >= n or val[i] not in ",]":
+                return None
+        else:
+            j = i
+            while j < n and val[j] not in ",]":
+                j += 1
+            if j >= n or "[" in val[i:j]:
+                return None
+            if val[i:j].strip():
+                items.append(val[i:j].strip())
+            i = j
+        if val[i] == ",":
+            i += 1
+            continue
+        return items if re.match(r"(?:\s+#.*)?$", val[i + 1:]) else None
+
+
 def _scalar(val):
     """A frontmatter scalar or flow list: a quoted value loses its quotes (a ` #` inside is text),
     a bare one loses a trailing ` # comment`. In a single-quoted value made of `''` pairs and other
@@ -73,6 +116,10 @@ def _scalar(val):
     form reads back as. Only such a value reads differently than before T-511: one with a `''` in
     it, which read as `''`; any other quoted value (`'it's'`, say) is read as it always was."""
     val = val.strip()
+    if val.startswith("[") and ("'" in val or '"' in val):
+        items = _quoted_flow_list(val)  # T-545: `["a # b", 'c,d', e]`; None: read it the old way
+        if items is not None:
+            return items
     m = re.match(r"'((?:[^']|'')*)'(?:\s+#.*)?$", val)
     if m:
         return m.group(1).replace("''", "'")
@@ -592,7 +639,7 @@ def _digest_fields(t):
 # audited. Only when two or more variants meet it, and the pick is a human's, does it carry a crux
 # and those variants as lens options (still peers, none recommended). The invariants:
 #   - a task never has both `single:` and `## Options` (lint, and every filing path, refuse it);
-#   - `single:` is one line of text that survives frontmatter (single_problems);
+#   - `single:` is one line of text (single_problems);
 #   - an agent-filed feature has one or the other: filing requires it, `ergon check` warns on one
 #     that lacks both (a human's own feature needs neither).
 SMALLEST_RULE = ("Build the smallest thing that meets the real requirements, and make its invariants "
@@ -601,13 +648,11 @@ SINGLE_KEY = "single"  # the frontmatter key; written only when given, after TAS
 
 
 def single_problems(text):
-    """What is wrong with a `single:` value, one line each, or []: no text, or text that wouldn't
-    survive frontmatter (a ` #` starts a comment, `[...]` reads as a list)."""
+    """What is wrong with a `single:` value, one line each, or []: no text. A value holding
+    ` #` or `[...]` is fine: render quotes it, so it reads back (T-544)."""
     text = " ".join(str(text or "").split())
     if not text:
         return ["`single:` has no text: say in one line why no second variant meets the smallest-thing rule"]
-    if re.search(r"(?:^|\s)#", text) or (text.startswith("[") and text.endswith("]")):
-        return ["`single:` would not survive frontmatter (a ` #` starts a comment, `[...]` a list)"]
     return []
 
 
@@ -2614,9 +2659,7 @@ def import_issue(args):
     if str(issue.get("state", "")).upper() == "CLOSED":
         print(f"note: {ref} is closed on GitHub")
     title = re.sub(r"\s+", " ", issue.get("title") or f"Issue {ref}").strip()
-    title = re.sub(r"(?<=\s)#", "", title)  # ` #` starts a comment in frontmatter
-    if title.startswith("[") and title.endswith("]"):  # would parse as a list
-        title = title[1:-1].strip()
+    # `#` and a leading `[` stay: render quotes the value, so it reads back as written (T-544)
     if len(title) > 70:
         title = title[:69].rstrip() + "…"
     with _gitops.state_lock():

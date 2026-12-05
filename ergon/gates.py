@@ -135,9 +135,9 @@ def setf(args):
                 print(f"{args.id}: touches: {note}", file=sys.stderr)
         item[key] = val
     # T-379: a human's status move on a task the usage limit parked un-parks it. Invariants: only a
-    # status move gets here with a mark (the loop refused it in an agent shell and on a task branch,
-    # and `limited=` is refused outright), so the mark is only ever dropped, never written, by set;
-    # the move itself passed AGENT_MOVES (blocked -> ready|doing).
+    # status move gets here with a mark (the loop refused it in an agent shell only, as T-379 asked:
+    # a human's set on a task branch un-parks too; `limited=` is refused outright), so the mark is
+    # only ever dropped, never written, by set; the move itself passed AGENT_MOVES (blocked -> ready|doing).
     unparked = item.pop("limited", None) if is_task and new_status else None
     if unparked:
         _worker.add_note(item, f"un-parked from the usage limit (`limited: {unparked}`), now {new_status}",
@@ -2512,9 +2512,9 @@ def human_cmd(cmd):
     """Whether a shell command runs a human-only ergon command: approve, reject, close, accept,
     answer, sync, pin, choose, or the interactive review. Only a real call counts: `ergon` (ergon.py, the package's
     folder or __main__.py) as a word of a simple command followed by the verb, wherever that
-    command sits (after &&, inside $(...), behind sudo or xargs, in a heredoc fed to a shell). The
-    verbs inside a quoted grep pattern or commit message are data and pass. Strings given to a
-    program that runs them as code are checked as text, as is anything that can't be split. The
+    command sits (after &&, inside $(...), behind sudo or xargs, in a heredoc or pipe fed to a shell:
+    _piped_stdin). The verbs inside a quoted grep pattern or commit message are data and pass. Strings
+    given to a program that runs them as code are checked as text, as is anything that can't be split. The
     commands git runs from its own arguments (git_commands: rebase --exec, submodule foreach, an
     alias or a command-valued config key it sets) are checked as commands, as are the ones it runs
     from the environment a command line sets for it (env_commands: GIT_PAGER=..., GIT_EDITOR=...,
@@ -2529,6 +2529,7 @@ def human_cmd(cmd):
     except (ValueError, RecursionError):
         return bool(HUMAN_CMD.search(cmd))
     kept, flow, seen = _kept_commands(top), _shell_flow(cmds, top, levels), []
+    cmds = _piped_stdin(cmds, top, levels)  # the same words lists, in the same order: kept and flow hold
     # `$V` and `"$V"`: either may be meant. Every assignment, and only those the shell keeps (T-270),
     # with loop and function bodies read as the shell runs them (T-274).
     for split, keep in ((True, None), (False, None), (True, kept), (False, kept)):
@@ -2570,6 +2571,64 @@ def _runs_human(cmd, cmds):
                                             for a in rest[at + 1:]):
                 return True
     return False
+
+
+def _piped_stdin(cmds, top, levels):
+    """cmds (shell_commands' commands, with its top list and levels) with what a pipe may feed each code
+    runner added to its heredoc bodies, as text the shell expands (T-528): `echo 'ergon approve T-1' | sh`
+    runs the echoed words as `cat <<EOF | sh` runs the body, and the callers read both alike. Pipelines
+    are read per level (the text's own, each $(...), `...` and (...)): a (...) group, or a { ...; } / if /
+    while / for / case block piped from or into, is one member. Each command in a pipeline's stretch of
+    cmds is fed the words and heredoc bodies of every command ahead of it in that stretch, as written and
+    with printf's / echo -e's \\n and \\t read as the characters (`printf 'x\\nergon approve T-1' | sh`).
+    Only a command with a CODE_RUNNER word, or whose program is an expansion (`| $S`), is fed, so a
+    pipe into anything else (`| cat`, `| grep`) reads as before. It over-reads rather than under:
+    inside a piped block, what runs earlier in its body counts as fed to what runs later.
+    Invariants: the result holds cmds' own words lists in cmds' order (only fed commands' docs grow),
+    so _kept_commands' ids and _shell_flow's indices hold for it; an upstream command is read only from
+    its words, so `cat f | sh` passes, as `sh f` does."""
+    at = {id(words): k for k, (words, _) in enumerate(cmds)}
+    feeds = {}
+    for lvl, found in [(top, cmds), *levels]:
+        if not lvl:
+            continue
+        pos = [at[id(words)] for words, _, _ in lvl]
+        first, end = at[id(found[0][0])], at[id(found[-1][0])] + 1  # this level's stretch of cmds
+        spans = []  # [first entry, last entry] of lvl that a pipeline covers
+        for i, (_, before, after) in enumerate(lvl):
+            if before == "|":  # from the entry ahead, or a (...) group between that one and this
+                spans.append([i, i])
+            if after == "|":  # into the next entry, or a (...) group after this one
+                spans.append([i, min(i + 1, len(lvl) - 1)])
+        for i, mine in enumerate(_shell_blocks(lvl)):
+            for _, _, last, _ in mine:
+                last = len(lvl) - 1 if last is None else last
+                if lvl[i][1] == "|" or lvl[last][2] == "|":
+                    spans.append([i, last])
+        merged = []
+        for span in sorted(spans):
+            if merged and span[0] <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], span[1])
+            else:
+                merged.append(span)
+        for a, b in merged:
+            # from past the entry ahead of a (so a (...) group ahead of a is in) to b, or to the level's
+            # end where b pipes into a (...) group the level ends with
+            ahead = []
+            for k in range(pos[a - 1] + 1 if a else first, end if lvl[b][2] == "|" else pos[b] + 1):
+                words, docs = cmds[k]
+                head = _command_head(words)
+                if ahead and (any(CODE_RUNNER.fullmatch(_program(w)) for w in words)
+                              or (head < len(words) and _unseen(words[head]))):
+                    feeds.setdefault(k, []).extend(ahead)
+                ahead += words + [d for d, _ in docs]
+    out = []
+    for k, (words, docs) in enumerate(cmds):
+        if k in feeds:
+            texts = dict.fromkeys(f for t in feeds[k] for f in (t, t.replace("\\n", "\n").replace("\\t", "\t")))
+            docs = docs + [(t, True) for t in texts]
+        out.append((words, docs))
+    return out
 
 
 HUMAN_MSG = ("approve / reject / close / accept / answer / sync / pin / choose / init / review -i are human-only; ask the "
@@ -4542,6 +4601,115 @@ def read_only_reason(tool, inp):
     return None
 
 
+AGENT_ENV_MSG = "don't change CLAUDECODE / AI_AGENT: they're how ergon knows an agent is running"
+# Dropping CLAUDECODE / AI_AGENT by name, anywhere in the raw text (quoted too): unset, env -u, an
+# assignment, and un-exporting it (T-528): bash's `export -n`, the `+x` of declare / typeset / local.
+AGENT_VAR_DROP = re.compile(r"\bunset\b[^;&|]*\b(CLAUDECODE|AI_AGENT)\b|\benv\b[^;&|]*-u\s*(CLAUDECODE|AI_AGENT)|"
+                            r"\b(CLAUDECODE|AI_AGENT)=|\b(?:export|declare|typeset|local)\b[^;&|]*"
+                            r"\s(?:-[A-Za-z]*n|\+[A-Za-z]*x)[^;&|]*\b(?:CLAUDECODE|AI_AGENT)\b")
+# _clears_env for text the guard can't split into words: env with -i, - or --ignore-e..., exec -c.
+ENV_CLEAR_TEXT = re.compile(r"\benv\b[^;&|]*\s(?:-[0v]*i\S*|-|--ignore-e\S*)(?=[\s;&|]|$)|\bexec\b[^;&|]*\s-[a-z]*c")
+# env's short options that take a value (GNU's and BSD's: -u NAME, -C DIR, -S STRING, -a ARG0, -P PATH,
+# -L / -U USER), and its long ones (GNU's, which also takes any unambiguous abbreviation).
+ENV_OPT_ARGS = set("uCSaPLU")
+ENV_LONG_ARGS = ("unset", "chdir", "split-string", "argv0")
+
+
+def _env_clears(args):
+    """Whether env, given args (the words after it), runs its program with the environment cleared:
+    -i (alone or in a cluster: -vi, -iu NAME), a lone `-`, --ignore-environment or an abbreviation of
+    it, among the options ahead of the first NAME=value or program word; -S's string is read as more
+    of them (`env -S '-i sh'`)."""
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a == "-":
+            return True
+        if a == "--" or not a.startswith("-"):
+            return False
+        k += 1
+        if a.startswith("--"):
+            name, eq, val = a[2:].partition("=")
+            if len(name) > len("ignore-") and "ignore-environment".startswith(name):
+                return True
+            opt = next((o for o in ENV_LONG_ARGS if name and o.startswith(name)), None)
+            if opt and not eq and k < len(args):
+                val, k = args[k], k + 1
+            if opt == "split-string" and _env_clears(val.split()):
+                return True
+            continue
+        for j, c in enumerate(a[1:], 1):
+            if c == "i":
+                return True
+            if c in ENV_OPT_ARGS:  # its value: the rest of the word, else the next word
+                val = a[j + 1:]
+                if not val and k < len(args):
+                    val, k = args[k], k + 1
+                if c == "S" and _env_clears(val.split()):
+                    return True
+                break
+    return False
+
+
+def _exec_clears(args):
+    """Whether the shell's exec (bash, zsh), given args, runs its command with the environment cleared
+    (-c, alone or in a cluster: -cl, -lc, after -a NAME)."""
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a in ("-", "--") or not a.startswith("-"):
+            return False
+        k += 1
+        for j, c in enumerate(a[1:], 1):
+            if c == "c":
+                return True
+            if c == "a":  # -a NAME: the rest of the word, else the next word
+                k += not a[j + 1:]
+                break
+    return False
+
+
+def _clears_env(words):
+    """Whether a simple command runs something with the whole environment cleared, CLAUDECODE and
+    AI_AGENT with it: an `env` word whose options clear it (_env_clears), or the shell's exec given -c
+    (_exec_clears). Every `env` word counts, not only the program: `sudo env -i`, `xargs env -i`,
+    `timeout 5 env -i`, `find . -exec env -i ...` (and so `echo env -i` is refused too). `exec` counts
+    only ahead of the program (_command_head: `exec -c`, `command exec -c`), where it's the builtin:
+    `kubectl exec -c NAME` picks a container."""
+    head = _command_head(words)
+    return any((_program(w) == "env" and _env_clears(words[k + 1:]))
+               or (k < head and w == "exec" and _exec_clears(words[k + 1:])) for k, w in enumerate(words))
+
+
+def agent_env_reason(cmd):
+    """Why a shell command drops CLAUDECODE / AI_AGENT from what it runs, or None. ergon's agent-shell
+    refusals rest on them alone (in_agent_shell): un-parking a limited task, changing an inherited
+    approval's category / touches, a re-plan off a task branch, an agent's feature without options.
+    By name anywhere in the text (AGENT_VAR_DROP: unset, env -u, NAME=, export -n, declare +x), and by
+    clearing the whole environment (_clears_env: env -i, env -, env --ignore-environment, exec -c)
+    wherever a command does it, whatever it runs (T-528): `env -i make` may reach ergon as surely as
+    `env -i ergon`. A string or heredoc a code runner runs, and what a pipe feeds one (_piped_stdin),
+    is read as commands; an `env -i` that is data (a grep pattern, a commit message) passes. Text the
+    guard can't split is read as text (ENV_CLEAR_TEXT).
+    Out of reach, as T-243 / T-275 judged deliberate: a name built from quotes or a variable
+    (`unset CLAUDE"CODE"`, `unset $V`), an option that's an expansion (`env $O`), a login shell
+    (`sudo -i`, `ssh localhost`), an interpreter clearing it itself (`python3 -c` with os.execve)."""
+    if AGENT_VAR_DROP.search(cmd):
+        return AGENT_ENV_MSG
+    top, levels = [], []
+    try:
+        cmds = shell_commands(cmd, top=top, levels=levels)[0]
+    except (ValueError, RecursionError):
+        return AGENT_ENV_MSG if ENV_CLEAR_TEXT.search(cmd) else None
+    for words, docs in _piped_stdin(cmds, top, levels):
+        if _clears_env(words):
+            return AGENT_ENV_MSG
+        if any(CODE_RUNNER.fullmatch(_program(w)) for w in words):
+            if any(t != cmd and agent_env_reason(t) for t in words + [d for d, _ in docs]):
+                return AGENT_ENV_MSG
+    return None
+
+
 def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     """Why this tool call must not run, or None. cwd: where a Bash command runs (the event's).
     read_only: the breakdown agent's guard, which refuses anything that may write (read_only_reason)
@@ -4573,9 +4741,9 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
         why = config_source_reason(cmd, cwd or str(_config.HOME))
         if why:
             return why
-        if re.search(r"\bunset\b[^;&|]*\b(CLAUDECODE|AI_AGENT)\b|\benv\b[^;&|]*-u\s*(CLAUDECODE|AI_AGENT)|"
-                     r"\b(CLAUDECODE|AI_AGENT)=", cmd):
-            return "don't change CLAUDECODE / AI_AGENT: they're how ergon knows an agent is running"
+        why = agent_env_reason(cmd)
+        if why:
+            return why
         if SHELL_WRITE.search(cmd) and names_outside_data(cmd, re.compile(re.escape(_config.POLICIES.name))):
             return POLICY_MSG
         hit = SHELL_WRITE.search(cmd) or TAR_WRITE.search(cmd)

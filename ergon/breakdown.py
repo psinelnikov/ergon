@@ -126,11 +126,10 @@ risk, defer. The lenses are peers: the crux names no option, no option is marked
 that favours one option in its wording (fact fields included) is refused. No option may be under half the median option's length. Every
 option stays within the epic's Goal and Constraints. An old numbered list is refused. Blocks are numbered 1, 2, 3, … in the order you write them, and `depends` may name only an earlier
 block. Each block is checked as `ergon check` would check it. A block with a title over {title_max} characters
-(or one holding ` #` or starting with `[`), an unknown, missing or repeated field, an empty tier_why (or one holding ` #`
+an unknown, missing or repeated field, an empty tier_why (or one holding ` #`
 or wrapped in `[...]`), a tier below a `[[protect]]` minimum for a path it touches, an unknown category, a touches:
 entry holding `[`, `]` or `#`, a depends: entry that isn't an earlier block or an existing undropped T-NNN, a feature
-with neither `## Options` nor a `single:` line, one with both, a `single:` line that is empty (or holds ` #`, or is
-wrapped in `[...]`), an `## Options` section that breaks the lens rules (or has a `Chosen:` line, a fact field
+with neither `## Options` nor a `single:` line, one with both, a `single:` line that is empty, an `## Options` section that breaks the lens rules (or has a `Chosen:` line, a fact field
 or `Settled by:` with no text, a `Combines with:` naming a lens the block has no option for, or a `Precedent:`
 `path:line` that isn't in the checkout), an unknown or
 repeated `## ` section, a single-`#` heading, an empty What or Done when, or a missing END TASK line is refused and
@@ -300,8 +299,6 @@ def check_block(n, f, tasks, ids, refused):
         return "no title on the TASK: line"
     if len(title) > BLOCK_TITLE_MAX:
         return f"title is {len(title)} characters (at most {BLOCK_TITLE_MAX})"
-    if re.search(r"(?:^|\s)#", title) or title.startswith("["):
-        return "title would not survive frontmatter (a ` #` starts a comment, a leading `[` a list)"
     for k in BLOCK_FIELDS:
         if k not in f and k not in BLOCK_OPTIONAL:
             return f"no `{k}:` line"

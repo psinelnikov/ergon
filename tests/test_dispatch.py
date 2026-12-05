@@ -864,11 +864,10 @@ print("BASE", base, wt)
         self.assertIn("single: one process serves reads", self.ergon("review").stdout)
         self.assertIsNone(ergon.tasks.choice_problem(t))  # approved as usual: no choice to wait on
 
-    def test_found_single_that_would_not_survive_frontmatter_is_named(self):
+    def test_found_single_with_a_hash_is_kept_as_written(self):  # T-544
         self.found_run(self.SINGLE_FOUND.replace("one process serves reads", "see issue #12"))
         t = ergon.tasks.parse(self.task_file("T-002"))
-        self.assertNotIn("single", t)
-        self.assertIn("SINGLE line from T-001 not filed: `single:` would not survive frontmatter", t["_body"])
+        self.assertIn("see issue #12", t["single"])
         self.ergon("check")
 
     def test_found_options_win_over_a_single_line(self):
@@ -1294,6 +1293,24 @@ class TestVerifyRounds(DispatchProject):
         self.assertEqual([r["ok"] for r in self.rows("verify")], [False, True])
         self.assertIn("outside: the flaky network test", self.task_file("T-001").read_text())
         self.assertEqual(len(list((self.root / "tasks" / "items").glob("T-002*"))), 0)
+
+    def test_a_task_closed_during_the_first_red_verify_starts_no_fix_worker(self):
+        # T-542: the verify is red and, as it runs, the task's file on disk goes to dropped (what
+        # `ergon close` leaves). Invariant: the status on disk is read before each round, so no fix
+        # worker starts; the run ends as in T-507 (no status written, branch kept, history row).
+        tf = self.task_file("T-001")
+        script = Path(self.tmp.name) / "close.py"
+        script.write_text(f"import pathlib\np = pathlib.Path({str(tf)!r})\n"
+                          "p.write_text(p.read_text().replace('status: doing', 'status: dropped', 1))\n")
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(re.sub(r'verify = ".*"', f'verify = "{sys.executable} {script}; exit 1"', cfg.read_text()))
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "dropped", out)
+        self.assertEqual(len(self.calls()), 1, out)  # the first worker only: no fix round
+        self.assertRegex(out, r"closed\s+T-001  a human closed it as dropped while it ran")
+        self.assertTrue(any(r["task"] == "T-001" and r["event"] == "closed_while_running" for r in history(self.root)))
+        ahead = sh("git", "rev-list", "--count", "main..task/T-001", cwd=self.root).stdout.strip()
+        self.assertNotEqual(ahead, "0", out)
 
     def red_outside(self, verify):
         cfg = self.root / ".ergon.toml"
