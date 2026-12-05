@@ -574,6 +574,10 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
     if lim:  # the plan's usage limit: dispatch parks the task until it resets (park_limited)
         info["limited"] = lim
         return "limited", f"stopped by the usage limit: {lim['text']}", info
+    off = _limits.unreachable(d)
+    if off:  # an API outage: no fault of the task's; dispatch puts it back to ready (park_offline) and pauses
+        info["offline"] = off
+        return "offline", f"couldn't reach the API: {off['text']}", info
     if d.get("is_error"):
         info["stopped"] = True
         return "blocked", f"worker errored ({d.get('subtype') or d.get('terminal_reason')}): {text[:200]}", info
