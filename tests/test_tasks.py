@@ -2344,6 +2344,17 @@ class TestNewOneLine(Project):
         self.ergon("new", "task", "Fine", "--tier", "sonnet")  # a one-line title still files
         self.assertTrue(self.task_file("T-001").exists())
 
+    def test_new_epic_refuses_a_line_break_in_title(self):
+        # the epic title is a frontmatter line too (T-557): same breaks refused, nothing written
+        for bad in ("two\nlines", "two\rlines", "two\x0blines", "two\x0clines", "two\x1clines",
+                    "two\x1dlines", "two\x1elines", "two\x85lines", "trailing\n"):
+            r = self.ergon("new", "epic", bad, "--why", "w", "--when-done", "d", check=False)
+            self.assertNotEqual(r.returncode, 0, repr(bad))
+            self.assertIn("one line", r.stderr, repr(bad))
+        self.assertEqual(list((self.root / "tasks/epics").rglob("*.md")), [])
+        self.ergon("new", "epic", "Fine", "--why", "w", "--when-done", "d")  # a one-line title still files
+        self.assertTrue(next((self.root / "tasks/epics").glob("E-001-*/EPIC.md")).exists())
+
 
 class TestCategory(Project):
     def test_new_writes_and_refuses(self):
@@ -2686,6 +2697,16 @@ class TestFencedHeadings(unittest.TestCase):
         self.assertEqual(names("## A\n```\n## Notes\nx"), ["a"])
         t = {**self.T, "_body": "## What\n```\n## Notes\nx\n"}
         self.assertIn("x", tasks.without_notes(t["_body"]))
+
+    def test_has_options_splits_lines_as_sections_does(self):
+        # a form feed or U+2028 is not a line break for the digest (newlines only), so
+        # has_options must not split on it either: it would see a heading the digest doesn't
+        from ergon import tasks
+        for body in ("## What\nx\x0c## Options\nChosen: a\n", "## What\nx ## Options\nChosen: a\n"):
+            t = {**self.T, "_body": body}
+            self.assertEqual(tasks.sections(body, "options"), "")
+            self.assertFalse(tasks.has_options(t))
+        self.assertTrue(tasks.has_options({**self.T, "_body": "## What\nx\n\x0c\n## Options\nChosen: a\n"}))
 
     def test_a_fenced_options_heading_is_not_options(self):
         from ergon import tasks
