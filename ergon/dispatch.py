@@ -309,6 +309,16 @@ def run_dispatch(args):
               f"answer (the next at {time.strftime('%H:%M:%S', time.localtime(outage['next']))}); running "
               "work finishes, and a task the outage stopped goes back to ready", flush=True)
 
+    def closed_hold(t):
+        """T-542: for a round about to spend money: ("blocked", why) when a human has closed the
+        task (done or dropped on disk) since launch, else None. Invariant: the same on-disk status
+        the landing step reads (T-507); the round's blocked verdict then reaches that step, which
+        writes no status and records the `closed_while_running` row, so the run ends the same way."""
+        now = _tasks.load(_config.ITEMS).get(t["id"]) or {}
+        if now.get("status") in ("done", "dropped"):
+            return "blocked", f"a human closed it as {now['status']}: no further round started"
+        return None
+
     def outage_hold(info):
         """For a job thread about to call the API while the outage pause holds: (OFFLINE, why),
         with info["offline"] set, so the step parks (park_offline) to restart later; else None."""
@@ -741,7 +751,10 @@ def run_dispatch(args):
             as info (the whole dispatch, merge passes included); at PREMISE_AFTER failures of one
             gate, this round's prompt gets PREMISE_SECTION."""
             nonlocal rnd, round_cost
-            gate_ = _fix_rounds.gate_name(failed, kind if verify else True)
+            closed = closed_hold(t)
+            if closed:
+                return closed
+            gate_ =_fix_rounds.gate_name(failed, kind if verify else True)
             fails = info.setdefault("gate_fails", {})
             fails[gate_] = fails.get(gate_, 0) + 1
             premise = (_fix_rounds.PREMISE_SECTION.format(gate=gate_, count=fails[gate_])
@@ -791,6 +804,9 @@ def run_dispatch(args):
             if first:  # the pass on the merge already ran the gates
                 (failed, fixable), rcost, first = first, 0, None
             else:
+                closed = closed_hold(t)
+                if closed:
+                    return closed
                 held = outage_hold(info) if reviewed else None
                 if held:  # no reviewer during an API outage: the gate runs again from the top later (T-552)
                     info.update(step="review", kind=None, fixing=None, vfixes=vfixes, vetoes=list(vetoes))
@@ -906,6 +922,9 @@ def run_dispatch(args):
         """Hand the conflicts in `found` to a worker on the branch: its own session resumed if
         resume_choice() allows, else a fresh worker. Then check its merge (conflict_checks).
         Returns (verdict, reason); folds the call into info like a fix round."""
+        closed = closed_hold(t)
+        if closed:
+            return closed
         kept, what = _conflicts.kept_note(wt, branch, pubs), "; ".join(s["reason"] for s in found)
         info["rnd"] = rnd = info.get("rnd", 1) + 1
         info.setdefault("conflicts", []).append(what)
