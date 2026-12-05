@@ -4769,6 +4769,166 @@ def agent_env_reason(cmd):
     return None
 
 
+# T-569: a recursive in-place edit (`find . -exec sed -i … {} +`, `grep -rl x . | xargs sed -i …`) reaches every
+# task file when its walk starts at the state folder or a folder above it, yet names neither (TASK_DIR_IN_CMD and
+# STATE_DIR_IN_CMD catch `find tasks …`, not `find . …`). bulk_edit_reason refuses one; a plain write to `.`
+# (`cp x .`), a recursive read (`grep -rn foo .`) and a walk into another folder (`find src -exec sed -i`) pass.
+BULK_EDIT_HINT = re.compile(r"-exec|-ok|\bxargs\b|\bparallel\b")  # a cheap gate: no bulk edit without one
+FIND_PROGS = {"find", "gfind"}
+GREP_PROGS = {"grep", "egrep", "fgrep", "ggrep", "rg"}  # rg walks always, a grep with -r / -R / -d recurse
+_FIND_OPTS = re.compile(r"-[HLPEXdsx]+|-O\d*")  # find's options ahead of its paths (and -D x, BSD's -f path)
+_GREP_RECURSE = re.compile(r"-[a-zA-Z]*[rR]|--(?:dereference-)?recursive$|--directories=recurse$|recurse$")
+# The short options of grep and rg that take a value (the next word, or the rest of the word: `-m1`), and the
+# long ones that take the next word unless joined by `=`. One missing here reads its value as a path.
+_SEARCH_SHORT_VALUES = {"grep": "efmABCdD", "rg": "efmABCgtTjMrEd"}
+_SEARCH_LONG_VALUES = {"--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context",
+                       "--include", "--exclude", "--exclude-from", "--exclude-dir", "--directories", "--devices",
+                       "--label", "--binary-files", "--glob", "--iglob", "--type", "--type-not", "--max-depth",
+                       "--threads", "--replace", "--encoding"}
+_SED_IN_PLACE = re.compile(r"-[^-efil\s]*i|--in-place(?:=|$)")  # -i, -Ei, -i.bak, --in-place; not -e/-f/-l's value
+_PERL_IN_PLACE = re.compile(r"-[acdlnpsStTuUvwWXy0-9]*i")  # -i after other switches (-pi), as SHELL_WRITE reads it
+
+
+def _edits_in_place(words):
+    """Whether a simple command edits the files it's given in place: sed -i / --in-place, perl or ruby -i,
+    awk -i inplace, or a shell or interpreter whose code holds one (`sh -c 'sed -i … "$1"' _ {}`)."""
+    prog, args = _writer(words)
+    if re.fullmatch(r"g?sed", prog):
+        return any(_SED_IN_PLACE.match(a) for a in args)
+    if re.fullmatch(r"(?:perl|ruby)[0-9.]*", prog) and any(_PERL_IN_PLACE.match(a) for a in args):
+        return True
+    if re.fullmatch(r"[gmn]?awk", prog) and any(a.endswith("inplace") for a in args):
+        return True
+    if not CODE_RUNNER.fullmatch(prog):
+        return False
+    for text in args:
+        try:
+            found = shell_commands(text)[0]
+        except (ValueError, RecursionError):
+            continue
+        # Invariant: each level reads text shorter than the one before (a word of it), so this ends.
+        if any(inner != [text] and _edits_in_place(inner) for inner, _ in found):
+            return True
+    return False
+
+
+def _bulk_edits(words):
+    """Whether a simple command hands files another program finds to an in-place editor: find's -exec,
+    -execdir, -ok or -okdir, or xargs or parallel (whatever their own options, any word may start the editor)."""
+    prog, args = _writer(words)
+    if prog in FIND_PROGS:
+        return any(_edits_in_place(args[k + 1:]) for k, a in enumerate(args)
+                   if a in ("-exec", "-execdir", "-ok", "-okdir"))
+    return prog in ("xargs", "parallel") and any(_edits_in_place(args[k:]) for k in range(len(args)))
+
+
+def _walk_starts(words):
+    """The paths a command walks a folder tree from: find's paths ahead of its expression, a recursive grep's
+    or rg's paths past its pattern; "." (where it runs) when it names none, as GNU find and grep -r walk.
+    [] for a command that walks nothing. A glob stays a glob (_holds_state matches it)."""
+    prog, args = _writer(words)
+    if prog in FIND_PROGS:
+        starts, i = [], 0
+        while i < len(args) and (_FIND_OPTS.fullmatch(args[i]) or args[i] in ("-D", "-f")):
+            if args[i] in ("-D", "-f"):  # -D takes a value; BSD's -f takes a path to walk
+                starts += args[i + 1:i + 2] if args[i] == "-f" else []
+                i += 1
+            i += 1
+        while i < len(args) and not args[i].startswith("-") and args[i] not in ("(", "!", ")", ","):
+            starts.append(args[i])
+            i += 1
+        return starts or ["."]
+    grep = "rg" if prog == "rg" else "grep"
+    if prog not in GREP_PROGS or not (grep == "rg" or any(_GREP_RECURSE.match(a) for a in args)):
+        return []
+    ops, given, skip = [], False, False  # given: the pattern came from -e / -f (or rg --files has none)
+    for k, a in enumerate(args):
+        if skip:
+            skip = False
+        elif a == "--":
+            ops += args[k + 1:]
+            break
+        elif a.startswith("--"):
+            skip = "=" not in a and a in _SEARCH_LONG_VALUES
+            given = given or a.split("=")[0] in ("--regexp", "--file", "--files")
+        elif a.startswith("-") and a != "-":
+            at = next((j for j, c in enumerate(a[1:]) if c in _SEARCH_SHORT_VALUES[grep]), None)
+            skip = at == len(a) - 2  # the value is the next word unless joined (-m1, -efoo)
+            given = given or (at is not None and a[1 + at] in "ef")
+        else:
+            ops.append(a)
+    paths = ops if given else ops[1:]
+    return paths or ["."]
+
+
+def _holds_state(path):
+    """Whether a walk from path (absolute; a glob counts for every folder it matches) reaches the state folder:
+    path is it or a folder above it. Read as written and with symlinks resolved, as the hook's cwd may be either."""
+    for p in {os.path.normpath(path), os.path.realpath(path)}:
+        for s in {os.path.normpath(str(_config.STATE)), os.path.realpath(_config.STATE)}:
+            if any(fnmatch.fnmatchcase(a, p) for a in [s, *map(str, Path(s).parents)]):
+                return True
+    return False
+
+
+def _bulk_walks(cmd, dirs):
+    """(whether cmd holds a bulk in-place edit (_bulk_edits), the absolute paths its walks start at), for cmd
+    run from any of dirs. A `cd` or `pushd` may fail, so a later command runs from every directory the shell
+    may be in (as names_outside_data reads it); a string or heredoc a code runner runs, or a pipe feeds one
+    (_piped_stdin), is read the same way."""
+    top, levels = [], []
+    try:
+        cmds = shell_commands(cmd, top=top, levels=levels)[0]
+    except (ValueError, RecursionError):
+        return False, []
+    dirs, edits, starts = set(dirs), False, []
+    for words, docs in _piped_stdin(cmds, top, levels):
+        edits = edits or _bulk_edits(words)
+        starts += [os.path.join(d, os.path.expanduser(s)) for s in _walk_starts(words) for d in dirs]
+        if any(CODE_RUNNER.fullmatch(_program(w)) for w in words):
+            for text in words + [doc for doc, _ in docs]:
+                # One word is no command a runner gets: the `find` of `find src -exec sh -c …` walks src, not "."
+                if text != cmd and re.search(r"\s", text.strip()):
+                    e, s = _bulk_walks(text, dirs)
+                    edits, starts = edits or e, starts + s
+        k = next((i for i, w in enumerate(words) if _program(w) in ("cd", "pushd")), None)
+        if k is not None:
+            target = os.path.expanduser(next((w for w in words[k + 1:] if not w.startswith("-")), "~"))
+            more = dirs | {os.path.normpath(os.path.join(d, target)) for d in dirs}
+            if len(more) > MAX_CWDS:
+                starts.append("/")  # too many to follow: count it as a walk from anywhere
+            else:
+                dirs = more
+    return edits, starts
+
+
+def bulk_edit_reason(cmd, cwd):
+    """Why a shell command run in cwd must not run because it is a recursive in-place edit whose walk starts at
+    the state folder or a folder above it (T-569), or None. Both halves are read across the whole text, as the
+    rule above it reads a writer and a path: a bulk edit anywhere (find -exec / xargs / parallel into sed -i,
+    perl -i, ruby -i or awk -i inplace) and a walk from there anywhere (find, grep -r, rg). It over-reads rather
+    than under: `find . -name '*.py' -exec sed -i …` from the project root is refused, though its filter can't
+    match a task file, and so is `cd src && find . -exec sed -i …` there (a `cd` may fail, _bulk_walks). Known misses: a walk the shell starts elsewhere (`env -C / find . …`, `git ls-files`,
+    `**` globs), a path in a variable, an editor run another way (`while read f; do sed -i …`), and grep's
+    or rg's default walk of "." behind a value option _SEARCH_*_VALUES lacks. Text it can't split passes:
+    the shell can't run it either (an open quote, an unclosed paren, a NUL).
+    Invariant: it never raises, so the rules after it in guard_reason still run (a crash fails open in a
+    human's session): a NUL would make realpath and expanduser raise, and text nested past Python's stack
+    raises RecursionError, so both pass here as text it can't split."""
+    if "\0" in cmd or not BULK_EDIT_HINT.search(cmd):
+        return None
+    try:
+        edits, starts = _bulk_walks(cmd, {os.path.normpath(cwd)})
+        if not (edits and any(_holds_state(p) for p in starts)):
+            return None
+    except RecursionError:
+        return None
+    return (f"don't write task files from the shell: this command edits files in place (sed -i, perl -i) across a "
+            f"folder tree that holds the state folder ({_config.STATE.relative_to(_config.HOME)}/), so it can reach "
+            f"every task file. Start the walk in the folders you mean (`find src … -exec sed -i …`, "
+            f"`grep -rl x src | xargs sed -i …`); use `ergon new` / `ergon set` for state, Edit for a task's body")
+
+
 def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     """Why this tool call must not run, or None. cwd: where a Bash command runs (the event's).
     read_only: the breakdown agent's guard, which refuses anything that may write (read_only_reason)
@@ -4815,6 +4975,9 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
                     or names_outside_data(cmd, _config.STATE_DIR_IN_CMD, cwd or str(_config.HOME), cd_names=False)):
             return (f"don't write task files from the shell: this command contains `{' '.join(hit.group(0).split())}` "
                     "and names items/ or epics/; use `ergon new` / `ergon set` for state, Edit for a task's body")
+        why = bulk_edit_reason(cmd, cwd or str(_config.HOME))
+        if why:
+            return why
         why = trunk_write_reason(cmd, cwd or str(_config.HOME))
         if why:
             return why

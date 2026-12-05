@@ -2809,6 +2809,61 @@ class TestTaskFileShellWrites(Project):
                              "grep -rl x tasks/ | xargs -I{} sed -i 's/a/b/' {}", "rsync -a new/ tasks/",
                              "cd tasks && grep -rl x . | xargs sed -i 's/a/b/'", "cp -r new tasks"])
 
+    def test_bulk_edits_whose_walk_starts_above_the_state_folder_are_refused(self):
+        """T-569: a find -exec / xargs into an in-place editor walking from the project root (or higher) reaches
+        the task files without naming the state folder."""
+        root = str(self.root)
+        self.assert_refused(["find . -name 'T-1*' -exec sed -i 's/a/b/' {} +",
+                             "grep -rl 'status: proposed' . | xargs sed -i 's/proposed/ready/'",
+                             "find . -name 'T-1*' -exec perl -pi -e 's/a/b/' {} \\;",
+                             "find ./ -type f -print0 | xargs -0 perl -i -pe 's/a/b/'",
+                             "find -name 'T-1*' -exec sed -i 's/a/b/' {} +",
+                             "grep -rl 'status: proposed' | xargs sed -i 's/a/b/'",
+                             "grep -rl -e proposed | xargs sed -i 's/a/b/'",
+                             "grep -R --include '*.md' -l x . | xargs sed --in-place 's/a/b/'",
+                             "grep -rlm1 x . | xargs -I{} sed -Ei 's/a/b/' {}",
+                             "rg -l proposed | xargs sed -i 's/a/b/'", "rg -l -g '*.md' proposed . | xargs sed -i 's/a/b/'",
+                             "grep -rl x * | xargs sed -i 's/a/b/'", "find * -name '*.md' -exec sed -i 's/a/b/' {} +",
+                             f"find {root} -name 'T-1*' -exec sed -i 's/a/b/' {{}} +", "find / -name 'T-1*' -exec sed -i 's/a/b/' {} +",
+                             "find -L . -execdir sed -i 's/a/b/' {} +", "find . -okdir ruby -i -pe 'x' {} \\;",
+                             "find . -name '*.awk' -exec gawk -i inplace 1 {} +", "sudo find . -exec sudo sed -i 's/a/b/' {} +",
+                             "cd docs/guide && find ../.. -exec sed -i 's/a/b/' {} +", "cd src && grep -rl x .. | xargs sed -i 's/a/b/'",
+                             "find . -name 'T-1*' -exec sh -c 'sed -i s/a/b/ \"$1\"' _ {} \\;",
+                             "find . -print0 | xargs -0 -n1 bash -c 'sed -i s/a/b/ \"$0\"'",
+                             "bash -c \"find . -name 'T-1*' -exec sed -i 's/a/b/' {} +\"",
+                             "echo \"find . -exec sed -i 's/a/b/' {} +\" | sh", "find . | parallel sed -i 's/a/b/' {}"])
+
+    def test_writes_reads_and_other_walks_near_the_project_root_stay_allowed(self):
+        """T-569: a write to `.` that is no bulk edit, a recursive read of `.`, and a bulk edit walking another folder."""
+        for cmd in ["cp x .", "mv build/x .", "grep -rn foo .", "grep -rl foo . | xargs grep -c bar",
+                    "find . -name '*.md' | xargs grep -l x", "find . -name '*.md' -exec grep -l x {} +",
+                    "find . -name '*.pyc' -exec rm {} +", "find src -name '*.py' -exec sed -i 's/a/b/' {} +",
+                    "grep -rl x src | xargs sed -i 's/a/b/'", "grep -rl . src | xargs sed -i 's/a/b/'",
+                    "grep -rl -e x src tests | xargs perl -pi -e 's/a/b/'", "rg -l x src | xargs sed -i 's/a/b/'",
+                    "rg --files src | xargs sed -i 's/a/b/'", "find src/x -exec sed -i 's/a/b/' {} +",
+                    "grep -rn foo . && sed -i 's/a/b/' src/x.py", "find . -name '*.md' | xargs sed -n 1p",
+                    "find . -name '*.md' -exec perl -ne 'print' {} +", "grep -l x * | xargs sed -i 's/a/b/'",
+                    "find src -name '*.py' -exec sh -c 'sed -i s/a/b/ \"$1\"' _ {} \\;",
+                    "grep -rl x src | xargs -n1 bash -c 'sed -i s/a/b/ \"$0\"'"]:
+            with self.subTest(cmd=cmd):
+                self.assertNotIn(self.MSG, self.reason(cmd))
+
+    def test_text_it_cannot_read_does_not_crash_the_guard(self):
+        """T-569: a crash fails open in a human's session and skips the rules after this one, so a NUL (realpath
+        raises on it) or text nested past Python's stack is read as text the guard can't split."""
+        from unittest import mock
+        from ergon import gates as _gates
+        self.reason("ls")  # configures the project
+        for cmd in ["find ./\0 -exec sed -i s/a/b/ {} +", "find ~\0x -exec sed -i s/a/b/ {} +"]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(_gates.bulk_edit_reason(cmd, str(self.root)))
+        with mock.patch.object(_gates, "_bulk_walks", side_effect=RecursionError):
+            self.assertIsNone(_gates.bulk_edit_reason("find . -exec sed -i s/a/b/ {} +", str(self.root)))
+        # Nested deep, but within the stack: still read, and refused.
+        deep = "".join(f"sh <<E{i}\n" for i in range(400)) + "find . -exec sed -i s/a/b/ {} +\n" + \
+            "".join(f"E{i}\n" for i in reversed(range(400)))
+        self.assertIn(self.MSG, _gates.bulk_edit_reason(deep, str(self.root)) or "")
+
     def test_the_forms_refused_before_stay_refused(self):
         F = self.F
         self.assert_refused([f"echo x > {F}", f"echo x >> {F}", f"echo x >| {F}", f"echo x | tee {F}",
@@ -2835,7 +2890,8 @@ class TestTaskFileShellWrites(Project):
 
     def test_the_hook_refuses_them(self):
         """The same rule through `ergon hook guard`, as Claude Code runs it."""
-        for cmd in [f"cat new.md 1> {self.F}", "grep -rl 'status: proposed' tasks | xargs sed -i 's/a/b/'"]:
+        for cmd in [f"cat new.md 1> {self.F}", "grep -rl 'status: proposed' tasks | xargs sed -i 's/a/b/'",
+                    "grep -rl 'status: proposed' . | xargs sed -i 's/a/b/'"]:
             with self.subTest(cmd=cmd):
                 self.assertIn(self.MSG, self.guard("Bash", {"command": cmd}) or "")
         self.assertIsNone(self.guard("Bash", {"command": f"cat {self.F} 2>&1 | head"}))
