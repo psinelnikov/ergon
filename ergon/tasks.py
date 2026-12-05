@@ -2445,11 +2445,19 @@ def _parse_crux_flag(text):
     return Crux(" ".join(" | ".join(head).split()), settled)
 
 
+def _refuse_breaks(name, text):
+    """Refuse text that isn't one line: a frontmatter value is written as one line, and a line break
+    (anything str.splitlines splits at) would start a line of its own and break the file (T-543, T-557)."""
+    if text and text.splitlines() != [text]:
+        raise SystemExit(f"{name} takes one line: no line breaks")
+
+
 def new(args):
     why, when_done = getattr(args, "why", None), getattr(args, "when_done", None)
     if args.kind == "task" and (why is not None or when_done is not None):
         raise SystemExit("--why and --when-done are for `ergon new epic` only: a task has no Why or When it's done")
-    if args.kind == "epic":  # asked before the lock: a person at a prompt must not hold up dispatch
+    if args.kind == "epic":  # checked before the prompt below, so a refused title asks nothing and writes nothing
+        _refuse_breaks("title", args.title)
         why, when_done = ask_epic(args.title, why, when_done)
     with _gitops.state_lock():  # read, then write state: one at a time
         _file_new(args, why, when_done)
@@ -2463,9 +2471,8 @@ def _file_new(args, why, when_done):
             raise SystemExit(f"--category must be one of {CATEGORIES}")
         # The title and --source are written as one frontmatter line each; a line break
         # (anything str.splitlines splits at) would start a line of its own and break the file.
-        for name, text in (("title", args.title), ("--source", args.source)):
-            if text and text.splitlines() != [text]:
-                raise SystemExit(f"{name} takes one line: no line breaks")
+        _refuse_breaks("title", args.title)
+        _refuse_breaks("--source", args.source)
         opts =[o for o in (" ".join(str(x).split()) for x in getattr(args, "option", None) or []) if o]
         crux = _parse_crux_flag(" ".join(str(getattr(args, "crux", None) or "").split()))
         feature = category({"category": args.category}) == "feature"

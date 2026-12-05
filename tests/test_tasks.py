@@ -2344,6 +2344,17 @@ class TestNewOneLine(Project):
         self.ergon("new", "task", "Fine", "--tier", "sonnet")  # a one-line title still files
         self.assertTrue(self.task_file("T-001").exists())
 
+    def test_new_epic_refuses_a_line_break_in_title(self):
+        # the epic title is a frontmatter line too (T-557): same breaks refused, nothing written
+        for bad in ("two\nlines", "two\rlines", "two\x0blines", "two\x0clines", "two\x1clines",
+                    "two\x1dlines", "two\x1elines", "two\x85lines", "trailing\n"):
+            r = self.ergon("new", "epic", bad, "--why", "w", "--when-done", "d", check=False)
+            self.assertNotEqual(r.returncode, 0, repr(bad))
+            self.assertIn("one line", r.stderr, repr(bad))
+        self.assertEqual(list((self.root / "tasks/epics").rglob("*.md")), [])
+        self.ergon("new", "epic", "Fine", "--why", "w", "--when-done", "d")  # a one-line title still files
+        self.assertTrue(next((self.root / "tasks/epics").glob("E-001-*/EPIC.md")).exists())
+
 
 class TestCategory(Project):
     def test_new_writes_and_refuses(self):
