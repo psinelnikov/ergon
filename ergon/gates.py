@@ -4773,7 +4773,8 @@ def agent_env_reason(cmd):
 # task file when its walk starts at the state folder or a folder above it, yet names neither (TASK_DIR_IN_CMD and
 # STATE_DIR_IN_CMD catch `find tasks …`, not `find . …`). bulk_edit_reason refuses one; a plain write to `.`
 # (`cp x .`), a recursive read (`grep -rn foo .`) and a walk into another folder (`find src -exec sed -i`) pass.
-BULK_EDIT_HINT = re.compile(r"-exec|-ok|\bxargs\b|\bparallel\b")  # a cheap gate: no bulk edit without one
+# A cheap gate: no bulk edit without one, nor a walk feeding an editor ($(...), `...`, a loop, T-582).
+BULK_EDIT_HINT = re.compile(r"-exec|-ok|\bxargs\b|\bparallel\b|\$\(|`|\b(?:while|until|for|select)\b")
 FIND_PROGS = {"find", "gfind"}
 GREP_PROGS = {"grep", "egrep", "fgrep", "ggrep", "rg"}  # rg walks always, a grep with -r / -R / -d recurse
 _FIND_OPTS = re.compile(r"-[HLPEXdsx]+|-O\d*")  # find's options ahead of its paths (and -D x, BSD's -f path)
@@ -4871,26 +4872,74 @@ def _holds_state(path):
     return False
 
 
+LOOP_WORDS = {"while", "until", "for", "select"}
+
+
+def _editing_loops(cmds, top, levels):
+    """(the indices into cmds of the loops whose body edits in place (_edits_in_place), the indices of the
+    commands a pipe feeds one from), T-582: `grep -rl x . | sort | while read f; do sed -i … "$f"; done` hands
+    the walk's files to sed as `| xargs sed -i` does. A pipeline is followed back from the loop over `|`, a
+    { ...; } or loop block counting as one member; a (...) group piped in is the commands between the entry
+    ahead and the loop. The loop's condition and other commands run ahead of it with `;` or `&&` are no
+    feed (`grep -rn foo .; cat list | while …` passes)."""
+    at = {id(words): j for j, (words, _) in enumerate(cmds)}
+    loops, piped = set(), set()
+    for lvl, found in [(top, cmds), *levels]:
+        if not lvl:
+            continue
+        idx = [at[id(words)] for words, _, _ in lvl]
+        first = [at[id(found[0][0])]] + [j + 1 for j in idx]  # where each entry's own substitutions start
+        opened = _shell_blocks(lvl)
+        opener = {b[2]: b[1] for mine in opened for b in mine if b[2] is not None}
+        for i, mine in enumerate(opened):
+            for _, _, end, word in mine:
+                end = len(lvl) - 1 if end is None else end
+                if word not in LOOP_WORDS or not any(_edits_in_place(w[_command_head(w):])
+                                                     for w, _, _ in lvl[i:end + 1]):
+                    continue
+                loops.add(idx[i])
+                p = i
+                while p > 0 and lvl[p][1] == "|" and lvl[p - 1][2] == "|":
+                    p = opener.get(p - 1, p - 1)
+                if lvl[i][1] == "|":
+                    piped.update(range(first[p], idx[i]))
+    return loops, piped
+
+
 def _bulk_walks(cmd, dirs):
-    """(whether cmd holds a bulk in-place edit (_bulk_edits), the absolute paths its walks start at), for cmd
-    run from any of dirs. A `cd` or `pushd` may fail, so a later command runs from every directory the shell
-    may be in (as names_outside_data reads it); a string or heredoc a code runner runs, or a pipe feeds one
+    """(whether cmd holds a bulk in-place edit (_bulk_edits), the absolute paths its walks start at, the
+    absolute paths of the walks that feed an in-place editor themselves), for cmd run from any of dirs. A
+    walk feeds an editor (T-582) when it runs in a $(...) or `...` among the editor's words (`sed -i x
+    $(grep -rl y .)`) or a loop's (`for f in $(grep -rl y .); do sed -i …`), or a pipe feeds an editing
+    loop from it (_editing_loops); those count without a bulk edit, the others only with one. A `cd` or
+    `pushd` may fail, so a later command runs from every directory the shell may be in (as
+    names_outside_data reads it); a string or heredoc a code runner runs, or a pipe feeds one
     (_piped_stdin), is read the same way."""
     top, levels = [], []
     try:
         cmds = shell_commands(cmd, top=top, levels=levels)[0]
     except (ValueError, RecursionError):
-        return False, []
-    dirs, edits, starts = set(dirs), False, []
-    for words, docs in _piped_stdin(cmds, top, levels):
+        return False, [], []
+    dirs, edits, starts, fed = set(dirs), False, [], []
+    loops, piped = _editing_loops(cmds, top, levels)
+    # Invariant: _piped_stdin keeps cmds' order, so k indexes cmds as _editing_loops' indices do.
+    for k, (words, docs) in enumerate(_piped_stdin(cmds, top, levels)):
         edits = edits or _bulk_edits(words)
-        starts += [os.path.join(d, os.path.expanduser(s)) for s in _walk_starts(words) for d in dirs]
+        head = _command_head(words)  # past `{`, `do`, `then`: `{ grep -rl x .; } | while …`
+        walks = [os.path.join(d, os.path.expanduser(s)) for s in _walk_starts(words[head:]) for d in dirs]
+        starts += walks
+        fed += walks if k in piped else []
+        if k in loops or _edits_in_place(words[head:]):
+            for a in words[head + 1:]:
+                # Invariant: a word of cmd is shorter than cmd, so this ends.
+                if a != cmd and ("$(" in a or "`" in a):
+                    fed += _bulk_walks(a, dirs)[1]
         if any(CODE_RUNNER.fullmatch(_program(w)) for w in words):
             for text in words + [doc for doc, _ in docs]:
                 # One word is no command a runner gets: the `find` of `find src -exec sh -c …` walks src, not "."
                 if text != cmd and re.search(r"\s", text.strip()):
-                    e, s = _bulk_walks(text, dirs)
-                    edits, starts = edits or e, starts + s
+                    e, s, f = _bulk_walks(text, dirs)
+                    edits, starts, fed = edits or e, starts + s, fed + f
         k = next((i for i, w in enumerate(words) if _program(w) in ("cd", "pushd")), None)
         if k is not None:
             target = os.path.expanduser(next((w for w in words[k + 1:] if not w.startswith("-")), "~"))
@@ -4899,7 +4948,7 @@ def _bulk_walks(cmd, dirs):
                 starts.append("/")  # too many to follow: count it as a walk from anywhere
             else:
                 dirs = more
-    return edits, starts
+    return edits, starts, fed
 
 
 def bulk_edit_reason(cmd, cwd):
@@ -4908,9 +4957,13 @@ def bulk_edit_reason(cmd, cwd):
     rule above it reads a writer and a path: a bulk edit anywhere (find -exec / xargs / parallel into sed -i,
     perl -i, ruby -i or awk -i inplace) and a walk from there anywhere (find, grep -r, rg). It over-reads rather
     than under: `find . -name '*.py' -exec sed -i …` from the project root is refused, though its filter can't
-    match a task file, and so is `cd src && find . -exec sed -i …` there (a `cd` may fail, _bulk_walks). Known misses: a walk the shell starts elsewhere (`env -C / find . …`, `git ls-files`,
-    `**` globs), a path in a variable, an editor run another way (`while read f; do sed -i …`), and grep's
-    or rg's default walk of "." behind a value option _SEARCH_*_VALUES lacks. Text it can't split passes:
+    match a task file, and so is `cd src && find . -exec sed -i …` there (a `cd` may fail, _bulk_walks).
+    A walk that feeds an editor itself (T-582: `sed -i x $(grep -rl y .)`, `grep -rl y . | while read f; do
+    sed -i x "$f"; done`) is refused alone, with no bulk edit; a walk beside an editor it doesn't feed
+    (`grep -rn foo . && sed -i x src/x.py`) passes. Known misses: a walk the shell starts elsewhere
+    (`env -C / find . …`, `git ls-files`, `**` globs), a path in a variable (`f=$(grep -rl y .); sed -i x
+    $f`), a loop fed another way (`done < <(grep -rl y .)`, `done <<< "$(…)"`, a pipe into a (...) group),
+    and grep's or rg's default walk of "." behind a value option _SEARCH_*_VALUES lacks. Text it can't split passes:
     the shell can't run it either (an open quote, an unclosed paren, a NUL).
     Invariant: it never raises, so the rules after it in guard_reason still run (a crash fails open in a
     human's session): a NUL would make realpath and expanduser raise, and text nested past Python's stack
@@ -4918,8 +4971,8 @@ def bulk_edit_reason(cmd, cwd):
     if "\0" in cmd or not BULK_EDIT_HINT.search(cmd):
         return None
     try:
-        edits, starts = _bulk_walks(cmd, {os.path.normpath(cwd)})
-        if not (edits and any(_holds_state(p) for p in starts)):
+        edits, starts, fed = _bulk_walks(cmd, {os.path.normpath(cwd)})
+        if not ((edits and any(_holds_state(p) for p in starts)) or any(_holds_state(p) for p in fed)):
             return None
     except RecursionError:
         return None
