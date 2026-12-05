@@ -581,7 +581,7 @@ def _digest_fields(t):
 # audited. Only when two or more variants meet it, and the pick is a human's, does it carry a crux
 # and those variants as lens options (still peers, none recommended). The invariants:
 #   - a task never has both `single:` and `## Options` (lint, and every filing path, refuse it);
-#   - `single:` is one line of text that survives frontmatter (single_problems);
+#   - `single:` is one line of text (single_problems);
 #   - an agent-filed feature has one or the other: filing requires it, `ergon check` warns on one
 #     that lacks both (a human's own feature needs neither).
 SMALLEST_RULE = ("Build the smallest thing that meets the real requirements, and make its invariants "
@@ -590,13 +590,11 @@ SINGLE_KEY = "single"  # the frontmatter key; written only when given, after TAS
 
 
 def single_problems(text):
-    """What is wrong with a `single:` value, one line each, or []: no text, or text that wouldn't
-    survive frontmatter (a ` #` starts a comment, `[...]` reads as a list)."""
+    """What is wrong with a `single:` value, one line each, or []: no text. A value holding
+    ` #` or `[...]` is fine: render quotes it, so it reads back (T-544)."""
     text = " ".join(str(text or "").split())
     if not text:
         return ["`single:` has no text: say in one line why no second variant meets the smallest-thing rule"]
-    if re.search(r"(?:^|\s)#", text) or (text.startswith("[") and text.endswith("]")):
-        return ["`single:` would not survive frontmatter (a ` #` starts a comment, `[...]` a list)"]
     return []
 
 
@@ -2603,9 +2601,7 @@ def import_issue(args):
     if str(issue.get("state", "")).upper() == "CLOSED":
         print(f"note: {ref} is closed on GitHub")
     title = re.sub(r"\s+", " ", issue.get("title") or f"Issue {ref}").strip()
-    title = re.sub(r"(?<=\s)#", "", title)  # ` #` starts a comment in frontmatter
-    if title.startswith("[") and title.endswith("]"):  # would parse as a list
-        title = title[1:-1].strip()
+    # `#` and a leading `[` stay: render quotes the value, so it reads back as written (T-544)
     if len(title) > 70:
         title = title[:69].rstrip() + "…"
     with _gitops.state_lock():

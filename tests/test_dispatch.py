@@ -864,11 +864,10 @@ print("BASE", base, wt)
         self.assertIn("single: one process serves reads", self.ergon("review").stdout)
         self.assertIsNone(ergon.tasks.choice_problem(t))  # approved as usual: no choice to wait on
 
-    def test_found_single_that_would_not_survive_frontmatter_is_named(self):
+    def test_found_single_with_a_hash_is_kept_as_written(self):  # T-544
         self.found_run(self.SINGLE_FOUND.replace("one process serves reads", "see issue #12"))
         t = ergon.tasks.parse(self.task_file("T-002"))
-        self.assertNotIn("single", t)
-        self.assertIn("SINGLE line from T-001 not filed: `single:` would not survive frontmatter", t["_body"])
+        self.assertIn("see issue #12", t["single"])
         self.ergon("check")
 
     def test_found_options_win_over_a_single_line(self):
