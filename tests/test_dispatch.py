@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
 import forkcli  # noqa: E402
-from test_ergon import DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, has_pty, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
+import test_shared  # noqa: E402  (a module, not its classes: their tests stay test_shared's)
+from test_ergon import DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_CLAUDE, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, has_pty, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
 
 
 class TestDispatchHelp(Project):
@@ -3138,6 +3140,93 @@ class TestApiOutage(DispatchProject):
         self.assertEqual((self.status("T-001"), self.status("T-004")), ("done", "done"), out)
         self.assertEqual(len(self.rows("worker_end")), 1, out)  # T-001's worker isn't run again
         self.assertEqual([r["verdict"] for r in self.rows("review")], ["pass"])
+
+
+class TestOutageHeldInSharedMode(test_shared.Shared):
+    """T-561: in shared mode an API outage parks its task at ready while its branch, worktree and
+    `offline` history row stay in the clone that ran it. The park Note names that clone (`held: …`,
+    as T-526's limit and question parks do), every other clone's dispatch leaves the task alone, and
+    the holding clone's launch releases the hold."""
+
+    def setUp(self):
+        super().setUp()
+        base = Path(self.tmp.name)
+        bindir = base / "bin"
+        bindir.mkdir()
+        (bindir / "claude-fake").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+        (bindir / "claude").write_text(OUTAGE_CLAUDE.replace("#!PYTHON", FAKE_SHEBANG))
+        for name in ("claude", "claude-fake"):
+            (bindir / name).chmod(0o755)
+        self.down, self.seen = base / "net_down", base / "seen.jsonl"
+        common = dict(ERGON_ASK_STDIN="1", PATH=f"{bindir}:{os.environ['PATH']}", FAKE_SEEN=str(self.seen),
+                      NET_DOWN=str(self.down), NET_CALLS=str(base / "net_calls"))
+        self.env_a = clean_env(USER="ann", LOGNAME="ann", **common)
+        self.env_b = clean_env(USER="dana", LOGNAME="dana", **common)
+        self.ann = f"ann@{socket.gethostname().split('.')[0]}"
+
+    def status(self, where):
+        return re.search(r"^status: (\S+)", self.task(where, "T-001").read_text(), re.M).group(1)
+
+    def a_commits(self):
+        """The commits on clone A's task/T-001 that aren't on its main."""
+        return sh("git", "log", "--format=%s", "main..task/T-001", cwd=self.a).stdout.split("\n")[:-1]
+
+    def workers(self):
+        """How many task workers either clone launched (probes aren't recorded)."""
+        return len(self.seen.read_text().splitlines()) if self.seen.exists() else 0
+
+    def parked_on_a_and_left_by_b(self):
+        """A's worker loses the API after it committed; B, with the API back, dispatches before A
+        does and leaves the task alone. Returns the commits on A's task/T-001."""
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.down.touch()
+        r = self.ergon(self.a, "dispatch", env=dict(self.env_a, NET_MID="1"))
+        self.assertIn("offline  T-001", r.stdout)
+        self.assertEqual(self.status(self.a), "ready", r.stdout)
+        self.assertRegex(self.task(self.a, "T-001").read_text(),
+                         r"(?m)^- \S+ dispatch: offline: .* " + re.escape(f"(held: {self.ann})") + "$")
+        commits = self.a_commits()
+        self.assertTrue(commits, r.stdout)
+        self.assertEqual(self.workers(), 1)
+        self.down.unlink()  # the API answers again, for both clones
+        self.ergon(self.b, "sync", env=self.env_b)  # A pushed the park as it stopped
+        self.assertEqual(self.status(self.b), "ready")
+        # drains the queue (no --max): a task held elsewhere doesn't keep it waiting
+        r = subprocess.run([sys.executable, str(ERGON), "dispatch"], cwd=self.b, env=self.env_b, text=True,
+                           capture_output=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("doing    T-001", r.stdout)  # B launched nothing for it
+        self.assertFalse((self.b / ".claude" / "worktrees" / "T-001").exists())  # and made nothing for it
+        self.assertEqual(self.workers(), 1)  # A's worker only
+        self.assertEqual(self.status(self.b), "ready")
+        self.assertEqual(self.a_commits(), commits)  # A's branch keeps its commit
+        self.assertIn(f"held     T-001  held on {self.ann}: an API outage stopped it there, and its branch, "
+                      "worktree and session are in that clone, so only that clone's dispatch carries it on", r.stdout)
+        self.assertIn("deletes the `(held: …)` from the end of T-001's latest `dispatch: offline:` Note", r.stdout)
+        return commits
+
+    def test_an_outage_parked_task_is_carried_on_only_by_the_clone_that_ran_it(self):
+        commits = self.parked_on_a_and_left_by_b()
+        r = self.ergon(self.a, "dispatch", env=self.env_a)
+        self.assertIn("(after an API outage: its run)", r.stdout)  # on its own branch, where it stopped
+        self.assertEqual(self.status(self.a), "done", r.stdout)
+        self.assertIn(commits[0], sh("git", "log", "--format=%s", "main", cwd=self.a).stdout)  # its first run's work landed
+        # its claim released the hold, so a later return to ready holds nothing
+        self.ergon(self.b, "sync", env=self.env_b)
+        text = self.task(self.b, "T-001").read_text()
+        self.assertIn("dispatch: offline: ", text)
+        self.assertNotIn(f"(held: {self.ann})", text)
+
+    def test_an_outage_hold_deleted_by_hand_lets_another_clone_start_it_afresh(self):
+        self.parked_on_a_and_left_by_b()
+        f = self.task(self.b, "T-001")  # the release B's scan named
+        f.write_text(f.read_text().replace(f" (held: {self.ann})", ""))
+        self.ergon(self.b, "sync", env=self.env_b)
+        r = self.ergon(self.b, "dispatch", "--max", "6", env=self.env_b)
+        self.assertIn("doing    T-001", r.stdout)
+        self.assertNotIn("after an API outage", r.stdout)  # afresh: B has no `offline` row to carry on from
+        self.assertEqual(self.status(self.b), "done", r.stdout)
 
 
 class TestDispatchDiagnose(DispatchProject):

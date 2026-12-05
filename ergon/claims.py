@@ -46,8 +46,13 @@ def claim(tid, limited=None):
     if not cur or (cur["status"] != "ready" if not limited
                    else cur["status"] != "blocked" or cur.get(_usage_limit.LIMITED) != limited):
         return f"now {cur['status'] if cur else 'gone'} here, since the scan; not launched"
+    held = offline_hold(cur)  # T-561: an outage parked it on the clone this names
+    if held and held != _tasks.clone_id():
+        return f"{held_text(cur, held)}; not launched"
     answered = cur.get("answered")
     _worker.put_status(tid, "doing", drop=("answered", _usage_limit.LIMITED))
+    if held:  # the launch releases an outage's hold, as it drops a limited: or answered: mark
+        unhold(tid)
     # The body makes each claim its own commit: two clones claiming from the same tip in the same
     # second would otherwise make the very same commit, and both pushes would "succeed".
     _shared.commit_pending("dispatch", body=f"Claimed by {_tasks.clone_id()} in {_config.HOME} "
@@ -57,7 +62,7 @@ def claim(tid, limited=None):
         _shared.push_rounds(say_sync, dropped, quiet=True)
     except SystemExit as err:
         if tid not in dropped:
-            unclaim(tid, answered, limited=limited)
+            unclaim(tid, answered, limited=limited, held=bool(held))
             return (f"couldn't push the claim, so it's back at {'blocked' if limited else 'ready'} and not "
                     f"launched: {err}")
     if tid in dropped:
@@ -66,10 +71,11 @@ def claim(tid, limited=None):
     return None
 
 
-def unclaim(tid, answered=None, push=False, limited=None):
+def unclaim(tid, answered=None, push=False, limited=None, held=False):
     """Undo this clone's claim on tid: back to ready, with its `answered:` mark if it had one, or
-    back to blocked with its `limited:` mark, in a commit; pushed if `push` (best effort). Caller
-    holds the state lock."""
+    back to blocked with its `limited:` mark, in a commit; pushed if `push` (best effort). `held`:
+    the claim released this clone's outage hold (offline_hold), which goes back on. Caller holds
+    the state lock."""
     cur = _tasks.load(_config.ITEMS).get(tid)
     if not cur or cur["status"] != "doing":
         return
@@ -79,6 +85,8 @@ def unclaim(tid, answered=None, push=False, limited=None):
     if limited:
         cur[_usage_limit.LIMITED] = limited
     _tasks.dump(cur, _tasks.TASK_KEYS)
+    if held:
+        hold_parked(tid)
     _shared.commit_pending("dispatch")
     if push:
         try:
@@ -103,17 +111,25 @@ def unclaim(tid, answered=None, push=False, limited=None):
 #   which starts it afresh: a human's `ergon set T-N status=ready` for a limited one (T-379), and
 #   for an answered one deleting the `answered:` line by hand and syncing (no command writes or
 #   drops that mark but `answer`, a launch and `close`; the answer stays in the Notes).
+# - T-561: an API outage parks its task at `ready` with no mark (dispatch.park_offline: its branch,
+#   worktree, session and `offline` history row stay in that clone), so there the hold is the mark:
+#   a ready task, with no `answered:`, whose latest park Note is an outage's (`dispatch: offline:
+#   …`) is held by the clone that Note's `(held: …)` names (offline_hold). The holding clone's
+#   claim strips that `(held: …)` in the commit that moves the task to doing (unclaim puts it back
+#   if the launch is undone), as a launch drops a `limited:` or `answered:` mark, so a later return
+#   to ready (a block a human readies, a reopen) holds nothing. A human releases it to any clone by
+#   deleting the `(held: …)` by hand and syncing; that clone starts it afresh on a branch of its own.
 # - clone_id() tells the clones apart (two checkouts of one user on one host share it), as it
 #   must for review holds.
 
-PARK_NOTE = re.compile(r"^- \d{4}-\d\d-\d\d dispatch: (?:limited|asking): .*$", re.M)
+PARK_NOTE = re.compile(r"^- \d{4}-\d\d-\d\d dispatch: (limited|asking|offline): .*$", re.M)  # [1]: its kind
 PARK_HELD = re.compile(r" \(held: ([^\s)]+)\)\s*$")  # the end of a park Note, as hold_parked writes it
 
 
 def hold_parked(tid):
-    """Shared mode, under the state lock, right after dispatch parked tid (usage_limit.park_limited
-    or questions.park wrote its park Note): end that Note with `(held: <this clone>)`, which
-    parked_by reads back."""
+    """Shared mode, under the state lock, right after dispatch parked tid (usage_limit.park_limited,
+    questions.park or dispatch.park_offline wrote its park Note), or as unclaim undoes a claim that
+    released an outage's hold: end that Note with `(held: <this clone>)`, which parked_by reads back."""
     cur = _tasks.load(_config.ITEMS)[tid]
     body = cur["_body"]
     parks = list(PARK_NOTE.finditer(body))
@@ -123,27 +139,59 @@ def hold_parked(tid):
     _tasks.dump(cur, _tasks.TASK_KEYS)
 
 
-def release_text(tid, answered):
+def release_text(tid, answered, offline=False):
     """How a human lets any clone start parked task tid afresh (see the invariants above)."""
+    if offline:
+        return (f"a human who deletes the `(held: …)` from the end of {tid}'s latest `dispatch: offline:` Note "
+                "and syncs lets any clone start it afresh")
     if answered:
         return (f"a human who deletes the `answered:` line from {tid}'s file and syncs lets any clone start it "
                 "afresh (the answer stays in its Notes)")
     return f"a human's `ergon set {tid} status=ready` lets any clone start it afresh"
 
 
+def latest_park(t):
+    """t's latest park Note (a PARK_NOTE match), or None."""
+    parks = list(PARK_NOTE.finditer(t.get("_body") or ""))
+    return parks[-1] if parks else None
+
+
 def parked_by(t):
     """The clone t's latest park Note names (`held: …`), or None (see the invariants above)."""
-    parks = list(PARK_NOTE.finditer(t.get("_body") or ""))
-    m = PARK_HELD.search(parks[-1][0]) if parks else None
+    park = latest_park(t)
+    m = PARK_HELD.search(park[0]) if park else None
     return m[1] if m else None
 
 
-def parked_elsewhere(t):
-    """In shared mode, the other clone that holds task t, parked there by the usage limit or
-    answered after its worker asked there; None when any clone (or only this one) may resume it."""
-    if not _config.SHARED or not (_tasks.limited(t) or (t.get("status") == "ready" and t.get("answered"))):
+def offline_hold(t):
+    """The clone holding ready task t because an API outage parked it there (T-561: its latest park
+    Note is `dispatch: offline: … (held: <clone>)`), or None (see the invariants above)."""
+    park = latest_park(t)
+    if t.get("status") != "ready" or t.get("answered") or not park or park[1] != "offline":
         return None
-    who = parked_by(t)
+    return parked_by(t)
+
+
+def unhold(tid):
+    """Strip the `(held: …)` from the end of tid's latest park Note: its claim releases an outage's
+    hold (claim; hold_parked puts it back). Caller holds the state lock."""
+    cur = _tasks.load(_config.ITEMS)[tid]
+    park = latest_park(cur)
+    body = cur["_body"]
+    cur["_body"] = body[:park.start()] + PARK_HELD.sub("", park[0]) + body[park.end():]
+    _tasks.dump(cur, _tasks.TASK_KEYS)
+
+
+def parked_elsewhere(t):
+    """In shared mode, the other clone that holds task t, parked there by the usage limit or an API
+    outage, or answered after its worker asked there; None when any clone (or only this one) may
+    resume it."""
+    if not _config.SHARED:
+        return None
+    if _tasks.limited(t) or (t.get("status") == "ready" and t.get("answered")):
+        who = parked_by(t)
+    else:
+        who = offline_hold(t)
     return who if who and who != _tasks.clone_id() else None
 
 
@@ -151,6 +199,10 @@ def held_text(t, who):
     """Why dispatch here leaves t alone: it is held on clone `who` (parked_elsewhere), and how a
     human releases it."""
     lim = _tasks.limited(t)
+    off = not lim and offline_hold(t) is not None
+    if off:
+        return (f"held on {who}: an API outage stopped it there, and its branch, worktree and session are in that "
+                f"clone, so only that clone's dispatch carries it on; " + release_text(t["id"], False, offline=True))
     where = (f"the usage limit stopped {_usage_limit.limit_step_text(lim[1])} there" if lim
              else "its worker asked there")
     return (f"held on {who}: {where}, and its branch, worktree and session are in that clone, so only that "
