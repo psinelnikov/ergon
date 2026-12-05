@@ -964,7 +964,9 @@ def _body_of(text):
 
 def has_options(t):
     """Has t's body a `## Options` heading?"""
-    return any(h == "options" for _, h in headings((t.get("_body") or "").splitlines()))
+    # Lines split as sections() splits them (_body_lines), so a form feed or U+2028 in a line
+    # can't hide a heading from one and show it to the other.
+    return any(h == "options" for _, h in headings(_body_lines(t.get("_body"))))
 
 
 def chosen_lines(text):

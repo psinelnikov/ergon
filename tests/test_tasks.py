@@ -2698,6 +2698,16 @@ class TestFencedHeadings(unittest.TestCase):
         t = {**self.T, "_body": "## What\n```\n## Notes\nx\n"}
         self.assertIn("x", tasks.without_notes(t["_body"]))
 
+    def test_has_options_splits_lines_as_sections_does(self):
+        # a form feed or U+2028 is not a line break for the digest (newlines only), so
+        # has_options must not split on it either: it would see a heading the digest doesn't
+        from ergon import tasks
+        for body in ("## What\nx\x0c## Options\nChosen: a\n", "## What\nx ## Options\nChosen: a\n"):
+            t = {**self.T, "_body": body}
+            self.assertEqual(tasks.sections(body, "options"), "")
+            self.assertFalse(tasks.has_options(t))
+        self.assertTrue(tasks.has_options({**self.T, "_body": "## What\nx\n\x0c\n## Options\nChosen: a\n"}))
+
     def test_a_fenced_options_heading_is_not_options(self):
         from ergon import tasks
         body = "## What\nDo it.\n```markdown\n## Options\nChosen: old\n```\n\n## Done when\n- ok\n"
