@@ -932,6 +932,8 @@ def _digest_fields(t):
     suppress_ok = sorted(set(_weakening.suppress_ok_paths(t)))
     if suppress_ok:
         doc["suppress_ok"] = suppress_ok
+    if str(t.get("report_only") or "").strip().lower() in YES:  # T-587: relaxes a gate; only when set
+        doc["report_only"] = "yes"
     follow_ups = delegated(t)  # T-486: only when set, so a brief without one keeps its digest
     if follow_ups:
         doc["follow_ups"] = follow_ups
