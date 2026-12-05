@@ -3748,6 +3748,12 @@ class TestStanding(DispatchProject):
         except (OSError, ValueError):
             return {}
 
+    def tearDown(self):
+        # tearDown removes the temp dir and runs before the cleanups, so the kill goes first: a loop still
+        # running while it goes crashes and writes into it ("Directory not empty", T-439)
+        self.kill_standing()
+        super().tearDown()
+
     def kill_standing(self):
         pid = self.holder().get("pid")
         if pid:
@@ -3848,6 +3854,102 @@ class TestStanding(DispatchProject):
         self.assertIn("killed by SIGKILL; 2 crash(es) in a row, past restarts = 1: not restarted", rec["why"])
         r = self.ergon("dispatch", "--standing")  # the lock went with the supervisor: a new one starts
         self.assertIn("standing dispatch started", r.stdout)
+
+    def pkg_copy(self):
+        """A copy of the ergon package to run from, so a test can change its code on disk (T-524), in a
+        folder that links the rest of this checkout (its agents and skills: the plugin root)."""
+        pkg = Path(self.tmp.name) / "pkg" / "ergon"
+        shutil.copytree(ERGON, pkg, ignore=shutil.ignore_patterns("__pycache__"))
+        for e in ERGON.parent.iterdir():
+            if e.name not in ("ergon", ".git"):
+                (pkg.parent / e.name).symlink_to(e)
+        return pkg
+
+    def test_code_fingerprint_follows_the_packages_py_files(self):
+        """T-524: what tells a loop its code changed on disk: the .py files, nothing else."""
+        from ergon import standing
+        root = Path(self.tmp.name) / "fp"
+        (root / "sub").mkdir(parents=True)
+        (root / "a.py").write_text("A = 1\n")
+        (root / "serve.css").write_text("a {}\n")
+        fp = standing.code_fingerprint(root)
+        self.assertRegex(fp, r"^[0-9a-f]{64}$")
+        (root / "serve.css").write_text("b {}\n")  # not code a restart reloads
+        self.assertEqual(standing.code_fingerprint(root), fp)
+        (root / "sub" / "b.py").write_text("")  # a new module is a change
+        fp2 = standing.code_fingerprint(root)
+        self.assertNotEqual(fp2, fp)
+        (root / "a.py").write_text("A = 2\n")
+        self.assertNotIn(standing.code_fingerprint(root), (fp, fp2))
+        self.assertEqual(len(standing.code_fingerprint()), 64)  # this package's own, by default
+
+    def test_a_loop_restarts_on_new_code_once_its_running_work_finishes(self):
+        """T-524: a standing loop whose ergon/ changed on disk launches nothing more, lets running work
+        finish, exits, and the supervisor starts the next loop on the new code at once (no crash counted).
+        A new loop that won't start (a broken commit) ends the standing dispatch, saying so."""
+        pkg = self.pkg_copy()
+        for n in "AB":
+            self.ergon("new", "task", f"Job {n}", "--tier", "sonnet", "--touches", f"{n}.txt")
+        env = dict(self.env, FAKE_SLEEP="3")  # T-001 is still running when the change is seen
+        r = subprocess.run([sys.executable, str(pkg), "dispatch", "--standing"], cwd=self.root, env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertIn("standing dispatch started", r.stdout, r.stdout + r.stderr)
+        sup = int(re.search(r"pid (\d+)", r.stdout)[1])
+        first = wait_dispatch_json(self.root, lambda x: x.get("mode") == "standing" and x.get("pid") != sup
+                                   and x["state"] == "running" and x.get("last_scan"), standing_proc(sup))
+        self.assertNotIn("code_changed", first)
+        stamp(self.task_file("T-001"))
+        self.wait_until(lambda: self.status("T-001") == "doing", "T-001 starting")
+        with open(pkg / "priority.py", "a") as f:  # a commit landing on trunk's ergon/
+            f.write("\n# T-524: new code\n")
+        rec = wait_dispatch_json(self.root, lambda x: x.get("pid") == first["pid"] and x["state"] == "paused",
+                                 standing_proc(sup))
+        self.assertEqual(rec["why"], "reload: ergon/ changed; running work finishes first")
+        self.assertIsInstance(rec["code_changed"], float)
+        self.assertEqual(self.status("T-001"), "doing")  # running work isn't cut short
+        self.assertIn("it launches nothing more and restarts on the new code",
+                      self.ergon("dispatch", "--status").stdout)
+        stamp(self.task_file("T-002"))  # approved while it reloads: the old loop never launches it
+        end = time.time() + 60
+        while (dispatch_json(self.root) or {}).get("pid") == first["pid"] and time.time() < end:
+            self.assertEqual(self.status("T-002"), "ready")
+            time.sleep(0.05)
+        again = wait_dispatch_json(self.root, lambda x: x.get("pid") not in (sup, first["pid"])
+                                   and x["state"] == "running", standing_proc(sup))
+        self.assertEqual(self.status("T-001"), "done")  # it finished, under the old loop, before the restart
+        self.assertEqual((again["supervisor"], again["restarts"]), (sup, 0))  # a reload isn't a crash
+        self.assertNotIn("code_changed", again)
+        self.wait_until(lambda: self.status("T-002") == "done", "the new loop working T-002")
+        log = (self.root / self.holder()["log"]).read_text()
+        self.assertIn("  reload   ergon/ changed since this loop started: it launches nothing more", log)
+        self.assertIn("standing dispatch: ergon/ changed; the loop restarts on the new code", log)
+        self.assertNotIn("crashed", log)
+        with open(pkg / "cli.py", "a") as f:  # a broken commit: the next loop can't even import
+            f.write("\ndef (\n")
+        self.wait_until(lambda: not self.alive(sup), "the supervisor stopping on the broken code")
+        rec = dispatch_json(self.root)
+        self.assertEqual(rec["state"], "stopped")
+        self.assertIn("the loop exited (1) before it ran, after a restart on ergon/'s new code", rec["why"])
+
+    def test_a_watch_run_says_its_code_changed_and_keeps_running(self):
+        """T-524: a --watch outside a standing dispatch has no supervisor to restart it: it says so."""
+        pkg = self.pkg_copy()
+        p = subprocess.Popen([sys.executable, str(pkg), "dispatch", "--watch", "--interval", "0.2"], cwd=self.root,
+                             env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        first = wait_dispatch_json(self.root, lambda x: x.get("pid") == p.pid and x.get("last_scan"), p)
+        self.assertEqual((first["mode"], first["state"]), ("watch", "running"))
+        with open(pkg / "priority.py", "a") as f:
+            f.write("\n# T-524: new code\n")
+        rec = wait_dispatch_json(self.root, lambda x: x.get("code_changed"), p)
+        self.assertEqual((rec["pid"], rec["state"]), (p.pid, "running"))  # no restart, nothing paused
+        self.assertIn("it keeps the code it started with; stop it and start it again to load the new code",
+                      self.ergon("dispatch", "--status").stdout)
+        p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=60)[0]
+        self.assertEqual(p.returncode, 0, out)
+        self.assertEqual(out.count("  stale    ergon/ changed since this run started"), 1, out)
+        self.assertNotIn("ergon/ changed", self.ergon("dispatch", "--status").stdout)  # stopped: nothing to say
 
     def test_a_plain_or_watch_dispatch_refuses_beside_a_standing_one(self):
         """T-374: one dispatcher per checkout, so status.json stays the standing loop's."""

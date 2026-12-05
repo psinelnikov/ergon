@@ -1,6 +1,7 @@
 """`ergon dispatch --standing`: a detached, single-instance --watch (T-332)."""
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -39,7 +40,19 @@ from . import status as _status
 #   of crashes in a row afresh, so a one-off crash a week later is restarted too.
 # - It never starts without budget_cap (the cap read back from the history, so a restart doesn't reset
 #   it), never with --budget-total (which a restart would reset), and never from an agent shell.
+# - New code (T-524): a loop whose package (the folder _ergon_argv() runs: for ergon's own checkout, an
+#   editable install, that is trunk's ergon/, which landing merges into) changed on disk since it started
+#   launches nothing more, lets running work finish, then exits STANDING_RELOAD, and the supervisor
+#   starts the next loop at once: no backoff, no crash counted. "Changed" is code_fingerprint(), the
+#   package's .py files, which the supervisor takes before it starts the loop and hands it in CODE_ENV;
+#   so it is never newer than the code the loop loaded, and a change that lands while the loop starts
+#   costs one reload more, never a missed one. A new loop that won't run (a broken commit to ergon/)
+#   ends the standing dispatch, as any loop that exits before it runs does, and status.json says it
+#   followed a reload. The supervisor itself keeps the code it started with: it only starts loops,
+#   and the loop is what launches workers and sets up their sandbox.
 STANDING_CRASH = 70  # the loop's exit code for an uncaught exception (EX_SOFTWARE)
+STANDING_RELOAD = 75  # the loop's exit code when its code changed on disk: restart it at once (EX_TEMPFAIL)
+CODE_ENV = "ERGON_STANDING_CODE"  # the code_fingerprint() the supervisor took before starting the loop
 STANDING_STABLE = 600  # seconds a loop runs before its crash no longer counts as one in a row
 STANDING_BACKOFF_MAX = 3600  # seconds: the longest wait before a restart
 
@@ -51,6 +64,21 @@ def standing_lock_path():
 def _ergon_argv():
     """How to run this ergon again: the package's folder as a script, as the plugin hooks do."""
     return [sys.executable, str(Path(__file__).resolve().parent)]
+
+
+def code_fingerprint(root=None):
+    """A sha256 of the package's .py files as they are on disk now (each one's path and content, in
+    order): what a process started from _ergon_argv() loads. None when one can't be read (say, mid-write),
+    so a caller tries again later rather than taking it for a change."""
+    root = Path(root) if root else Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    try:
+        for p in sorted(root.rglob("*.py")):
+            data = p.read_bytes()
+            h.update(f"{p.relative_to(root).as_posix()}\0{len(data)}\0".encode() + data)
+    except OSError:
+        return None
+    return h.hexdigest()
 
 
 def _write_lock_info(fd, info):
@@ -212,6 +240,11 @@ def standing_status(args):
               + ("" if rec.get("cap_left") is None else f"; cap left ${rec['cap_left']:.2f}"))
     if rec.get("restarts"):
         print(f"  restarted {rec['restarts']} time(s) after a crash")
+    if rec.get("code_changed") and rec.get("state") != "stopped":  # T-524: it runs older code than ergon/'s
+        print(f"  ergon/ changed at {when(rec['code_changed'])}, after this run started: " + (
+            "it launches nothing more and restarts on the new code once running work finishes"
+            if rec.get("mode") == "standing" else
+            "it keeps the code it started with; stop it and start it again to load the new code"))
     if info is not None:
         print(f"  standing: pid {info.get('pid')}, log {info.get('log')}")
 
@@ -268,13 +301,15 @@ def standing_supervise(args):
         return rec if isinstance(rec, dict) and rec.get("pid") == pid else {}
     print(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} standing dispatch: supervisor pid {me}, jobs {sc['jobs']}, "
           f"interval {sc['interval']:g}s, up to {sc['restarts']} restart(s) in a row after a crash", flush=True)
-    restarts, in_row, rc = 0, 0, 0
+    restarts, in_row, rc, reloaded = 0, 0, 0, False
     while not stop.is_set():
         argv = (_ergon_argv() + ["dispatch", "--watch", "--standing-role", "loop", "--standing-restarts", str(restarts),
                                  "--jobs", str(sc["jobs"]), "--interval", str(sc["interval"])]
                 + (["--budget", str(sc["budget"])] if sc["budget"] else []) + _standing_passthrough(args))
         began = time.monotonic()
-        child[0] = subprocess.Popen(argv, cwd=_config.HOME, stdin=subprocess.DEVNULL)  # output: this log
+        fp = code_fingerprint()  # T-524: taken before the loop reads its code, so never newer than it
+        child[0] = subprocess.Popen(argv, cwd=_config.HOME, stdin=subprocess.DEVNULL,  # output: this log
+                                    env=dict(os.environ, **({CODE_ENV: fp} if fp else {})))
         if stop.is_set():  # a --stop that came while it started
             child[0].send_signal(signal.SIGINT)
         rc = child[0].wait()
@@ -284,9 +319,17 @@ def standing_supervise(args):
                 put(rec, state="stopped", why="--stop")
             rc = 0
             break
+        if rc == STANDING_RELOAD:  # T-524: its code changed on disk and its work finished: the next loop loads it
+            in_row, reloaded = 0, True
+            print(f"{datetime.datetime.now():%H:%M:%S} standing dispatch: ergon/ changed; the loop restarts "
+                  f"on the new code", flush=True)
+            put(rec, state="paused", why="restarting the loop on ergon/'s new code")
+            continue
         if not (rc == STANDING_CRASH or rc < 0):  # it ended on its own: a refusal or a cap would only repeat
             if rec.get("state") != "stopped":
-                put(rec, state="stopped", why=f"the loop exited ({rc}) before it ran: see {info.get('log', 'the log')}")
+                put(rec, state="stopped", why=f"the loop exited ({rc}) before it ran"
+                    + (", after a restart on ergon/'s new code" if reloaded else "")
+                    + f": see {info.get('log', 'the log')}")
             break
         why = rec.get("why") if str(rec.get("why", "")).startswith("crashed") else (
             f"crashed: killed by {signal.Signals(-rc).name}" if rc < 0 else f"crashed: exit {rc}")

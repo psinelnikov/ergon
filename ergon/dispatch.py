@@ -217,6 +217,7 @@ def run_dispatch(args):
     cap = args.budget_total * args.budget_pct / 100 if args.budget_total else None
     limited_until = {}  # task id -> reset time of a task the usage limit still holds (this scan)
     capped = stopped = False
+    reloading = False  # T-524: a standing loop whose code changed on disk: it drains, then exits STANDING_RELOAD
     paused = 0.0
     probing = not args.dry_run and _limits.enabled()  # the 5-hour window, read before and after
     window = None
@@ -370,6 +371,11 @@ def run_dispatch(args):
     args.left = left_usd if args.watch else None
     standing = getattr(args, "standing_role", None) == "loop"  # the loop a standing dispatch runs (T-332)
     mode = "standing" if standing else "watch" if args.watch else "plain"
+    # T-524: the code this run loaded, to tell when the package changes on disk under it. A standing loop
+    # takes the fingerprint its supervisor handed it (see standing.py); the env var never reaches a worker
+    handed = os.environ.pop(_standing.CODE_ENV, None)
+    loaded = None if args.dry_run else handed if standing and handed else _standing.code_fingerprint()
+    code_changed = None  # when a scan first saw it changed; status.json and --status say so
     status_now = {"state": "running"}  # what dispatch/status.json says: state, and why/until when not running
     started_at, last_scan = time.time(), None
 
@@ -398,6 +404,7 @@ def run_dispatch(args):
                       "beat": time.time(), "last_scan": last_scan, **status_now, "spend": spend,
                       "spent": round(sum(spend.values()), 4),
                       "cap_left": None if left is None else round(max(left, 0), 4),
+                      **({"code_changed": code_changed} if code_changed else {}),
                       **({"supervisor": os.getppid(), "restarts": args.standing_restarts} if standing else {})})
     line = _landing.LandingLine()  # the order finished tasks merge a moved base in and land (T-209)
 
@@ -1694,7 +1701,7 @@ def run_dispatch(args):
             with ThreadPoolExecutor(max_workers=args.jobs) as pool:
                 last_iter = time.time()
                 while True:
-                    stopping = bool(stops)
+                    stopping = bool(stops) or reloading
                     # the monotonic clock stops in system sleep (macOS), so next_scan would lag by the
                     # sleep: a gap in wall time scans at once, which resumes a limit that reset meanwhile
                     woke = time.time()
@@ -1705,6 +1712,21 @@ def run_dispatch(args):
                                         seconds=int(woke - last_iter))
                         scan = True
                     last_iter = woke
+                    # T-524: each scan first checks the package on disk against the code this run loaded.
+                    # Every launch is in the scan below, so a loop that is reloading launches nothing more:
+                    # it goes idle as its running work finishes, however busy the queue, then exits
+                    if scan and not stopping and loaded and code_changed is None \
+                            and _standing.code_fingerprint() not in (loaded, None):
+                        code_changed = time.time()
+                        if standing:
+                            reloading = stopping = True
+                            print("  reload   ergon/ changed since this loop started: it launches nothing more; once "
+                                  "running work finishes it exits and the supervisor starts it on the new code",
+                                  flush=True)
+                            put_state("paused", why="reload: ergon/ changed; running work finishes first")
+                        else:
+                            print("  stale    ergon/ changed since this run started: it keeps the code it started "
+                                  "with; stop it and start it again to load the new code", flush=True)
                     if scan and not stopping:
                         # shared mode: see what the team did (approvals, claims) before choosing
                         unsynced = _claims.sync_state() if claims and (launched < args.max or fu_launched < fu_cap) \
@@ -2028,7 +2050,7 @@ def run_dispatch(args):
         stopped = bool(stops)
         if before and (results or breaks or diags) and not _worker.KILL_ALL.is_set():
             window = _limits.measure(before, _limits.probe(), spent())
-        if not stopped and paused <= time.time() and not battery_wait and learn_due():
+        if not stopped and not reloading and paused <= time.time() and not battery_wait and learn_due():
             # the run's incidents, as proposed harden tasks (learn = true); a slot of its own, held awake
             awake.want(True)
             try:
@@ -2036,7 +2058,8 @@ def run_dispatch(args):
             finally:
                 awake.release()
         put_state("stopped", **(
-            {"why": "--stop" if standing else "Ctrl-C"} if stopped else {"why": "cap"} if capped or held_by_cap
+            {"why": "--stop" if standing else "Ctrl-C"} if stopped
+            else {"why": "reload: ergon/ changed"} if reloading else {"why": "cap"} if capped or held_by_cap
             else {"why": "usage limit", "until": paused} if paused > time.time()
             else {"why": "--max reached"} if launched >= args.max
             else {"why": "battery"} if battery_wait else {"why": "drained"}))
@@ -2135,3 +2158,7 @@ def run_dispatch(args):
               "`ergon reject <ID> --reason R` sends it back")
         for t in sorted(held, key=lambda t: t["id"]):
             print(_tasks.line(t, tasks))
+    if reloading and not stopped:  # T-524: a --stop meanwhile wins; else the supervisor starts the next loop
+        print("\nreload: ergon/ changed and running work finished: this loop exits for one on the new code",
+              flush=True)
+        raise SystemExit(_standing.STANDING_RELOAD)
