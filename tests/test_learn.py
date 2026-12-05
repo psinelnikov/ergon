@@ -750,7 +750,7 @@ class TestLensOptions(Project):
             "optimizes": "no work today and nothing new to run",
             "gives_up": "faster lookups for the people using it now",
             "regret": "the slow page drives users away before we look again"})
-        self.assertNotIn("T-001", self.check())  # a well-formed section passes
+        self.assertNotIn("T-001: ## Options:", self.check())  # a well-formed section passes (its only note is the T-549 no-measures warning)
         out = self.ergon("show", "T-001").stdout
         self.assertIn("Crux: whether lookups", out)
         self.assertIn("   Gives up: one cache shared", out)

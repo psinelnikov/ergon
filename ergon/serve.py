@@ -424,7 +424,8 @@ def lens_grid(opts, is_chosen, mark, mocks=None):
     {lens: html} from option_mocks, adds a last row with each option's mock; when every field row
     is in use (the subgrid spans one row per field and the head) it goes in the last field cell."""
     lens = [x for x in opts if isinstance(x, _tasks.LensOption)]
-    keys = [f for f in _tasks.OPTION_FIELDS if any(getattr(x, f.key) for x in lens) or f.required]
+    # T-549: Size is expected of every option, so its row always shows, labelled where an option has none.
+    keys = [f for f in _tasks.OPTION_FIELDS if any(getattr(x, f.key) for x in lens) or f.required or f.key == "size"]
     own_row = len(keys) < len(_tasks.OPTION_FIELDS)
     tops = {}
     for f in keys:
@@ -449,7 +450,9 @@ def lens_grid(opts, is_chosen, mark, mocks=None):
             v = getattr(text, f.key, "")
             tail = m if mocks and not own_row and i == len(keys) - 1 else ""
             o.append(f'<div class="cell f-{f.key}"><span class=fl>{esc(f.label)}:</span> {bar(f, v)}{esc(v)}{tail}</div>'
-                     if v else f'<div class="cell f-{f.key}">{tail}</div>')
+                     if v else f'<div class="cell f-{f.key}"><span class=fl>{esc(f.label)}:</span> '
+                               f'<span class=muted>not estimated</span>{tail}</div>' if f.key == "size"
+                     else f'<div class="cell f-{f.key}">{tail}</div>')
         if mocks and own_row:
             o.append(f'<div class="cell f-mock">{m}</div>')
         o.append("</li>")

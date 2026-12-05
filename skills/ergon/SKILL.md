@@ -200,7 +200,7 @@ proposed brief left blank: What, Done when, `touches:`, and `tier` with `tier_wh
 sized it (empty, or the placeholder a FOUND line or an import leaves). It runs one `claude -p` per
 batch of up to 8 tasks in the main checkout with Read, Grep and Glob only, so it can cite
 `file:line` and name real paths. It never replaces what's written and never edits a task past
-`proposed`. A tier below a matching `[[protect]]` minimum is raised to it. Each filled task gets a
+`proposed`. It backfills lens options' `Size:` (expected; a Note says why if none is honest), `Complexity:`, `Uncertainty:`, `Reuse:` only where justified. A tier below a matching `[[protect]]` minimum is raised to it. Each filled task gets a
 Notes line naming what was machine-written: read it before approving. Agents may run it.
 
 ## Concept map (optional)
@@ -320,7 +320,7 @@ Crux: whether lookups must be fast now or can wait
 
 Only `ergon choose` writes the `Chosen:` line above the options. A worker builds the chosen option:
 the line is part of its brief. A line naming several lenses means build what its ` — ` text says the
-combination builds. Optional fact fields (`Size:`, `Assumes:`, `Checked:` …),
+combination builds. `Size:` is expected on every lens option (prep backfills it); the other fact fields (`Complexity:`, `Checked:` …) stay optional,
 `Settled by:` and what `check` fails are in `options.md`.
 
 Frontmatter is a small YAML subset: `key: value` lines, quoted scalars (`status: "ready"` reads as

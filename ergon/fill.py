@@ -15,6 +15,12 @@ What counts as a gap, per task (`gaps`):
 - tier: `tier_why:` is empty or one of the placeholders that mean nobody sized it (a FOUND line
   with no TIER line, an import with no --tier). Filling it writes `tier:` and `tier_why:`.
 
+- measures (T-549): a lens option of the proposed task's `## Options` has no `Size:`. Filling it
+  writes the measured fields (`Size:`, and `Complexity:`, `Uncertainty:`, `Reuse:` where they can be
+  justified) under the existing options, with `tasks.add_option_measures`: a field already written is
+  never replaced and a value `tasks.measure` doesn't accept is dropped. A missing Complexity,
+  Uncertainty or Reuse is no gap. When claude can't estimate `Size:` honestly it says why, the Notes
+  line records it (NO_SIZE) and nothing is invented; that line also stops the task being asked again.
 - category: `category:` is empty. Unlike the rest it is filled on a task of any status, since
   category is not in the brief digest: one `ergon fill` backfills the existing tasks.
 
@@ -48,7 +54,8 @@ from . import worker as _worker
 
 BATCH = 8  # tasks per claude call: enough shared context, short enough to stay focused
 TIMEOUT = 1200  # it reads code, so it gets longer than grade's no-tool call
-PARTS = ("what", "done_when", "touches", "tier", "category")
+PARTS = ("what", "done_when", "touches", "tier", "measures", "category")
+NO_SIZE = "no honest `Size:` estimate"  # the Notes line that says why none was written
 UNSIZED = ("size it before approving", "not sized: pick the tier")  # file_found's and import's placeholders
 MAX_DONE = 8
 MAX_TOUCHES = 12
@@ -80,6 +87,11 @@ narrowest honest list: name the files. A task that lands, merges or finishes ano
 branch's work names the files that work changes (the files its What names, or the source task's \
 touches: when they are files), not their parent directory. Give a bare directory only \
 when the What says the change spans that whole directory.
+- measures: for each lens option the fill line names, its measured fields as `Size:` text: a \
+count with a unit, like `~120 lines`, that you estimated from the code you read, then ` — ` and what \
+it counts; optionally `complexity`, `uncertainty` and `reuse` as `n/5` then ` — ` the reason, only \
+where you can justify them. Do not invent numbers: when you can't estimate an option's size honestly, \
+leave it out and give `no_size`, one line on why. Never recommend an option.
 - category: one of feature (new behaviour a user would notice), bugfix (existing behaviour is \
 wrong, security holes included), refactor (same behaviour, better code), chore (docs, help text, \
 tests, config, tooling). When in doubt, feature.
@@ -95,7 +107,8 @@ on-chain or legal actions, risk or policy calls.
 {protect}{rules}
 Reply with only a JSON object, no prose and no code fence:
 {{"tasks": {{"T-NNN": {{"what": "...", "done_when": ["..."], "touches": ["..."], "tier": "sonnet", \
-"tier_why": "...", "category": "feature"}}}}}}
+"tier_why": "...", "category": "feature", "measures": {{"<lens>": {{"size": "~120 lines — in fill.py", \
+"complexity": "2/5 — one parser"}}}}, "no_size": "..."}}}}}}
 Leave out a task or a part you couldn't work out from the brief and the code: a gap is better \
 than a guess.
 
@@ -111,6 +124,7 @@ def gaps(t):
         ("done_when", _serve.blank(_serve.section(body, "Done when"))),
         ("touches", not [x for x in t.get("touches") or [] if str(x).strip()]),
         ("tier", _serve.blank(why) or any(u in why for u in UNSIZED)),
+        ("measures", bool(_tasks.unmeasured_lenses(t)) and NO_SIZE not in body),
         ("category", _serve.blank(str(t.get("category") or ""))),
     ) if missing]
 
@@ -149,7 +163,9 @@ def brief(t, fence, parts):
     keys = ("title", "tier", "category", "epic", "depends", "touches", "source", "tier_why")
     head = "\n".join(f"{k}: {', '.join(t[k]) if isinstance(t.get(k), list) else t.get(k) or ''}" for k in keys)
     body = (head + "\n" + (t.get("_body") or "").strip()).replace(fence, "")
-    fill = ", ".join("tier, tier_why" if p == "tier" else p for p in parts)
+    fill = ", ".join("tier, tier_why" if p == "tier" else
+                     f"measures for the {', '.join(_tasks.unmeasured_lenses(t))} option(s)" if p == "measures" else p
+                     for p in parts)
     return f"<<<brief {t['id']} {fence}>>>\n{body}\n<<<end {fence}>>>\nfill: {fill}\n"
 
 
@@ -214,6 +230,19 @@ def clean(got, want):
         why = _grade.one_line(got["tier_why"])
         if why:
             out["tier"], out["tier_why"] = got["tier"], why
+    if "measures" in want and isinstance(got.get("measures"), dict):
+        rows = {}
+        for lens, vals in got["measures"].items():
+            if not isinstance(vals, dict):
+                continue
+            ok = {f.key: _grade.one_line(vals[f.key]) for f in _tasks.MEASURED
+                  if isinstance(vals.get(f.key), str) and _tasks.measure(f, _grade.one_line(vals[f.key]))}
+            if ok:
+                rows[str(lens).strip().lower()] = ok
+        if rows:
+            out["measures"] = rows
+        if isinstance(got.get("no_size"), str) and _grade.one_line(got["no_size"]):
+            out["no_size"] = _grade.one_line(got["no_size"])
     if "category" in want and str(got.get("category") or "").strip().lower() in _tasks.CATEGORIES:
         out["category"] = str(got["category"]).strip().lower()
     return out
@@ -290,6 +319,19 @@ def apply(text, got, model):
     if why is not None:
         fields["tier"], fields["tier_why"] = tier, _grade.one_line(why)
         wrote.append("tier")
+    if "measures" in got or "no_size" in got:
+        before = _tasks.proposed_lens_options(meta)
+        body = _tasks.add_option_measures(body, got.get("measures") or {})
+        after = _tasks.proposed_lens_options(_tasks.parse_text(head + body))
+        labels = [f.label for f in _tasks.MEASURED
+                  if any(getattr(a, f.key) and not getattr(b, f.key) for a, b in zip(after, before))]
+        lacking = [o.lens for o in after if "size" not in o.given]
+        if lacking and got.get("no_size"):
+            body = add_note(body, f"- fill: {NO_SIZE} for {', '.join(lacking)} ({got['no_size']}), written by {model} "
+                                  f"on {_tasks.today()}; none invented.")
+            labels.append("no Size estimate")
+        if labels:
+            wrote.append(f"measures ({', '.join(labels)})")
     if "category" in got and not str(meta.get("category") or "").strip():  # never overwrites one
         fields["category"] = got["category"]
         wrote.append("category")
