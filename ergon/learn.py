@@ -266,8 +266,6 @@ def title_problem(title):
         return "no title"
     if len(title) > TITLE_MAX:
         return f"title is {len(title)} characters (at most {TITLE_MAX})"
-    if re.search(r"(?:^|\s)#", title) or title.startswith("["):
-        return "title would not survive frontmatter (a ` #` starts a comment, a leading `[` a list)"
     return None
 
 

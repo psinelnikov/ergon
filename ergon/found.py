@@ -19,7 +19,10 @@ FOUND_TIERS = ("haiku", "sonnet", "opus", "human")
 FOUND_CATEGORIES = ("feature", "bugfix", "refactor", "chore")  # tasks.CATEGORIES; a circular import
 
 
-NO_FOUND = {"none", "nothing", "n/a", "no", "-"}  # a FOUND title that says there is nothing to file
+# A FOUND title that says there is nothing to file: one of these words, alone or followed by sentence
+# punctuation (`none.`, `None. The note is covered…`), never followed by more words (`none of the
+# entries expire` is a real title). Invariant: a no-op title is matched on its first word only.
+NO_FOUND = re.compile(r"(?:none|nothing|n/a|no|-)(?=[.!?,;:]|$)", re.I)
 
 
 _LENS_LABELS = (("optimizes for", "optimizes"), ("gives up", "gives_up"), ("regret if", "regret"))
@@ -100,7 +103,7 @@ def parse_found(text):
         m = re.match(r"^\W*FOUND:\s*(.*?)(?:\s+[—–]\s+(.*))?$", line)
         if m:
             cur = None
-            if _worker.md_trim(m[1]) and _worker.md_trim(m[1]).rstrip(".").strip().lower() not in NO_FOUND:
+            if _worker.md_trim(m[1]) and not NO_FOUND.match(_worker.md_trim(m[1])):
                 cur = {}
                 out.append((_worker.md_trim(m[1]), _worker.md_trim(m[2]), cur))
             continue
@@ -157,7 +160,7 @@ def parse_decided(text):
 def file_found(t, found, epics, vouch=True):
     """Create each FOUND line a worker emitted as a task: its TIER line's tier or the finder's, same epic and a
     source: of the task that found it. It is `proposed`, unless it is approved by inheritance from t
-    (tasks.auto_approval: a bugfix, refactor or chore, not human, declared touches none of them
+    (tasks.decide_inheritance: a bugfix, refactor or chore, not human, declared touches none of them
     protected, within follow_up_depth; in a signed mode only when t's signed brief delegates its
     category in `follow_ups:`, T-486): then it is `ready` with an `auto …` stamp and an `approved`
     history row by auto (naming the delegated category and t's signed digest, in a signed mode). vouch=False files every one proposed (the run that found them
@@ -198,12 +201,13 @@ def file_found(t, found, epics, vouch=True):
                 "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
         if single:
             meta[_tasks.SINGLE_KEY] = single
-        # T-498: a feature (CATEGORY feature or none) gets follow_ups_default; auto_approval below
-        # never approves a feature, so the field never lands on an auto stamp here
+        # T-498: a feature (CATEGORY feature or none) gets follow_ups_default; decide_inheritance below
+        # never lets a feature inherit, so the field never lands on an auto stamp here
         _tasks.preset_follow_ups(meta)
-        auto = _tasks.auto_approval(meta, t, tasks) if vouch else None
-        if auto:
-            meta["status"], meta["approved"] = "ready", auto[0]
+        d = _tasks.decide_inheritance(meta, t, tasks) if vouch else None
+        auto = d if d is not None and d.inherits else None
+        if auto is not None:
+            meta["status"], meta["approved"] = "ready", auto.stamp
             if not sized:  # nobody approves it, so nobody sizes it then
                 meta["tier_why"] = f"tier of the task that found it ({t['id']})"
         if feature and problems:
@@ -219,12 +223,13 @@ def file_found(t, found, epics, vouch=True):
                 f"\nneither a SINGLE line nor options from {t['id']}: nobody said whether a second variant "
                 "meets the smallest-thing rule. Read its approach before approving it\n")
         _tasks.dump(meta, _tasks.TASK_KEYS)
-        # vouch: the finding run passed, so fill may retry auto_approval if it later writes the touches
+        # vouch: the finding run passed, so fill may ask decide_inheritance again if it later writes the touches
         # (inherit_after_fill).
         _history.record("created", meta, tier=meta["tier"], title=title, source=t["id"], by="found", vouch=bool(vouch))
-        if auto:
+        if auto is not None:
             _history.record("approved", meta, by="auto", tier=meta["tier"], category=meta["category"],
-                            parent=t["id"], root=auto[1], depth=auto[2], **auto[3], **_weakening.approval_record(meta))
+                            parent=t["id"], root=auto.root, depth=auto.depth, **auto.record,
+                            **_weakening.approval_record(meta))
         made.append((tid, title, meta["status"]))
     return made
 
@@ -233,7 +238,7 @@ def inherit_after_fill(tid):
     """fill just wrote touches: on proposed task tid; give a found follow-up its second chance at
     approval by inheritance. Only a task whose `created` row says by=found, vouch=True qualifies
     (the finding run was done or held, so a reviewer passed it): a vetoed or unfinished run's
-    follow-ups stay proposed. The same tasks.auto_approval decides, so a protect hit or a depth past
+    follow-ups stay proposed. The same tasks.decide_inheritance decides, so a protect hit or a depth past
     follow_up_depth still fails. Invariant: the auto stamp then attests touches fill guessed, which
     no human or finder saw. Returns True when it went ready. Caller holds the state lock."""
     if not any(r.get("event") == "created" and r.get("task") == tid and r.get("by") == "found"
@@ -246,10 +251,10 @@ def inherit_after_fill(tid):
     parent = tasks.get(str(t.get("source") or "").strip())
     if not parent:
         return False
-    auto = _tasks.auto_approval(t, parent, tasks)
-    if not auto:
+    auto = _tasks.decide_inheritance(t, parent, tasks)
+    if not auto.inherits:
         return False
-    t["status"], t["approved"] = "ready", auto[0]
+    t["status"], t["approved"] = "ready", auto.stamp
     if "size it before approving" in str(t.get("tier_why") or ""):  # as file_found: nobody sizes it then
         t["tier_why"] = f"tier of the task that found it ({parent['id']})"
     # T-498: filed with no category, it read as a feature and may carry follow_ups_default's preset;
@@ -260,7 +265,8 @@ def inherit_after_fill(tid):
         t.pop(_tasks.FOLLOW_UPS_KEY, None)
     _tasks.dump(t, _tasks.TASK_KEYS)
     _history.record("approved", t, by="auto", tier=t["tier"], category=t["category"],
-                    parent=parent["id"], root=auto[1], depth=auto[2], **auto[3], **_weakening.approval_record(t))
+                    parent=parent["id"], root=auto.root, depth=auto.depth, **auto.record,
+                    **_weakening.approval_record(t))
     return True
 
 

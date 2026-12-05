@@ -594,7 +594,10 @@ class TestServe(ServeFixture):
             # every column has the same cells in the same order: the three required fields, then
             # each fact some option has (Touches, Undo cost), none other
             rows = [re.findall(r'<div class="cell f-(\w+)">', c) for c in cols]
-            self.assertEqual(rows, [["optimizes", "gives_up", "regret", "touches", "undo_cost"]] * 3)
+            self.assertEqual(rows, [["optimizes", "gives_up", "regret", "size", "touches", "undo_cost"]] * 3)
+            # T-549: Size always shows; where an option has none the cell says so, muted
+            self.assertIn('<div class="cell f-size"><span class=fl>Size:</span> <span class=muted>not estimated</span></div>',
+                          cols[0])
             self.assertIn('<div class="cell f-undo_cost"></div>', cols[0])  # minimal has no Undo cost
             self.assertIn('<div class="cell f-touches"></div>', cols[2])  # defer has no Touches
             self.assertIn('<div class="cell f-undo_cost"><span class=fl>Undo cost:</span> none</div>', cols[2])

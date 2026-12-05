@@ -154,7 +154,8 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None,
     changed the branch or worktree all block the landing. Only a `REVIEW: fail` is `fixable`
     (True), and only once its proof holds (check_repro: its REPRO exits non-zero on the branch tip,
     or it says `REPRO: none`): the rest leave the worker no findings to fix. A reviewer the usage limit stopped
-    returns {"limited": limits.stop()'s dict} as `fixable`: the task parks, to review again."""
+    returns {"limited": limits.stop()'s dict} as `fixable`, one that couldn't reach the API
+    {"offline": limits.unreachable()'s dict}: the task parks, to review again."""
     start = time.monotonic()
     log = _config.RUNS / (f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}-review"
                           + (str(rnd) if rnd and rnd > 1 else "") + ".json")
@@ -165,7 +166,8 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None,
     if failed and fixable is True:  # a fail that claims a defect: rerun its proof before a fix round
         row, failed, fixable = _repro.check_repro(t, branch, wt, pubs, spec, failed, rnd)
         repro = {"repro": row}
-    _history.record("review", t, verdict="limited" if isinstance(fixable, dict) else "fail" if failed else "pass",
+    _history.record("review", t, verdict="limited" if isinstance(fixable, dict) and "limited" in fixable
+                    else "offline" if isinstance(fixable, dict) else "fail" if failed else "pass",
                     reviewer=who, tier=tier, reason=failed, cost=cost, seconds=seconds,
                     log=log, **repro, **_worker._round(rnd))
     if failed and fixable is True:
@@ -226,7 +228,9 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
     if lim:
         return fail(f"stopped by the usage limit: {lim['text']}", cost, fixable={"limited": lim})
     if d.get("is_error"):
-        return fail(f"reviewer errored ({d.get('subtype') or d.get('terminal_reason')}): {text[:200]}", cost)
+        # a call that never reached the API gave no verdict on the branch: an outage, not a failed review (T-558)
+        why = fail(f"reviewer errored ({d.get('subtype') or d.get('terminal_reason')}): {text[:200]}", cost)
+        return (why[0], cost, who, {"offline": {"text": why[0][:200]}}, None) if _limits.unreachable(d) else why
     last = next((l for l in reversed(text.strip().splitlines()) if l.strip()), "")
     m = REVIEW_LINE.match(last.strip(" *`"))
     if not m:

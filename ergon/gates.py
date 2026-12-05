@@ -135,9 +135,9 @@ def setf(args):
                 print(f"{args.id}: touches: {note}", file=sys.stderr)
         item[key] = val
     # T-379: a human's status move on a task the usage limit parked un-parks it. Invariants: only a
-    # status move gets here with a mark (the loop refused it in an agent shell and on a task branch,
-    # and `limited=` is refused outright), so the mark is only ever dropped, never written, by set;
-    # the move itself passed AGENT_MOVES (blocked -> ready|doing).
+    # status move gets here with a mark (the loop refused it in an agent shell only, as T-379 asked:
+    # a human's set on a task branch un-parks too; `limited=` is refused outright), so the mark is
+    # only ever dropped, never written, by set; the move itself passed AGENT_MOVES (blocked -> ready|doing).
     unparked = item.pop("limited", None) if is_task and new_status else None
     if unparked:
         _worker.add_note(item, f"un-parked from the usage limit (`limited: {unparked}`), now {new_status}",
@@ -313,6 +313,50 @@ def approve_ready():
         raise SystemExit(f"refused: {why}")
 
 
+def reread(todo, changed, verb):
+    """T-514: each of `todo` as its file reads now, for a command to write onto. Call it holding
+    the state lock, and write only what it returns: the copies in `todo` were read before the
+    human's prompt, and dumping them would undo whatever another writer (a `set`, dispatch's prep
+    running fill, grade and tag, a hand edit) wrote to the file meanwhile. A target that is gone,
+    or for which `changed(shown, now)` gives a reason (what the human confirmed no longer applies to it), is
+    left out, saying why, as approve's check after its sync does; with none left it refuses
+    (SystemExit), having written nothing. Reads each by ID (a file may have moved), not by path."""
+    tasks = _tasks.load(_config.ITEMS)
+    epics = _tasks.load(_config.EPICS) if any(map(_tasks.is_epic, todo)) else {}
+    out, gone = [], []
+    for t in todo:
+        now = (epics if _tasks.is_epic(t) else tasks).get(t["id"])
+        why = "it's gone" if now is None else changed(t, now)
+        if why:
+            gone.append(f"{t['id']} ({why})")
+        else:
+            out.append(now)
+    if gone:
+        print(f"left out, changed since you were shown it: {', '.join(gone)}")
+    if not out:
+        raise SystemExit(f"nothing left to {verb}")
+    return out
+
+
+def same_status(shown, now):
+    """reread's `changed` for close and reject: a decision on `shown` carries over to `now` while its
+    status is as shown. Its brief may differ (the prompt showed the task's line, or a brief whose
+    change doesn't undo dropping it): what the decision signs is the brief written, read under the lock."""
+    return "" if now["status"] == shown["status"] else f"now {now['status']}"
+
+
+def approve_changed(shown, now):
+    """reread's `changed` for approve: why approving `shown` doesn't carry over to `now`, its file as
+    it reads under the lock, or "" if it does. It does while the status and the brief digest
+    (approve_value, what the approval signs) are as shown; other writers' fields (cod:, concepts:,
+    tier_why:, Notes) may differ, and are kept."""
+    if now["status"] != shown["status"]:
+        return f"now {now['status']}"
+    if _gitops.approve_value(now) != _gitops.approve_value(shown):
+        return "its brief changed"
+    return ""
+
+
 def stamp_approved(todo, me=None, ratify=frozenset()):
     """Approve `todo`: proposed tasks move to ready, and each gets `approved: <name> <date>`. In
     shared mode the stamp also names its brief digest, and the stamps go in one SSH-signed state
@@ -330,7 +374,13 @@ def stamp_approved(todo, me=None, ratify=frozenset()):
     two-person tasks still waiting for an approval.
 
     `ratify`: the IDs of done or dropped tasks approved after the fact (ratify_due). Each is stamped
-    and signed like any other; its status stays and its `approved` row says `ratified: true`."""
+    and signed like any other; its status stays and its `approved` row says `ratified: true`.
+
+    T-514: under the lock each target is read again from its file (reread), and the stamp is
+    written onto that copy, so a field another writer set while the human read the prompt stays.
+    One whose status or brief digest changed meanwhile is left out: the human approved the brief
+    they were shown, and the digest and signature are of the brief written, which is that one.
+    `todo` is replaced in place by the copies written, so a caller reads what the files say."""
     assert not any(t["id"] in ratify and (t["id"] in two_person_ids(todo) or t["status"] not in ("done", "dropped"))
                    for t in todo), "ratify_due only lets in done or dropped tasks outside a two-person rule"
     me = approver() if me is None else me  # one git config read per approve, passed down (T-459)
@@ -339,10 +389,12 @@ def stamp_approved(todo, me=None, ratify=frozenset()):
         raise SystemExit("refused: " + "; ".join(no_choice))
     shared = _config.SHARED is not None
     signed = _config.signed()
-    two = two_person_ids(todo)
     with _gitops.state_lock():
         if shared:
             _shared.commit_pending()  # hand edits go in a commit of their own, not the signed one
+        # same status and brief digest, so the ratify assert and the choice check above still hold
+        todo[:] = reread(todo, approve_changed, "approve")
+        two = two_person_ids(todo)
         sig = {}
         if signed and not shared:  # local [signing]: sign first, so a failure leaves every file as it was
             sig = {"signature": _gitops.sign_approvals(todo).name}
@@ -450,21 +502,20 @@ def print_brief(e):
     show = lambda label, text: print(f"      {label}: " + ("\n        ".join(text.split("\n")) if text else "(empty)"))
     for name in _tasks.EPIC_ANSWER_SECTIONS + _tasks.EPIC_DIGEST_SECTIONS:
         show(name.capitalize(), _tasks.normalised(_tasks.sections(body, name)))
-    lines = _tasks._body_lines(body)
+    # the digest's headings (tasks.headings): a `## X` line in a fence or an HTML block is text (T-515)
+    hs = list(_tasks.headings(_tasks._body_lines(body)))
     top = []
-    for l in lines:
-        if _tasks.HEADING.match(l):
+    for l, h in hs:
+        if h is not None:
             break
         top.append(l)
     if "".join(top).strip():
         show("Above the first heading", _tasks.normalised("\n".join(top)))
     shown = set(_tasks.EPIC_V1_SECTIONS)
-    for l in lines:
-        m = _tasks.HEADING.match(l)
-        name = m.group(1).strip() if m else ""
-        if m and name.lower() not in shown:
-            shown.add(name.lower())
-            show(name, _tasks.normalised(_tasks.sections(body, name.lower())))
+    for l, h in hs:
+        if h is not None and h not in shown:
+            shown.add(h)
+            show(_tasks.HEADING.match(l).group(1).strip(), _tasks.normalised(_tasks.sections(body, h)))
 
 
 def approve(args):
@@ -642,14 +693,16 @@ def review_brief(e, at, tasks, apr, tally):
             if not reason:
                 print("give a reason: a dropped brief keeps why it was dropped")
                 continue
-            e["status"] = "dropped"
-            e["_body"] = e["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
             with _gitops.state_lock():
                 if sign:
                     _shared.commit_pending()  # hand edits go in a commit of their own
-                try:  # [signing]: signed before it's written (T-229)
+                try:  # T-553: onto its file as it reads now, unless its status moved meanwhile
+                    e, = reread([e], same_status, "reject")
+                    e["status"] = "dropped"
+                    e["_body"] = e["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
+                    # [signing]: signed before it's written (T-229)
                     sig = _gitops.sign_decisions([("reject", e["id"], _gitops.ended_digest("reject", e))])
-                except SystemExit as err:  # nothing written: the brief is as it was
+                except SystemExit as err:  # nothing written: the brief is as its file says
                     e = _tasks.parse(e["_path"])
                     print(err)
                     continue
@@ -665,6 +718,7 @@ def review_brief(e, at, tasks, apr, tally):
                 stamp_approved([e])
             except SystemExit as err:
                 print(err)
+                e = _tasks.parse(e["_path"])  # T-514: it may have changed meanwhile; go on with what its file says
                 continue
             tally["approved"] += 1
             if _config.SHARED and _config.TWO_PERSON:  # publish it, as `approve` does
@@ -806,6 +860,7 @@ def review_interactive(args):
                     waiting = stamp_approved([t])
                 except SystemExit as err:
                     print(err)
+                    t = _tasks.parse(t["_path"])  # T-514: it may have changed meanwhile; show what its file says
                     continue
                 if waiting:  # a two-person task still waiting for its second approver
                     tally["1 of 2"] = tally.get("1 of 2", 0) + 1
@@ -824,14 +879,16 @@ def review_interactive(args):
                 if not reason:
                     print("give a reason: a dropped task keeps why it was dropped")
                     continue
-                t["status"] = "dropped"
-                t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
                 with _gitops.state_lock():
                     if sign:
                         _shared.commit_pending()  # hand edits go in a commit of their own
-                    try:  # [signing]: signed before it's written (T-229)
+                    try:  # T-553: onto its file as it reads now, unless its status moved meanwhile
+                        t, = reread([t], same_status, "reject")
+                        t["status"] = "dropped"
+                        t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
+                        # [signing]: signed before it's written (T-229)
                         sig = _gitops.sign_decisions([("reject", t["id"], _gitops.ended_digest("reject", t))])
-                    except SystemExit as err:  # nothing written: the task is as it was
+                    except SystemExit as err:  # nothing written: the task is as its file says
                         t = _tasks.parse(t["_path"])
                         print(err)
                         continue
@@ -950,6 +1007,11 @@ def reject(args):
     with _gitops.state_lock():  # in shared mode, commits the change on the state branch, signed
         if sign:
             _shared.commit_pending()  # hand edits go in a commit of their own, not the signed one
+        # T-553 (as T-514 for approve and close): write onto each file as it reads now, not the copy
+        # shown at the prompt; one whose status moved meanwhile (dispatch landed it, a `set`) is left
+        # out. Its brief may differ: the signed decision below is over the brief written.
+        fresh = {t["id"]: t for t in reread(briefs + todo + back, same_status, "reject")}
+        briefs, todo, back = ([fresh[t["id"]] for t in ts if t["id"] in fresh] for ts in (briefs, todo, back))
         for t in briefs + todo:
             t["status"] = "dropped"
             t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {args.reason}\n"
@@ -1388,6 +1450,10 @@ def close(args):
     with _gitops.state_lock():
         if sign:
             _shared.commit_pending()  # hand edits go in a commit of their own, not the signed one
+        # T-514: write onto each file as it reads now, not the copy shown at the prompt; one whose
+        # status moved meanwhile (dispatch landed it, a `set`) is left out. Its brief may differ:
+        # the prompt showed the task, not its brief, and the signature below is over the brief written.
+        todo = reread(todo, same_status, "close")
         for t in todo:
             t["status"] = args.as_
             t.pop("asking", None)
@@ -1421,12 +1487,33 @@ def close(args):
 # ---------- Claude Code hooks ----------
 # The plugin wires these (hooks/hooks.json); dispatch also injects the guard into every worker.
 # Like human_gate, a speed bump: it stops an agent drifting into approving its own work, not one
-# set on getting around it. Any crash fails open so a bug here never wedges a session, and a
+# set on getting around it. In a human's own session a crash fails open so a bug here never wedges
+# it; a dispatched agent's guard (--worker, --read-only) refuses instead (guard_hook, T-546). A
 # project with no .ergon.toml is left alone entirely.
 
-# Shell writes: in-place editors, redirects (not to /dev/null or another fd), tee, mv/cp/rm.
-SHELL_WRITE = re.compile(r"\bsed\s+(-\w+\s+)*-i|\bperl\s+-\w*i|(?<![0-9&>])>(?!\s*/dev/null|&)|"
-                         r"\btee\b|\b(mv|cp|rm|truncate|install)\s|python[0-9.]*\s+-c|<<")
+# A redirect that may write a file: `>`, `>>`, `>|`, `<>`, `>&file` and `&>`, after any fd (`1>`, `2>`), as
+# what precedes the `>` doesn't matter (`echo x2>f` writes f). Not one to /dev/null or one that copies or
+# closes an fd (`2>&1`, `>&2`, `>&-`), which writes no file (T-529).
+_REDIRECT_WRITE = r"(?<!>)>(?![>|]?[ \t]*(?:/dev/null|&[ \t]*(?:[0-9]+-?|-))(?![^\s;&|()<>]))"
+# Shell writes: in-place editors, redirects, here-docs, inline code (python -c, node -e), and programs that
+# write a file they're given: tee, mv/cp/rm, ln, rsync, patch, git apply/am, dd of=, sort -o, curl -o, the
+# ed/ex/vi editors (each scripted from stdin or -c), awk -i inplace, perl/ruby -i.
+# Invariant: a match on the text, not a parse. It may count a writer's name in quoted text
+# (`grep 'rm ' f`), so the rules that use it pair it with a path the command must also name; a form
+# it misses is a write the guard lets through. tests/test_gates.py TestTaskFileShellWrites holds the
+# forms it must catch and the reads it must not (T-529).
+SHELL_WRITE = re.compile(
+    r"\bsed\s+(-\w+\s+)*-i|\bperl\s+-\w*i|" + _REDIRECT_WRITE + r"|"
+    r"\btee\b|\b(mv|cp|rm|truncate|install)\s|python[0-9.]*\s+-c|<<|"
+    r"(?<![\w.-])(?:ln|rsync|patch|ed|ex|n?vim?)(?=[\s<]|$)|"
+    r"\bgit\b(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+(?:apply|am)\b|"  # past git's own options (-C dir, -c k=v)
+    r"\bdd\b[^;&|\n]*\bof=|"
+    r"\bsort\b[^;&|\n]*\s(?:-[a-zA-Z]*o|--output\b)|"
+    r"\bcurl\b[^;&|\n]*\s(?:-[0-6aBfgGIijJklLnNpqRsSvZ#]*[oO]|"  # -o / -O after curl's flags that take no value
+    r"--(?:output|output-dir|remote-name|remote-name-all)(?![\w-]))|"
+    r"\b[gmn]?awk\b[^;&|\n]*\binplace\b|"
+    r"\b(?:perl|ruby)\b[^;&|\n]*(?<!\S)-[acdlnpsStTuUvwWXy0-9]*i|"  # an -i after other switches (-p -i, -pi)
+    r"\bnode(?:js)?\b[^;&|\n]*(?<!\S)(?:-[ep]+|--eval|--print)(?![\w-])")
 TAR_WRITE = re.compile(r"\btar\s+[xcru]|\btar\s[^;&|]*(\s-\w*[xcru]|--(extract|create|append|update|get))")
 # The human-only commands as plain text. human_cmd falls back to it for text it can't split into
 # words and for strings handed to a program that runs them as code (bash -c, python -c, ssh, ...).
@@ -2461,9 +2548,9 @@ def human_cmd(cmd):
     """Whether a shell command runs a human-only ergon command: approve, reject, close, accept,
     answer, sync, pin, choose, or the interactive review. Only a real call counts: `ergon` (ergon.py, the package's
     folder or __main__.py) as a word of a simple command followed by the verb, wherever that
-    command sits (after &&, inside $(...), behind sudo or xargs, in a heredoc fed to a shell). The
-    verbs inside a quoted grep pattern or commit message are data and pass. Strings given to a
-    program that runs them as code are checked as text, as is anything that can't be split. The
+    command sits (after &&, inside $(...), behind sudo or xargs, in a heredoc or pipe fed to a shell:
+    _piped_stdin). The verbs inside a quoted grep pattern or commit message are data and pass. Strings
+    given to a program that runs them as code are checked as text, as is anything that can't be split. The
     commands git runs from its own arguments (git_commands: rebase --exec, submodule foreach, an
     alias or a command-valued config key it sets) are checked as commands, as are the ones it runs
     from the environment a command line sets for it (env_commands: GIT_PAGER=..., GIT_EDITOR=...,
@@ -2478,6 +2565,7 @@ def human_cmd(cmd):
     except (ValueError, RecursionError):
         return bool(HUMAN_CMD.search(cmd))
     kept, flow, seen = _kept_commands(top), _shell_flow(cmds, top, levels), []
+    cmds = _piped_stdin(cmds, top, levels)  # the same words lists, in the same order: kept and flow hold
     # `$V` and `"$V"`: either may be meant. Every assignment, and only those the shell keeps (T-270),
     # with loop and function bodies read as the shell runs them (T-274).
     for split, keep in ((True, None), (False, None), (True, kept), (False, kept)):
@@ -2519,6 +2607,64 @@ def _runs_human(cmd, cmds):
                                             for a in rest[at + 1:]):
                 return True
     return False
+
+
+def _piped_stdin(cmds, top, levels):
+    """cmds (shell_commands' commands, with its top list and levels) with what a pipe may feed each code
+    runner added to its heredoc bodies, as text the shell expands (T-528): `echo 'ergon approve T-1' | sh`
+    runs the echoed words as `cat <<EOF | sh` runs the body, and the callers read both alike. Pipelines
+    are read per level (the text's own, each $(...), `...` and (...)): a (...) group, or a { ...; } / if /
+    while / for / case block piped from or into, is one member. Each command in a pipeline's stretch of
+    cmds is fed the words and heredoc bodies of every command ahead of it in that stretch, as written and
+    with printf's / echo -e's \\n and \\t read as the characters (`printf 'x\\nergon approve T-1' | sh`).
+    Only a command with a CODE_RUNNER word, or whose program is an expansion (`| $S`), is fed, so a
+    pipe into anything else (`| cat`, `| grep`) reads as before. It over-reads rather than under:
+    inside a piped block, what runs earlier in its body counts as fed to what runs later.
+    Invariants: the result holds cmds' own words lists in cmds' order (only fed commands' docs grow),
+    so _kept_commands' ids and _shell_flow's indices hold for it; an upstream command is read only from
+    its words, so `cat f | sh` passes, as `sh f` does."""
+    at = {id(words): k for k, (words, _) in enumerate(cmds)}
+    feeds = {}
+    for lvl, found in [(top, cmds), *levels]:
+        if not lvl:
+            continue
+        pos = [at[id(words)] for words, _, _ in lvl]
+        first, end = at[id(found[0][0])], at[id(found[-1][0])] + 1  # this level's stretch of cmds
+        spans = []  # [first entry, last entry] of lvl that a pipeline covers
+        for i, (_, before, after) in enumerate(lvl):
+            if before == "|":  # from the entry ahead, or a (...) group between that one and this
+                spans.append([i, i])
+            if after == "|":  # into the next entry, or a (...) group after this one
+                spans.append([i, min(i + 1, len(lvl) - 1)])
+        for i, mine in enumerate(_shell_blocks(lvl)):
+            for _, _, last, _ in mine:
+                last = len(lvl) - 1 if last is None else last
+                if lvl[i][1] == "|" or lvl[last][2] == "|":
+                    spans.append([i, last])
+        merged = []
+        for span in sorted(spans):
+            if merged and span[0] <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], span[1])
+            else:
+                merged.append(span)
+        for a, b in merged:
+            # from past the entry ahead of a (so a (...) group ahead of a is in) to b, or to the level's
+            # end where b pipes into a (...) group the level ends with
+            ahead = []
+            for k in range(pos[a - 1] + 1 if a else first, end if lvl[b][2] == "|" else pos[b] + 1):
+                words, docs = cmds[k]
+                head = _command_head(words)
+                if ahead and (any(CODE_RUNNER.fullmatch(_program(w)) for w in words)
+                              or (head < len(words) and _unseen(words[head]))):
+                    feeds.setdefault(k, []).extend(ahead)
+                ahead += words + [d for d, _ in docs]
+    out = []
+    for k, (words, docs) in enumerate(cmds):
+        if k in feeds:
+            texts = dict.fromkeys(f for t in feeds[k] for f in (t, t.replace("\\n", "\n").replace("\\t", "\t")))
+            docs = docs + [(t, True) for t in texts]
+        out.append((words, docs))
+    return out
 
 
 HUMAN_MSG = ("approve / reject / close / accept / answer / sync / pin / choose / init / review -i are human-only; ask the "
@@ -4094,15 +4240,17 @@ def is_runs(path):
         return bool(_config.RUNS_PATH.search(p.as_posix()))
 
 
-def names_outside_data(cmd, pattern, cwd=None):
+def names_outside_data(cmd, pattern, cwd=None, cd_names=True):
     """Whether shell text names pattern anywhere but in a heredoc's data. A heredoc's body is data
     (`cat > tests/t.py <<'EOF'` writing a test that mentions the path) unless it reaches a program
     that runs it or turns it into arguments (a shell or interpreter, xargs, also through a pipe),
     or it expands a $(...) or `...`. Text that can't be split is matched whole.
     With cwd (where the command runs), a word also counts as the path it names from there, after
     any `cd` or `pushd` before it: `cd tasks && echo x > items/T-001.md` names tasks/items. A `cd`
-    can fail or sit in a subshell, so a word is tried from every directory the shell may be in."""
-    return _names_outside_data(cmd, pattern, {os.path.normpath(cwd)} if cwd else set())
+    can fail or sit in a subshell, so a word is tried from every directory the shell may be in.
+    With cd_names=False, the directory a `cd` or `pushd` moves to doesn't count as named: only the words
+    after it, from there (`cd tasks && echo x > notes.md` names no task file, `cd tasks && sed -i … .` does)."""
+    return _names_outside_data(cmd, pattern, {os.path.normpath(cwd)} if cwd else set(), cd_names)
 
 
 MAX_CWDS = 256  # directories _names_outside_data follows before it gives up and counts the text as a match
@@ -4154,7 +4302,7 @@ def _without_messages(words, assigns=False):
     return out
 
 
-def _names_outside_data(cmd, pattern, dirs):
+def _names_outside_data(cmd, pattern, dirs, cd_names=True):
     try:
         cmds = shell_commands(cmd)[0]
     except (ValueError, RecursionError):
@@ -4172,7 +4320,8 @@ def _names_outside_data(cmd, pattern, dirs):
         runs = any(CODE_RUNNER.fullmatch(_program(w)) for w in words)
         code = runs or any(_program(w) == "xargs" for w in words)
         live = [d for d, expands in docs if code or (expands and re.search(r"\$\(|`", d))]
-        if any(names(t) for t in words + live):
+        moves = cd_names or _writer(words)[0] not in ("cd", "pushd")  # whether a cd's words count as named
+        if any(names(t) for t in (words if moves else []) + live):
             return True
         # env -C tasks sh -c '...', make -C tasks, tar -C tasks -x...: the command and the text it runs
         # start in another directory. tar and make write into the directory itself, so probe its children.
@@ -4185,11 +4334,12 @@ def _names_outside_data(cmd, pattern, dirs):
                    if any(_program(w) == "tar" for w in words)):
                 return True
             if any(names_in(t, inner) for t in words + live) or any(
-                    t != cmd and _names_outside_data(t, pattern, inner)
+                    t != cmd and _names_outside_data(t, pattern, inner, cd_names)
                     for t in (words if runs else []) + live):
                 return True
         # bash -c 'cd tasks && ...', a heredoc fed to sh, or one whose $(...) runs a command
-        if dirs and any(t != cmd and _names_outside_data(t, pattern, dirs) for t in (words if runs else []) + live):
+        if dirs and any(t != cmd and _names_outside_data(t, pattern, dirs, cd_names)
+                        for t in (words if runs else []) + live):
             return True
         k = next((i for i, w in enumerate(words) if _program(w) in ("cd", "pushd")), None)
         if k is None or not dirs:
@@ -4491,6 +4641,115 @@ def read_only_reason(tool, inp):
     return None
 
 
+AGENT_ENV_MSG = "don't change CLAUDECODE / AI_AGENT: they're how ergon knows an agent is running"
+# Dropping CLAUDECODE / AI_AGENT by name, anywhere in the raw text (quoted too): unset, env -u, an
+# assignment, and un-exporting it (T-528): bash's `export -n`, the `+x` of declare / typeset / local.
+AGENT_VAR_DROP = re.compile(r"\bunset\b[^;&|]*\b(CLAUDECODE|AI_AGENT)\b|\benv\b[^;&|]*-u\s*(CLAUDECODE|AI_AGENT)|"
+                            r"\b(CLAUDECODE|AI_AGENT)=|\b(?:export|declare|typeset|local)\b[^;&|]*"
+                            r"\s(?:-[A-Za-z]*n|\+[A-Za-z]*x)[^;&|]*\b(?:CLAUDECODE|AI_AGENT)\b")
+# _clears_env for text the guard can't split into words: env with -i, - or --ignore-e..., exec -c.
+ENV_CLEAR_TEXT = re.compile(r"\benv\b[^;&|]*\s(?:-[0v]*i\S*|-|--ignore-e\S*)(?=[\s;&|]|$)|\bexec\b[^;&|]*\s-[a-z]*c")
+# env's short options that take a value (GNU's and BSD's: -u NAME, -C DIR, -S STRING, -a ARG0, -P PATH,
+# -L / -U USER), and its long ones (GNU's, which also takes any unambiguous abbreviation).
+ENV_OPT_ARGS = set("uCSaPLU")
+ENV_LONG_ARGS = ("unset", "chdir", "split-string", "argv0")
+
+
+def _env_clears(args):
+    """Whether env, given args (the words after it), runs its program with the environment cleared:
+    -i (alone or in a cluster: -vi, -iu NAME), a lone `-`, --ignore-environment or an abbreviation of
+    it, among the options ahead of the first NAME=value or program word; -S's string is read as more
+    of them (`env -S '-i sh'`)."""
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a == "-":
+            return True
+        if a == "--" or not a.startswith("-"):
+            return False
+        k += 1
+        if a.startswith("--"):
+            name, eq, val = a[2:].partition("=")
+            if len(name) > len("ignore-") and "ignore-environment".startswith(name):
+                return True
+            opt = next((o for o in ENV_LONG_ARGS if name and o.startswith(name)), None)
+            if opt and not eq and k < len(args):
+                val, k = args[k], k + 1
+            if opt == "split-string" and _env_clears(val.split()):
+                return True
+            continue
+        for j, c in enumerate(a[1:], 1):
+            if c == "i":
+                return True
+            if c in ENV_OPT_ARGS:  # its value: the rest of the word, else the next word
+                val = a[j + 1:]
+                if not val and k < len(args):
+                    val, k = args[k], k + 1
+                if c == "S" and _env_clears(val.split()):
+                    return True
+                break
+    return False
+
+
+def _exec_clears(args):
+    """Whether the shell's exec (bash, zsh), given args, runs its command with the environment cleared
+    (-c, alone or in a cluster: -cl, -lc, after -a NAME)."""
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a in ("-", "--") or not a.startswith("-"):
+            return False
+        k += 1
+        for j, c in enumerate(a[1:], 1):
+            if c == "c":
+                return True
+            if c == "a":  # -a NAME: the rest of the word, else the next word
+                k += not a[j + 1:]
+                break
+    return False
+
+
+def _clears_env(words):
+    """Whether a simple command runs something with the whole environment cleared, CLAUDECODE and
+    AI_AGENT with it: an `env` word whose options clear it (_env_clears), or the shell's exec given -c
+    (_exec_clears). Every `env` word counts, not only the program: `sudo env -i`, `xargs env -i`,
+    `timeout 5 env -i`, `find . -exec env -i ...` (and so `echo env -i` is refused too). `exec` counts
+    only ahead of the program (_command_head: `exec -c`, `command exec -c`), where it's the builtin:
+    `kubectl exec -c NAME` picks a container."""
+    head = _command_head(words)
+    return any((_program(w) == "env" and _env_clears(words[k + 1:]))
+               or (k < head and w == "exec" and _exec_clears(words[k + 1:])) for k, w in enumerate(words))
+
+
+def agent_env_reason(cmd):
+    """Why a shell command drops CLAUDECODE / AI_AGENT from what it runs, or None. ergon's agent-shell
+    refusals rest on them alone (in_agent_shell): un-parking a limited task, changing an inherited
+    approval's category / touches, a re-plan off a task branch, an agent's feature without options.
+    By name anywhere in the text (AGENT_VAR_DROP: unset, env -u, NAME=, export -n, declare +x), and by
+    clearing the whole environment (_clears_env: env -i, env -, env --ignore-environment, exec -c)
+    wherever a command does it, whatever it runs (T-528): `env -i make` may reach ergon as surely as
+    `env -i ergon`. A string or heredoc a code runner runs, and what a pipe feeds one (_piped_stdin),
+    is read as commands; an `env -i` that is data (a grep pattern, a commit message) passes. Text the
+    guard can't split is read as text (ENV_CLEAR_TEXT).
+    Out of reach, as T-243 / T-275 judged deliberate: a name built from quotes or a variable
+    (`unset CLAUDE"CODE"`, `unset $V`), an option that's an expansion (`env $O`), a login shell
+    (`sudo -i`, `ssh localhost`), an interpreter clearing it itself (`python3 -c` with os.execve)."""
+    if AGENT_VAR_DROP.search(cmd):
+        return AGENT_ENV_MSG
+    top, levels = [], []
+    try:
+        cmds = shell_commands(cmd, top=top, levels=levels)[0]
+    except (ValueError, RecursionError):
+        return AGENT_ENV_MSG if ENV_CLEAR_TEXT.search(cmd) else None
+    for words, docs in _piped_stdin(cmds, top, levels):
+        if _clears_env(words):
+            return AGENT_ENV_MSG
+        if any(CODE_RUNNER.fullmatch(_program(w)) for w in words):
+            if any(t != cmd and agent_env_reason(t) for t in words + [d for d, _ in docs]):
+                return AGENT_ENV_MSG
+    return None
+
+
 def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     """Why this tool call must not run, or None. cwd: where a Bash command runs (the event's).
     read_only: the breakdown agent's guard, which refuses anything that may write (read_only_reason)
@@ -4522,9 +4781,9 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
         why = config_source_reason(cmd, cwd or str(_config.HOME))
         if why:
             return why
-        if re.search(r"\bunset\b[^;&|]*\b(CLAUDECODE|AI_AGENT)\b|\benv\b[^;&|]*-u\s*(CLAUDECODE|AI_AGENT)|"
-                     r"\b(CLAUDECODE|AI_AGENT)=", cmd):
-            return "don't change CLAUDECODE / AI_AGENT: they're how ergon knows an agent is running"
+        why = agent_env_reason(cmd)
+        if why:
+            return why
         if SHELL_WRITE.search(cmd) and names_outside_data(cmd, re.compile(re.escape(_config.POLICIES.name))):
             return POLICY_MSG
         hit = SHELL_WRITE.search(cmd) or TAR_WRITE.search(cmd)
@@ -4532,7 +4791,9 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
             return (f"{RUNS_WRITER}; this command names runs/ and contains `{' '.join(hit.group(0).split())}`, "
                     "which counts as a possible write, so it's refused. To read them, use cat, jq, grep, "
                     "head/tail or the Read tool instead, e.g. `jq . <file under runs/>`")
-        if hit and names_outside_data(cmd, _config.TASK_DIR_IN_CMD, cwd or str(_config.HOME)):
+        # items/ or epics/, or the state folder a bulk edit walks (`find tasks -exec sed -i`), T-529
+        if hit and (names_outside_data(cmd, _config.TASK_DIR_IN_CMD, cwd or str(_config.HOME))
+                    or names_outside_data(cmd, _config.STATE_DIR_IN_CMD, cwd or str(_config.HOME), cd_names=False)):
             return (f"don't write task files from the shell: this command contains `{' '.join(hit.group(0).split())}` "
                     "and names items/ or epics/; use `ergon new` / `ergon set` for state, Edit for a task's body")
         why = trunk_write_reason(cmd, cwd or str(_config.HOME))
@@ -5057,10 +5318,10 @@ def guard_event(harness, ev, worker=False, read_only=False):
     Fails closed at the edge: a payload parse can't read, a tool map can't map, a pair outside
     RULE_TOOLS or not a dict, and an unknown --harness are all refused (the unknown harness with exit
     status 2 and the reason on stderr, which Claude Code, Codex and Gemini CLI read as a block, since
-    there's no edge to write its refusal). Only a tool mapped as READ passes unmapped. The rule itself
-    keeps the hook's fail-open on an exception it catches (but for the read-only guard), as before;
-    a dispatched guard whose process dies (a signal, an uncaught crash) refuses the call all the
-    same, as worker.fail_closed wraps its command (T-521).
+    there's no edge to write its refusal). Only a tool mapped as READ passes unmapped. On an exception
+    the rule raises, the hook fails open only in the interactive guard: the dispatched guards
+    (--worker, --read-only) refuse the call through the edge (T-546), and one whose process dies (a
+    signal, an uncaught crash) refuses it all the same, as worker.fail_closed wraps its command (T-521).
     A `guard` history row records the harness's tool name as `tool` and, for any harness but Claude
     Code's, the edge's name as `harness`: a row without `harness` is Claude Code's, as every row from
     before edges existed is.
@@ -5130,8 +5391,10 @@ def guard_hook(args):
     """`ergon hook guard [--harness NAME]`: read the payload through the harness's edge, configure
     the project, judge the call (guard_event) and write the edge's refusal. Outside an ergon project
     it stays silent, but for the read-only guard (the breakdown and diagnose agents'), which fails
-    closed: with no project, or on a crash, it refuses. This process can't refuse once it is killed:
-    the dispatched guards' command (worker.fail_closed) turns its death into Claude Code's exit 2."""
+    closed: with no project, or on a crash, it refuses. A worker's guard (--worker) refuses on a crash
+    too, and records the refusal; only the interactive guard fails open on one. This process can't
+    refuse once it is killed: the dispatched guards' command (worker.fail_closed) turns its death into
+    Claude Code's exit 2."""
     harness = getattr(args, "harness", None) or DEFAULT_HARNESS
     edge = EDGES.get(harness)
     if edge is None:
@@ -5139,6 +5402,7 @@ def guard_hook(args):
               file=sys.stderr)
         sys.exit(2)
     read_only = getattr(args, "read_only", False)
+    ev = None
     try:
         text = sys.stdin.read()
         try:
@@ -5158,9 +5422,18 @@ def guard_hook(args):
         if why:
             record_refusal(ev, why, args.worker, harness)
             edge.deny(why)
-    except Exception as err:  # fail open, but for the read-only guard
+    except Exception as err:  # fail open, but for the read-only and the worker guards
+        # Invariant: after an unexpected exception a dispatched agent's guard (--worker, which the
+        # read-only guard also carries) never exits 0 silently, which is the allow: it refuses through
+        # its edge, as it refuses a payload it can't read (T-546). Only the interactive guard, a speed
+        # bump in a human's own session, fails open.
         if read_only:
             edge.deny(f"the read-only guard failed ({err}), so it refuses")
+        elif args.worker:
+            why = (f"the worker guard failed ({err}) before it judged this call, so it refuses the call. "
+                   "Retry it; if it keeps failing, stop and say so.")
+            record_refusal(ev, why, True, harness)  # never raises
+            edge.deny(why)
         else:
             print(f"ergon hook error (ignored): {err}", file=sys.stderr)
     sys.exit(0)
