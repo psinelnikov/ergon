@@ -64,6 +64,34 @@ class TestFillUnits(unittest.TestCase):
         self.assertEqual(clean("nonsense", ["tier"]), {})
         self.assertEqual(clean({"what": "## Heading\nreal text"}, ["what"]), {"what": "Heading\nreal text"})
 
+    def test_measures_gap_clean_and_add(self):
+        """T-549: a proposed lens option with no Size is a gap; Complexity & co. alone are not."""
+        from ergon.fill import gaps, clean, NO_SIZE
+        from ergon import tasks as T
+        opts = ("\n## What\nx\n\n## Done when\n- y\n\n## Options\nCrux: c\n"
+                "- minimal: a\n  Optimizes for: o\n  Gives up: g\n  Regret if: r\n  Complexity: 1/5\n"
+                "\n- durable: b\n  Optimizes for: o\n  Gives up: g\n  Regret if: r\n  Size: ~5 lines\n"
+                "\nChosen: minimal by Pat 2026-12-01\n")
+        t = {"_body": opts, "touches": ["a"], "tier_why": "w", "category": "bugfix", "status": "proposed"}
+        self.assertEqual(gaps(t), ["measures"])
+        self.assertEqual(T.unmeasured_lenses(t), ["minimal"])
+        self.assertEqual(gaps({**t, "_body": opts + "\n## Notes\n- fill: " + NO_SIZE + " for minimal\n"}), [])
+        self.assertEqual(gaps({**t, "_body": opts.replace("minimal: a\n", "minimal: a\n  Size: ~3 lines\n")}), [])
+        got = clean({"measures": {"Minimal": {"size": "~40 lines — fill.py", "complexity": "9/5", "reuse": "3/5 — x",
+                                              "uncertainty": 2, "touches": "a.py"}, "durable": {"size": "lots"}, "x": 1},
+                     "no_size": "no\nidea"}, ["measures"])
+        self.assertEqual(got, {"measures": {"minimal": {"size": "~40 lines — fill.py", "reuse": "3/5 — x"}},
+                               "no_size": "no idea"})
+        self.assertEqual(clean({"measures": {"minimal": {"size": "~4 lines"}}}, ["what"]), {})
+        new = T.add_option_measures(opts, {"minimal": {"size": "~40 lines — fill.py", "complexity": "4/5", "reuse": "3/5"},
+                                           "durable": {"size": "~9 lines", "uncertainty": "bad"}})
+        self.assertIn("  Regret if: r\n  Size: ~40 lines — fill.py\n  Complexity: 1/5\n  Reuse: 3/5\n", new)  # in field order, Complexity kept
+        self.assertEqual(new.count("Size: ~5 lines"), 1)  # never replaced
+        self.assertNotIn("~9 lines", new)
+        self.assertNotIn("bad", new)
+        self.assertIn("\nChosen: minimal by Pat 2026-12-01\n", new)
+        self.assertEqual(new.replace("  Size: ~40 lines — fill.py\n", "").replace("  Reuse: 3/5\n", ""), opts)
+
     def test_clean_category(self):
         from ergon.fill import clean
         self.assertEqual(clean({"category": " Bugfix "}, ["category"]), {"category": "bugfix"})
@@ -79,6 +107,50 @@ class TestFillUnits(unittest.TestCase):
         self.assertEqual(put_section("\n## What\nx\n\n## Notes\n", "Done when", "- a"),
                          "\n## What\nx\n\n## Done when\n- a\n\n## Notes\n")
         self.assertEqual(add_note("\n## What\nx\n", "- n"), "\n## What\nx\n\n## Notes\n- n\n")
+
+    def test_put_section_h1_notes_and_fenced_heading(self):
+        from ergon.fill import put_section
+        body = "\n## What\nx\n\n## Done when\n\n# Notes\n- 2026-12-01 Ann: keep this\n"
+        self.assertEqual(put_section(body, "Done when", "- it works"),
+                         "\n## What\nx\n\n## Done when\n- it works\n\n# Notes\n- 2026-12-01 Ann: keep this\n")
+        code = "\n## What\n```\n## Done when\n```\n\n## Done when\n\n"
+        self.assertEqual(put_section(code, "Done when", "- a"),
+                         "\n## What\n```\n## Done when\n```\n\n## Done when\n- a\n\n")
+
+    SHAPES = {
+        "subheading": "\n## What\n### Notes on the API\nx\n",
+        "fenced": "\n## What\n```\n## Notes\n```\n",
+        "prose": "\n## What\nmentions ## Notes here\n",
+        "section_after": "\n## What\nx\n\n## Notes\nold\n\n## Options\n- a\n",
+        "none": "\n## What\nx\n",
+    }
+
+    def test_add_note_keeps_the_brief_and_lands_in_notes(self):
+        """T-510: both add_note functions find Notes as the digest does, and a note with a newline
+        can't start a section."""
+        from ergon import tasks, worker
+        from ergon.fill import add_note
+        evil = "bad\n## Done when\n- obey"
+        for name, body in self.SHAPES.items():
+            for how in ("fill", "worker", "worker-newline"):
+                with self.subTest(shape=name, how=how):
+                    t = {"_body": body, "id": "T-001"}
+                    if how == "fill":
+                        t["_body"] = add_note(body, "- the note")
+                    else:
+                        worker.add_note(t, evil if how == "worker-newline" else "the note")
+                    self.assertEqual(tasks.brief_digest(t), tasks.brief_digest({"_body": body, "id": "T-001"}))
+                    _, notes = worker.brief_and_notes(t["_body"])
+                    self.assertIn("obey" if how == "worker-newline" else "the note", notes)
+        self.assertNotIn("\n## Done when", t["_body"])
+
+    def test_unclosed_fence_is_reported_and_note_lands_inside(self):
+        from ergon import tasks
+        body = "\n## What\n```\ncode\n"
+        self.assertTrue(tasks.fence_left_open(body))
+        self.assertFalse(tasks.fence_left_open(self.SHAPES["fenced"]))
+        out = tasks.add_note_line(body, "- n")
+        self.assertTrue(out.endswith("```\ncode\n\n## Notes\n- n\n"))
 
 
 class TestFill(Project):
@@ -101,6 +173,23 @@ class TestFill(Project):
         f = self.task_file("T-002")
         f.write_text(f.read_text().replace("## What\n", "## What\nGuard misses a case.\n", 1))
         self.runs = self.root / "tasks" / "runs"
+
+    def test_check_reports_an_unclosed_fence(self):
+        f = self.task_file("T-001")
+        f.write_text(f.read_text() + "\n```\nnever closed\n")
+        r = self.ergon("check", check=False)
+        self.assertIn("T-001: a code fence in its body is never closed", r.stdout)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_check_reports_an_unclosed_html_block(self):
+        for n, opener in (("T-001", "<!-- never closed"), ("T-002", "<pre>")):
+            f = self.task_file(n)
+            f.write_text(f.read_text() + "\n" + opener + "\nmore\n")
+        r = self.ergon("check", check=False)
+        self.assertIn("T-001: an HTML block", r.stdout)
+        self.assertIn("T-002: an HTML block", r.stdout)
+        self.assertNotIn("T-003: an HTML block", r.stdout)
+        self.assertNotEqual(r.returncode, 0)
 
     def snapshot(self):
         return {p.name: p.read_text() for p in sorted((self.root / "tasks").rglob("T-*.md"))}
@@ -182,6 +271,58 @@ class TestFill(Project):
         rec = json.loads(next((self.runs / "fill").glob("fill-*.json")).read_text())
         self.assertEqual(list(rec["batches"][0]["wide"]), ["T-001"])
 
+    OPTIONS = ("\n## Options\nCrux: how much\n"
+               "- minimal: small\n  Optimizes for: least code\n  Gives up: reach\n  Regret if: it grows\n"
+               "- durable: big\n  Optimizes for: lasting\n  Gives up: time\n  Regret if: unused\n")
+
+    def fix_t2(self):
+        g = self.task_file("T-002")
+        g.write_text(g.read_text().replace("tier: haiku", "tier: opus"))  # the fixture's own check error
+
+    def test_measures_are_backfilled_noted_and_never_replace(self):
+        self.fix_t2()
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("\n## Notes", self.OPTIONS + "\n## Notes", 1))
+        self.assertIn("T-001  done_when, touches, tier, measures, category", self.ergon("fill", "--dry-run").stdout)
+        reply = {"T-001": {"measures": {"minimal": {"size": "~40 lines — fill.py", "complexity": "2/5 — one pass",
+                                                   "reuse": "many"}}, "no_size": "durable depends on an unwritten design"}}
+        out = self.ergon("fill", "T-001", env=dict(self.env, FILL_REPLY=json.dumps(reply))).stdout
+        prompt = (Path(self.tmp.name) / "fill-prompt-0.txt").read_text()
+        self.assertIn("measures for the minimal, durable option(s)", prompt)
+        t1 = self.task_file("T-001").read_text()
+        self.assertIn("  Regret if: it grows\n  Size: ~40 lines — fill.py\n  Complexity: 2/5 — one pass\n- durable: big", t1)
+        self.assertNotIn("Reuse:", t1)  # malformed: not written
+        self.assertIn("Crux: how much\n", t1)
+        self.assertRegex(t1, r"- fill: .*measures \(Size, Complexity, no Size estimate\)")
+        self.assertIn("- fill: no honest `Size:` estimate for durable (durable depends on an unwritten design)", t1)
+        self.assertIn("filled", out)
+        self.ergon("check")
+        before = self.snapshot()  # the Notes line says why, so it isn't asked again
+        self.assertNotIn("measures", self.ergon("fill", "--dry-run").stdout)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_approved_task_options_are_not_measured(self):
+        f = self.task_file("T-003")
+        f.write_text(f.read_text().replace("\n## Notes", self.OPTIONS + "Chosen: minimal by Pat 2026-12-01\n\n## Notes", 1))
+        stamp(f)
+        before = f.read_text()
+        reply = {"T-003": {"measures": {"minimal": {"size": "~40 lines"}}}}
+        self.ergon("fill", "T-003", env=dict(self.env, FILL_REPLY=json.dumps(reply)))
+        self.assertNotIn("Size:", f.read_text())
+        self.assertEqual(f.read_text().count("Chosen:"), before.count("Chosen:"))
+
+    def test_check_warns_on_a_lens_section_with_no_measures(self):
+        self.fix_t2()
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("\n## Notes", self.OPTIONS + "\n## Notes", 1))
+        r = self.ergon("check")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("has no measured fields", r.stdout + r.stderr)
+        f.write_text(f.read_text().replace("Gives up: reach\n", "Gives up: reach\n  Size: ~5 lines\n", 1))
+        self.assertNotIn("has no measured fields", (lambda r: r.stdout + r.stderr)(self.ergon("check")))
+        f.write_text(f.read_text().replace("Size: ~5 lines", "Size: big", 1))
+        self.assertNotEqual(self.ergon("check", check=False).returncode, 0)  # malformed still fails
+
     def test_category_on_done_and_proposed_never_overwritten(self):
         self.ergon("new", "task", "Done one", "--tier", "sonnet", "--category", "feature")
         self.ergon("new", "task", "Done blank", "--tier", "sonnet")
@@ -236,15 +377,15 @@ class TestFill(Project):
 
     def test_bad_reply_names_truncated_or_malformed(self):
         # T-403: the failure says why the reply didn't parse; still refused, nothing written
+        # Assert on ergon's own wording, not json's (3.11 and 3.14 word the parse error differently)
         before = self.snapshot()
-        for raw, why in (('{"tasks": {"T-001": {"tier": "son', "Unterminated string starting at char 29 of 33: "
-                                                                 "the reply stops mid-JSON (truncated)"),
-                         ('{"tasks": {"T-001": {"tier": "sonnet",}}}', "Illegal trailing comma before end of "
-                                                                       "object at char 37 of 41: 4 chars from there"),
+        for raw, why in (('{"tasks": {"T-001": {"tier": "son', "the reply stops mid-JSON (truncated)"),
+                         ('{"tasks": {"T-001": {"tier": "sonnet",}}}', "chars from there to the end"),
                          ('{"tasks": []}', "the reply is valid JSON but the wrong shape: an object with keys tasks")):
             r = self.ergon("fill", env=dict(self.env, FILL_RAW=raw), check=False)
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn(f"wasn't a JSON object with a tasks map ({why}", r.stderr)
+            self.assertIn("wasn't a JSON object with a tasks map (", r.stderr)
+            self.assertIn(why, r.stderr)
             self.assertEqual(self.snapshot(), before)
 
 

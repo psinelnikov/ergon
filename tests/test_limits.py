@@ -191,6 +191,85 @@ class TestBudgetCap(DispatchProject):
         self.assertAlmostEqual(st["frees"], time.time() + 36, delta=10)  # when that row is 24 hours old
         self.assertTrue(D.cap_state(need=0.1, now=time.time() + 60)["ok"])
 
+    def test_running_calls_hold_their_limits(self):
+        """T-509: jobs 3, cap 100, 95 spent: the three calls running at once get $5 between them,
+        not $5 (with a per-call budget) or $100 (without) each. A call's cost reaches the history
+        only as it ends, so meanwhile its limit counts as held."""
+        import argparse
+        import threading
+        from ergon import budget as D, config as C
+        self.cfg("budget_cap = 100")
+        self.rows((1, "worker_end", {"cost": 95.0}))
+        C.configure(self.root)
+        for per_call in (None, 5):
+            holds = D.Holds(3)
+            state = lambda: D.cap_state(need=per_call or 0, held=holds.total())
+            args = argparse.Namespace(budget=per_call, holds=holds, left=lambda: state()["left"])
+            self.assertTrue(state()["ok"])  # one scan launches all three
+            got, together = [], threading.Barrier(3)
+
+            def call():
+                got.append(D.call_budget(args))
+                together.wait(timeout=10)  # all three hold at once, as three running workers do
+            threads = [threading.Thread(target=call) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(len(got), 3, per_call)
+            self.assertTrue(all(g >= 0.01 for g in got), got)
+            self.assertLessEqual(sum(got), 5.0 + 1e-9, (per_call, got))
+            self.assertAlmostEqual(holds.total(), sum(got))
+            st = state()
+            self.assertFalse(st["ok"])  # nothing more launches while they run
+            line = D.cap_line(st)  # the $95 row leaves the span in 23 hours; a call ending frees sooner
+            self.assertIn(f"spent $95.00, held ${sum(got):.2f} by running calls, left $0.00; nothing launches "
+                          "until about ", line)
+            self.assertTrue(line.endswith(", as old spend leaves the span, or a running call ends"), line)
+        # held alone covers the cap: no spend can age out, so only a call ending frees any
+        self.assertTrue(D.cap_line(D.cap_state(held=100, rows=[])).endswith(
+            "spent $0.00, held $100.00 by running calls, left $0.00; nothing launches until a running call ends"))
+        holds = D.Holds(3)
+        args = argparse.Namespace(budget=None, holds=holds, left=lambda: D.cap_state(held=holds.total())["left"])
+        self.assertEqual(D.call_budget(args), 1.66)  # a third of $5
+        self.assertEqual(D.call_budget(args), 1.66)  # the same thread's next call: its last one has ended
+        holds.release()  # its job ended
+        self.assertEqual(holds.total(), 0)
+
+    def test_jobs_share_what_budget_cap_has_left(self):
+        """T-509: a dispatch with jobs 3, cap 100 and 95 spent launches three workers, and the
+        --max-budget-usd of the three, running at once, adds up to no more than the $5 left."""
+        self.cfg("budget_cap = 100")
+        self.tasks(3)
+        self.rows((1, "worker_end", {"cost": 95.0}))
+        bindir = Path(self.tmp.name) / "bin"
+        (bindir / "claude").rename(bindir / "claude-fake")
+        (bindir / "claude").write_text(ARGV_LOG_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+        (bindir / "claude").chmod(0o755)
+        log, gate = Path(self.tmp.name) / "argv.jsonl", Path(self.tmp.name) / "go"
+        self.env.update(ARGV_LOG=str(log), FAKE_HOLD=str(gate))  # each agent call waits for the gate
+        workers = lambda: [a for a in (json.loads(l)["argv"] for l in (log.read_text().splitlines()
+                                                                         if log.exists() else []))
+                           if "--agent" in a and a[a.index("--agent") + 1] == "task-sonnet"]
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--jobs", "3"], stdin=subprocess.DEVNULL,
+                             cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            end = time.time() + 60
+            while len(workers()) < 3:  # all three running at once
+                if time.time() > end or p.poll() is not None:
+                    p.kill()
+                    self.fail(f"saw {len(workers())} workers: {p.communicate()[0]}")
+                time.sleep(0.1)
+            running = workers()
+        finally:
+            gate.touch()
+        out = p.communicate(timeout=60)[0]
+        for a in running:
+            self.assertIn("--max-budget-usd", a, out)
+        limits = [float(a[a.index("--max-budget-usd") + 1]) for a in running]
+        self.assertLessEqual(sum(limits), 5.0, (limits, out))
+        self.assertEqual(self.statuses(3), ["done"] * 3, out)
+
     def window(self, before, after, cost, week=None):
         fields = {"before": before, "after": after, "resets_at": 1, "cost": cost, "same": True}
         if week:
@@ -422,6 +501,72 @@ class TestUsageLimitShapes(unittest.TestCase):
         self.assertIsNone(tasks.limited({"status": "ready", "limited": mark}))
         for bad in ("soon worker", "2026-11-18T22:00:00Z", "2026-11-18T22:00:00Z lunch", "2026-11-18 worker"):
             self.assertIsNone(tasks.limited_mark(bad), bad)
+
+
+class TestOutageShapes(unittest.TestCase):
+    """T-552: a call that never reached the API (no network, DNS down) is told apart from both the
+    plan's usage limit and an ordinary worker failure."""
+    ENOTFOUND = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+
+    def setUp(self):
+        from ergon import limits
+        self.limits = limits
+
+    def test_each_shape_is_an_outage_and_no_limit_stop(self):
+        shapes = [  # what the 2026-12-04 outage left in dispatch's logs (tasks/runs/T-509-20261204-195145.json)
+            {"type": "result", "subtype": "success", "is_error": True, "terminal_reason": "api_error",
+             "api_error_status": None, "api_error": "connection_failed", "total_cost_usd": 0, "num_turns": 1,
+             "result": self.ENOTFOUND},
+            {"is_error": True, "api_error": "connection_failed", "result": ""},  # the flag alone
+            {"is_error": True, "result": "API Error: Can’t reach the API server"},  # no flag: the message alone
+            {"is_error": True, "result": "API Error: Connection error."},
+            {"is_error": True, "result": "API Error: Connection error. (ECONNREFUSED)"},
+            {"is_error": True, "api_error_status": None, "result": "API Error: request failed: getaddrinfo EAI_AGAIN api.anthropic.com"},
+        ]
+        for d in shapes:
+            self.assertIsNotNone(self.limits.unreachable(d), d)
+            self.assertIsNone(self.limits.stop(d), d)
+        self.assertEqual(self.limits.unreachable(shapes[0]), {"text": self.ENOTFOUND})
+        self.assertEqual(self.limits.unreachable(shapes[1]), {"text": "connection_failed"})
+
+    def test_a_limit_an_overload_or_an_ordinary_error_is_not(self):
+        for d in ({"is_error": True, "api_error_status": 429, "result": "You've hit your 5-hour limit · resets 10pm"},
+                  {"is_error": True, "api_error_status": 429,
+                   "result": 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}'},
+                  {"is_error": True, "api_error_status": 529, "result": "API Error: 529 Overloaded"},
+                  {"is_error": True, "api_error_status": 500, "api_error": "connection_failed", "result": "API Error: 500"},
+                  {"is_error": True, "subtype": "error_during_execution", "result": "boom"},
+                  {"is_error": True, "subtype": "error_max_turns", "result": ""},
+                  {"is_error": False, "result": self.ENOTFOUND},  # a reply that quotes one isn't one
+                  {"is_error": True, "result": "Ran the tests.\n" + self.ENOTFOUND},
+                  {"result": "I fixed the ECONNREFUSED retry.\nRESULT: done"}, {"result": None}, "not a dict"):
+            self.assertIsNone(self.limits.unreachable(d), d)
+        self.assertTrue(self.limits.unreachable_text(f"review (opus) failed: reviewer errored (success): {self.ENOTFOUND}"))
+        self.assertFalse(self.limits.unreachable_text("verify (runtime gate) failed: ECONNREFUSED in test_db"))
+
+    def test_reachable_reads_one_probe_and_ignores_limit_probe(self):
+        orig = self.limits._probe_out
+        seen = []
+
+        def probe(lines):
+            def out(always=False):
+                seen.append(always)
+                return None if lines is None else "\n".join(json.dumps(x) for x in lines)
+            return out
+        try:
+            self.limits._probe_out = probe([{"type": "system"}, {"type": "result", "result": "ok", "is_error": False}])
+            self.assertIs(self.limits.reachable(), True)
+            self.limits._probe_out = probe([{"type": "result", "is_error": True, "api_error_status": 429,
+                                             "result": "You've hit your limit"}])
+            self.assertIs(self.limits.reachable(), True)  # the usage limit is an answer from the API
+            self.limits._probe_out = probe([{"type": "result", "is_error": True, "api_error_status": None,
+                                             "api_error": "connection_failed", "result": self.ENOTFOUND}])
+            self.assertIs(self.limits.reachable(), False)
+            self.limits._probe_out = probe(None)  # `claude` failed or timed out
+            self.assertIsNone(self.limits.reachable())
+        finally:
+            self.limits._probe_out = orig
+        self.assertEqual(set(seen), {True})  # probes even with `limit_probe = false`
 
 
 class TestUsageLimit(DispatchProject):
@@ -671,6 +816,39 @@ class TestUsageLimit(DispatchProject):
                          [("SONNET", None), ("REVIEW", None), ("SONNET", "s-1"), ("SONNET", "s-1"), ("REVIEW", None)])
         self.assertIn("during review fix round 1", calls[3]["prompt"])
 
+    def test_restart_keeps_the_verify_fix_rounds_used(self):  # T-527
+        """The limit stops verify fix round 2 of 2: after the reset that round runs as the resumed
+        one, then the task blocks with no round left: 4 worker calls, not 6."""
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('verify = "false"\nverify_rounds = 2\n' + cfg.read_text())
+        self.limit_at(3600)
+        self.env["FAKE_STOPS"] = "ok|ok|limit|ok"
+        self.ergon("dispatch", "--max", "6")
+        self.assertTrue(self.mark().endswith(" verify 2"), self.mark())
+        self.reset_passes()
+        next_second()  # run logs are named to the second
+        out = self.ergon("dispatch", "--max", "6").stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertIn("no verify fix rounds left (verify_rounds = 2)", self.text())
+        self.assertEqual(len(self.calls()), 4, [c["agent"] for c in self.calls()])
+
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
+    def test_restart_keeps_the_review_fix_rounds_used(self):  # T-527
+        """The limit stops review fix round 1 of 1: after the reset that round is the resumed
+        one, and a second veto blocks with no fix round left."""
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('review = ["sonnet"]\nverify = "true"\nreview_rounds = 1\n' + cfg.read_text())
+        self.limit_at(3600)
+        self.env.update(FAKE_STOPS="ok|limit|ok", FAKE_REVIEWS="REPRO: false\nREVIEW: fail — name it better")
+        self.ergon("dispatch", "--max", "6")
+        self.assertTrue(self.mark().endswith(" fix 1"), self.mark())
+        self.reset_passes()
+        next_second()
+        out = self.ergon("dispatch", "--max", "6").stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertIn("no fix rounds left (review_rounds = 1)", self.text())
+        self.assertEqual([c["agent"] for c in self.calls()], ["SONNET", "REVIEW", "SONNET", "SONNET", "REVIEW"])
+
     def test_only_dispatch_writes_the_mark(self):
         self.limit_at(3600)
         self.env["FAKE_STOPS"] = "limit"
@@ -737,3 +915,60 @@ class TestUsageLimit(DispatchProject):
         self.assertEqual((self.status("T-002"), self.mark("T-002")), ("doing", None))
         self.assertFalse((self.root / ".claude" / "worktrees" / "E-001").exists())
         self.ergon("check")
+
+
+class TestResetTimeClock(unittest.TestCase):
+    """T-530: a reset named by clock time alone, read across midnight or a DST change (Europe/Lisbon)."""
+
+    def setUp(self):
+        import os
+        from zoneinfo import ZoneInfo
+        from ergon import limits
+        self.limits = limits
+        self.lisbon = ZoneInfo("Europe/Lisbon")
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/Lisbon"
+        time.tzset()
+
+        def restore():
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+        self.addCleanup(restore)
+
+    def at(self, *when):
+        return datetime.datetime(*when, tzinfo=self.lisbon).timestamp()
+
+    def rt(self, text, now):
+        return self.limits.reset_time(text, now)
+
+    def test_across_midnight_is_40_minutes_ago(self):
+        now = self.at(2026, 11, 19, 0, 10)
+        for text in ("resets 11:30pm", "resets 11:30pm (Europe/Lisbon)"):
+            self.assertEqual(self.rt(text, now), self.at(2026, 11, 18, 23, 30))
+
+    def test_same_day_is_40_minutes_ago(self):
+        now = self.at(2026, 11, 18, 22, 10)
+        self.assertEqual(self.rt("resets 9:30pm", now), self.at(2026, 11, 18, 21, 30))
+
+    def test_past_the_hour_slack_is_tomorrow(self):
+        now = self.at(2026, 11, 18, 22, 40)
+        self.assertEqual(self.rt("resets 9:30pm", now), self.at(2026, 11, 19, 21, 30))
+
+    def test_spring_change_with_and_without_zone(self):
+        now = self.at(2026, 3, 28, 23, 30)
+        want = self.at(2026, 3, 29, 3, 0)
+        self.assertEqual(self.rt("resets 3am", now), want)
+        self.assertEqual(self.rt("resets 3am (Europe/Lisbon)", now), want)
+
+    def test_autumn_change_without_zone(self):
+        now = self.at(2026, 10, 24, 23, 30)
+        want = self.at(2026, 10, 25, 9, 0)
+        self.assertEqual(self.rt("resets 9am", now), want)
+        self.assertEqual(self.rt("resets 9am (Europe/Lisbon)", now), want)
+
+    def test_month_and_day_unchanged(self):
+        now = self.at(2026, 11, 18, 12, 0)
+        self.assertEqual(self.rt("resets Nov 21, 3pm (Europe/Lisbon)", now), self.at(2026, 11, 21, 15, 0))

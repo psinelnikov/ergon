@@ -207,10 +207,14 @@ if tier in ("BREAKDOWN", "DIAGNOSE"):  # the read-only agents: task-breakdown re
         for m in json.loads(sys.argv[sys.argv.index("--settings") + 1])["hooks"]["PreToolUse"]:
             if m["matcher"] in ("*", "") or re.fullmatch(m["matcher"], call["tool_name"]):
                 for h in m["hooks"]:
-                    out = subprocess.run(h["command"], shell=True, capture_output=True, text=True,
-                                         input=json.dumps(dict(call, cwd=os.getcwd()))).stdout
-                    if out.strip() and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny":
-                        denied.append(json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
+                    r = subprocess.run(h["command"], shell=True, capture_output=True, text=True,
+                                       input=json.dumps(dict(call, cwd=os.getcwd())))
+                    # As in Claude Code: exit 2 blocks, stderr is the reason (stdout ignored); exit 0 reads the
+                    # JSON on stdout; any other status is a non-blocking error (the call runs).
+                    if r.returncode == 2:
+                        denied.append(r.stderr.strip())
+                    elif r.returncode == 0 and r.stdout.strip() and json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny":
+                        denied.append(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
         if not denied and call["tool_name"] == "Bash":
             subprocess.run(call["tool_input"]["command"], shell=True, capture_output=True)
         elif not denied and call["tool_name"] == "Write":
@@ -1189,6 +1193,35 @@ def standing_proc(pid):
         def communicate(self):
             return (f"(standing dispatch, pid {pid})", None)
     return P()
+
+
+class TestFakeClaudeHookStatus(unittest.TestCase):
+    """T-547: the fake claude reads a PreToolUse hook's exit status as Claude Code does."""
+
+    def run_fake(self, hook):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "claude"
+            fake.write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+            fake.chmod(0o755)
+            settings = {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"command": hook}]}]}}
+            call = {"tool_name": "Write", "tool_input": {"file_path": str(Path(tmp) / "w"), "content": "x"}}
+            decisions = Path(tmp) / "decisions.jsonl"
+            env = clean_env(FAKE_BREAKDOWN_TOOLS=json.dumps([call]), FAKE_BREAKDOWN_DECISIONS=str(decisions))
+            subprocess.run([str(fake), "--agent", "task-breakdown", "--settings", json.dumps(settings), "go"],
+                           env=env, capture_output=True, text=True, check=True)
+            return json.loads(decisions.read_text())["denied"], (Path(tmp) / "w").exists()
+
+    def test_exit_2_refuses_with_stderr_as_the_reason(self):
+        self.assertEqual(self.run_fake("echo nope >&2; exit 2"), (["nope"], False))
+
+    def test_exit_2_beats_allow_json_on_stdout(self):
+        self.assertEqual(self.run_fake("echo '{}'; echo nope >&2; exit 2"), (["nope"], False))
+
+    def test_other_nonzero_status_is_a_non_blocking_error(self):
+        self.assertEqual(self.run_fake("echo oops >&2; exit 1"), ([], True))
+
+    def test_exit_0_without_output_allows(self):
+        self.assertEqual(self.run_fake("exit 0"), ([], True))
 
 
 if __name__ == "__main__":

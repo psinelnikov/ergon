@@ -8,7 +8,12 @@ CLOSED = {"done", "dropped"}
 
 
 def unblocks(t, tasks):
-    """Open tasks that depend on t, directly or transitively. Cycle-safe."""
+    """Open tasks that depend on t, directly or transitively. Cycle-safe.
+
+    The walk stops at done or dropped tasks: a task past a closed link isn't
+    waiting on t (deps_done needs every dependency done, so a dropped link
+    blocks it for good, and a done link no longer waits on t).
+    """
     tid = t.get("id")
     dependents = {}
     for i, o in tasks.items():
@@ -17,10 +22,10 @@ def unblocks(t, tasks):
     seen, stack = set(), [tid]
     while stack:
         for i in dependents.get(stack.pop(), []):
-            if i not in seen and i != tid:
+            if i not in seen and i != tid and tasks[i].get("status") not in CLOSED:
                 seen.add(i)
                 stack.append(i)
-    return sum(1 for i in seen if tasks[i].get("status") not in CLOSED)
+    return len(seen)
 
 
 def cod(t):
@@ -34,12 +39,18 @@ def cod(t):
 
 
 def score(t, tasks):
-    return (cod(t) + UNBLOCK_WEIGHT * unblocks(t, tasks)) / SIZE[t.get("tier")]
+    return (cod(t) + UNBLOCK_WEIGHT * unblocks(t, tasks)) / SIZE.get(t.get("tier"), max(SIZE.values()))
 
 
 def _bucket(t):
     return {"first": 0, "last": 2}.get(str(t.get("pin") or "").strip(), 1)
 
 
+def _tier_rank(t):
+    # Invariant: a missing or unknown tier sorts after every known tier and never raises.
+    tiers = _tasks.TIERS
+    return tiers.index(t.get("tier")) if t.get("tier") in tiers else len(tiers)
+
+
 def sort_key(t, tasks):
-    return (_bucket(t), -score(t, tasks), _tasks.TIERS.index(t.get("tier")), t.get("id"))
+    return (_bucket(t), -score(t, tasks), _tier_rank(t), _tasks.id_key(t.get("id")))

@@ -399,6 +399,13 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
       estimate counts, per conflict round, a worker plus the verify fix rounds and the review (with
       its fix rounds) that rerun after it. A conflict round's worker log is
       `<ID>-<time>-fix<N>.json`, like a fix round's.
+- **Closed while it ran.** `ergon close` takes a `doing` task, and the run doesn't stop: its worker,
+  fix rounds and gates go on. But each time dispatch takes the state lock to land or settle the
+  task, it first reads the task's status from disk (`close` writes it under the same lock). A `done`
+  or `dropped` there is a human's decision, and the run ends on it: nothing merges into the base or
+  a companion's trunk, no status, Notes line or follow-up is written over it, and the epic isn't
+  finished by this run. The branches and worktrees stay; a `closed_while_running` history row
+  records what the run would have done, and dispatch prints `closed T-NNN`.
 - **Anything else is `blocked`,** with a line in `## Notes` giving the reason, the log in
   `<state>/runs/`, and the `claude --resume <session>` to inspect it. The worktrees and branches
   stay. Fix it (or merge by hand and set it `done`), or move it back to `ready`; the next dispatch
@@ -429,7 +436,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     Notes line and a `diagnosis_next` history row. **fix:** the block is filed as a task in the
     blocked task's epic with `source: <blocked ID>`, and the blocked task's `depends:` gains it, as
     `file_gate_fix` does. It is `proposed`, or `ready` with an `auto …` stamp and an `approved` row
-    by `auto` when `tasks.auto_approval` passes: the six conditions of a FOUND line (see **Approval
+    by `auto` when `tasks.decide_inheritance` returns `inherit` (its `needs_human` verdict leaves it at `proposed`): the six conditions of a FOUND line (see **Approval
     by inheritance**). A feature or a fix with no `touches:` waits at `proposed`, and the Notes line
     says why. A block whose `depends:` leads back to the blocked task is not filed. **retry:** the
     task moves `blocked` → `ready` (a `status` row by `diagnose`) only if all of these hold: its

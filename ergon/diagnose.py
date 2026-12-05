@@ -33,9 +33,10 @@ blocked, is parked by the usage limit (`limited:`) or on a worker's question (`a
 Then it takes the next step (T-336), in the same lock, and leaves a `diagnosis next:` Notes line
 and a `diagnosis_next` history row for it:
 - fix: the TASK block is filed with `source:` the blocked task, which depends on it. It is
-  `proposed`, or `ready` with an `auto` stamp when tasks.auto_approval passes (a bugfix, refactor
-  or chore, not human, touches declared and none protected, within follow_up_depth, approvals
-  not signed, a Done when), as a worker's FOUND line is (found.file_found). A block that
+  `proposed`, or `ready` with an `auto` stamp when tasks.decide_inheritance says it inherits (a
+  bugfix, refactor or chore, not human, touches declared and none protected, within
+  follow_up_depth, approvals not signed or the category delegated, a Done when), as a worker's
+  FOUND line is (found.file_found); otherwise its explanation says why. A block that
   depends on the blocked task, or on a task that leads back to it, is not filed (a cycle).
 - retry: the task goes blocked -> ready, only if its approval holds (tasks.approval_of) and, where
   approvals are signed, verifies; its brief digest is the one the approval recorded (the last
@@ -73,6 +74,7 @@ from . import found as _found
 from . import gitops as _gitops
 from . import history as _history
 from . import nested as _nested
+from . import shared as _shared
 from . import tasks as _tasks
 from . import usage_limit as _usage_limit
 from . import weakening as _weakening
@@ -144,7 +146,7 @@ NEXT: <exactly one of the three below>
 
 {block}
   The block is checked as a breakdown's is, and refused if it breaks a rule: a title of at most
-  {title_max} characters holding no ` #` and not starting with `[`; every field but category, each once;
+  {title_max} characters; every field but category, each once;
   a non-empty tier_why; touches: entries with no `[`, `]` or `#`; depends: naming only existing T-NNN
   IDs that aren't dropped; a non-empty What and Done when; and, for a feature (an empty category reads
   as one), an `## Options` section in lens format with no `Chosen:` line. Prefer a bugfix or chore.
@@ -293,13 +295,21 @@ def branch_text(branch, base, wt, repo=None):
 
 
 def split_notes(body):
-    """(the body without its Notes section, the Notes text)."""
-    lines = (body or "").replace("\r\n", "\n").split("\n")
-    i = next((n for n, l in enumerate(lines) if l.strip().lower() == "## notes"), None)
-    if i is None:
+    """(the body without its Notes section, the Notes text). `body` is a whole file: Notes are found
+    in its body only, as the digest finds them (T-516)."""
+    head, rest = _shared.frontmatter_split((body or "").replace("\r\n", "\n"))
+    # the Notes headings go with the Notes text, as this reader has always dropped them
+    lines = rest.split("\n")
+    keep, got, inside = [], [], False
+    for l, h in _tasks.headings(lines):
+        if h is not None:
+            inside = h == _tasks.NOTES
+            if inside:
+                continue
+        (got if inside else keep).append(l)
+    if not any(h == _tasks.NOTES for _, h in _tasks.headings(lines)):
         return body or "", ""
-    j = next((n for n in range(i + 1, len(lines)) if _tasks.HEADING.match(lines[n])), len(lines))
-    return "\n".join(lines[:i] + lines[j:]), "\n".join(lines[i + 1:j])
+    return head + "\n".join(keep), "\n".join(got)
 
 
 def places(t, branch):
@@ -689,21 +699,19 @@ def file_fix(t, b, epics, tasks):
             "epic": t.get("epic") or "", "depends": list(b["depends"]), "touches": list(b["touches"]),
             "source": t["id"], "created": _tasks.today(), "approved": "", "tier_why": b["tier_why"],
             "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(b['title'])}.md", "_body": body}
-    auto = _tasks.auto_approval(meta, t, tasks)
-    if auto:
-        meta["status"], meta["approved"] = "ready", auto[0]
+    _tasks.preset_follow_ups(meta)  # T-506: a fix block can be a feature
+    d = _tasks.decide_inheritance(meta, t, tasks)
+    if d.inherits:
+        meta["status"], meta["approved"] = "ready", d.stamp
     _tasks.dump(meta, _tasks.TASK_KEYS)
     _history.record("created", meta, tier=meta["tier"], title=meta["title"], source=t["id"], by="diagnose")
-    if auto:
+    if d.inherits:
         _history.record("approved", meta, by="auto", tier=meta["tier"], category=meta["category"],
-                        parent=t["id"], root=auto[1], depth=auto[2], **auto[3], **_weakening.approval_record(meta))
+                        parent=t["id"], root=d.root, depth=d.depth, **d.record, **_weakening.approval_record(meta))
     cur = _tasks.load(_config.ITEMS)[t["id"]]
     cur["depends"] = list(cur.get("depends") or []) + [tid]
     _tasks.dump(cur, _tasks.TASK_KEYS)
-    why = None
-    if not auto:
-        why = _tasks.auto_problem(meta) or "its parent's approval doesn't carry over (tasks.approval_of)"
-    return tid, meta["status"], why
+    return tid, meta["status"], None if d.inherits else d.explanation
 
 
 def next_step(t, row, info, gate, epics):

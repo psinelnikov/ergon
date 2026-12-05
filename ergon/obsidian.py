@@ -97,9 +97,7 @@ def title_of(text, tag):
     body = tag_re(tag).sub("", body)
     body = FIELD.sub("", body).replace("️", "")
     title = re.sub(r"\s+", " ", BLOCK_ID.sub("", body)).strip().strip("\"'")
-    title = re.sub(r"(?<=\s)#|^#+\s*", "", title)  # ` #` starts a comment in frontmatter
-    if title.startswith("[") and title.endswith("]"):
-        title = title[1:-1].strip()
+    # `#` and `[...]` stay as written: render quotes the value (T-544)
     title = title or "Obsidian task"
     return title if len(title) <= TITLE_MAX else title[:TITLE_MAX - 1].rstrip() + "…"
 
@@ -312,6 +310,7 @@ def obsidian(args):
                     "created": _tasks.today(), "approved": "",
                     "tier_why": "imported from Obsidian, not sized: pick the tier before approving",
                     "_path": _config.ITEMS / f"{tid}-{_tasks.slug(title)}.md", "_body": body_of(note, text)}
+            _tasks.preset_follow_ups(meta)  # T-506: an empty category reads as a feature
             _tasks.dump(meta, _tasks.TASK_KEYS)
             _history.record("created", meta, tier="human", title=title, source=src, by="import")
             print(f"{meta['_path'].relative_to(_config.HOME)}  ({tid}, proposed, tier human)")

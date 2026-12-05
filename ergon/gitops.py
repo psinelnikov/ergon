@@ -174,6 +174,10 @@ def merge_into(base, branch, msg, no_ff=False, repo=None):
     tree = merge_check(base, branch, repo)
     where = worktrees(repo).get(base)
     if where:  # base is checked out (e.g. your main checkout): merge there so its tree follows
+        # Invariant: we only abort a merge we started. One already under way is the person's.
+        if merging(where):
+            raise GitError(f"merge in {where} refused: a merge is under way there (MERGE_HEAD "
+                           f"exists); conclude or abort it first")
         r = subprocess.run(["git", "-C", where, "merge", *(["--no-ff"] if no_ff else []),
                             "--no-edit", "-m", msg, branch], capture_output=True, text=True)
         if r.returncode:
@@ -254,11 +258,17 @@ def start(args):
     why = _tasks.epic_problem(e, approvals())
     if why:
         raise SystemExit(f"refused: {why}")
-    _shared.ensure_published([args.id])  # shared mode: an unpublished epic ID can still be renumbered
-    try:
-        where = open_epic(e)
-    except GitError as err:
-        raise SystemExit(str(err))
+    # shared mode: an unpublished epic ID can still be renumbered. The sync takes state_lock itself and
+    # the lock isn't reentrant, so `start` runs unlocked (cli.run) and holds the lock only to open the epic.
+    _shared.ensure_published([args.id])
+    with state_lock():
+        e = _tasks.load(_config.EPICS).get(args.id)  # the sync may have rewritten it
+        if not e or e["status"] != "open":
+            raise SystemExit(f"{args.id} changed in the sync: check it, then run `ergon start {args.id}` again")
+        try:
+            where = open_epic(e)
+        except GitError as err:
+            raise SystemExit(str(err))
     print(f"{args.id} is checked out at {where}: work and run `ergon set` there")
 
 

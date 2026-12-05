@@ -31,6 +31,14 @@ class TestPriority(unittest.TestCase):
                      {"id": "C", "depends": ["A"], "status": "dropped"}, {"id": "D", "depends": ["A"]})
         self.assertEqual(unblocks(ts["A"], ts), 1)
 
+    def test_unblocks_stops_at_closed_link(self):
+        # C waits on B, not on A: a done or dropped B means finishing A unblocks nothing.
+        from ergon.priority import unblocks
+        for status, want in (("done", 0), ("dropped", 0), ("ready", 2)):
+            ts = self.mk({"id": "A"}, {"id": "B", "depends": ["A"], "status": status},
+                         {"id": "C", "depends": ["B"]})
+            self.assertEqual(unblocks(ts["A"], ts), want, status)
+
     def test_unblocks_cycle_terminates(self):
         from ergon.priority import unblocks
         ts = self.mk({"id": "A", "depends": ["B"]}, {"id": "B", "depends": ["A"]})
@@ -63,6 +71,16 @@ class TestPriority(unittest.TestCase):
         order = sorted(ts.values(), key=lambda t: sort_key(t, ts))
         self.assertEqual([t["id"] for t in order], ["T-3", "T-4", "T-2", "T-1"])
 
+    def test_ids_order_numerically_past_999(self):
+        from ergon.priority import sort_key
+        from ergon.tasks import id_key
+        ts = self.mk({"id": "T-1000", "cod": 50}, {"id": "T-999", "cod": 50})
+        order = sorted(ts.values(), key=lambda t: sort_key(t, ts))
+        self.assertEqual([t["id"] for t in order], ["T-999", "T-1000"])
+        # Listings use id_key directly.
+        self.assertEqual(sorted(["E-1000", "E-999", "E-2"], key=id_key), ["E-2", "E-999", "E-1000"])
+        self.assertEqual(sorted(["T-x", "T-10", None], key=id_key), [None, "T-10", "T-x"])
+
     def test_equal_score_tie_breaks_on_tier_then_id(self):
         from ergon.priority import sort_key
         # haiku cod 20 -> 20; sonnet cod 60 -> 20
@@ -77,6 +95,21 @@ class TestPriority(unittest.TestCase):
         base = brief_digest(t)
         for extra in ({"cod": "90"}, {"cod_why": "because"}, {"graded": "2026-11-17 abc"}, {"pin": "first"}):
             self.assertEqual(brief_digest({**t, **extra}), base)
+
+
+class TestUnknownTier(unittest.TestCase):
+    def test_sort_key_does_not_raise_and_valid_order_unchanged(self):
+        from ergon.priority import sort_key
+        from ergon.tasks import TIERS
+        mk =TestPriority.mk
+        base = mk({"id": "A", "tier": "opus"}, {"id": "B", "tier": "haiku"}, {"id": "C"})
+        want = sorted(base, key=lambda i: sort_key(base[i], base))
+        for bad in ("Sonnet", None, ""):
+            ts = mk({"id": "A", "tier": "opus"}, {"id": "B", "tier": "haiku"}, {"id": "C"},
+                    {"id": "X", "tier": bad})
+            got = sorted(ts, key=lambda i: sort_key(ts[i], ts))
+            self.assertEqual([i for i in got if i != "X"], want)
+            self.assertEqual(sort_key(ts["X"], ts)[2], len(TIERS))
 
 
 class TestPriorityOrder(Project):
@@ -117,6 +150,17 @@ class TestPriorityOrder(Project):
         self.setcod("T-003", 100, "last")
         self.assertEqual(self.order("dispatch", "--dry-run"), ["T-002", "T-001", "T-003"])
         self.assertIn("pinned last", self.ergon("next").stdout)
+
+    def test_dry_run_survives_unknown_tier_task(self):
+        self.ergon("new", "task", "Good", "--tier", "haiku")
+        self.ergon("new", "task", "Bad", "--tier", "haiku")
+        for i in (1, 2):
+            stamp(self.task_file(f"T-00{i}"))
+        f = self.task_file("T-002")
+        f.write_text(f.read_text().replace("tier: haiku", "tier: Sonnet", 1))
+        r = self.ergon("dispatch", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        self.assertIn("T-001", self.order("dispatch", "--dry-run"))
 
     def test_ungraded_keeps_old_order_within_tier_and_cheaper_tiers_first(self):
         for title, tier in (("O", "opus"), ("S1", "sonnet"), ("H1", "haiku"), ("S2", "sonnet"), ("H2", "haiku")):

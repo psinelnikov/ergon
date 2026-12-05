@@ -4,6 +4,7 @@ Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discove
 """
 import json
 import re
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -1565,6 +1566,62 @@ class TestSignedLocal(DispatchProject):
         self.assertNotIn("tasks/approvals", sh("git", "status", "--porcelain", cwd=self.root).stdout)  # it ignores itself
         self.counts("T-001", run=True)
 
+    def test_an_approval_signs_the_brief_it_writes_onto_a_file_changed_meanwhile(self):
+        """T-514: the stamp goes onto the file as it reads under the lock, and what is signed is that
+        brief; a task whose brief changed meanwhile is left out, so nothing signs a brief unseen."""
+        self.ergon("new", "task", "Two", "--tier", "haiku")
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        r = meanwhile(self, [(one, *PREP_FIELD), (one, None, PREP_NOTE),
+                             (two, "## What\n", "## What\nRewritten meanwhile.\n")], "approve", "T-001", "T-002")
+        self.assertIn("left out, changed since you were shown it: T-002 (its brief changed)", r.stdout)
+        self.assertIn("approved 1", r.stdout)
+        self.assertIn("\ncod: 42\n", one.read_text())
+        self.assertIn(PREP_NOTE.strip(), one.read_text())
+        d = self.digest("T-001")
+        self.assertRegex(one.read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256:{d[:8]}\n")
+        msgs = list((self.root / "tasks" / "approvals").glob("*.txt"))
+        self.assertEqual([m.read_text() for m in msgs], [f"T-001 sha256:{d}\n"])
+        self.assertEqual(self.status("T-002"), "proposed")
+        self.counts("T-001")
+
+    def test_a_close_signs_the_brief_it_writes_onto_a_file_changed_meanwhile(self):
+        """T-514: close writes onto the file as it reads under the lock, even if its brief changed (the
+        prompt showed the task, not its brief), and its signed decision is over the brief written."""
+        self.approve("T-001")
+        f = self.task_file("T-001")
+        r = meanwhile(self, [(f, "## What\n", "## What\nRewritten meanwhile.\n"), (f, None, PREP_NOTE)],
+                      "close", "T-001", "--as", "dropped", "--reason", "moot")
+        self.assertIn("closed 1", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.status("T-001"), "dropped")
+        self.assertIn("Rewritten meanwhile.", f.read_text())
+        self.assertIn(PREP_NOTE.strip(), f.read_text())
+        self.assertEqual([m.splitlines()[1].split()[:2] for m in self.decisions()], [["close", "T-001"]])
+        out = self.ergon("check", check=False).stdout
+        self.assertNotIn("T-001:", out)
+
+    def test_a_reject_signs_what_it_writes_onto_files_changed_meanwhile(self):
+        """T-553: reject writes onto each file as it reads under the lock, even a brief changed meanwhile,
+        and its signed decisions (the drop's ended_digest, the send-back's sent_back_digest) are over what
+        it wrote, so both verify."""
+        self.ergon("new", "task", "Two", "--tier", "haiku")
+        self.held("T-001")
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        r = meanwhile(self, [(one, *PREP_FIELD), (one, None, PREP_NOTE), (two, None, PREP_NOTE),
+                             (two, "## What\n", "## What\nRewritten meanwhile.\n")],
+                      "reject", "T-001", "T-002", "--reason", "add a test")
+        self.assertIn("dropped 1, sent 1 back to ready", r.stdout, r.stdout + r.stderr)
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["ready", "dropped"])
+        self.assertIn("\ncod: 42\n", one.read_text())
+        self.assertIn("Rewritten meanwhile.", two.read_text())
+        for f in (one, two):
+            self.assertIn(PREP_NOTE.strip(), f.read_text())
+        (msg,) = self.decisions()  # one signature over the whole rejection: drops first, then send-backs
+        self.assertEqual([x.split()[:2] for x in msg.splitlines()[1:]], [["reject", "T-002"], ["reject", "T-001"]])
+        out = self.ergon("check", check=False).stdout
+        self.assertNotIn("T-001:", out)
+        self.assertNotIn("T-002:", out)
+        self.counts("T-001")
+
     def test_one_signature_covers_every_task_one_approve_names(self):
         self.ergon("new", "task", "Two", "--tier", "haiku")
         self.approve("T-001", "T-002")
@@ -2296,3 +2353,545 @@ class TestAutoApproveReview(DispatchProject):
         self.ergon("dispatch")
         self.assertEqual(self.status("T-001"), "blocked")
         self.assertEqual(self.status("T-002"), "proposed")
+
+
+class TestCloseFinishesEpicUnderLock(DispatchProject):
+    """T-508: close runs epic_complete and finish_epic inside state_lock, like accept and dispatch's scan."""
+
+    DRIVER = textwrap.dedent('''
+        import errno, fcntl, sys
+        sys.path.insert(0, sys.argv[1])
+        sys.argv = ["ergon"] + sys.argv[2:]
+        from ergon import cli, config, gitops
+        real = gitops.finish_epic
+        def spy(eid):
+            with open(config.LOCK, "w") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held = False
+                except OSError as e:
+                    held = e.errno in (errno.EAGAIN, errno.EACCES)
+            print("LOCK-HELD-DURING-FINISH" if held else "LOCK-FREE-DURING-FINISH")
+            return real(eid)
+        gitops.finish_epic = spy
+        cli.main()
+    ''')
+
+    def test_closing_the_last_task_finishes_the_epic_with_the_lock_held(self):
+        self.env["ERGON_ASK_STDIN"] = "1"
+        self.ergon("new", "epic", "Big thing")
+        approve_epic(self)
+        self.ergon("new", "task", "Only", "--tier", "sonnet", "--epic", "E-001", "--touches", "q.py")
+        stamp(self.task_file("T-001"))
+        r = sh(sys.executable, "-c", self.DRIVER, str(ERGON.parent), "close", "T-001", "--as", "dropped",
+               "--reason", "moot", cwd=self.root, env=self.env, inp="y\n")
+        self.assertIn("LOCK-HELD-DURING-FINISH", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.status("T-001"), "dropped")
+        epic = next((self.root / "tasks/epics").glob("E-001-*"))
+        self.assertIn("status: done", (epic / "EPIC.md").read_text())
+
+
+# T-514: runs ergon with gates.ask wrapped, so that once the human has answered the first prompt
+# containing argv[3] (human_gate's "[y/N]"; T-553: review -i's "reason: "), each edit in argv[2] (JSON
+# [[path, old, new]]: replace old's first match by new, or append new when old is null) is made to the
+# task files, as another writer (dispatch's prep running fill, grade and tag; a `set`; a hand edit)
+# would make it while the human reads the prompt, before the command takes the lock.
+MEANWHILE = textwrap.dedent('''
+    import json, sys
+    from pathlib import Path
+    sys.path.insert(0, sys.argv[1])
+    edits, after = json.loads(sys.argv[2]), sys.argv[3]
+    sys.argv = ["ergon"] + sys.argv[4:]
+    from ergon import cli, gates
+    real = gates.ask  # human_gate asks through it too
+    def ask(prompt):
+        answer = real(prompt)
+        if after in prompt:
+            for path, old, new in edits:
+                text = Path(path).read_text()
+                assert old is None or old in text, (old, text)
+                Path(path).write_text(text + new if old is None else text.replace(old, new, 1))
+            edits.clear()  # once
+        return answer
+    gates.ask = ask
+    cli.main()
+''')
+PREP_FIELD = ("\nstatus: ", "\ncod: 42\nstatus: ")  # a field fill or grade writes, outside the brief digest
+PREP_NOTE = "\n- 2026-12-04 prep: written while the human read the prompt\n"
+
+
+def meanwhile(test, edits, *args, check=True, inp="y\n", after="[y/N]"):
+    """test's `ergon *args`, answering `inp`, with `edits` [(path, old, new)] made just after the
+    first prompt containing `after`."""
+    plan = json.dumps([[str(p), old, new] for p, old, new in edits])
+    return sh(sys.executable, "-c", MEANWHILE, str(ERGON.parent), plan, after, *args, cwd=test.root, env=test.env,
+              inp=inp, check=check)
+
+
+class TestWriteBackUnderLock(Project):
+    """T-514: approve and close read each target again under the state lock and write onto that
+    copy, so what another writer wrote to its file while the human read the prompt stays. One whose
+    status changed meanwhile, or (approve) whose brief did, is left out, as approve's sync check does."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["ERGON_ASK_STDIN"] = "1"
+        for title in ("One", "Two", "Three"):
+            self.ergon("new", "task", title, "--tier", "haiku")
+
+    def test_approve_keeps_fields_and_notes_written_meanwhile(self):
+        f = self.task_file("T-001")
+        r = meanwhile(self, [(f, *PREP_FIELD), (f, None, PREP_NOTE)], "approve", "T-001")
+        self.assertIn("approved 1", r.stdout, r.stdout + r.stderr)
+        text = f.read_text()
+        self.assertEqual(self.status("T-001"), "ready")
+        self.assertRegex(text, r"\napproved: \S+.* \d{4}-\d\d-\d\d\n")
+        self.assertIn("\ncod: 42\n", text)
+        self.assertIn(PREP_NOTE.strip(), text)
+
+    def test_approve_leaves_out_a_task_whose_brief_or_status_changed_meanwhile(self):
+        one, two, three = (self.task_file(t) for t in ("T-001", "T-002", "T-003"))
+        r = meanwhile(self, [(one, "## What\n", "## What\nRewritten meanwhile.\n"),
+                             (two, "\nstatus: proposed\n", "\nstatus: dropped\n"),
+                             (three, None, PREP_NOTE)], "approve", "T-001", "T-002", "T-003")
+        self.assertIn("left out, changed since you were shown it: T-001 (its brief changed), T-002 (now dropped)",
+                      r.stdout)
+        self.assertIn("approved 1", r.stdout)
+        self.assertEqual([self.status(t) for t in ("T-001", "T-002", "T-003")], ["proposed", "dropped", "ready"])
+        self.assertIn("Rewritten meanwhile.", one.read_text())
+        self.assertNotRegex(one.read_text(), r"\napproved: \S")
+        self.assertIn(PREP_NOTE.strip(), three.read_text())
+        rows = [x["task"] for x in history(self.root) if x["event"] == "approved"]
+        self.assertEqual(rows, ["T-003"])
+
+    def test_approve_refuses_when_every_target_changed_meanwhile(self):
+        f = self.task_file("T-001")
+        r = meanwhile(self, [(f, "## What\n", "## What\nRewritten meanwhile.\n")], "approve", "T-001", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("nothing left to approve", r.stderr)
+        self.assertEqual(self.status("T-001"), "proposed")
+        self.assertIn("Rewritten meanwhile.", f.read_text())
+        self.assertFalse([x for x in history(self.root) if x["event"] == "approved"])
+
+    def test_close_keeps_fields_and_notes_written_meanwhile(self):
+        f = self.task_file("T-001")
+        stamp(f)
+        r = meanwhile(self, [(f, *PREP_FIELD), (f, None, PREP_NOTE)],
+                      "close", "T-001", "--as", "dropped", "--reason", "moot")
+        self.assertIn("closed 1", r.stdout, r.stdout + r.stderr)
+        text = f.read_text()
+        self.assertEqual(self.status("T-001"), "dropped")
+        self.assertIn("\ncod: 42\n", text)
+        self.assertIn(PREP_NOTE.strip(), text)
+        self.assertRegex(text, r"\nClosed \d{4}-\d\d-\d\d as dropped: moot\n")
+
+    def test_close_leaves_out_a_task_whose_status_changed_meanwhile(self):
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        stamp(one)
+        stamp(two)
+        # dispatch landed T-001 while the human read the prompt; T-002's prep wrote a note
+        # (T-541: and its Notes, written in the same window, stay)
+        r = meanwhile(self, [(one, "\nstatus: ready\n", "\nstatus: done\n"), (one, None, PREP_NOTE),
+                             (two, None, PREP_NOTE)],
+                      "close", "T-001", "T-002", "--as", "dropped", "--reason", "moot")
+        self.assertIn(PREP_NOTE.strip(), one.read_text())
+        self.assertIn("left out, changed since you were shown it: T-001 (now done)", r.stdout)
+        self.assertIn("closed 1", r.stdout)
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "dropped"])
+        self.assertNotIn("Closed ", one.read_text())
+        self.assertIn(PREP_NOTE.strip(), two.read_text())
+        self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "closed"], ["T-002"])
+
+    def test_reject_keeps_fields_and_notes_written_meanwhile(self):
+        """T-553: reject writes onto each file as it reads under the lock: a dropped proposed task and
+        one sent back from review keep what was written to them while the human read the prompt."""
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        stamp(two)
+        two.write_text(two.read_text().replace("\nstatus: ready\n", "\nstatus: review\n"))
+        r = meanwhile(self, [(f, *PREP_FIELD) for f in (one, two)] + [(f, None, PREP_NOTE) for f in (one, two)],
+                      "reject", "T-001", "T-002", "--reason", "not this way")
+        self.assertIn("dropped 1, sent 1 back to ready", r.stdout, r.stdout + r.stderr)
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["dropped", "ready"])
+        for f in (one, two):
+            self.assertIn("\ncod: 42\n", f.read_text())
+            self.assertIn(PREP_NOTE.strip(), f.read_text())
+        self.assertRegex(one.read_text(), r"\nRejected \d{4}-\d\d-\d\d: not this way\n")
+        self.assertIn("review: rejected by Tester: not this way", two.read_text())
+
+    def test_reject_leaves_out_a_task_whose_status_changed_meanwhile(self):
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        # T-001 was approved (a `set`, another terminal) while the human read the prompt
+        r = meanwhile(self, [(one, "\nstatus: proposed\n", "\nstatus: ready\n"), (two, None, PREP_NOTE)],
+                      "reject", "T-001", "T-002", "--reason", "no")
+        self.assertIn("left out, changed since you were shown it: T-001 (now ready)", r.stdout)
+        self.assertIn("dropped 1", r.stdout)
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["ready", "dropped"])
+        self.assertNotIn("Rejected ", one.read_text())
+        self.assertIn(PREP_NOTE.strip(), two.read_text())
+        self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "rejected"], ["T-002"])
+
+    def test_review_i_reject_writes_onto_the_file_as_it_reads_after_the_reason(self):
+        """T-553: review -i's reject does the same once the reason is given; a task whose status moved
+        meanwhile is left as its file says, and the walk goes on."""
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        r = meanwhile(self, [(one, *PREP_FIELD), (one, None, PREP_NOTE)], "review", "-i",
+                      inp="r\nnot now\nq\n", after="reason: ", check=False)
+        self.assertEqual(self.status("T-001"), "dropped", r.stdout + r.stderr)
+        self.assertIn("\ncod: 42\n", one.read_text())
+        self.assertIn(PREP_NOTE.strip(), one.read_text())
+        self.assertRegex(one.read_text(), r"\nRejected \d{4}-\d\d-\d\d: not now\n")
+        r = meanwhile(self, [(two, "\nstatus: proposed\n", "\nstatus: ready\n")], "review", "-i",
+                      inp="r\nnot now\nq\n", after="reason: ", check=False)
+        self.assertIn("left out, changed since you were shown it: T-002 (now ready)", r.stdout, r.stdout + r.stderr)
+        self.assertIn("nothing left to reject", r.stdout)
+        self.assertIn("T-003", r.stdout)  # it went on to the next one
+        self.assertEqual(self.status("T-002"), "ready")
+        self.assertNotIn("Rejected ", two.read_text())
+        self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "rejected"], ["T-001"])
+
+    def test_review_i_reject_of_an_epic_brief_keeps_its_notes_written_meanwhile(self):
+        self.ergon("new", "epic", "Unwanted")
+        epic = next((self.root / "tasks" / "epics").glob("E-001-*")) / "EPIC.md"
+        r = meanwhile(self, [(epic, None, PREP_NOTE)], "review", "-i", "--epic", "E-001",
+                      inp="r\nnot now\nq\n", after="reason: ", check=False)
+        text = epic.read_text()
+        self.assertIn("\nstatus: dropped\n", text, r.stdout + r.stderr)
+        self.assertIn(PREP_NOTE.strip(), text)
+        self.assertRegex(text, r"\nRejected \d{4}-\d\d-\d\d: not now\n")
+
+
+def claude_code_reads(r):
+    """What Claude Code makes of a PreToolUse hook's result (its hooks reference): exit 2 refuses the
+    call; exit 0 refuses it if stdout is a JSON deny and runs it otherwise; any other status is a
+    non-blocking error, and the call runs."""
+    if r.returncode == 2:
+        return "deny"
+    if r.returncode == 0 and r.stdout.strip():
+        try:
+            return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"]
+        except (ValueError, KeyError, TypeError):
+            return "allow"
+    return "allow"
+
+
+class TestGuardFailsClosed(Project):
+    """T-521: Claude Code runs a call whose PreToolUse hook exits with anything but 0 or 2, so a guard
+    whose process was killed (RansomWhere's kill, T-503) or crashed let a refused call through. The
+    dispatched guards' command (worker.fail_closed) turns that death into exit 2: worker and
+    read-only alike."""
+
+    # Stands in for `python3` on PATH: the real interpreter running the real guard, which dies as
+    # $GUARD_DEATH says the moment it writes its history row (where RansomWhere killed it): "kill"
+    # (SIGKILL) or "crash" (exit 1, past every except). Unset, the guard runs as it is.
+    DIE = textwrap.dedent('''\
+        import os, runpy, signal, sys
+        sys.argv = sys.argv[1:]  # what follows is `python3`'s own argv: the ergon package folder, then its args
+        sys.path.insert(0, ROOT)
+        from ergon import history
+        record = history.record
+        def die(*args, **kw):
+            death = os.environ.get("GUARD_DEATH")
+            if death == "kill":
+                os.kill(os.getpid(), signal.SIGKILL)
+            if death == "crash":
+                os._exit(1)
+            return record(*args, **kw)
+        history.record = die
+        runpy.run_path(sys.argv[0], run_name="__main__")
+        ''')
+
+    def setUp(self):
+        super().setUp()
+        bin_ = Path(self.tmp.name) / "bin"
+        bin_.mkdir()
+        (bin_ / "die.py").write_text(f"ROOT = {str(ERGON.parent)!r}\n" + self.DIE)
+        shim = bin_ / "python3"
+        shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(bin_ / "die.py"))} "$@"\n')
+        shim.chmod(0o755)
+        self.env["PATH"] = f"{bin_}:{self.env['PATH']}"
+
+    def hook_command(self, read_only):
+        code = (f"import sys; sys.path.insert(0, {str(ERGON.parent)!r}); from ergon import config, worker; "
+                f"config.configure({str(self.root)!r}); print(worker.worker_settings(read_only={read_only}))")
+        hooks = json.loads(sh(sys.executable, "-c", code, cwd=self.root, env=self.env).stdout)["hooks"]
+        return hooks["PreToolUse"][0]["hooks"][0]["command"]
+
+    def run_hook(self, cmd, tool, tool_input, death=None):
+        """cmd run as Claude Code runs a hook: through a shell, the call's payload on stdin."""
+        env = dict(self.env, GUARD_DEATH=death or "")
+        event = json.dumps({"tool_name": tool, "tool_input": tool_input, "cwd": str(self.root)})
+        return subprocess.run(cmd, shell=True, cwd=self.root, env=env, input=event, capture_output=True,
+                              text=True, timeout=60)
+
+    def test_a_guard_killed_or_crashed_mid_run_refuses_the_call(self):
+        refused = {True: ("Write", {"file_path": str(self.root / "README.md"), "content": "x\n"}),
+                   False: ("Bash", {"command": "ergon approve T-001"})}
+        allowed = {True: ("Read", {"file_path": str(self.root / "README.md")}),
+                   False: ("Bash", {"command": "ls"})}
+        for read_only in (True, False):
+            cmd = self.hook_command(read_only)
+            with self.subTest(read_only=read_only):
+                # alive, it judges as before: its own refusal (JSON on stdout, exit 0), and silence for a call it allows
+                r = self.run_hook(cmd, *refused[read_only])
+                self.assertEqual((r.returncode, claude_code_reads(r)), (0, "deny"), r.stderr)
+                self.assertIn("ergon guard: ", r.stdout)
+                self.assertNotIn("guard process ended", r.stderr)
+                for death in (None, "kill"):  # an allowed call writes no history row, so it never reaches the death
+                    r = self.run_hook(cmd, *allowed[read_only], death)
+                    self.assertEqual((r.returncode, r.stdout, claude_code_reads(r)), (0, "", "allow"), r.stderr)
+                for death, status in (("kill", 137), ("crash", 1)):
+                    # the bare command, as worker_settings wrote it before T-521: Claude Code would run the call
+                    bare = self.run_hook(cmd.split(" || ")[0], *refused[read_only], death)
+                    self.assertNotIn(bare.returncode, (0, 2))
+                    self.assertEqual(claude_code_reads(bare), "allow")
+                    # wrapped, the same death refuses it, with the reason on stderr where Claude Code reads it
+                    r = self.run_hook(cmd, *refused[read_only], death)
+                    self.assertEqual((r.returncode, claude_code_reads(r)), (2, "deny"), r.stdout + r.stderr)
+                    self.assertIn(f"ergon guard: the guard process ended with status {status} (killed or crashed)",
+                                  r.stderr)
+
+
+class TestGuardKeepsAgentEnv(Project):
+    """T-528: ergon's agent-shell refusals (un-parking a limited task, an inherited approval's category /
+    touches, a re-plan off a task branch, an agent's feature without options) see only CLAUDECODE /
+    AI_AGENT (in_agent_shell). So the guard refuses a command that clears or un-exports them, whatever
+    it runs, and a human-only verb piped into a shell, which an env clear in front would let through."""
+
+    ENV_MSG = "don't change CLAUDECODE / AI_AGENT"
+
+    def test_clearing_or_unexporting_the_agent_variables_is_refused(self):
+        refused = ["env -i PATH=/usr/bin:/bin ergon set T-1 status=ready",
+                   "env - PATH=/usr/bin:/bin ergon set T-1 status=ready",
+                   "env --ignore-environment ergon set T-1 status=ready", "exec -c ergon set T-1 status=ready",
+                   "export -n CLAUDECODE; ergon set T-1 status=ready",
+                   "declare +x CLAUDECODE; ergon set T-1 status=ready",
+                   # around another program too: `make` may run ergon itself
+                   "env -i PATH=/usr/bin:/bin make test", "env - make", "env --ignore-environment make", "exec -c make",
+                   "export -n AI_AGENT; make", "declare +x AI_AGENT; make"]
+        for cmd in refused:
+            with self.subTest(cmd=cmd):
+                self.assertIn(self.ENV_MSG, self.guard("Bash", {"command": cmd}) or "")
+        for cmd in ["env FOO=1 ergon list", "env -u FOO cmd", "export -n FOO"]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.guard("Bash", {"command": cmd}))
+
+    def test_a_human_verb_piped_into_a_shell_is_refused(self):
+        for cmd in ["echo 'ergon approve T-1' | sh", "echo 'ergon approve T-1' | bash",
+                    "echo 'ergon approve T-1' | zsh", "echo 'ergon approve T-1' | sh -s",
+                    "printf 'ergon approve T-1\\n' | sh",
+                    "env -i PATH=/usr/bin:/bin sh -c 'echo ok' && echo 'ergon approve T-1' | bash"]:
+            with self.subTest(cmd=cmd):
+                self.assertIn("human-only", self.guard("Bash", {"command": cmd}) or "")
+        # the verb as data: no shell reads it
+        for cmd in ["echo 'ergon approve T-1'", "echo 'ergon approve' | cat", "echo 'ergon approve T-1' | grep x | wc -l"]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.guard("Bash", {"command": cmd}))
+        # Unquoted, `echo ergon approve` is refused with or without a pipe, by the older rule that an
+        # `ergon` word ahead of the verb is a call wherever it sits (T-044): `$(echo ergon approve) T-1` runs it.
+        from ergon.gates import human_cmd
+        self.assertTrue(human_cmd("echo ergon approve | cat"))
+        self.assertTrue(human_cmd("$(echo ergon approve) T-1"))
+
+    def test_more_forms_of_each(self):
+        """Without the hook, for speed: the forms around the brief's own (option clusters, wrappers, strings run
+        as code, pipelines through groups and blocks, variables), and the near misses."""
+        from ergon.gates import agent_env_reason, human_cmd
+        for cmd in ["env -vi make", "env -u FOO -i make", "env -uFOO -i make", "env -C /tmp -i make",
+                    "env -S '-i make'", "env --ignore-env make", "/usr/bin/env -i make", "sudo env -i make",
+                    "xargs env -i make", "find . -exec env -i make {} +", "x=$(env -i printenv)",
+                    "exec -lc make", "exec -a name -c make", "command exec -c make", "typeset +x CLAUDECODE",
+                    "local +x AI_AGENT", "export -n FOO CLAUDECODE", "bash -c 'env -i make'",
+                    "bash <<'EOF'\nenv -i make\nEOF", "echo 'env -i ergon set T-1 status=ready' | sh",
+                    "env -i 'unterminated"]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(agent_env_reason(cmd))
+        for cmd in ["env", "env FOO=1 grep -i x f", "env -u FOO -- cmd -i", "printenv -i", "exec make",
+                    "kubectl exec -c box pod -- ls", "docker exec -it box sh",
+                    "exec -a name make", "export CLAUDECODE", "declare -x AI_AGENT", "grep -n 'env -i' f",
+                    "git commit -m 'refuse env -i and exec -c'", "cat <<'EOF'\nenv -i make\nEOF",
+                    "echo 'env -i make' | cat"]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(agent_env_reason(cmd))
+        for cmd in ["printf 'true\\nergon approve T-1\\n' | sh", "echo 'ergon close T-1' |& bash",
+                    "echo 'ergon accept T-1' | tr a a | sh", "echo 'ergon approve T-1' | sudo sh",
+                    "echo 'ergon approve T-1' | env sh", "echo 'ergon review -i' | sh",
+                    "echo 'ergon approve T-1' | (sh)", "echo 'ergon approve T-1' | (cd x && sh); ls",
+                    "(echo 'ergon approve T-1') | sh", "ls; (echo 'ergon approve T-1') | sh",
+                    "{ echo 'ergon approve T-1'; } | sh", "for i in 1; do echo 'ergon approve T-1'; done | sh",
+                    "if true; then echo 'ergon approve T-1'; fi | bash",
+                    "echo 'ergon approve T-1' | while read l; do sh -c \"$l\"; done",
+                    "x=$(echo 'ergon approve T-1' | sh)", "P='ergon approve T-1'; echo \"$P\" | sh",
+                    "S=sh; echo 'ergon approve T-1' | $S", "echo 'ergon approve T-1' | python3",
+                    "echo 'ergon approve T-1' | ssh host"]:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(human_cmd(cmd))
+        for cmd in ["grep -n 'ergon approve' README.md | head", "ls | sh", "cat f | sh", "echo hi | sh; grep 'ergon approve' f",
+                    "echo 'ergon approve' > f; cat f | sort", "for x in 1 2; do echo 'ergon close' | cat; done"]:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(human_cmd(cmd))
+
+
+class TestTaskFileShellWrites(Project):
+    """T-529: the guard's rule against shell writes to task files (SHELL_WRITE and a path TASK_DIR_IN_CMD
+    matches) caught `>` but not `1>` / `&>`, missed writers such as dd, sort -o, patch and node -e, and
+    missed a bulk edit that names only the state folder. Without [signing] or [shared] a hand-written
+    `approved:` counts, so this rule and the Edit rule are what keep an agent from writing one."""
+
+    MSG = "don't write task files from the shell"
+    F = "tasks/items/T-1-x.md"
+
+    def reason(self, cmd):
+        from ergon import config as _config
+        from ergon import gates as _gates
+        _config.configure(self.root)
+        return _gates.guard_reason("Bash", {"command": cmd}, cwd=str(self.root)) or ""
+
+    def assert_refused(self, cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertIn(self.MSG, self.reason(cmd))
+
+    def test_stdout_redirects_after_an_fd_are_refused(self):
+        F = self.F
+        self.assert_refused([f"cat new.md 1> {F}", f"cat new.md &> {F}", f"cat new.md 1>{F}", f"cat new.md 1>> {F}",
+                             f"cat new.md &>> {F}", f"echo x 1>| {F}", f"echo x 2> {F}", f"echo x2>{F}",
+                             f"echo x >& {F}", f"exec 3<>{F}", f"bash -c 'cat x 1> {F}'",
+                             f"cd tasks/items && cat x 1> T-1-x.md"])
+
+    def test_writers_missing_from_the_list_are_refused(self):
+        F = self.F
+        self.assert_refused([f"dd if=new.md of={F}", f"sort -o {F} new.md", f"sort new.md -uo {F}",
+                             f"sort --output={F} new.md", f"rsync new.md {F}", f"ln -sf /tmp/new.md {F}",
+                             f"curl -o {F} http://x", f"curl -sSLo {F} http://x", f"curl -O --output-dir tasks/items http://x",
+                             f"patch {F} < p.diff", "sudo patch -p0 -d tasks < p.diff",
+                             "git apply --directory=tasks/items p.diff",
+                             "git am --directory=tasks/items p.mbox", f"ed {F} < script", f"ed -s {F} <<< w",
+                             f"ex -sc 'wq' {F}", f"vim -es -c 'wq' {F}", f"vi -c wq {F}", f"nvim --headless -c wq {F}",
+                             f"awk -i inplace '{{print}}' {F}", f"gawk --include=inplace 1 {F}", f"ruby -i -pe 'x' {F}",
+                             f"ruby -pi -e 'x' {F}", f"perl -p -i -e 's/a/b/' {F}",
+                             f"node -e 'require(\"fs\").writeFileSync(\"{F}\", \"x\")'", f"node --eval 'x' {F}",
+                             f"node -pe 'x' {F}"])
+
+    def test_wget_uniq_and_inline_code_are_refused(self):
+        """T-568: wget's output options, uniq's OUTPUT operand, and inline code to ruby -e, php -r, deno eval
+        and bun -e, as python -c is refused."""
+        F = self.F
+        self.assert_refused([f"wget -O {F} http://x", f"wget -qO {F} http://x",f"wget --output-document={F} http://x",
+                             "wget -P tasks/items http://x/T-1-x.md", "wget -nv --directory-prefix=tasks/items http://x",
+                             f"wget -o {F} http://x", f"wget -qO- -a {F} http://x",
+                             f"uniq new.md {F}", f"uniq -c new.md {F}", f"uniq -f 2 new.md {F}", f"uniq new.md -u {F}",
+                             f"uniq - {F} < new.md", f"uniq --skip-fields 1 new.md {F}",
+                             f"ruby -e 'File.write(\"{F}\", \"x\")'", f"ruby -rjson -e 'File.delete(\"{F}\")'",
+                             f"ruby3.3 -w -e 'x' {F}", f"php -r 'file_put_contents(\"{F}\", \"x\");'",
+                             f"php -n -r 'unlink(\"{F}\");'", f"php --run 'x' {F}",
+                             f"deno eval 'Deno.writeTextFileSync(\"{F}\", \"x\")'", f"deno -q eval 'x' {F}",
+                             f"bun -e 'Bun.write(\"{F}\", \"x\")'", f"bun --eval 'x' {F}",
+                             f"cd tasks/items && uniq new.md T-1-x.md", f"bash -c 'wget -O {F} http://x'"])
+
+    def test_reads_near_the_new_writers_stay_allowed(self):
+        """T-568: a filter over a task file (perl/ruby -n, uniq INPUT, wget to stdout) and text that only
+        mentions a writer's name are reads."""
+        F = self.F
+        for cmd in [f"perl -ne 'print if /x/' {F}", f"cat {F}", f"ruby -ne 'puts $_' {F}", f"ruby -n -e 'puts $_' {F}",
+                    f"ruby -lne 'puts $_' {F}", f"uniq {F}", f"uniq -c {F} | head", f"uniq -f 2 {F}",
+                    f"uniq -c {F} 2>/dev/null", f"sort {F} | uniq -c | sort -rn", f"cut -d: -f1 {F} | sort | uniq -c",
+                    f"wget -qO- http://x | diff - {F}", f"wget -O - http://x | diff - {F}",
+                    f"wget --output-document=- http://x | diff - {F}", f"grep wget {F}", f"grep -n php {F}",
+                    f"grep deno {F}", f"grep -c bun {F}", f"ruby script.rb {F}", f"php script.php {F}",
+                    f"deno run x.ts {F}"]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.reason(cmd), "")
+
+    def test_bulk_edits_that_name_only_the_state_folder_are_refused(self):
+        self.assert_refused(["find tasks -name 'T-1-*' -exec sed -i 's/a/b/' {} +",
+                             "grep -rl 'status: proposed' tasks | xargs sed -i 's/proposed/ready/'",
+                             "find ./tasks -name 'T-1*' -exec perl -pi -e 's/a/b/' {} +",
+                             "grep -rl x tasks/ | xargs -I{} sed -i 's/a/b/' {}", "rsync -a new/ tasks/",
+                             "cd tasks && grep -rl x . | xargs sed -i 's/a/b/'", "cp -r new tasks"])
+
+    def test_bulk_edits_whose_walk_starts_above_the_state_folder_are_refused(self):
+        """T-569: a find -exec / xargs into an in-place editor walking from the project root (or higher) reaches
+        the task files without naming the state folder."""
+        root = str(self.root)
+        self.assert_refused(["find . -name 'T-1*' -exec sed -i 's/a/b/' {} +",
+                             "grep -rl 'status: proposed' . | xargs sed -i 's/proposed/ready/'",
+                             "find . -name 'T-1*' -exec perl -pi -e 's/a/b/' {} \\;",
+                             "find ./ -type f -print0 | xargs -0 perl -i -pe 's/a/b/'",
+                             "find -name 'T-1*' -exec sed -i 's/a/b/' {} +",
+                             "grep -rl 'status: proposed' | xargs sed -i 's/a/b/'",
+                             "grep -rl -e proposed | xargs sed -i 's/a/b/'",
+                             "grep -R --include '*.md' -l x . | xargs sed --in-place 's/a/b/'",
+                             "grep -rlm1 x . | xargs -I{} sed -Ei 's/a/b/' {}",
+                             "rg -l proposed | xargs sed -i 's/a/b/'", "rg -l -g '*.md' proposed . | xargs sed -i 's/a/b/'",
+                             "grep -rl x * | xargs sed -i 's/a/b/'", "find * -name '*.md' -exec sed -i 's/a/b/' {} +",
+                             f"find {root} -name 'T-1*' -exec sed -i 's/a/b/' {{}} +", "find / -name 'T-1*' -exec sed -i 's/a/b/' {} +",
+                             "find -L . -execdir sed -i 's/a/b/' {} +", "find . -okdir ruby -i -pe 'x' {} \\;",
+                             "find . -name '*.awk' -exec gawk -i inplace 1 {} +", "sudo find . -exec sudo sed -i 's/a/b/' {} +",
+                             "cd docs/guide && find ../.. -exec sed -i 's/a/b/' {} +", "cd src && grep -rl x .. | xargs sed -i 's/a/b/'",
+                             "find . -name 'T-1*' -exec sh -c 'sed -i s/a/b/ \"$1\"' _ {} \\;",
+                             "find . -print0 | xargs -0 -n1 bash -c 'sed -i s/a/b/ \"$0\"'",
+                             "bash -c \"find . -name 'T-1*' -exec sed -i 's/a/b/' {} +\"",
+                             "echo \"find . -exec sed -i 's/a/b/' {} +\" | sh", "find . | parallel sed -i 's/a/b/' {}"])
+
+    def test_writes_reads_and_other_walks_near_the_project_root_stay_allowed(self):
+        """T-569: a write to `.` that is no bulk edit, a recursive read of `.`, and a bulk edit walking another folder."""
+        for cmd in ["cp x .", "mv build/x .", "grep -rn foo .", "grep -rl foo . | xargs grep -c bar",
+                    "find . -name '*.md' | xargs grep -l x", "find . -name '*.md' -exec grep -l x {} +",
+                    "find . -name '*.pyc' -exec rm {} +", "find src -name '*.py' -exec sed -i 's/a/b/' {} +",
+                    "grep -rl x src | xargs sed -i 's/a/b/'", "grep -rl . src | xargs sed -i 's/a/b/'",
+                    "grep -rl -e x src tests | xargs perl -pi -e 's/a/b/'", "rg -l x src | xargs sed -i 's/a/b/'",
+                    "rg --files src | xargs sed -i 's/a/b/'", "find src/x -exec sed -i 's/a/b/' {} +",
+                    "grep -rn foo . && sed -i 's/a/b/' src/x.py", "find . -name '*.md' | xargs sed -n 1p",
+                    "find . -name '*.md' -exec perl -ne 'print' {} +", "grep -l x * | xargs sed -i 's/a/b/'",
+                    "find src -name '*.py' -exec sh -c 'sed -i s/a/b/ \"$1\"' _ {} \\;",
+                    "grep -rl x src | xargs -n1 bash -c 'sed -i s/a/b/ \"$0\"'"]:
+            with self.subTest(cmd=cmd):
+                self.assertNotIn(self.MSG, self.reason(cmd))
+
+    def test_text_it_cannot_read_does_not_crash_the_guard(self):
+        """T-569: a crash fails open in a human's session and skips the rules after this one, so a NUL (realpath
+        raises on it) or text nested past Python's stack is read as text the guard can't split."""
+        from unittest import mock
+        from ergon import gates as _gates
+        self.reason("ls")  # configures the project
+        for cmd in ["find ./\0 -exec sed -i s/a/b/ {} +", "find ~\0x -exec sed -i s/a/b/ {} +"]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(_gates.bulk_edit_reason(cmd, str(self.root)))
+        with mock.patch.object(_gates, "_bulk_walks", side_effect=RecursionError):
+            self.assertIsNone(_gates.bulk_edit_reason("find . -exec sed -i s/a/b/ {} +", str(self.root)))
+        # Nested deep, but within the stack: still read, and refused.
+        deep = "".join(f"sh <<E{i}\n" for i in range(400)) + "find . -exec sed -i s/a/b/ {} +\n" + \
+            "".join(f"E{i}\n" for i in reversed(range(400)))
+        self.assertIn(self.MSG, _gates.bulk_edit_reason(deep, str(self.root)) or "")
+
+    def test_the_forms_refused_before_stay_refused(self):
+        F = self.F
+        self.assert_refused([f"echo x > {F}", f"echo x >> {F}", f"echo x >| {F}", f"echo x | tee {F}",
+                             f"sed -i 's/a/b/' {F}", f"perl -i -pe 1 {F}", f"cp a {F}", f"mv a {F}", f"rm {F}",
+                             f"truncate -s0 {F}", f"install a {F}", f"python3 -c 'open(\"{F}\", \"w\")'",
+                             f"cat > {F} <<EOF\nx\nEOF", "cd tasks && echo x > items/T-1-x.md",
+                             "cd tasks/items && sed -i 's/a/b/' T-1-x.md", "echo x > tasks/epics/E-1-x/EPIC.md"])
+
+    def test_reads_stay_allowed(self):
+        F = self.F
+        for cmd in ["ls 2>&1", "ls 2>/dev/null", "ls &>/dev/null", f"cat {F} 2>&1", f"cat {F} 2>/dev/null",
+                    f"cat {F} &>/dev/null", f"cat {F} >/dev/null 2>&1", f"cat {F} 1>&2", f"cat {F} >&2 2>&-",
+                    f"cat {F}", "grep -r foo tasks", "find tasks -name '*.md'", f"sort {F}",
+                    f"diff {F} tasks/items/T-2-y.md", "grep -rl foo tasks | xargs grep -c bar",
+                    "find tasks -name '*.md' -exec grep -l x {} +", "find tasks -name '*.md' 2>/dev/null | head",
+                    "ls tasks", "ls -la tasks/", "ls -ln tasks/items", "du -sh tasks", "cd tasks && ls",
+                    "git log --oneline -- tasks | head", "git log --grep apply -- tasks/items", "git stash apply",
+                    f"git diff --patch {F}", f"grep -rn 'patch' {F}", f"perl -ne 'print if /x/' {F}",
+                    f"ruby -ne 'puts $_' {F}", f"awk '{{print $1}}' {F}", f"sort -n -k2 {F}",
+                    f"curl -XPOST http://x -d @{F}", "echo '3 tasks' > /tmp/x", "sed -i 's/a/b/' ergon/tasks.py",
+                    "cp tests/test_tasks.py /tmp/"]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.reason(cmd), "")
+
+    def test_the_hook_refuses_them(self):
+        """The same rule through `ergon hook guard`, as Claude Code runs it."""
+        for cmd in [f"cat new.md 1> {self.F}", "grep -rl 'status: proposed' tasks | xargs sed -i 's/a/b/'",
+                    "grep -rl 'status: proposed' . | xargs sed -i 's/a/b/'"]:
+            with self.subTest(cmd=cmd):
+                self.assertIn(self.MSG, self.guard("Bash", {"command": cmd}) or "")
+        self.assertIsNone(self.guard("Bash", {"command": f"cat {self.F} 2>&1 | head"}))
