@@ -836,3 +836,60 @@ class TestUsageLimit(DispatchProject):
         self.assertEqual((self.status("T-002"), self.mark("T-002")), ("doing", None))
         self.assertFalse((self.root / ".claude" / "worktrees" / "E-001").exists())
         self.ergon("check")
+
+
+class TestResetTimeClock(unittest.TestCase):
+    """T-530: a reset named by clock time alone, read across midnight or a DST change (Europe/Lisbon)."""
+
+    def setUp(self):
+        import os
+        from zoneinfo import ZoneInfo
+        from ergon import limits
+        self.limits = limits
+        self.lisbon = ZoneInfo("Europe/Lisbon")
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/Lisbon"
+        time.tzset()
+
+        def restore():
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+        self.addCleanup(restore)
+
+    def at(self, *when):
+        return datetime.datetime(*when, tzinfo=self.lisbon).timestamp()
+
+    def rt(self, text, now):
+        return self.limits.reset_time(text, now)
+
+    def test_across_midnight_is_40_minutes_ago(self):
+        now = self.at(2026, 11, 19, 0, 10)
+        for text in ("resets 11:30pm", "resets 11:30pm (Europe/Lisbon)"):
+            self.assertEqual(self.rt(text, now), self.at(2026, 11, 18, 23, 30))
+
+    def test_same_day_is_40_minutes_ago(self):
+        now = self.at(2026, 11, 18, 22, 10)
+        self.assertEqual(self.rt("resets 9:30pm", now), self.at(2026, 11, 18, 21, 30))
+
+    def test_past_the_hour_slack_is_tomorrow(self):
+        now = self.at(2026, 11, 18, 22, 40)
+        self.assertEqual(self.rt("resets 9:30pm", now), self.at(2026, 11, 19, 21, 30))
+
+    def test_spring_change_with_and_without_zone(self):
+        now = self.at(2026, 3, 28, 23, 30)
+        want = self.at(2026, 3, 29, 3, 0)
+        self.assertEqual(self.rt("resets 3am", now), want)
+        self.assertEqual(self.rt("resets 3am (Europe/Lisbon)", now), want)
+
+    def test_autumn_change_without_zone(self):
+        now = self.at(2026, 10, 24, 23, 30)
+        want = self.at(2026, 10, 25, 9, 0)
+        self.assertEqual(self.rt("resets 9am", now), want)
+        self.assertEqual(self.rt("resets 9am (Europe/Lisbon)", now), want)
+
+    def test_month_and_day_unchanged(self):
+        now = self.at(2026, 11, 18, 12, 0)
+        self.assertEqual(self.rt("resets Nov 21, 3pm (Europe/Lisbon)", now), self.at(2026, 11, 21, 15, 0))
