@@ -956,8 +956,9 @@ class TestBreakdown(DispatchProject):
                         (4, "under half the median"), (5, "no `Crux:` line"), (6, "old numbered list"),
                         (7, "a feature block needs a `single:` line"), (9, "not in lens format"),
                         (10, "category 'epic' not in"), (11, "`Chosen:` line"), (13, "not both"),
-                        (14, "`single:` has no text"), (15, "would not survive frontmatter")):
+                        (14, "`single:` has no text")):
             self.assertIn(word, why[i] or "", i)
+        self.assertIsNone(why[15])  # T-544: `#` in a `single:` is kept, render quotes it
         self.assertIsNone(why[8])  # a chore may leave it out
         self.assertIsNone(why[12])  # T-349: one variant, said why, and no options
         self.assertEqual(got[12][1]["_single"], "one caller, so one helper is the only variant")
@@ -987,7 +988,6 @@ class TestBreakdown(DispatchProject):
             "`{}:` given twice": "each once",
             "no title": "has a title",
             "title is": "at most 120 characters",
-            "title would not survive": "holds no ` #` and doesn't start with `[`",
             "no `{}:` line": "Every one but `category:` and `single:` must be there",
             "tier {} not in": "one of `haiku`, `sonnet`, `opus`, `human`",
             "empty tier_why": "`tier_why:` is not empty",
@@ -1002,7 +1002,6 @@ class TestBreakdown(DispatchProject):
             "a block with `## Options` has a `single:`": "a block with `## Options` never does",
             # tasks.single_problems (T-349)
             "`single:` has no text": "one line of text on why no second variant meets the rule",
-            "`single:` would not survive": "holding no ` #` and not wrapped in `[...]`",
             "a touches: entry": "entries hold no `[`, `]` or `#`",
             "<protect>": "not below a `[[protect]]` minimum",
             "depends on block {}, which isn't an earlier": "earlier block numbers",

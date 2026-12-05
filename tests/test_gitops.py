@@ -43,3 +43,29 @@ class TestTidyWorktrees(Project):
         self.assertTrue(epic.exists())
         self.assertTrue(task.exists())
         self.assertNotIn("removed", out)
+
+
+class TestMergeIntoUnderWayMerge(Project):
+    def test_never_aborts_a_merge_the_person_has_under_way(self):
+        from ergon import gitops
+        r = self.root
+        g = lambda *a, **k: sh("git", *a, cwd=r, **k)
+        (r / "f.txt").write_text("base\n")
+        g("add", "f.txt"); g("commit", "-qm", "f")
+        for b, text in (("other", "theirs\n"), ("task/T-001", None)):
+            g("switch", "-q", "-c", b, "main")
+            (r / ("f.txt" if text else "g.txt")).write_text(text or "g\n")
+            g("commit", "-qam", b) if text else (g("add", "g.txt"), g("commit", "-qm", b))
+        g("switch", "-q", "main")
+        (r / "f.txt").write_text("ours\n")
+        g("commit", "-qam", "main edit")
+        self.assertTrue(g("merge", "other", check=False).returncode)  # stops on the conflict
+        (r / "f.txt").write_text("resolved by hand\n")
+        g("add", "f.txt")
+        self.assertTrue(gitops.merging(r))
+        with self.assertRaises(gitops.GitError) as cm:
+            gitops.merge_into("main", "task/T-001", "land", repo=r)
+        self.assertIn("merge is under way", str(cm.exception))
+        self.assertTrue(gitops.merging(r))
+        self.assertEqual((r / "f.txt").read_text(), "resolved by hand\n")
+        self.assertEqual(g("diff", "--cached", "--name-only").stdout.split(), ["f.txt"])

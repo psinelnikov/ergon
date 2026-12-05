@@ -97,9 +97,7 @@ def title_of(text, tag):
     body = tag_re(tag).sub("", body)
     body = FIELD.sub("", body).replace("️", "")
     title = re.sub(r"\s+", " ", BLOCK_ID.sub("", body)).strip().strip("\"'")
-    title = re.sub(r"(?<=\s)#|^#+\s*", "", title)  # ` #` starts a comment in frontmatter
-    if title.startswith("[") and title.endswith("]"):
-        title = title[1:-1].strip()
+    # `#` and `[...]` stay as written: render quotes the value (T-544)
     title = title or "Obsidian task"
     return title if len(title) <= TITLE_MAX else title[:TITLE_MAX - 1].rstrip() + "…"
 

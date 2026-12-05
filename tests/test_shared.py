@@ -869,6 +869,83 @@ class TestDispatchClaims(Shared):
         self.assertIn("in review but branch task/T-001 is gone", r.stdout)
         self.assertEqual(self.ergon(self.b, "check", check=False, env=self.env_b).returncode, 0)
 
+    def a_commits(self):
+        """The commits on clone A's task/T-001 that aren't on its main."""
+        return sh("git", "log", "--format=%s", "main..task/T-001", cwd=self.a).stdout.split("\n")[:-1]
+
+    def test_a_limited_task_resumes_only_on_the_clone_that_parked_it(self):
+        # T-526: A's reviewer hits the limit an hour before its reset; B's login isn't limited
+        self.start()
+        cfg = self.a / ".ergon.toml"
+        cfg.write_text('review = ["haiku"]\nverify = "true"\n' + cfg.read_text())
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        env_a = dict(self.env_a, FAKE_REVIEWS="LIMIT|REVIEW: pass", FAKE_PROBE_LIMIT="1",
+                     FAKE_LIMIT_TEXT=f"Claude AI usage limit reached|{int(time.time() + 3600)}")
+        r = self.ergon(self.a, "dispatch", "--max", "6", env=env_a)
+        self.assertRegex(self.task(self.a, "T-001").read_text(), r"(?m)^limited: \S+ review$", r.stdout)
+        commits = self.a_commits()
+        self.assertTrue(commits, r.stdout)
+        self.ergon(self.b, "sync", env=self.env_b)  # A pushed the park as it stopped
+        self.assertEqual(self.status(self.b, "T-001"), "blocked")
+        # drains the queue (no --max): a task held elsewhere doesn't keep it waiting for the reset
+        r = subprocess.run([sys.executable, str(ERGON), "dispatch"], cwd=self.b, env=self.env_b, text=True,
+                           capture_output=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("doing    T-001", r.stdout)  # B launched nothing for it
+        self.assertFalse((self.b / ".claude" / "worktrees" / "T-001").exists())  # and made nothing for it
+        self.assertEqual(self.workers(), ["T-001"])  # A's worker only
+        self.assertEqual(self.status(self.b, "T-001"), "blocked")
+        self.assertEqual(self.a_commits(), commits)  # A's branch keeps its commit
+        self.assertNotIn("resuming parked work", r.stdout)  # nothing of its own parked: no probe
+        self.assertIn(f"held     T-001  held on ann@{self.host}: the usage limit stopped", r.stdout)
+        self.assertIn("`ergon set T-001 status=ready` lets any clone start it afresh", r.stdout)
+        self.assertIn(f"(held: ann@{self.host})", self.task(self.b, "T-001").read_text())  # its park Note
+        # a human releases it: then any clone starts it afresh
+        self.ergon(self.b, "set", "T-001", "status=ready", env=self.env_b)
+        r = self.ergon(self.b, "dispatch", "--max", "6", env=self.env_b)
+        self.assertIn("doing    T-001", r.stdout)
+        self.assertEqual(self.status(self.b, "T-001"), "done", r.stdout)
+
+    def asked_answered_and_skipped_by_b(self):
+        """T-526: A's worker asks, a human answers, and B dispatches before A does: B leaves it
+        alone. Returns the commits on A's task/T-001."""
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        r = self.ergon(self.a, "dispatch", env=dict(self.env_a, FAKE_ASK="QUESTION: which side?"))
+        self.assertEqual(self.status(self.a, "T-001"), "blocked", r.stdout)
+        commits = self.a_commits()
+        self.assertTrue(commits, r.stdout)
+        self.ergon(self.a, "answer", "T-001", "the right one", inp="y\n", env=self.env_a)
+        self.ergon(self.a, "sync", env=self.env_a)
+        self.ergon(self.b, "sync", env=self.env_b)
+        self.assertEqual(self.status(self.b, "T-001"), "ready")
+        r = self.ergon(self.b, "dispatch", "--max", "6", env=self.env_b)
+        self.assertNotIn("doing    T-001", r.stdout)  # B launched nothing for it
+        self.assertFalse((self.b / ".claude" / "worktrees" / "T-001").exists())
+        self.assertEqual(self.workers(), ["T-001"])  # A's worker only
+        self.assertEqual(self.status(self.b, "T-001"), "ready")
+        self.assertEqual(self.a_commits(), commits)
+        self.assertIn(f"held     T-001  held on ann@{self.host}: its worker asked there", r.stdout)
+        self.assertIn("deletes the `answered:` line from T-001's file and syncs", r.stdout)
+        self.assertIn(f"(held: ann@{self.host})", self.task(self.b, "T-001").read_text())  # its park Note
+        return commits
+
+    def test_an_answered_task_resumes_only_on_the_clone_whose_worker_asked(self):
+        self.asked_answered_and_skipped_by_b()
+        r = self.ergon(self.a, "dispatch", env=self.env_a)  # the clone that asked resumes it with the answer
+        self.assertIn("answer   T-001", r.stdout)  # on its own branch, with the answer
+        self.assertEqual(self.status(self.a, "T-001"), "done", r.stdout)
+
+    def test_an_answered_task_held_elsewhere_is_released_by_dropping_its_mark(self):
+        self.asked_answered_and_skipped_by_b()
+        f = self.task(self.b, "T-001")  # the release B's scan named
+        f.write_text(re.sub(r"(?m)^answered: .*\n", "", f.read_text()))
+        self.ergon(self.b, "sync", env=self.env_b)
+        r = self.ergon(self.b, "dispatch", "--max", "6", env=self.env_b)
+        self.assertIn("doing    T-001", r.stdout)
+        self.assertNotIn("answer   T-001", r.stdout)  # started afresh, not as a resume of A's session
+        self.assertEqual(self.status(self.b, "T-001"), "done", r.stdout)
+
     def test_a_bugfix_follow_up_stays_proposed_in_shared_mode(self):
         # T-136: a parent's signature can't vouch for a task that didn't exist when it was signed
         self.start()

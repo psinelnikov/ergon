@@ -895,7 +895,11 @@ class TestReproUnits(unittest.TestCase):
             path = os.path.join(*parts)
             s = socket.socket(socket.AF_UNIX)
             self.addCleanup(s.close)
-            s.bind(path)
+            try:
+                s.bind(path)
+            except PermissionError as e:
+                # The worker sandbox (Seatbelt) refuses unix socket binds: skip, not error (T-570).
+                self.skipTest(f"sandbox refuses a unix socket bind: {e}")
             socks.append(path)
             return path
         agent, deep = sock(root, "ssh-a", "agent.1"), sock(root, "a", "b", "c", "deep")
