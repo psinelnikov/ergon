@@ -1099,7 +1099,7 @@ def run_dispatch(args):
         if ids or args.tier:
             return []
         epics.update(_tasks.load(_config.EPICS))
-        return [e for e in sorted(epics.values(), key=lambda e: e["id"])
+        return [e for e in sorted(epics.values(), key=lambda e: _tasks.id_key(e["id"]))
                 if e["status"] == "open" and (not args.epic or e["id"] == args.epic)
                 and _gitops.epic_complete(e["id"], tasks)]
 
@@ -2122,16 +2122,16 @@ def run_dispatch(args):
     yours = [t for t in tasks.values() if t["tier"] == "human" and t["status"] == "ready" and _tasks.deps_done(t, tasks)]
     if yours:
         print(f"\nREADY FOR YOU ({len(yours)} human-tier)")
-        for t in sorted(yours, key=lambda t: t["id"]):
+        for t in sorted(yours, key=lambda t: _tasks.id_key(t["id"])):
             print(_tasks.line(t, tasks))
     waiting = [t for t in tasks.values() if _tasks.is_asking(t)]
     if waiting:
         print(f"\nAWAITING YOUR ANSWER ({len(waiting)}): `ergon answer <ID>` (human only) answers and requeues one")
-        for t in sorted(waiting, key=lambda t: t["id"]):
+        for t in sorted(waiting, key=lambda t: _tasks.id_key(t["id"])):
             print(_tasks.line(t, tasks))
     held = [t for t in tasks.values() if t["status"] == "review"]
     if held:
         print(f"\nAWAITING YOUR ACCEPT ({len(held)}): `ergon accept <ID>` lands one, "
               "`ergon reject <ID> --reason R` sends it back")
-        for t in sorted(held, key=lambda t: t["id"]):
+        for t in sorted(held, key=lambda t: _tasks.id_key(t["id"])):
             print(_tasks.line(t, tasks))
