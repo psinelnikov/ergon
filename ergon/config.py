@@ -638,6 +638,8 @@ def configure(start=None, need_config=True, pin=False):
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise NotConfigured(f"{CONFIG_FILE}: {key} is a whole number, 0 or more")
         return v
+    if "verify" in CFG and not isinstance(CFG["verify"], str):
+        raise NotConfigured(f"{CONFIG_FILE}: verify is one shell command, a string; join commands with `&&`")
     GATES = CFG.get("gates") or {}
     strings = lambda v: isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v)
     if not isinstance(GATES, dict) or any(

@@ -19,7 +19,10 @@ FOUND_TIERS = ("haiku", "sonnet", "opus", "human")
 FOUND_CATEGORIES = ("feature", "bugfix", "refactor", "chore")  # tasks.CATEGORIES; a circular import
 
 
-NO_FOUND = {"none", "nothing", "n/a", "no", "-"}  # a FOUND title that says there is nothing to file
+# A FOUND title that says there is nothing to file: one of these words, alone or followed by sentence
+# punctuation (`none.`, `None. The note is covered…`), never followed by more words (`none of the
+# entries expire` is a real title). Invariant: a no-op title is matched on its first word only.
+NO_FOUND = re.compile(r"(?:none|nothing|n/a|no|-)(?=[.!?,;:]|$)", re.I)
 
 
 _LENS_LABELS = (("optimizes for", "optimizes"), ("gives up", "gives_up"), ("regret if", "regret"))
@@ -100,7 +103,7 @@ def parse_found(text):
         m = re.match(r"^\W*FOUND:\s*(.*?)(?:\s+[—–]\s+(.*))?$", line)
         if m:
             cur = None
-            if _worker.md_trim(m[1]) and _worker.md_trim(m[1]).rstrip(".").strip().lower() not in NO_FOUND:
+            if _worker.md_trim(m[1]) and not NO_FOUND.match(_worker.md_trim(m[1])):
                 cur = {}
                 out.append((_worker.md_trim(m[1]), _worker.md_trim(m[2]), cur))
             continue
@@ -303,6 +306,7 @@ def file_gate_fix(t, layer, base, why, log, epics):
                 "epic": t.get("epic") or "", "depends": [], "touches": [],
                 "source": t["id"], "created": _tasks.today(), "approved": "", "tier_why": "",
                 "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
+        _tasks.preset_follow_ups(meta)  # T-506: no category reads as a feature
         _tasks.dump(meta, _tasks.TASK_KEYS)
         _history.record("created", meta, tier="sonnet", title=title, source=t["id"], by="blocked")
     cur = _tasks.load(_config.ITEMS)[t["id"]]

@@ -258,11 +258,17 @@ def start(args):
     why = _tasks.epic_problem(e, approvals())
     if why:
         raise SystemExit(f"refused: {why}")
-    _shared.ensure_published([args.id])  # shared mode: an unpublished epic ID can still be renumbered
-    try:
-        where = open_epic(e)
-    except GitError as err:
-        raise SystemExit(str(err))
+    # shared mode: an unpublished epic ID can still be renumbered. The sync takes state_lock itself and
+    # the lock isn't reentrant, so `start` runs unlocked (cli.run) and holds the lock only to open the epic.
+    _shared.ensure_published([args.id])
+    with state_lock():
+        e = _tasks.load(_config.EPICS).get(args.id)  # the sync may have rewritten it
+        if not e or e["status"] != "open":
+            raise SystemExit(f"{args.id} changed in the sync: check it, then run `ergon start {args.id}` again")
+        try:
+            where = open_epic(e)
+        except GitError as err:
+            raise SystemExit(str(err))
     print(f"{args.id} is checked out at {where}: work and run `ergon set` there")
 
 

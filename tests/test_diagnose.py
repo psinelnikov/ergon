@@ -613,3 +613,45 @@ class TestDiagnoseDelegatedFix(DispatchProject):
         [apr] = [r for r in history(self.root) if r["event"] == "approved" and r["task"] == "T-003"]
         self.assertEqual((apr["by"], apr["category"], apr["delegated"], apr["parent_digest"]),
                          ("auto", "bugfix", "bugfix", d))
+
+
+class TestFollowUpsDefaultDiagnose(DispatchProject):
+    """T-506: a fix block that is a feature, and the gate-red task found.file_gate_fix files, get
+    follow_ups_default; a bugfix block doesn't (preset_follow_ups only presets features)."""
+    config = '''
+        follow_ups_default = ["chore", "bugfix"]
+        limit_probe = false''' + DispatchProject.config
+    LINE = "\nfollow_ups: [chore, bugfix]\n"
+
+    def test_a_feature_fix_block_gets_it_and_a_bugfix_block_doesnt(self):
+        for n in (1, 2):
+            self.ergon("new", "task", f"Make {n}", "--tier", "haiku")
+            stamp(self.task_file(f"T-{n:03d}"))
+        self.ergon("dispatch", env=dict(self.env, FAKE_RESULT="RESULT: blocked — db down", FAKE_DIRTY="1"))
+        feature = DIAGNOSE_FIX.replace("category: bugfix", "category: feature\nsingle: sqlite is the only variant")
+        for tid, reply in (("T-001", feature), ("T-002", DIAGNOSE_FIX)):
+            self.env["FAKE_DIAGNOSE"] = reply
+            out = self.ergon("diagnose", tid).stdout
+            self.assertIn("filed T-", out)
+        fixes = {p.read_text() for p in (self.root / "tasks").rglob("T-*.md")
+                 if "source: T-00" in p.read_text() and "tier: sonnet" in p.read_text()}
+        self.assertEqual(sorted("follow_ups:" in t for t in fixes), [False, True])
+        [t] = [t for t in fixes if "follow_ups:" in t]
+        self.assertIn(self.LINE, t)
+        self.assertIn("category: feature", t)
+
+    def test_a_gate_red_task_gets_it(self):
+        home = Path(self.tmp.name) / "home"
+        home.mkdir()
+        self.env.update(HOME=str(home), FAKE_TRANSCRIPT_AGE="0")
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
+        self.ergon("new", "task", "Make the thing", "--tier", "haiku")
+        stamp(self.task_file("T-001"))
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text().replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
+                       'verify = "echo broken trunk; exit 1"'))
+        self.env["FAKE_FIX_RESULT"] = "looked\nRESULT: blocked \u2014 outside: trunk is broken"
+        self.ergon("dispatch")
+        [fix] = list((self.root / "tasks" / "items").glob("T-002*"))
+        self.assertIn("title: Make runtime gate green on", fix.read_text())
+        self.assertIn(self.LINE, fix.read_text())

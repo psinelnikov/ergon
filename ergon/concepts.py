@@ -930,14 +930,45 @@ def fn_map():
     return read_map()[0] if _config.CONCEPTS else None
 
 
+def norm_parts(path):
+    """A path's `/`-separated parts in normal form: empty and `.` parts dropped, `x/..` folded
+    away (a `..` with nothing before it stays), so `./src//x.py`, `src/../src/x.py/` and
+    `src/x.py` all give ['src', 'x.py']."""
+    out = []
+    for p in str(path).split("/"):
+        if p in ("", "."):
+            continue
+        if p == ".." and out and out[-1] != "..":
+            out.pop()
+        else:
+            out.append(p)
+    return out
+
+
+def overlap(ta, tb, cmap, skip=()):
+    """Paths two touches: lists share, or one inside the other, as `touch_parts` splits them.
+    Invariant: the result is decided on normal forms only, so `skip` (companion names, each task
+    has its own worktree of one) removes the same paths whichever list is `ta`."""
+    skipped = {"/".join(norm_parts(k)) for k in skip}
+    out = set()
+    for x in ta:
+        for y in tb:
+            px, py = touch_parts(x, cmap), touch_parts(y, cmap)
+            n = min(len(px), len(py))
+            if px[:n] == py[:n]:
+                pz = px if len(px) >= len(py) else py
+                out.add("/".join(pz))
+    return sorted(out - skipped)
+
+
 def touch_parts(entry, cmap):
     """A touches: entry as dispatch compares it for overlap: the path's `/`-separated parts, plus
     `::<fn>` when it names a function the map lists for that path. Any other entry with a
     function part (malformed, or a function the map doesn't list there) is its whole file."""
     if "::" not in str(entry):
-        return str(entry).strip("/").split("/")  # exactly as dispatch always split a path
+        return norm_parts(entry)
     path, fn, why = parse_touch(entry)
-    parts = path.split("/")
+    parts = norm_parts(path)
     return parts + ["::" + fn] if fn and not why and known_fn(path, fn, cmap) else parts
 
 

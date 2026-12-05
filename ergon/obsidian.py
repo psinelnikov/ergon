@@ -312,6 +312,7 @@ def obsidian(args):
                     "created": _tasks.today(), "approved": "",
                     "tier_why": "imported from Obsidian, not sized: pick the tier before approving",
                     "_path": _config.ITEMS / f"{tid}-{_tasks.slug(title)}.md", "_body": body_of(note, text)}
+            _tasks.preset_follow_ups(meta)  # T-506: an empty category reads as a feature
             _tasks.dump(meta, _tasks.TASK_KEYS)
             _history.record("created", meta, tier="human", title=title, source=src, by="import")
             print(f"{meta['_path'].relative_to(_config.HOME)}  ({tid}, proposed, tier human)")

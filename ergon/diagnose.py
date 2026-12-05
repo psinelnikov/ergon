@@ -73,6 +73,7 @@ from . import found as _found
 from . import gitops as _gitops
 from . import history as _history
 from . import nested as _nested
+from . import shared as _shared
 from . import tasks as _tasks
 from . import usage_limit as _usage_limit
 from . import weakening as _weakening
@@ -293,13 +294,21 @@ def branch_text(branch, base, wt, repo=None):
 
 
 def split_notes(body):
-    """(the body without its Notes section, the Notes text)."""
-    lines = (body or "").replace("\r\n", "\n").split("\n")
-    i = next((n for n, l in enumerate(lines) if l.strip().lower() == "## notes"), None)
-    if i is None:
+    """(the body without its Notes section, the Notes text). `body` is a whole file: Notes are found
+    in its body only, as the digest finds them (T-516)."""
+    head, rest = _shared.frontmatter_split((body or "").replace("\r\n", "\n"))
+    # the Notes headings go with the Notes text, as this reader has always dropped them
+    lines = rest.split("\n")
+    keep, got, inside = [], [], False
+    for l, h in _tasks.headings(lines):
+        if h is not None:
+            inside = h == _tasks.NOTES
+            if inside:
+                continue
+        (got if inside else keep).append(l)
+    if not any(h == _tasks.NOTES for _, h in _tasks.headings(lines)):
         return body or "", ""
-    j = next((n for n in range(i + 1, len(lines)) if _tasks.HEADING.match(lines[n])), len(lines))
-    return "\n".join(lines[:i] + lines[j:]), "\n".join(lines[i + 1:j])
+    return head + "\n".join(keep), "\n".join(got)
 
 
 def places(t, branch):
@@ -689,6 +698,7 @@ def file_fix(t, b, epics, tasks):
             "epic": t.get("epic") or "", "depends": list(b["depends"]), "touches": list(b["touches"]),
             "source": t["id"], "created": _tasks.today(), "approved": "", "tier_why": b["tier_why"],
             "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(b['title'])}.md", "_body": body}
+    _tasks.preset_follow_ups(meta)  # T-506: a fix block can be a feature
     auto = _tasks.auto_approval(meta, t, tasks)
     if auto:
         meta["status"], meta["approved"] = "ready", auto[0]
