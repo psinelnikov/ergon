@@ -2892,6 +2892,18 @@ class TestFrontmatterRoundTrip(unittest.TestCase):
         from ergon import tasks
         return tasks.parse_text(tasks.render({**meta, "_body": "## What\nx\n"}, tasks.TASK_KEYS))
 
+    def test_hand_written_flow_list_with_quoted_items(self):
+        """T-545: a quoted item of a `[a, b]` list may hold ` #`, a comma or `]`; a trailing comment goes."""
+        from ergon import tasks
+        for line, want in [('["a # b", \'c,d\', e]', ["a # b", "c,d", "e"]),
+                           ('["x]y", \'it\'\'s\'] # note', ["x]y", "it's"]),
+                           ('[a, b] # c, "d"', ["a", "b"]),
+                           ('["a, b]', ['"a', 'b']),  # unclosed quote: read as before
+                           ]:
+            with self.subTest(line=line):
+                got = tasks.parse_text(f"---\ntouches: {line}\n---\n")
+                self.assertEqual((got["touches"], got["_bad"]), (want, []))
+
     def test_scalars_read_back_as_written(self):
         for v in self.SCALARS:
             with self.subTest(v=v):

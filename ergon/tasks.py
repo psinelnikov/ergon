@@ -66,6 +66,49 @@ EPIC_KEYS = ["id", "title", "status", "created", "approved"]
 
 # ---------- file format ----------
 
+def _quoted_flow_list(val):
+    """The items of a flow list `[a, "b # c", 'd,e'] # comment` that has a quote in it, read
+    quote-aware (a quoted item may hold ` #`, `,` or `]`), or None when it isn't one this reads
+    cleanly (an unclosed quote, a quote not followed by `,` or `]`, a bare item with a `[`): the
+    caller then reads it as it did before T-545. Invariant: a list with no quote never gets here."""
+    items, i, n = [], 1, len(val)
+    while True:
+        while i < n and val[i] in " \t":
+            i += 1
+        if i >= n:
+            return None
+        if val[i] in "'\"":
+            q, j = val[i], i + 1
+            while j < n:
+                if val[j] == q:
+                    if q == "'" and val[j + 1:j + 2] == "'":
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j >= n:
+                return None
+            items.append(_scalar(val[i:j + 1]))
+            i = j + 1
+            while i < n and val[i] in " \t":
+                i += 1
+            if i >= n or val[i] not in ",]":
+                return None
+        else:
+            j = i
+            while j < n and val[j] not in ",]":
+                j += 1
+            if j >= n or "[" in val[i:j]:
+                return None
+            if val[i:j].strip():
+                items.append(val[i:j].strip())
+            i = j
+        if val[i] == ",":
+            i += 1
+            continue
+        return items if re.match(r"(?:\s+#.*)?$", val[i + 1:]) else None
+
+
 def _scalar(val):
     """A frontmatter scalar or flow list: a quoted value loses its quotes (a ` #` inside is text),
     a bare one loses a trailing ` # comment`. In a single-quoted value made of `''` pairs and other
@@ -73,6 +116,10 @@ def _scalar(val):
     form reads back as. Only such a value reads differently than before T-511: one with a `''` in
     it, which read as `''`; any other quoted value (`'it's'`, say) is read as it always was."""
     val = val.strip()
+    if val.startswith("[") and ("'" in val or '"' in val):
+        items = _quoted_flow_list(val)  # T-545: `["a # b", 'c,d', e]`; None: read it the old way
+        if items is not None:
+            return items
     m = re.match(r"'((?:[^']|'')*)'(?:\s+#.*)?$", val)
     if m:
         return m.group(1).replace("''", "'")
