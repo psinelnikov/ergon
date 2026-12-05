@@ -3228,6 +3228,18 @@ class TestOutageHeldInSharedMode(test_shared.Shared):
         self.assertNotIn("after an API outage", r.stdout)  # afresh: B has no `offline` row to carry on from
         self.assertEqual(self.status(self.b), "done", r.stdout)
 
+    def test_a_stale_offline_row_is_not_carried_on_once_the_hold_is_released(self):
+        # T-580: A keeps its `offline` row, but a human released the hold, so A starts afresh
+        self.parked_on_a_and_left_by_b()
+        f = self.task(self.b, "T-001")
+        f.write_text(f.read_text().replace(f" (held: {self.ann})", ""))
+        self.ergon(self.b, "sync", env=self.env_b)
+        self.ergon(self.a, "sync", env=self.env_a)
+        self.assertNotIn(f"(held: {self.ann})", self.task(self.a, "T-001").read_text())
+        r = self.ergon(self.a, "dispatch", "--max", "6", env=self.env_a)
+        self.assertIn("doing    T-001", r.stdout)
+        self.assertNotIn("(after an API outage:", r.stdout)
+
 
 class TestDispatchDiagnose(DispatchProject):
     """T-337: with `diagnose` on (its default), dispatch diagnoses each block in a --jobs slot, once per

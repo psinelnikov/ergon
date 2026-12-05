@@ -2077,6 +2077,11 @@ def run_dispatch(args):
                                 mark = t.get(_usage_limit.LIMITED) if lim else None
                                 off = None if lim else offline_row(t)  # T-552: an API outage stopped its last run
                                 off_held = bool(claims and _claims.offline_hold(t))  # T-561: the claim releases it
+                                # T-580: in shared mode this clone's local `offline` row can be stale (a human
+                                # released the hold and another clone ran it); only a hold on this clone,
+                                # which the claim refuses to anyone else, says the row still stands.
+                                if claims and off and _claims.offline_hold(t) != _tasks.clone_id():
+                                    off = None
                                 if claims:  # pushed ready -> doing before anything else
                                     lost = _claims.claim(t["id"], mark)
                                     if lost:
