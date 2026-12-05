@@ -686,6 +686,49 @@ class TestBasics(Project):
         out = sh(sys.executable, str(ERGON), "hook", "guard", "--read-only", cwd=bare, env=self.env, inp="x").stdout
         self.assertIn('"deny"', out)
 
+    def test_worker_guard_refuses_when_the_rule_raises(self):
+        """T-546: an exception out of the rule (guard_event) lets the call through only in the interactive
+        guard. A dispatched worker's guard (--worker) refuses it with its edge's deny and records the
+        refusal, as the read-only guard refuses; exit status 0 in each case, so the deny is the refusal."""
+        code = textwrap.dedent(f"""
+            import sys
+            sys.path.insert(0, {str(ERGON.parent)!r})
+            from ergon import gates as G, cli
+            def boom(*a, **k):
+                raise RuntimeError("the rule blew up")
+            G.guard_event = boom
+            sys.argv = ["ergon", "hook", "guard", "--project", {str(self.root)!r}, *sys.argv[1:]]
+            cli.main()
+        """)
+        claude = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git log -1"}, "cwd": str(self.root)})
+
+        def run(*extra, inp=claude):
+            r = sh(sys.executable, "-c", code, *extra, cwd=self.root, env=self.env, inp=inp, check=False)
+            self.assertEqual(r.returncode, 0, (extra, r.stderr))
+            return r
+
+        why = "ergon guard: the worker guard failed (the rule blew up) before it judged this call, so it refuses"
+        d = json.loads(run("--worker").stdout)["hookSpecificOutput"]
+        self.assertEqual(d["permissionDecision"], "deny")
+        self.assertIn(why, d["permissionDecisionReason"])
+        # another harness's worker guard refuses in that edge's own words (Devin's block)
+        devin = json.dumps({"tool_name": "exec", "tool_input": {"command": "git log -1"}})
+        d = json.loads(run("--worker", "--harness", "devin", inp=devin).stdout)
+        self.assertEqual(d["decision"], "block")
+        self.assertIn(why, d["reason"])
+        rows = self.guard_rows()
+        self.assertEqual([(r["tool"], r["worker"], r.get("harness")) for r in rows],
+                         [("Bash", True, None), ("exec", True, "devin")])
+        self.assertIn("the worker guard failed (the rule blew up)", rows[0]["reason"])
+        # the read-only guard, as dispatch runs it, refuses as it always has
+        d = json.loads(run("--worker", "--read-only").stdout)["hookSpecificOutput"]
+        self.assertIn("the read-only guard failed (the rule blew up), so it refuses", d["permissionDecisionReason"])
+        # the interactive guard (no --worker) still fails open: silence, the error on stderr
+        r = run()
+        self.assertEqual(r.stdout, "")
+        self.assertIn("ergon hook error (ignored): the rule blew up", r.stderr)
+        self.assertEqual(len(self.guard_rows()), 2)
+
     def test_guard_claude_edge_refuses_a_tool_it_cannot_map(self):
         """T-419: only Claude Code's own shell, edit and read tools reach the rule; any other is refused."""
         for tool in ("WebFetch", "mcp__fs__write_file"):

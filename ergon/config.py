@@ -574,7 +574,7 @@ def configure(start=None, need_config=True, pin=False):
     the command's writes elsewhere. With no config there (an epic branch still adopting ergon) it
     refuses: a human runs it."""
     global REPO, HOME, CFG, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
-        RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
+        RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, STATE_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
         FOLLOW_UP_DEPTH, FOLLOW_UPS, FOLLOW_UPS_DEFAULT, BUDGET_CAP, BUDGET_CALL, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
     start = Path(start or os.getcwd()).resolve()
@@ -870,6 +870,10 @@ def configure(start=None, need_config=True, pin=False):
     state_rel = re.escape(STATE.relative_to(HOME).as_posix())
     TASK_FILE = re.compile(rf"(?:^|/){state_rel}/(items/[^/\s]+|epics/[^/\s]+/(EPIC|T-[^/\s]+))\.md$")
     TASK_DIR_IN_CMD = re.compile(rf"(?:^|[\s/\"'=]){state_rel}/(items|epics)\b")
+    # The state folder itself, as a whole word: a recursive find, grep -rl or rsync reaches the task files
+    # through it (`grep -rl x tasks | xargs sed -i`, T-529). Matched against each word of a command and each
+    # word joined to the directories it may run in (gates.names_outside_data), so `cd tasks && ... .` too.
+    STATE_DIR_IN_CMD = re.compile(rf"(?:^|[/=]){state_rel}/?$")
     # Run logs and history.jsonl: written by dispatch and the CLI only, never by an agent's tool call.
     RUNS_PATH = re.compile(rf"(?:^|/){state_rel}/runs(?:/|$)")
     RUNS_IN_CMD = re.compile(rf"(?:^|[\s/\"'=]){state_rel}/runs\b|\bhistory\.jsonl\b")

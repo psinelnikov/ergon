@@ -338,6 +338,13 @@ def reread(todo, changed, verb):
     return out
 
 
+def same_status(shown, now):
+    """reread's `changed` for close and reject: a decision on `shown` carries over to `now` while its
+    status is as shown. Its brief may differ (the prompt showed the task's line, or a brief whose
+    change doesn't undo dropping it): what the decision signs is the brief written, read under the lock."""
+    return "" if now["status"] == shown["status"] else f"now {now['status']}"
+
+
 def approve_changed(shown, now):
     """reread's `changed` for approve: why approving `shown` doesn't carry over to `now`, its file as
     it reads under the lock, or "" if it does. It does while the status and the brief digest
@@ -686,14 +693,16 @@ def review_brief(e, at, tasks, apr, tally):
             if not reason:
                 print("give a reason: a dropped brief keeps why it was dropped")
                 continue
-            e["status"] = "dropped"
-            e["_body"] = e["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
             with _gitops.state_lock():
                 if sign:
                     _shared.commit_pending()  # hand edits go in a commit of their own
-                try:  # [signing]: signed before it's written (T-229)
+                try:  # T-553: onto its file as it reads now, unless its status moved meanwhile
+                    e, = reread([e], same_status, "reject")
+                    e["status"] = "dropped"
+                    e["_body"] = e["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
+                    # [signing]: signed before it's written (T-229)
                     sig = _gitops.sign_decisions([("reject", e["id"], _gitops.ended_digest("reject", e))])
-                except SystemExit as err:  # nothing written: the brief is as it was
+                except SystemExit as err:  # nothing written: the brief is as its file says
                     e = _tasks.parse(e["_path"])
                     print(err)
                     continue
@@ -870,14 +879,16 @@ def review_interactive(args):
                 if not reason:
                     print("give a reason: a dropped task keeps why it was dropped")
                     continue
-                t["status"] = "dropped"
-                t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
                 with _gitops.state_lock():
                     if sign:
                         _shared.commit_pending()  # hand edits go in a commit of their own
-                    try:  # [signing]: signed before it's written (T-229)
+                    try:  # T-553: onto its file as it reads now, unless its status moved meanwhile
+                        t, = reread([t], same_status, "reject")
+                        t["status"] = "dropped"
+                        t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
+                        # [signing]: signed before it's written (T-229)
                         sig = _gitops.sign_decisions([("reject", t["id"], _gitops.ended_digest("reject", t))])
-                    except SystemExit as err:  # nothing written: the task is as it was
+                    except SystemExit as err:  # nothing written: the task is as its file says
                         t = _tasks.parse(t["_path"])
                         print(err)
                         continue
@@ -996,6 +1007,11 @@ def reject(args):
     with _gitops.state_lock():  # in shared mode, commits the change on the state branch, signed
         if sign:
             _shared.commit_pending()  # hand edits go in a commit of their own, not the signed one
+        # T-553 (as T-514 for approve and close): write onto each file as it reads now, not the copy
+        # shown at the prompt; one whose status moved meanwhile (dispatch landed it, a `set`) is left
+        # out. Its brief may differ: the signed decision below is over the brief written.
+        fresh = {t["id"]: t for t in reread(briefs + todo + back, same_status, "reject")}
+        briefs, todo, back = ([fresh[t["id"]] for t in ts if t["id"] in fresh] for ts in (briefs, todo, back))
         for t in briefs + todo:
             t["status"] = "dropped"
             t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {args.reason}\n"
@@ -1437,8 +1453,7 @@ def close(args):
         # T-514: write onto each file as it reads now, not the copy shown at the prompt; one whose
         # status moved meanwhile (dispatch landed it, a `set`) is left out. Its brief may differ:
         # the prompt showed the task, not its brief, and the signature below is over the brief written.
-        todo = reread(todo, lambda shown, now: "" if now["status"] == shown["status"] else f"now {now['status']}",
-                      "close")
+        todo = reread(todo, same_status, "close")
         for t in todo:
             t["status"] = args.as_
             t.pop("asking", None)
@@ -1472,12 +1487,33 @@ def close(args):
 # ---------- Claude Code hooks ----------
 # The plugin wires these (hooks/hooks.json); dispatch also injects the guard into every worker.
 # Like human_gate, a speed bump: it stops an agent drifting into approving its own work, not one
-# set on getting around it. Any crash fails open so a bug here never wedges a session, and a
+# set on getting around it. In a human's own session a crash fails open so a bug here never wedges
+# it; a dispatched agent's guard (--worker, --read-only) refuses instead (guard_hook, T-546). A
 # project with no .ergon.toml is left alone entirely.
 
-# Shell writes: in-place editors, redirects (not to /dev/null or another fd), tee, mv/cp/rm.
-SHELL_WRITE = re.compile(r"\bsed\s+(-\w+\s+)*-i|\bperl\s+-\w*i|(?<![0-9&>])>(?!\s*/dev/null|&)|"
-                         r"\btee\b|\b(mv|cp|rm|truncate|install)\s|python[0-9.]*\s+-c|<<")
+# A redirect that may write a file: `>`, `>>`, `>|`, `<>`, `>&file` and `&>`, after any fd (`1>`, `2>`), as
+# what precedes the `>` doesn't matter (`echo x2>f` writes f). Not one to /dev/null or one that copies or
+# closes an fd (`2>&1`, `>&2`, `>&-`), which writes no file (T-529).
+_REDIRECT_WRITE = r"(?<!>)>(?![>|]?[ \t]*(?:/dev/null|&[ \t]*(?:[0-9]+-?|-))(?![^\s;&|()<>]))"
+# Shell writes: in-place editors, redirects, here-docs, inline code (python -c, node -e), and programs that
+# write a file they're given: tee, mv/cp/rm, ln, rsync, patch, git apply/am, dd of=, sort -o, curl -o, the
+# ed/ex/vi editors (each scripted from stdin or -c), awk -i inplace, perl/ruby -i.
+# Invariant: a match on the text, not a parse. It may count a writer's name in quoted text
+# (`grep 'rm ' f`), so the rules that use it pair it with a path the command must also name; a form
+# it misses is a write the guard lets through. tests/test_gates.py TestTaskFileShellWrites holds the
+# forms it must catch and the reads it must not (T-529).
+SHELL_WRITE = re.compile(
+    r"\bsed\s+(-\w+\s+)*-i|\bperl\s+-\w*i|" + _REDIRECT_WRITE + r"|"
+    r"\btee\b|\b(mv|cp|rm|truncate|install)\s|python[0-9.]*\s+-c|<<|"
+    r"(?<![\w.-])(?:ln|rsync|patch|ed|ex|n?vim?)(?=[\s<]|$)|"
+    r"\bgit\b(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+(?:apply|am)\b|"  # past git's own options (-C dir, -c k=v)
+    r"\bdd\b[^;&|\n]*\bof=|"
+    r"\bsort\b[^;&|\n]*\s(?:-[a-zA-Z]*o|--output\b)|"
+    r"\bcurl\b[^;&|\n]*\s(?:-[0-6aBfgGIijJklLnNpqRsSvZ#]*[oO]|"  # -o / -O after curl's flags that take no value
+    r"--(?:output|output-dir|remote-name|remote-name-all)(?![\w-]))|"
+    r"\b[gmn]?awk\b[^;&|\n]*\binplace\b|"
+    r"\b(?:perl|ruby)\b[^;&|\n]*(?<!\S)-[acdlnpsStTuUvwWXy0-9]*i|"  # an -i after other switches (-p -i, -pi)
+    r"\bnode(?:js)?\b[^;&|\n]*(?<!\S)(?:-[ep]+|--eval|--print)(?![\w-])")
 TAR_WRITE = re.compile(r"\btar\s+[xcru]|\btar\s[^;&|]*(\s-\w*[xcru]|--(extract|create|append|update|get))")
 # The human-only commands as plain text. human_cmd falls back to it for text it can't split into
 # words and for strings handed to a program that runs them as code (bash -c, python -c, ssh, ...).
@@ -4204,15 +4240,17 @@ def is_runs(path):
         return bool(_config.RUNS_PATH.search(p.as_posix()))
 
 
-def names_outside_data(cmd, pattern, cwd=None):
+def names_outside_data(cmd, pattern, cwd=None, cd_names=True):
     """Whether shell text names pattern anywhere but in a heredoc's data. A heredoc's body is data
     (`cat > tests/t.py <<'EOF'` writing a test that mentions the path) unless it reaches a program
     that runs it or turns it into arguments (a shell or interpreter, xargs, also through a pipe),
     or it expands a $(...) or `...`. Text that can't be split is matched whole.
     With cwd (where the command runs), a word also counts as the path it names from there, after
     any `cd` or `pushd` before it: `cd tasks && echo x > items/T-001.md` names tasks/items. A `cd`
-    can fail or sit in a subshell, so a word is tried from every directory the shell may be in."""
-    return _names_outside_data(cmd, pattern, {os.path.normpath(cwd)} if cwd else set())
+    can fail or sit in a subshell, so a word is tried from every directory the shell may be in.
+    With cd_names=False, the directory a `cd` or `pushd` moves to doesn't count as named: only the words
+    after it, from there (`cd tasks && echo x > notes.md` names no task file, `cd tasks && sed -i … .` does)."""
+    return _names_outside_data(cmd, pattern, {os.path.normpath(cwd)} if cwd else set(), cd_names)
 
 
 MAX_CWDS = 256  # directories _names_outside_data follows before it gives up and counts the text as a match
@@ -4264,7 +4302,7 @@ def _without_messages(words, assigns=False):
     return out
 
 
-def _names_outside_data(cmd, pattern, dirs):
+def _names_outside_data(cmd, pattern, dirs, cd_names=True):
     try:
         cmds = shell_commands(cmd)[0]
     except (ValueError, RecursionError):
@@ -4282,7 +4320,8 @@ def _names_outside_data(cmd, pattern, dirs):
         runs = any(CODE_RUNNER.fullmatch(_program(w)) for w in words)
         code = runs or any(_program(w) == "xargs" for w in words)
         live = [d for d, expands in docs if code or (expands and re.search(r"\$\(|`", d))]
-        if any(names(t) for t in words + live):
+        moves = cd_names or _writer(words)[0] not in ("cd", "pushd")  # whether a cd's words count as named
+        if any(names(t) for t in (words if moves else []) + live):
             return True
         # env -C tasks sh -c '...', make -C tasks, tar -C tasks -x...: the command and the text it runs
         # start in another directory. tar and make write into the directory itself, so probe its children.
@@ -4295,11 +4334,12 @@ def _names_outside_data(cmd, pattern, dirs):
                    if any(_program(w) == "tar" for w in words)):
                 return True
             if any(names_in(t, inner) for t in words + live) or any(
-                    t != cmd and _names_outside_data(t, pattern, inner)
+                    t != cmd and _names_outside_data(t, pattern, inner, cd_names)
                     for t in (words if runs else []) + live):
                 return True
         # bash -c 'cd tasks && ...', a heredoc fed to sh, or one whose $(...) runs a command
-        if dirs and any(t != cmd and _names_outside_data(t, pattern, dirs) for t in (words if runs else []) + live):
+        if dirs and any(t != cmd and _names_outside_data(t, pattern, dirs, cd_names)
+                        for t in (words if runs else []) + live):
             return True
         k = next((i for i, w in enumerate(words) if _program(w) in ("cd", "pushd")), None)
         if k is None or not dirs:
@@ -4751,7 +4791,9 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
             return (f"{RUNS_WRITER}; this command names runs/ and contains `{' '.join(hit.group(0).split())}`, "
                     "which counts as a possible write, so it's refused. To read them, use cat, jq, grep, "
                     "head/tail or the Read tool instead, e.g. `jq . <file under runs/>`")
-        if hit and names_outside_data(cmd, _config.TASK_DIR_IN_CMD, cwd or str(_config.HOME)):
+        # items/ or epics/, or the state folder a bulk edit walks (`find tasks -exec sed -i`), T-529
+        if hit and (names_outside_data(cmd, _config.TASK_DIR_IN_CMD, cwd or str(_config.HOME))
+                    or names_outside_data(cmd, _config.STATE_DIR_IN_CMD, cwd or str(_config.HOME), cd_names=False)):
             return (f"don't write task files from the shell: this command contains `{' '.join(hit.group(0).split())}` "
                     "and names items/ or epics/; use `ergon new` / `ergon set` for state, Edit for a task's body")
         why = trunk_write_reason(cmd, cwd or str(_config.HOME))
@@ -5276,10 +5318,10 @@ def guard_event(harness, ev, worker=False, read_only=False):
     Fails closed at the edge: a payload parse can't read, a tool map can't map, a pair outside
     RULE_TOOLS or not a dict, and an unknown --harness are all refused (the unknown harness with exit
     status 2 and the reason on stderr, which Claude Code, Codex and Gemini CLI read as a block, since
-    there's no edge to write its refusal). Only a tool mapped as READ passes unmapped. The rule itself
-    keeps the hook's fail-open on an exception it catches (but for the read-only guard), as before;
-    a dispatched guard whose process dies (a signal, an uncaught crash) refuses the call all the
-    same, as worker.fail_closed wraps its command (T-521).
+    there's no edge to write its refusal). Only a tool mapped as READ passes unmapped. On an exception
+    the rule raises, the hook fails open only in the interactive guard: the dispatched guards
+    (--worker, --read-only) refuse the call through the edge (T-546), and one whose process dies (a
+    signal, an uncaught crash) refuses it all the same, as worker.fail_closed wraps its command (T-521).
     A `guard` history row records the harness's tool name as `tool` and, for any harness but Claude
     Code's, the edge's name as `harness`: a row without `harness` is Claude Code's, as every row from
     before edges existed is.
@@ -5349,8 +5391,10 @@ def guard_hook(args):
     """`ergon hook guard [--harness NAME]`: read the payload through the harness's edge, configure
     the project, judge the call (guard_event) and write the edge's refusal. Outside an ergon project
     it stays silent, but for the read-only guard (the breakdown and diagnose agents'), which fails
-    closed: with no project, or on a crash, it refuses. This process can't refuse once it is killed:
-    the dispatched guards' command (worker.fail_closed) turns its death into Claude Code's exit 2."""
+    closed: with no project, or on a crash, it refuses. A worker's guard (--worker) refuses on a crash
+    too, and records the refusal; only the interactive guard fails open on one. This process can't
+    refuse once it is killed: the dispatched guards' command (worker.fail_closed) turns its death into
+    Claude Code's exit 2."""
     harness = getattr(args, "harness", None) or DEFAULT_HARNESS
     edge = EDGES.get(harness)
     if edge is None:
@@ -5358,6 +5402,7 @@ def guard_hook(args):
               file=sys.stderr)
         sys.exit(2)
     read_only = getattr(args, "read_only", False)
+    ev = None
     try:
         text = sys.stdin.read()
         try:
@@ -5377,9 +5422,18 @@ def guard_hook(args):
         if why:
             record_refusal(ev, why, args.worker, harness)
             edge.deny(why)
-    except Exception as err:  # fail open, but for the read-only guard
+    except Exception as err:  # fail open, but for the read-only and the worker guards
+        # Invariant: after an unexpected exception a dispatched agent's guard (--worker, which the
+        # read-only guard also carries) never exits 0 silently, which is the allow: it refuses through
+        # its edge, as it refuses a payload it can't read (T-546). Only the interactive guard, a speed
+        # bump in a human's own session, fails open.
         if read_only:
             edge.deny(f"the read-only guard failed ({err}), so it refuses")
+        elif args.worker:
+            why = (f"the worker guard failed ({err}) before it judged this call, so it refuses the call. "
+                   "Retry it; if it keeps failing, stop and say so.")
+            record_refusal(ev, why, True, harness)  # never raises
+            edge.deny(why)
         else:
             print(f"ergon hook error (ignored): {err}", file=sys.stderr)
     sys.exit(0)
