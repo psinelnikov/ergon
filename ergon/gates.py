@@ -1475,9 +1475,29 @@ def close(args):
 # set on getting around it. Any crash fails open so a bug here never wedges a session, and a
 # project with no .ergon.toml is left alone entirely.
 
-# Shell writes: in-place editors, redirects (not to /dev/null or another fd), tee, mv/cp/rm.
-SHELL_WRITE = re.compile(r"\bsed\s+(-\w+\s+)*-i|\bperl\s+-\w*i|(?<![0-9&>])>(?!\s*/dev/null|&)|"
-                         r"\btee\b|\b(mv|cp|rm|truncate|install)\s|python[0-9.]*\s+-c|<<")
+# A redirect that may write a file: `>`, `>>`, `>|`, `<>`, `>&file` and `&>`, after any fd (`1>`, `2>`), as
+# what precedes the `>` doesn't matter (`echo x2>f` writes f). Not one to /dev/null or one that copies or
+# closes an fd (`2>&1`, `>&2`, `>&-`), which writes no file (T-529).
+_REDIRECT_WRITE = r"(?<!>)>(?![>|]?[ \t]*(?:/dev/null|&[ \t]*(?:[0-9]+-?|-))(?![^\s;&|()<>]))"
+# Shell writes: in-place editors, redirects, here-docs, inline code (python -c, node -e), and programs that
+# write a file they're given: tee, mv/cp/rm, ln, rsync, patch, git apply/am, dd of=, sort -o, curl -o, the
+# ed/ex/vi editors (each scripted from stdin or -c), awk -i inplace, perl/ruby -i.
+# Invariant: a match on the text, not a parse. It may count a writer's name in quoted text
+# (`grep 'rm ' f`), so the rules that use it pair it with a path the command must also name; a form
+# it misses is a write the guard lets through. tests/test_gates.py TestTaskFileShellWrites holds the
+# forms it must catch and the reads it must not (T-529).
+SHELL_WRITE = re.compile(
+    r"\bsed\s+(-\w+\s+)*-i|\bperl\s+-\w*i|" + _REDIRECT_WRITE + r"|"
+    r"\btee\b|\b(mv|cp|rm|truncate|install)\s|python[0-9.]*\s+-c|<<|"
+    r"(?<![\w.-])(?:ln|rsync|patch|ed|ex|n?vim?)(?=[\s<]|$)|"
+    r"\bgit\b(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+(?:apply|am)\b|"  # past git's own options (-C dir, -c k=v)
+    r"\bdd\b[^;&|\n]*\bof=|"
+    r"\bsort\b[^;&|\n]*\s(?:-[a-zA-Z]*o|--output\b)|"
+    r"\bcurl\b[^;&|\n]*\s(?:-[0-6aBfgGIijJklLnNpqRsSvZ#]*[oO]|"  # -o / -O after curl's flags that take no value
+    r"--(?:output|output-dir|remote-name|remote-name-all)(?![\w-]))|"
+    r"\b[gmn]?awk\b[^;&|\n]*\binplace\b|"
+    r"\b(?:perl|ruby)\b[^;&|\n]*(?<!\S)-[acdlnpsStTuUvwWXy0-9]*i|"  # an -i after other switches (-p -i, -pi)
+    r"\bnode(?:js)?\b[^;&|\n]*(?<!\S)(?:-[ep]+|--eval|--print)(?![\w-])")
 TAR_WRITE = re.compile(r"\btar\s+[xcru]|\btar\s[^;&|]*(\s-\w*[xcru]|--(extract|create|append|update|get))")
 # The human-only commands as plain text. human_cmd falls back to it for text it can't split into
 # words and for strings handed to a program that runs them as code (bash -c, python -c, ssh, ...).
@@ -4204,15 +4224,17 @@ def is_runs(path):
         return bool(_config.RUNS_PATH.search(p.as_posix()))
 
 
-def names_outside_data(cmd, pattern, cwd=None):
+def names_outside_data(cmd, pattern, cwd=None, cd_names=True):
     """Whether shell text names pattern anywhere but in a heredoc's data. A heredoc's body is data
     (`cat > tests/t.py <<'EOF'` writing a test that mentions the path) unless it reaches a program
     that runs it or turns it into arguments (a shell or interpreter, xargs, also through a pipe),
     or it expands a $(...) or `...`. Text that can't be split is matched whole.
     With cwd (where the command runs), a word also counts as the path it names from there, after
     any `cd` or `pushd` before it: `cd tasks && echo x > items/T-001.md` names tasks/items. A `cd`
-    can fail or sit in a subshell, so a word is tried from every directory the shell may be in."""
-    return _names_outside_data(cmd, pattern, {os.path.normpath(cwd)} if cwd else set())
+    can fail or sit in a subshell, so a word is tried from every directory the shell may be in.
+    With cd_names=False, the directory a `cd` or `pushd` moves to doesn't count as named: only the words
+    after it, from there (`cd tasks && echo x > notes.md` names no task file, `cd tasks && sed -i … .` does)."""
+    return _names_outside_data(cmd, pattern, {os.path.normpath(cwd)} if cwd else set(), cd_names)
 
 
 MAX_CWDS = 256  # directories _names_outside_data follows before it gives up and counts the text as a match
@@ -4264,7 +4286,7 @@ def _without_messages(words, assigns=False):
     return out
 
 
-def _names_outside_data(cmd, pattern, dirs):
+def _names_outside_data(cmd, pattern, dirs, cd_names=True):
     try:
         cmds = shell_commands(cmd)[0]
     except (ValueError, RecursionError):
@@ -4282,7 +4304,8 @@ def _names_outside_data(cmd, pattern, dirs):
         runs = any(CODE_RUNNER.fullmatch(_program(w)) for w in words)
         code = runs or any(_program(w) == "xargs" for w in words)
         live = [d for d, expands in docs if code or (expands and re.search(r"\$\(|`", d))]
-        if any(names(t) for t in words + live):
+        moves = cd_names or _writer(words)[0] not in ("cd", "pushd")  # whether a cd's words count as named
+        if any(names(t) for t in (words if moves else []) + live):
             return True
         # env -C tasks sh -c '...', make -C tasks, tar -C tasks -x...: the command and the text it runs
         # start in another directory. tar and make write into the directory itself, so probe its children.
@@ -4295,11 +4318,12 @@ def _names_outside_data(cmd, pattern, dirs):
                    if any(_program(w) == "tar" for w in words)):
                 return True
             if any(names_in(t, inner) for t in words + live) or any(
-                    t != cmd and _names_outside_data(t, pattern, inner)
+                    t != cmd and _names_outside_data(t, pattern, inner, cd_names)
                     for t in (words if runs else []) + live):
                 return True
         # bash -c 'cd tasks && ...', a heredoc fed to sh, or one whose $(...) runs a command
-        if dirs and any(t != cmd and _names_outside_data(t, pattern, dirs) for t in (words if runs else []) + live):
+        if dirs and any(t != cmd and _names_outside_data(t, pattern, dirs, cd_names)
+                        for t in (words if runs else []) + live):
             return True
         k = next((i for i, w in enumerate(words) if _program(w) in ("cd", "pushd")), None)
         if k is None or not dirs:
@@ -4751,7 +4775,9 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
             return (f"{RUNS_WRITER}; this command names runs/ and contains `{' '.join(hit.group(0).split())}`, "
                     "which counts as a possible write, so it's refused. To read them, use cat, jq, grep, "
                     "head/tail or the Read tool instead, e.g. `jq . <file under runs/>`")
-        if hit and names_outside_data(cmd, _config.TASK_DIR_IN_CMD, cwd or str(_config.HOME)):
+        # items/ or epics/, or the state folder a bulk edit walks (`find tasks -exec sed -i`), T-529
+        if hit and (names_outside_data(cmd, _config.TASK_DIR_IN_CMD, cwd or str(_config.HOME))
+                    or names_outside_data(cmd, _config.STATE_DIR_IN_CMD, cwd or str(_config.HOME), cd_names=False)):
             return (f"don't write task files from the shell: this command contains `{' '.join(hit.group(0).split())}` "
                     "and names items/ or epics/; use `ergon new` / `ergon set` for state, Edit for a task's body")
         why = trunk_write_reason(cmd, cwd or str(_config.HOME))

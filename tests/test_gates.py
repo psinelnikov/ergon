@@ -2645,3 +2645,83 @@ class TestGuardKeepsAgentEnv(Project):
                     "echo 'ergon approve' > f; cat f | sort", "for x in 1 2; do echo 'ergon close' | cat; done"]:
             with self.subTest(cmd=cmd):
                 self.assertFalse(human_cmd(cmd))
+
+
+class TestTaskFileShellWrites(Project):
+    """T-529: the guard's rule against shell writes to task files (SHELL_WRITE and a path TASK_DIR_IN_CMD
+    matches) caught `>` but not `1>` / `&>`, missed writers such as dd, sort -o, patch and node -e, and
+    missed a bulk edit that names only the state folder. Without [signing] or [shared] a hand-written
+    `approved:` counts, so this rule and the Edit rule are what keep an agent from writing one."""
+
+    MSG = "don't write task files from the shell"
+    F = "tasks/items/T-1-x.md"
+
+    def reason(self, cmd):
+        from ergon import config as _config
+        from ergon import gates as _gates
+        _config.configure(self.root)
+        return _gates.guard_reason("Bash", {"command": cmd}, cwd=str(self.root)) or ""
+
+    def assert_refused(self, cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertIn(self.MSG, self.reason(cmd))
+
+    def test_stdout_redirects_after_an_fd_are_refused(self):
+        F = self.F
+        self.assert_refused([f"cat new.md 1> {F}", f"cat new.md &> {F}", f"cat new.md 1>{F}", f"cat new.md 1>> {F}",
+                             f"cat new.md &>> {F}", f"echo x 1>| {F}", f"echo x 2> {F}", f"echo x2>{F}",
+                             f"echo x >& {F}", f"exec 3<>{F}", f"bash -c 'cat x 1> {F}'",
+                             f"cd tasks/items && cat x 1> T-1-x.md"])
+
+    def test_writers_missing_from_the_list_are_refused(self):
+        F = self.F
+        self.assert_refused([f"dd if=new.md of={F}", f"sort -o {F} new.md", f"sort new.md -uo {F}",
+                             f"sort --output={F} new.md", f"rsync new.md {F}", f"ln -sf /tmp/new.md {F}",
+                             f"curl -o {F} http://x", f"curl -sSLo {F} http://x", f"curl -O --output-dir tasks/items http://x",
+                             f"patch {F} < p.diff", "sudo patch -p0 -d tasks < p.diff",
+                             "git apply --directory=tasks/items p.diff",
+                             "git am --directory=tasks/items p.mbox", f"ed {F} < script", f"ed -s {F} <<< w",
+                             f"ex -sc 'wq' {F}", f"vim -es -c 'wq' {F}", f"vi -c wq {F}", f"nvim --headless -c wq {F}",
+                             f"awk -i inplace '{{print}}' {F}", f"gawk --include=inplace 1 {F}", f"ruby -i -pe 'x' {F}",
+                             f"ruby -pi -e 'x' {F}", f"perl -p -i -e 's/a/b/' {F}",
+                             f"node -e 'require(\"fs\").writeFileSync(\"{F}\", \"x\")'", f"node --eval 'x' {F}",
+                             f"node -pe 'x' {F}"])
+
+    def test_bulk_edits_that_name_only_the_state_folder_are_refused(self):
+        self.assert_refused(["find tasks -name 'T-1-*' -exec sed -i 's/a/b/' {} +",
+                             "grep -rl 'status: proposed' tasks | xargs sed -i 's/proposed/ready/'",
+                             "find ./tasks -name 'T-1*' -exec perl -pi -e 's/a/b/' {} +",
+                             "grep -rl x tasks/ | xargs -I{} sed -i 's/a/b/' {}", "rsync -a new/ tasks/",
+                             "cd tasks && grep -rl x . | xargs sed -i 's/a/b/'", "cp -r new tasks"])
+
+    def test_the_forms_refused_before_stay_refused(self):
+        F = self.F
+        self.assert_refused([f"echo x > {F}", f"echo x >> {F}", f"echo x >| {F}", f"echo x | tee {F}",
+                             f"sed -i 's/a/b/' {F}", f"perl -i -pe 1 {F}", f"cp a {F}", f"mv a {F}", f"rm {F}",
+                             f"truncate -s0 {F}", f"install a {F}", f"python3 -c 'open(\"{F}\", \"w\")'",
+                             f"cat > {F} <<EOF\nx\nEOF", "cd tasks && echo x > items/T-1-x.md",
+                             "cd tasks/items && sed -i 's/a/b/' T-1-x.md", "echo x > tasks/epics/E-1-x/EPIC.md"])
+
+    def test_reads_stay_allowed(self):
+        F = self.F
+        for cmd in ["ls 2>&1", "ls 2>/dev/null", "ls &>/dev/null", f"cat {F} 2>&1", f"cat {F} 2>/dev/null",
+                    f"cat {F} &>/dev/null", f"cat {F} >/dev/null 2>&1", f"cat {F} 1>&2", f"cat {F} >&2 2>&-",
+                    f"cat {F}", "grep -r foo tasks", "find tasks -name '*.md'", f"sort {F}",
+                    f"diff {F} tasks/items/T-2-y.md", "grep -rl foo tasks | xargs grep -c bar",
+                    "find tasks -name '*.md' -exec grep -l x {} +", "find tasks -name '*.md' 2>/dev/null | head",
+                    "ls tasks", "ls -la tasks/", "ls -ln tasks/items", "du -sh tasks", "cd tasks && ls",
+                    "git log --oneline -- tasks | head", "git log --grep apply -- tasks/items", "git stash apply",
+                    f"git diff --patch {F}", f"grep -rn 'patch' {F}", f"perl -ne 'print if /x/' {F}",
+                    f"ruby -ne 'puts $_' {F}", f"awk '{{print $1}}' {F}", f"sort -n -k2 {F}",
+                    f"curl -XPOST http://x -d @{F}", "echo '3 tasks' > /tmp/x", "sed -i 's/a/b/' ergon/tasks.py",
+                    "cp tests/test_tasks.py /tmp/"]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.reason(cmd), "")
+
+    def test_the_hook_refuses_them(self):
+        """The same rule through `ergon hook guard`, as Claude Code runs it."""
+        for cmd in [f"cat new.md 1> {self.F}", "grep -rl 'status: proposed' tasks | xargs sed -i 's/a/b/'"]:
+            with self.subTest(cmd=cmd):
+                self.assertIn(self.MSG, self.guard("Bash", {"command": cmd}) or "")
+        self.assertIsNone(self.guard("Bash", {"command": f"cat {self.F} 2>&1 | head"}))
