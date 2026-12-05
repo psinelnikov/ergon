@@ -348,7 +348,7 @@ def newest_session(wt, since_ts):
 
 def asks(tasks):
     """Tasks parked on a worker's question, waiting for a human's reply: what the CLI review lists."""
-    return sorted((t for t in tasks.values() if _tasks.is_asking(t)), key=lambda t: t["id"])
+    return sorted((t for t in tasks.values() if _tasks.is_asking(t)), key=lambda t: _tasks.id_key(t["id"]))
 
 
 def needs_choice(t):
@@ -357,7 +357,7 @@ def needs_choice(t):
 
 
 def choices(tasks):
-    return sorted((t for t in tasks.values() if needs_choice(t)), key=lambda t: t["id"])
+    return sorted((t for t in tasks.values() if needs_choice(t)), key=lambda t: _tasks.id_key(t["id"]))
 
 
 def counts(tasks):
@@ -482,7 +482,7 @@ def live(tasks, rows):
     transcript so far, or None), last (the latest journal event)."""
     mine = by_task(rows)
     out = []
-    for t in sorted((t for t in tasks.values() if t["status"] == "doing"), key=lambda t: t["id"]):
+    for t in sorted((t for t in tasks.values() if t["status"] == "doing"), key=lambda t: _tasks.id_key(t["id"])):
         trail = mine.get(t["id"], [])
         cur = current_dispatch(trail)
         starts = [r for r in cur if r.get("event") in ("dispatched", "resumed")]
@@ -667,7 +667,7 @@ def retried(tasks, rows):
     this is only a cheap pre-filter (ready, with a proposed human dependency) before that rule."""
     maybe = [t for t in tasks.values() if t["status"] == "ready" and any(
         tasks.get(d, {}).get("tier") == "human" and tasks[d]["status"] == "proposed" for d in t.get("depends") or [])]
-    return sorted(((t, h) for t in maybe if (h := _tasks.retry_waits(t, tasks, rows))), key=lambda x: x[0]["id"])
+    return sorted(((t, h) for t in maybe if (h := _tasks.retry_waits(t, tasks, rows))), key=lambda x: _tasks.id_key(x[0]["id"]))
 
 
 def retry_parts(t, hid, tasks):
@@ -744,7 +744,7 @@ def board_page(nonce):
         b.extend(task_li(t, tasks, f'<span class=flags><br>{"<br>".join(retry_parts(t, hid, tasks))}</span>')
                  for t, hid in waits)
         b.append("</ul>")
-    parents = [(t, _tasks.follow_ups(t, tasks)) for t in sorted(tasks.values(), key=lambda t: t["id"])
+    parents = [(t, _tasks.follow_ups(t, tasks)) for t in sorted(tasks.values(), key=lambda t: _tasks.id_key(t["id"]))
                if t["status"] == "done"]
     parents = [(t, f) for t, f in parents if f]
     if parents:
@@ -835,7 +835,7 @@ def epic_dep_map(eid, tasks):
     """The epic's open tasks (not done, not dropped) on dep_map, each box with the components it
     changes when the concept map loads; boxes link to /t/T-NNN. A muted line when none is open."""
     open_ = sorted((t for t in tasks.values() if t.get("epic") == eid and t["status"] not in ("done", "dropped")),
-                   key=lambda t: t["id"])
+                   key=lambda t: _tasks.id_key(t["id"]))
     if not open_:
         return "<h2>Dependency map</h2><p class=muted>no open task in this epic</p>"
     cmap = review_map()[0]
@@ -1880,8 +1880,8 @@ def review_groups(proposed, tasks):
     out = []
     for ts in groups:
         col = dep_layers({t["id"] for t in ts}, {t["id"]: t.get("depends") or [] for t in ts})
-        out.append(sorted(ts, key=lambda t: (col[t["id"]], t["id"])))
-    out.sort(key=lambda ts: (-len(ts), min(t["id"] for t in ts)))
+        out.append(sorted(ts, key=lambda t: (col[t["id"]], _tasks.id_key(t["id"]))))
+    out.sort(key=lambda ts: (-len(ts), min(_tasks.id_key(t["id"]) for t in ts)))
     return out, sorted((t for t in proposed if t["id"] not in in_group), key=lambda t: prio_key(t, tasks))
 
 
@@ -1923,7 +1923,7 @@ def epic_briefs(epics):
     apr = _gitops.approvals()  # None outside shared mode; never raises
     return sorted((e for e in epics.values()
                    if e.get("status") not in ("dropped", "done") and _tasks.epic_problem(e, apr)
-                   and EPIC_ID.fullmatch(str(e.get("id")))), key=lambda e: e["id"])
+                   and EPIC_ID.fullmatch(str(e.get("id")))), key=lambda e: _tasks.id_key(e["id"]))
 
 
 def epic_cards(briefs):

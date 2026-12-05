@@ -38,6 +38,13 @@ from . import weakening as _weakening
 
 
 TIERS = ["haiku", "sonnet", "opus", "human"]
+
+
+def id_key(i):
+    # Invariant: "T-999" sorts before "T-1000": prefix as text, then the number as an int.
+    # An ID without a numeric tail sorts after numbered ones of its prefix; never raises.
+    p, _, n = str(i if i is not None else "").rpartition("-")
+    return (p, 0, int(n), "") if n.isdigit() else (p, 1, 0, n)
 # feature: new behaviour a user would notice; bugfix: existing behaviour is wrong (security holes
 # too); refactor: same behaviour, better code; chore: docs, help text, tests, config, tooling.
 # Empty or unknown reads as feature (see category()).
@@ -2383,7 +2390,7 @@ def board(args):
     print_dispatch()
     for status in TASK_STATUSES:
         group = sorted((t for t in shown if t["status"] == status),
-                       key=lambda t: (TIERS.index(t["tier"]), t["id"]))
+                       key=lambda t: (TIERS.index(t["tier"]), id_key(t["id"])))
         if group:
             print(f"\n{status.upper()} ({len(group)})")
             for t in group:
@@ -2447,9 +2454,9 @@ def review(args):
     print_dispatch()
     proposed = [t for t in tasks.values() if t["status"] == "proposed"]
     # a task with options and no choice can't be approved yet: it waits on `ergon choose` first
-    choosing = sorted((t for t in proposed if choice_problem(t)), key=lambda t: t["id"])
+    choosing = sorted((t for t in proposed if choice_problem(t)), key=lambda t: id_key(t["id"]))
     waiting = [t for t in proposed if t not in choosing]
-    briefs = sorted((e for e in epics.values() if e.get("status") == "proposed"), key=lambda e: e["id"])
+    briefs = sorted((e for e in epics.values() if e.get("status") == "proposed"), key=lambda e: id_key(e["id"]))
     if briefs:
         print(f"\nEPICS AWAITING APPROVAL ({len(briefs)}): approving one approves its brief "
               f"(Why, When it's done, Goal, Out of scope, Constraints) and opens it; its tasks wait until then. "
@@ -2466,7 +2473,7 @@ def review(args):
     store = _serve.load_restatements() if waiting else {}
     for eid, group in sorted(by_epic.items()):
         print(f"\n{eid + '  ' + epics[eid]['title'] if eid in epics else '(no epic)'}")
-        for t in sorted(group, key=lambda t: t["id"]):
+        for t in sorted(group, key=lambda t: id_key(t["id"])):
             print(line(t, tasks))
             if t.get("tier_why"):
                 print(f"         why {t['tier']}: {t['tier_why']}")
@@ -2491,7 +2498,7 @@ def review(args):
             print_options(t, indent="         ")
         print('\nfrom your own terminal:  ergon choose <ID> <lens> [<lens> ...] (lens options; several combine them)'
               '\n                     or  ergon choose <ID> <N> (a numbered list)   or   ergon choose <ID> --own "<text>"')
-    asking = sorted((t for t in tasks.values() if is_asking(t)), key=lambda t: t["id"])
+    asking = sorted((t for t in tasks.values() if is_asking(t)), key=lambda t: id_key(t["id"]))
     if asking:
         print(f"\nAWAITING ANSWER ({len(asking)}): a worker asked, its branch is kept")
         for t in asking:
@@ -2499,7 +2506,7 @@ def review(args):
             for n, (q, opts) in enumerate(_questions.asked(t)[0], 1):
                 print(f"         Q{n} {q}" + (f"  [{' | '.join(opts)}]" if opts else ""))
         print('\nfrom your own terminal:  ergon answer <ID> "<text>"   or   ergon answer <ID>  (pick from the options)')
-    stuck = sorted((t for t in tasks.values() if is_blocked(t)), key=lambda t: t["id"])
+    stuck = sorted((t for t in tasks.values() if is_blocked(t)), key=lambda t: id_key(t["id"]))
     # T-361: a retried task waiting on a proposed human task (a cheap filter before the history is read)
     maybe = [t for t in tasks.values() if t["status"] == "ready" and any(
         tasks.get(d, {}).get("tier") == "human" and tasks[d]["status"] == "proposed" for d in t.get("depends") or [])]
@@ -2516,7 +2523,7 @@ def review(args):
             else:
                 print(f"         {v['pending']}" + (f" (log {v['log']})" if v["log"] else ""))
             print(f"         act: {v['act']}")
-    retried = sorted(((t, h) for t in maybe if (h := retry_waits(t, tasks, rows))), key=lambda x: x[0]["id"])
+    retried = sorted(((t, h) for t in maybe if (h := retry_waits(t, tasks, rows))), key=lambda x: id_key(x[0]["id"]))
     if retried:
         print(f"\nRETRIED, WAITING ON ITS QUESTION ({len(retried)}): a diagnosis moved each back to ready, but the "
               f"human task its block filed (the worker's question) still holds it")
@@ -2525,7 +2532,7 @@ def review(args):
             print(f"         question {hid}: {tasks[hid]['title']}")
             print(f"         act: ergon reject {hid} --reason R  (drops the question; {t['id']} runs at the next "
                   f"dispatch)   or   ergon approve {hid}, do it, then close it")
-    held =sorted((t for t in tasks.values() if t["status"] == "review"), key=lambda t: t["id"])
+    held =sorted((t for t in tasks.values() if t["status"] == "review"), key=lambda t: id_key(t["id"]))
     if held:
         print(f"\nAWAITING ACCEPTANCE ({len(held)}): finished branches, not merged")
         for t in held:
@@ -2592,7 +2599,7 @@ def show(args):
         if where:
             print(where.replace("on ", "BRANCH  ", 1))
         print("TASKS")
-        for t in sorted((t for t in tasks.values() if t.get("epic") == args.id), key=lambda t: t["id"]):
+        for t in sorted((t for t in tasks.values() if t.get("epic") == args.id), key=lambda t: id_key(t["id"])):
             print(f"  {t['status']:<8}" + line(t, tasks)[1:])
 
 
@@ -3108,7 +3115,7 @@ def issue_commands(eid, tasks, merge=None):
     never run: the merge is local until a human pushes it."""
     by_issue = {}
     for t in sorted((t for t in tasks.values() if t.get("epic") == eid and t["status"] == "done"),
-                    key=lambda t: t["id"]):
+                    key=lambda t: id_key(t["id"])):
         if gh_ref(t.get("source")):
             by_issue.setdefault(t["source"], []).append(t)
     cmds = []
@@ -3318,7 +3325,7 @@ def audit(args):
         if m and int(m.group(1)) > log_lines:
             found["source"].append(f"{i} source {src}: {_config.LOG} has {log_lines} lines")
 
-    for e in sorted(epics.values(), key=lambda e: e["id"]):
+    for e in sorted(epics.values(), key=lambda e: id_key(e["id"])):
         if e["status"] != "open" or (args.epic and e["id"] != args.epic):
             continue
         kids = [t for t in tasks.values() if t.get("epic") == e["id"]]

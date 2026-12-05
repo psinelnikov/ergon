@@ -53,4 +53,4 @@ def _tier_rank(t):
 
 
 def sort_key(t, tasks):
-    return (_bucket(t), -score(t, tasks), _tier_rank(t), t.get("id"))
+    return (_bucket(t), -score(t, tasks), _tier_rank(t), _tasks.id_key(t.get("id")))
