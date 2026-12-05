@@ -436,7 +436,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     Notes line and a `diagnosis_next` history row. **fix:** the block is filed as a task in the
     blocked task's epic with `source: <blocked ID>`, and the blocked task's `depends:` gains it, as
     `file_gate_fix` does. It is `proposed`, or `ready` with an `auto …` stamp and an `approved` row
-    by `auto` when `tasks.auto_approval` passes: the six conditions of a FOUND line (see **Approval
+    by `auto` when `tasks.decide_inheritance` returns `inherit` (its `needs_human` verdict leaves it at `proposed`): the six conditions of a FOUND line (see **Approval
     by inheritance**). A feature or a fix with no `touches:` waits at `proposed`, and the Notes line
     says why. A block whose `depends:` leads back to the blocked task is not filed. **retry:** the
     task moves `blocked` → `ready` (a `status` row by `diagnose`) only if all of these hold: its
