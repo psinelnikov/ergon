@@ -333,10 +333,18 @@ def run_dispatch(args):
                 + sum(x.get("cost", 0) for x in learns) + sum(x.get("cost", 0) for x in preps)
                 + sum(x.get("cost", 0) for x in diags) + sum(f.get("cost", 0) for f in finishes))
     need = args.budget or 0  # what one more call may cost: a launch under budget_cap must find it left
+    # T-509: under budget_cap, the --max-budget-usd of each call running now, by pool thread: the
+    # history has no cost for a call until it ends, so jobs > 1 could each take all that was left
+    args.holds = _budget.Holds(args.jobs) if pcap else None
 
     def pstate():
-        """budget_cap now (cap_state()), or None when it isn't set."""
-        return _budget.cap_state(need) if pcap else None
+        """budget_cap now (cap_state()), less what the running calls hold, or None when it isn't set."""
+        return _budget.cap_state(need, held=args.holds.total() if args.holds else 0) if pcap else None
+
+    def held(budget):
+        """A learn, prep or diagnose job's `budget` (USD, None for none) once its checks let it start:
+        under budget_cap, its slot's share of what's left at most, held until the job ends (T-509)."""
+        return args.holds.grant(budget, left_usd) if args.holds else budget
 
     def left_usd():
         """What's left of this run's caps in USD, or None with neither: --budget-total's less this
@@ -474,7 +482,16 @@ def run_dispatch(args):
     live, live_lock = {}, threading.Lock()  # running task id -> what its calls have cost so far
     # Under --watch, call_budget caps each claude -p call at what's left of the caps too, so with no
     # --budget or budget_call a call still gets --max-budget-usd: --watch always has a cap (T-329).
-    args.left = left_usd if args.watch else None
+    # Under budget_cap, in any run, each call gets its slot's share of what's left (T-509).
+    args.left = left_usd if args.watch or pcap else None
+
+    def slot(fn, *a):
+        """Run one pool job; under budget_cap its thread's hold, its last call's limit, goes with it (T-509)."""
+        try:
+            return fn(*a)
+        finally:
+            if args.holds:
+                args.holds.release()
     standing = getattr(args, "standing_role", None) == "loop"  # the loop a standing dispatch runs (T-332)
     mode = "standing" if standing else "watch" if args.watch else "plain"
     status_now = {"state": "running"}  # what dispatch/status.json says: state, and why/until when not running
@@ -529,6 +546,7 @@ def run_dispatch(args):
             print("  learn    skipped: " + (f"the ${cap:.2f} cap is spent" if cap is not None and budget <= 0
                                             else _budget.cap_line(st)), flush=True)
             return info
+        budget = held(budget)
         try:
             info = _learn.run(budget=budget, by="dispatch")
         except SystemExit as err:  # the claude call failed: a warning, never a reason to stop
@@ -613,6 +631,7 @@ def run_dispatch(args):
             with live_lock:
                 diag_asked.discard(diag_key(t["id"], row))
             return info
+        budget = held(budget)
         try:
             got = _diagnose.run(t, row, argparse.Namespace(budget=budget, timeout=args.timeout))
         except Exception as err:  # noqa: BLE001 - run() never raises; a diagnosis never takes dispatch down
@@ -671,6 +690,7 @@ def run_dispatch(args):
             print("  prep     skipped: " + (f"the ${cap:.2f} cap is spent" if cap is not None and left <= 0
                                             else _budget.cap_line(st)), flush=True)
             return info
+        left = held(left)  # the whole prep run's cap: its steps' calls stay within it
         print("  prep     " + prep_text(stale)
               + (f"  (capped at ${left:.2f} left of the cap)" if left is not None else ""), flush=True)
         try:
@@ -713,11 +733,12 @@ def run_dispatch(args):
         if cap is not None and now + est > cap:
             return (f"; no {kind} round {rnd - 1}: ${now:.2f} spent and a round costs about ${est:.2f}, "
                     f"past the ${cap:.2f} cap")
-        st = pstate()
-        if st and st["usd"] is not None and st["spent"] + est > st["usd"]:
+        st = pstate()  # its `held`: the other running calls' limits, as for a launch (T-509)
+        if st and st["usd"] is not None and st["spent"] + st["held"] + est > st["usd"]:
             return (f"; no {kind} round {rnd - 1}: ${st['spent']:.2f} spent over the last "
-                    f"{_budget.SPAN_NAMES[st['cap']['window']]} and a round costs about ${est:.2f}, past budget_cap "
-                    f"{_budget.cap_amount(st)}")
+                    f"{_budget.SPAN_NAMES[st['cap']['window']]}"
+                    + (f", ${st['held']:.2f} held by running calls" if st["held"] else "")
+                    + f" and a round costs about ${est:.2f}, past budget_cap {_budget.cap_amount(st)}")
         return ""
 
     def fix_loop(t, tier, base, wt, branch, pubs, info, first=None, merged=None):
@@ -1982,7 +2003,7 @@ def run_dispatch(args):
                                             factive.add(eid)
                                             print(f"  finish   {eid}  every task closed: its merge into {_config.MAIN} "
                                                   "takes a slot ahead of queued tasks", flush=True)
-                                            running[pool.submit(finish_job, e)] = f"finish {eid}"
+                                            running[pool.submit(slot, finish_job, e)] = f"finish {eid}"
                                         except _gitops.GitError as err:
                                             fattempt[eid] = finish_sig(e)
                                             print(f"  {eid} is complete but not merged: {err}")
@@ -2064,7 +2085,7 @@ def run_dispatch(args):
                                       + f"  {t['title']}"
                                       + ("" if follow or lim or off or t["id"] in first_ready else "  (approved during this run)"))
                                 row = (_usage_limit.limited_row(t) or {"step": lim[1]}) if lim else off
-                                running[pool.submit(in_line, t, base, wt, branch, pubs, answered, row)] = t["id"]
+                                running[pool.submit(slot, in_line, t, base, wt, branch, pubs, answered, row)] = t["id"]
                                 active[t["id"]] = t
                                 if follow:
                                     fu_launched += 1
@@ -2093,13 +2114,13 @@ def run_dispatch(args):
                                         continue
                                     e = _tasks.load(_config.EPICS)[e["id"]]  # as the claim's merge left it
                                 print(f"  breakdown {e['id']}  read-only in {_config.HOME}  {e['title']}", flush=True)
-                                running[pool.submit(break_down, e, mine)] = e["id"]
+                                running[pool.submit(slot, break_down, e, mine)] = e["id"]
                             # --watch: new incidents become proposed harden tasks each scan (learn = true)
                             if (args.watch and not capped and not held_by_cap and not unsynced and not limit_wait
                                     and not battery_wait and not offline_wait
                                     and len(running) < args.jobs
                                     and "learn" not in running.values() and learn_due()):
-                                running[pool.submit(learn_job)] = "learn"
+                                running[pool.submit(slot, learn_job)] = "learn"
                             # T-337: each undiagnosed block (this run's or an earlier one's), a diagnosis in a slot
                             dq = [] if capped or held_by_cap or unsynced or limit_wait or battery_wait or offline_wait \
                                 or len(running) >= args.jobs \
@@ -2117,12 +2138,12 @@ def run_dispatch(args):
                                         continue
                                     d = _tasks.load(_config.ITEMS)[d["id"]]  # as the claim's merge left it
                                 print(f"  diagnose {d['id']}  read-only, the block of {drow.get('at')}", flush=True)
-                                running[pool.submit(diagnose_job, d, drow, dmine)] = "diagnose " + d["id"]
+                                running[pool.submit(slot, diagnose_job, d, drow, dmine)] = "diagnose " + d["id"]
                             # stale prep work (fill, grade, tag, quiz, restate, mock, arch): one prep job in a slot, every scan
                             if (not capped and not held_by_cap and not unsynced and not limit_wait
                                     and not battery_wait and not offline_wait and len(running) < args.jobs
                                     and "prep" not in running.values() and prep_due()):
-                                running[pool.submit(prep_job)] = "prep"
+                                running[pool.submit(slot, prep_job)] = "prep"
                         # while the usage limit holds, the next scan is at its reset — but a probe can
                         # clear it sooner (T-266), so with probes on it re-checks each interval
                         next_scan = time.monotonic() + (args.interval if probing
@@ -2173,6 +2194,8 @@ def run_dispatch(args):
                         finished = ()
                     for f in finished:
                         tid = running.pop(f)
+                        # its hold went as it ended (slot()): a scan budget_cap held looks again (T-509)
+                        scan = scan or held_by_cap
                         if tid in ("learn", "prep"):
                             res = f.result()
                             with live_lock:
@@ -2239,6 +2262,9 @@ def run_dispatch(args):
             awake.release()  # normal end, --stop and a crash; a SIGKILL ends the helper by its pid binding
             signal.signal(signal.SIGINT, old_handler)
         stopped = bool(stops)
+        # the pool is done, so no call runs beside the last learn job's or the journal's: each may
+        # have all that's left (T-509)
+        args.holds = None
         if before and (results or breaks or diags) and not _worker.KILL_ALL.is_set() and not outage:
             window = _limits.measure(before, _limits.probe(), spent())  # (in an outage it couldn't read the window)
         if not stopped and paused <= time.time() and not battery_wait and not outage and learn_due():
