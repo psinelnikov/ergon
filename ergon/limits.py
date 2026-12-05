@@ -63,12 +63,12 @@ def parse(out):
     return dict(win, cost=cost) if win else None
 
 
-def _probe_out():
-    """The probe call's stream-json output, or None: probes off, `claude` failed or timed out.
-    Never raises."""
+def _probe_out(always=False):
+    """The probe call's stream-json output, or None: probes off (unless `always`), `claude` failed
+    or timed out. Never raises."""
     from . import worker as _worker  # worker imports this module
     try:
-        if not enabled():
+        if not always and not enabled():
             return None
         with tempfile.TemporaryDirectory() as cwd:  # no project hooks or CLAUDE.md to load
             return _worker.run_proc(["claude", "-p", "--model", "haiku", "--max-turns", "1",
@@ -94,20 +94,24 @@ def active(now=None):
     parked task's mark — {"free": True} if a result came back at all, meaning this login isn't
     limited, or None when inconclusive (probes off, `claude` failed, no result line)."""
     out = _probe_out()
-    if out is None:
+    res = _result_line(out)
+    if res is None:
         return None
+    s = stop(res, now)
+    return {"limited": s} if s else {"free": True}
+
+
+def _result_line(out):
+    """The last `result` message in stream-json output `out`, or None."""
     res = None
-    for line in out.splitlines():
+    for line in (out or "").splitlines():
         try:
             d = json.loads(line)
         except ValueError:
             continue
         if isinstance(d, dict) and d.get("type") == "result" and isinstance(d.get("result"), str):
             res = d
-    if res is None:
-        return None
-    s = stop(res, now)
-    return {"limited": s} if s else {"free": True}
+    return res
 
 
 def measure(before, after, cost):
@@ -252,6 +256,54 @@ def resets_at(lim, now=None):
     if isinstance(at, (int, float)) and at > now:
         return int(at)
     return int(now + RETRY_MINUTES * 60)
+
+
+# ---------- API outages (T-552) ----------
+# When `claude` can't reach the API at all (no network, DNS down), `claude -p` still prints a
+# result, after its own retries (about 3 minutes). What the 2026-12-04 outage left in dispatch's logs:
+#   {"is_error": true, "subtype": "success", "terminal_reason": "api_error", "api_error_status": null,
+#    "api_error": "connection_failed", "total_cost_usd": 0,
+#    "result": "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"}
+# That is neither the plan's usage limit (stop(): the API answered, and says when to come back) nor
+# the task's fault: the API never answered. unreachable() is the one place this shape lives.
+# Invariant: a reply with an HTTP status (a 429, a 529 overload, a 500) reached the API, so it is
+# never an outage, and an outage is never a stop().
+
+OUTAGE_MAX = 30 * 60  # seconds: the longest wait between two outage probes (dispatch backs off up to it)
+_NET = re.compile(r"API Error: (?:Can(?:'|’)t reach the API server|Connection error)"
+                  r"|API Error:[^\n]{0,160}?\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH"
+                  r"|EHOSTUNREACH|ENETDOWN)\b")
+
+
+def unreachable_text(text):
+    """Does `text` (a call's result, or a failure reason quoting one) carry a can't-reach-the-API
+    error? For a call dispatch sees only as text: a diagnosis, prep, learn, a breakdown, a reviewer."""
+    return bool(_NET.search(str(text or "")))
+
+
+def unreachable(d):
+    """Is a `claude -p --output-format json` result `d` (the parsed dict) a call that never reached
+    the API? {"text": the message} if so, else None. Only an error result with no HTTP status
+    counts: Claude Code's `api_error: connection_failed`, or a one-line `API Error:` that names a
+    connection failure."""
+    if not isinstance(d, dict) or not d.get("is_error") or d.get("api_error_status") not in (None, ""):
+        return None
+    text = str(d.get("result") or "").strip()
+    if d.get("api_error") == "connection_failed" or ("\n" not in text and len(text) <= 300 and unreachable_text(text)):
+        return {"text": text[:200] or "connection_failed"}
+    return None
+
+
+def reachable():
+    """Does `claude` reach the API now, per one minimal haiku call (about $0.003, and nothing
+    while it can't)? True if the API answered at all (a usage-limit stop is an answer), False if
+    the call never reached it (unreachable()), None when inconclusive (`claude` failed, timed out
+    or printed no result). Runs even with `limit_probe = false`: it is what ends dispatch's pause
+    in an outage. Never raises."""
+    res = _result_line(_probe_out(always=True))
+    if res is None:
+        return None
+    return not unreachable(res)
 
 
 ISO = "%Y-%m-%dT%H:%M:%SZ"

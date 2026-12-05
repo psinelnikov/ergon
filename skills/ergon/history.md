@@ -58,17 +58,18 @@ commits are).
   `--until-done` round; `answered: true` when it carries a human's answer; `beside` and
   `beside_touches` (running task ids it shares paths with, and the paths) when it launched beside
   such tasks under `overlap`; `after: "limit"` and `step` when it restarts a task the usage limit
-  stopped
+  stopped, or `after: "outage"` when it restarts one an API outage stopped (`offline`)
 - **`resumed`**: when a fix or conflict round, a launch carrying an answer, or a restart after the
   usage limit resumes the worker's own session. Fields beyond at / task / epic: `session`, `round`
   (fix, conflict and until-done rounds), `tier`, `after`: `"answer"` (an answer), `"conflict"` (a
-  conflict round), `"until_done"` (an `--until-done` round) or `"limit"` (after the usage limit's
-  reset, with `step`)
+  conflict round), `"until_done"` (an `--until-done` round), `"limit"` (after the usage limit's
+  reset, with `step`) or `"outage"` (after an API outage, with `step`)
 - **`worker_end`**: when a worker run ends, each run of an escalation and each fix round included,
   and an epic's resolver (`task` null, `after: "conflict"`). Fields beyond at / task / epic: `tier`,
-  `verdict` (`done` / `blocked` / `asking` / `limited`), `reason`, `session`, `cost`, `seconds`,
-  `log`; on a fix round also `round` and `after`: what sent it back (`review`, `verify`, `weaken`,
-  `prove`, `harden`, `evidence`, `until_done`, or `limit` for the restart after the usage limit)
+  `verdict` (`done` / `blocked` / `asking` / `limited` / `offline`, the last when an API outage
+  stopped the run), `reason`, `session`, `cost`, `seconds`, `log`; on a fix round also `round` and
+  `after`: what sent it back (`review`, `verify`, `weaken`, `prove`, `harden`, `evidence`,
+  `until_done`, or `limit` or `outage` for the restart after the usage limit or an API outage)
 - **`decided`**: when a worker run ended with `DECIDED:` lines (none: no row). Fields beyond at /
   task / epic: `decisions`: `[{what, why, evidence}]`, `log`; on a fix round also `round`
 - **`escalated`**: when `--escalate` retries a tier up. Fields beyond at / task / epic: `from`,
@@ -114,6 +115,13 @@ commits are).
   after an escalation the higher), `text` (the limit's message), `kind` and `fixing` (what a round
   was fixing), `found`, `evidence` and `decided` (the run's FOUND, EVIDENCE and DECIDED lines so
   far, carried to the restart), `escalated` (why the lower tier blocked, after an escalation)
+- **`offline`**: when an API outage stopped a worker, fix or conflict round, or reviewer: dispatch
+  couldn't reach the API (or held the step back during the outage pause). The task goes back to
+  `ready` with no fault, no human task and no round used; its worktree, branch and `approved:`
+  stay. Fields beyond at / task / epic: `step` (as on `limited`), `session`, `log`, `tier`, `text`
+  (what failed to reach the API), `kind`, `fixing`, `found`, `evidence`, `decided`, `escalated`,
+  `rnd`, `vfixes`, `vetoes`, `gate_fails`, and `conflict` on a conflict round. The next launch
+  restarts the step with `after: "outage"`; a re-approval or a status a human sets retires the row
 - **`answered`**: when `answer`, or `a` in `review -i`: a human's answer to the questions (the task
   goes `ready`). Fields beyond at / task / epic: `by`, `answer`, `session` (the one the next
   dispatch resumes)
@@ -152,6 +160,11 @@ commits are).
   isn't JSON, an error, a checkout that changed). Fields beyond at / task / epic: `block`,
   `block_id` (its `id`, when the row has one), `reason`, `cost`, `seconds`, `log`, `session`
 - **`closed`**: when `close`. Fields beyond at / task / epic: `by`, `as`, `reason`
+- **`closed_while_running`**: when a dispatch run, about to land or settle its task under the state
+  lock, found a human had closed it meanwhile, and ended without landing or writing anything to
+  it. Fields beyond at / task / epic: `status` (`done` or `dropped`, as the human closed it),
+  `verdict` (what the run had reached: `done`, `review`, `blocked`, `asking` or `limited`),
+  `reason`, `branch` (kept), `base`, `log`, `session`
 - **`status`**: when `set` changed a task's or epic's status: work moved by hand or by an
   interactive agent, outside dispatch (dispatch and the human gates record their own events, never
   this one). Fields beyond at / task / epic: `from`, `to`, `by` (git `user.name`), `agent` (true if

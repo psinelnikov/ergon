@@ -424,6 +424,72 @@ class TestUsageLimitShapes(unittest.TestCase):
             self.assertIsNone(tasks.limited_mark(bad), bad)
 
 
+class TestOutageShapes(unittest.TestCase):
+    """T-552: a call that never reached the API (no network, DNS down) is told apart from both the
+    plan's usage limit and an ordinary worker failure."""
+    ENOTFOUND = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+
+    def setUp(self):
+        from ergon import limits
+        self.limits = limits
+
+    def test_each_shape_is_an_outage_and_no_limit_stop(self):
+        shapes = [  # what the 2026-12-04 outage left in dispatch's logs (tasks/runs/T-509-20261204-195145.json)
+            {"type": "result", "subtype": "success", "is_error": True, "terminal_reason": "api_error",
+             "api_error_status": None, "api_error": "connection_failed", "total_cost_usd": 0, "num_turns": 1,
+             "result": self.ENOTFOUND},
+            {"is_error": True, "api_error": "connection_failed", "result": ""},  # the flag alone
+            {"is_error": True, "result": "API Error: Can’t reach the API server"},  # no flag: the message alone
+            {"is_error": True, "result": "API Error: Connection error."},
+            {"is_error": True, "result": "API Error: Connection error. (ECONNREFUSED)"},
+            {"is_error": True, "api_error_status": None, "result": "API Error: request failed: getaddrinfo EAI_AGAIN api.anthropic.com"},
+        ]
+        for d in shapes:
+            self.assertIsNotNone(self.limits.unreachable(d), d)
+            self.assertIsNone(self.limits.stop(d), d)
+        self.assertEqual(self.limits.unreachable(shapes[0]), {"text": self.ENOTFOUND})
+        self.assertEqual(self.limits.unreachable(shapes[1]), {"text": "connection_failed"})
+
+    def test_a_limit_an_overload_or_an_ordinary_error_is_not(self):
+        for d in ({"is_error": True, "api_error_status": 429, "result": "You've hit your 5-hour limit · resets 10pm"},
+                  {"is_error": True, "api_error_status": 429,
+                   "result": 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}'},
+                  {"is_error": True, "api_error_status": 529, "result": "API Error: 529 Overloaded"},
+                  {"is_error": True, "api_error_status": 500, "api_error": "connection_failed", "result": "API Error: 500"},
+                  {"is_error": True, "subtype": "error_during_execution", "result": "boom"},
+                  {"is_error": True, "subtype": "error_max_turns", "result": ""},
+                  {"is_error": False, "result": self.ENOTFOUND},  # a reply that quotes one isn't one
+                  {"is_error": True, "result": "Ran the tests.\n" + self.ENOTFOUND},
+                  {"result": "I fixed the ECONNREFUSED retry.\nRESULT: done"}, {"result": None}, "not a dict"):
+            self.assertIsNone(self.limits.unreachable(d), d)
+        self.assertTrue(self.limits.unreachable_text(f"review (opus) failed: reviewer errored (success): {self.ENOTFOUND}"))
+        self.assertFalse(self.limits.unreachable_text("verify (runtime gate) failed: ECONNREFUSED in test_db"))
+
+    def test_reachable_reads_one_probe_and_ignores_limit_probe(self):
+        orig = self.limits._probe_out
+        seen = []
+
+        def probe(lines):
+            def out(always=False):
+                seen.append(always)
+                return None if lines is None else "\n".join(json.dumps(x) for x in lines)
+            return out
+        try:
+            self.limits._probe_out = probe([{"type": "system"}, {"type": "result", "result": "ok", "is_error": False}])
+            self.assertIs(self.limits.reachable(), True)
+            self.limits._probe_out = probe([{"type": "result", "is_error": True, "api_error_status": 429,
+                                             "result": "You've hit your limit"}])
+            self.assertIs(self.limits.reachable(), True)  # the usage limit is an answer from the API
+            self.limits._probe_out = probe([{"type": "result", "is_error": True, "api_error_status": None,
+                                             "api_error": "connection_failed", "result": self.ENOTFOUND}])
+            self.assertIs(self.limits.reachable(), False)
+            self.limits._probe_out = probe(None)  # `claude` failed or timed out
+            self.assertIsNone(self.limits.reachable())
+        finally:
+            self.limits._probe_out = orig
+        self.assertEqual(set(seen), {True})  # probes even with `limit_probe = false`
+
+
 class TestUsageLimit(DispatchProject):
     """T-166: a task the usage limit stops parks `blocked` with a `limited:` mark; a scan at or
     after the reset restarts the step it stopped at."""
@@ -670,6 +736,39 @@ class TestUsageLimit(DispatchProject):
         self.assertEqual([(c["agent"], c["resume"]) for c in calls],
                          [("SONNET", None), ("REVIEW", None), ("SONNET", "s-1"), ("SONNET", "s-1"), ("REVIEW", None)])
         self.assertIn("during review fix round 1", calls[3]["prompt"])
+
+    def test_restart_keeps_the_verify_fix_rounds_used(self):  # T-527
+        """The limit stops verify fix round 2 of 2: after the reset that round runs as the resumed
+        one, then the task blocks with no round left: 4 worker calls, not 6."""
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('verify = "false"\nverify_rounds = 2\n' + cfg.read_text())
+        self.limit_at(3600)
+        self.env["FAKE_STOPS"] = "ok|ok|limit|ok"
+        self.ergon("dispatch", "--max", "6")
+        self.assertTrue(self.mark().endswith(" verify 2"), self.mark())
+        self.reset_passes()
+        next_second()  # run logs are named to the second
+        out = self.ergon("dispatch", "--max", "6").stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertIn("no verify fix rounds left (verify_rounds = 2)", self.text())
+        self.assertEqual(len(self.calls()), 4, [c["agent"] for c in self.calls()])
+
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
+    def test_restart_keeps_the_review_fix_rounds_used(self):  # T-527
+        """The limit stops review fix round 1 of 1: after the reset that round is the resumed
+        one, and a second veto blocks with no fix round left."""
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('review = ["sonnet"]\nverify = "true"\nreview_rounds = 1\n' + cfg.read_text())
+        self.limit_at(3600)
+        self.env.update(FAKE_STOPS="ok|limit|ok", FAKE_REVIEWS="REPRO: false\nREVIEW: fail — name it better")
+        self.ergon("dispatch", "--max", "6")
+        self.assertTrue(self.mark().endswith(" fix 1"), self.mark())
+        self.reset_passes()
+        next_second()
+        out = self.ergon("dispatch", "--max", "6").stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertIn("no fix rounds left (review_rounds = 1)", self.text())
+        self.assertEqual([c["agent"] for c in self.calls()], ["SONNET", "REVIEW", "SONNET", "SONNET", "REVIEW"])
 
     def test_only_dispatch_writes_the_mark(self):
         self.limit_at(3600)
