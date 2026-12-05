@@ -135,12 +135,32 @@ def worker_sandbox():
     }
 
 
+# What the guard's command says on stderr when its process dies (T-521); $s is the status it ended with.
+GUARD_DIED = ("ergon guard: the guard process ended with status $s (killed or crashed) before it judged "
+              "this call, so the call is refused. Retry it; if it keeps failing, stop and say so.")
+
+
+def fail_closed(cmd):
+    """cmd, a PreToolUse hook command, wrapped so that a process that dies refuses the call (T-521).
+    Claude Code reads a hook's exit 2 as a refusal (stderr is the reason) and any status but 0 or 2
+    as a non-blocking error, after which it runs the call: so a guard killed by a signal (RansomWhere's
+    kill, T-503) or crashed would let a refused call through.
+    Invariants: Claude Code runs a hook's command through a POSIX shell; cmd is one simple command
+    (no `;`, `&&`, `|`), so `||` binds to it alone; exit 0 passes the guard's stdout (its JSON
+    refusal, or silence for an allow) through untouched; any other status, a signal's 128+n
+    included, becomes exit 2. The check runs in the shell, not in the guard's own interpreter, since
+    that is the process that may die. Not covered: the shell itself being killed."""
+    assert not any(c in GUARD_DIED for c in '"`\\') and GUARD_DIED.count("$") == GUARD_DIED.count("$s") == 1
+    return f'{cmd} || {{ s=$?; echo "{GUARD_DIED}" >&2; exit 2; }}'
+
+
 def worker_settings(read_only=False):
     """The --settings that install the guard hook, and for a worker the Bash sandbox
     (worker_sandbox). read_only (the breakdown and diagnosis agents', never a worker's): the guard
     sees every tool call and refuses anything that may write (gates.read_only_reason), so they
-    get no sandbox."""
-    cmd = f'python3 "{_config.PKG}" hook guard --worker{" --read-only" if read_only else ""} --project "{_config.HOME}"'
+    get no sandbox. Either guard fails closed when its process dies (fail_closed)."""
+    cmd = fail_closed(f'python3 "{_config.PKG}" hook guard --worker{" --read-only" if read_only else ""} '
+                      f'--project "{_config.HOME}"')
     out = {"hooks": {"PreToolUse": [
         {"matcher": "*" if read_only else _gates.GUARD_TOOLS, "hooks": [{"type": "command", "command": cmd}]}]}}
     if not read_only:
@@ -554,6 +574,10 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
     if lim:  # the plan's usage limit: dispatch parks the task until it resets (park_limited)
         info["limited"] = lim
         return "limited", f"stopped by the usage limit: {lim['text']}", info
+    off = _limits.unreachable(d)
+    if off:  # an API outage: no fault of the task's; dispatch puts it back to ready (park_offline) and pauses
+        info["offline"] = off
+        return "offline", f"couldn't reach the API: {off['text']}", info
     if d.get("is_error"):
         info["stopped"] = True
         return "blocked", f"worker errored ({d.get('subtype') or d.get('terminal_reason')}): {text[:200]}", info

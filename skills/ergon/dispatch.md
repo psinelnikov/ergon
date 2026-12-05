@@ -251,6 +251,16 @@ ergon board / ergon review               # both start with dispatch's state line
   the board show `limited until HH:MM`. Only dispatch writes the mark: the guard refuses agent edits
   to it, `ergon set` refuses to write it or to move a `limited` task, `ergon check` fails a mark on
   a task that isn't `blocked`, and a human's close clears it. `approved:` is never touched.
+- **The API outage pause.** Not a usage limit: when a worker, fix or conflict round, or reviewer
+  can't reach the API at all (a call with no HTTP status and a connection failure,
+  `limits.unreachable`), its task goes back to `ready`, not `blocked`. No diagnosis, no human task,
+  no round used up; worktree, branch and session stay. It adds an `offline:` Notes line and records
+  an `offline` history row (`after: "outage"` on the restart). The run then launches nothing that calls the API (tasks,
+  rounds, review, conflict and until-done rounds, breakdown, diagnosis, prep, epic finish) until a
+  probe (`limits.reachable`) gets an answer: the first probe one `--interval` later (at least 1s),
+  each next wait twice the last, up to `limits.OUTAGE_MAX`. A run that starts while such a task
+  waits probes before it launches. The task's next launch restarts the step it stopped at, resuming
+  its session where `resume_choice` allows, else a fresh worker told to carry on.
 - **Questions.** A worker that needs a decision, rather than giving up with `RESULT: blocked`, ends
   with one `QUESTION: <text>` line per question, each optionally followed by `OPTIONS: a | b | c`,
   then `RESULT: asking`. It can do this on its first run or in any fix round. Dispatch keeps the

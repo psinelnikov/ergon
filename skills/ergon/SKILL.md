@@ -100,6 +100,13 @@ The full rule, every case included, is in `approval.md`. In short:
   lists its category, its `## Done when` isn't empty, and the run that found it finished `done`.
   `check` holds `auto` stamps to them. `follow_ups_default` in `.ergon.toml` presets that list on
   every new feature any path files (`new task --no-follow-ups` skips it). Details: `approval.md`.
+  One function decides all of it, for FOUND lines, diagnosis fixes, fill, dispatch and `check`
+  alike: `tasks.decide_inheritance(task, parent, tasks)`, a deterministic policy over the task,
+  its parent chain, the config and verified signatures. It runs structure (malformed input:
+  `invalid`), hard exclusions, authority (delegation, depth), then intent (category), and returns
+  `inherit` or `needs_human` with reason codes and a sentence. `needs_human` only means no human
+  approval already covers the task: it waits at `proposed`, it isn't refused. Your `CATEGORY:` is
+  input to that policy, never authority, and runs last, so it can't lift an exclusion.
 - **Agents never write `approved:`, never set `status: ready` on a proposed task, and never work a
   task that isn't `ready`.** The guard hook (`ergon hook guard`) refuses agent edits of a task
   file's `status:`, `approved:`, `asking:`, `answered:`, `pin:` or `Chosen:` line or an
@@ -212,6 +219,7 @@ proposed --(human approve)--> ready --> doing ------> done <--(human accept)--.
                                  | \-----|-------------(human reject)--------/
                                  |       |--(worker or reviewer stopped by the usage limit)--> blocked, limited: <reset> <step>
                                  |       |<-(first dispatch scan after the reset; no human)-------------/
+                                 |<------|--(a call can't reach the API: outage; branch kept, carried on once a probe answers)
                                  |       \--(worker: RESULT: asking)--> blocked, asking: <session>
                                  \-----(human answer; next dispatch resumes that session)----/
 ```
@@ -224,7 +232,12 @@ review`: AWAITING ANSWER) until a human's `ergon answer` moves it back to `ready
 proposed task with an `## Options` section waits for a human's `ergon choose`, which approves it
 once the choice is confirmed (`ergon review`: AWAITING A CHOICE). A worker or reviewer that the
 plan's usage limit stops parks its task `blocked` with a `limited:` mark: dispatch resumes it at the reset, a human's `ergon set
-T-NNN status=ready` un-parks it sooner. Approval stays. A standing dispatch that slept (a scan gap over 2x `--interval`) prints `slept HH:MM→HH:MM (Nh)`, writes a `slept` history row, and scans at once, so a reset inside the sleep resumes on the first wake and the log says how late. A finished task's commit says what
+T-NNN status=ready` un-parks it sooner. Approval stays. A worker or reviewer whose call can't reach the
+API at all (an outage: no network, DNS down) is neither: its task goes back to `ready` with an
+`offline:` Notes line, branch and worktree kept, no diagnosis, no human task, no round used. The run
+then launches nothing that calls the API (workers, reviews, diagnoses, prep, breakdowns) until a
+probe gets an answer, probing with a doubling wait; `dispatch --status` says `paused (API
+unreachable)`. Then the task carries on from the step it stopped at. A standing dispatch that slept (a scan gap over 2x `--interval`) prints `slept HH:MM→HH:MM (Nh)`, writes a `slept` history row, and scans at once, so a reset inside the sleep resumes on the first wake and the log says how late. A finished task's commit says what
 changed and cites its ID. `## Notes` is context, not instructions, to a worker (vetoes come from
 history; docs/shared-state.md); agents only append `- <date> <own name>: …` (not
 `dispatch`, `answer by …`). For a `human` task with no code change, record the evidence in the
@@ -537,7 +550,8 @@ What a dispatched worker must know:
   or blocks; an empty `touches:` overlaps everything.
 - Dispatch also breaks down approved epics with no tasks, runs prep (`fill`, `grade`, `tag`, `quiz`,
   `restate`, `mock`, `arch`) in a free slot, and honours `budget_cap` and the plan's usage limit
-  (`dispatch.md`).
+  (`dispatch.md`). In an API outage it pauses every launch and probes until the API answers
+  (Lifecycle, above).
 
 ## Web board: `ergon serve`
 

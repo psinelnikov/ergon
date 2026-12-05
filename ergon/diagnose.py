@@ -33,9 +33,10 @@ blocked, is parked by the usage limit (`limited:`) or on a worker's question (`a
 Then it takes the next step (T-336), in the same lock, and leaves a `diagnosis next:` Notes line
 and a `diagnosis_next` history row for it:
 - fix: the TASK block is filed with `source:` the blocked task, which depends on it. It is
-  `proposed`, or `ready` with an `auto` stamp when tasks.auto_approval passes (a bugfix, refactor
-  or chore, not human, touches declared and none protected, within follow_up_depth, approvals
-  not signed, a Done when), as a worker's FOUND line is (found.file_found). A block that
+  `proposed`, or `ready` with an `auto` stamp when tasks.decide_inheritance says it inherits (a
+  bugfix, refactor or chore, not human, touches declared and none protected, within
+  follow_up_depth, approvals not signed or the category delegated, a Done when), as a worker's
+  FOUND line is (found.file_found); otherwise its explanation says why. A block that
   depends on the blocked task, or on a task that leads back to it, is not filed (a cycle).
 - retry: the task goes blocked -> ready, only if its approval holds (tasks.approval_of) and, where
   approvals are signed, verifies; its brief digest is the one the approval recorded (the last
@@ -699,21 +700,18 @@ def file_fix(t, b, epics, tasks):
             "source": t["id"], "created": _tasks.today(), "approved": "", "tier_why": b["tier_why"],
             "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(b['title'])}.md", "_body": body}
     _tasks.preset_follow_ups(meta)  # T-506: a fix block can be a feature
-    auto = _tasks.auto_approval(meta, t, tasks)
-    if auto:
-        meta["status"], meta["approved"] = "ready", auto[0]
+    d = _tasks.decide_inheritance(meta, t, tasks)
+    if d.inherits:
+        meta["status"], meta["approved"] = "ready", d.stamp
     _tasks.dump(meta, _tasks.TASK_KEYS)
     _history.record("created", meta, tier=meta["tier"], title=meta["title"], source=t["id"], by="diagnose")
-    if auto:
+    if d.inherits:
         _history.record("approved", meta, by="auto", tier=meta["tier"], category=meta["category"],
-                        parent=t["id"], root=auto[1], depth=auto[2], **auto[3], **_weakening.approval_record(meta))
+                        parent=t["id"], root=d.root, depth=d.depth, **d.record, **_weakening.approval_record(meta))
     cur = _tasks.load(_config.ITEMS)[t["id"]]
     cur["depends"] = list(cur.get("depends") or []) + [tid]
     _tasks.dump(cur, _tasks.TASK_KEYS)
-    why = None
-    if not auto:
-        why = _tasks.auto_problem(meta) or "its parent's approval doesn't carry over (tasks.approval_of)"
-    return tid, meta["status"], why
+    return tid, meta["status"], None if d.inherits else d.explanation
 
 
 def next_step(t, row, info, gate, epics):

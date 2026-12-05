@@ -48,7 +48,7 @@ def gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd=None, ev
     proof ("harden"), each by a fix round (fix_loop). The weakening check runs first, on `t` as
     it was at launch; the red-on-base proof (unless `prove` is False: the worker waived it) and a
     harden task's proof run after its gates pass. A reviewer the usage limit stopped returns
-    {"limited": …} as `fixable` (run_review's). The caller adds kept_note."""
+    {"limited": …} and one that couldn't reach the API {"offline": …} as `fixable` (run_review's). The caller adds kept_note."""
     failed = done_checks(t, base, wt, branch, pubs)
     if failed:
         return failed, 0, False
@@ -76,6 +76,8 @@ def gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd=None, ev
     failed, cost, who, fixable = _review.run_review(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd,
                                             found, evidence, waived, others, decided)
     print(f"  review   {t['id']}  {who}: " + ("pass" if not failed else "stopped by the usage limit"
+                                                  if isinstance(fixable, dict) and "limited" in fixable
+                                                  else "offline (couldn't reach the API)"
                                                   if isinstance(fixable, dict) else "fail")
           + (f" (round {rnd})" if rnd and rnd > 1 else ""), flush=True)
     return failed, cost, fixable
