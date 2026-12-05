@@ -146,7 +146,7 @@ NEXT: <exactly one of the three below>
 
 {block}
   The block is checked as a breakdown's is, and refused if it breaks a rule: a title of at most
-  {title_max} characters holding no ` #` and not starting with `[`; every field but category, each once;
+  {title_max} characters; every field but category, each once;
   a non-empty tier_why; touches: entries with no `[`, `]` or `#`; depends: naming only existing T-NNN
   IDs that aren't dropped; a non-empty What and Done when; and, for a feature (an empty category reads
   as one), an `## Options` section in lens format with no `Chosen:` line. Prefer a bugfix or chore.

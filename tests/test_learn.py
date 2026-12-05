@@ -15,6 +15,23 @@ import ergon  # noqa: E402
 from test_ergon import ERGON, FAKE_LEARN_CLAUDE, Project, clean_env, hist_row, history, sh, stamp, stamped, today  # noqa: E402
 
 
+class TestTitlesKeepHashAndBracket(Project):
+    """T-544: render quotes a title, so `#` and a leading `[` are kept and read back unchanged."""
+
+    def test_learn_and_breakdown_accept_and_title_reads_back(self):
+        from ergon import breakdown as B, learn as L, tasks as T
+        for title in ("[docs] Fix #3", "Fix crash #12"):
+            self.assertIsNone(L.title_problem(title))
+            f = {"title": title, "tier": "sonnet", "tier_why": "x", "what": "w", "done": "d", "touches": [], "depends": []}
+            self.assertNotIn("title", B.check_block(1, f, {}, {}, set()) or "title")
+            text = T.render({"id": "T-1", "title": title, "_body": "x\n"}, T.TASK_KEYS)
+            self.assertEqual(T.parse_text(text)["title"], title)
+
+    def test_obsidian_title_keeps_hash_and_bracket(self):
+        from ergon import obsidian as O
+        self.assertEqual(O.title_of("- [ ] [docs] Fix #3 #agent", "agent"), "[docs] Fix #3")
+
+
 class TestLearn(Project):
     """`ergon learn` with a stub claude: incidents become proposed harden tasks (T-107)."""
     config = """
@@ -189,8 +206,7 @@ class TestLearn(Project):
                  ("more than once", dict(crux=self.CRUX, options=rep)),
                  ("no `Crux:`", dict(options=self.LENS_OPTS)),
                  ("1 option(s)", {"crux": self.CRUX, "options": self.LENS_OPTS[:1]}),
-                 ("Neither options nor", {}), ("Neither options nor", {"options": "nope"}),
-                 ("`single:` reason offered was left out", {"single": "see #12"})]
+                 ("Neither options nor", {}), ("Neither options nor", {"options": "nope"})]
         for why, extra in cases:
             with self.subTest(why=why, extra=list(extra)):
                 for f in (self.root / "tasks").rglob("T-004-*.md"):
@@ -648,7 +664,6 @@ class TestOptions(Project):
         for flags, said in ((["--single", why, "--crux", "c", "--option", self.LENS_A, "--option", self.LENS_B], "not both"),
                             (["--single", why, "--category", "bugfix"], "--single is for a feature"),
                             (["--single", "  "], "`single:` has no text"),
-                            (["--single", "see #12"], "would not survive frontmatter"),
                             (["--crux", "c", "--option", self.LENS_A], "1 option(s)")):
             with self.subTest(said):
                 r = self.ergon("new", "task", "Bad", "--tier", "sonnet", *flags, check=False, env=agent)
