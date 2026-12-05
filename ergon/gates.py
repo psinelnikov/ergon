@@ -1472,7 +1472,8 @@ def close(args):
 # ---------- Claude Code hooks ----------
 # The plugin wires these (hooks/hooks.json); dispatch also injects the guard into every worker.
 # Like human_gate, a speed bump: it stops an agent drifting into approving its own work, not one
-# set on getting around it. Any crash fails open so a bug here never wedges a session, and a
+# set on getting around it. In a human's own session a crash fails open so a bug here never wedges
+# it; a dispatched agent's guard (--worker, --read-only) refuses instead (guard_hook, T-546). A
 # project with no .ergon.toml is left alone entirely.
 
 # A redirect that may write a file: `>`, `>>`, `>|`, `<>`, `>&file` and `&>`, after any fd (`1>`, `2>`), as
@@ -5302,10 +5303,10 @@ def guard_event(harness, ev, worker=False, read_only=False):
     Fails closed at the edge: a payload parse can't read, a tool map can't map, a pair outside
     RULE_TOOLS or not a dict, and an unknown --harness are all refused (the unknown harness with exit
     status 2 and the reason on stderr, which Claude Code, Codex and Gemini CLI read as a block, since
-    there's no edge to write its refusal). Only a tool mapped as READ passes unmapped. The rule itself
-    keeps the hook's fail-open on an exception it catches (but for the read-only guard), as before;
-    a dispatched guard whose process dies (a signal, an uncaught crash) refuses the call all the
-    same, as worker.fail_closed wraps its command (T-521).
+    there's no edge to write its refusal). Only a tool mapped as READ passes unmapped. On an exception
+    the rule raises, the hook fails open only in the interactive guard: the dispatched guards
+    (--worker, --read-only) refuse the call through the edge (T-546), and one whose process dies (a
+    signal, an uncaught crash) refuses it all the same, as worker.fail_closed wraps its command (T-521).
     A `guard` history row records the harness's tool name as `tool` and, for any harness but Claude
     Code's, the edge's name as `harness`: a row without `harness` is Claude Code's, as every row from
     before edges existed is.
@@ -5375,8 +5376,10 @@ def guard_hook(args):
     """`ergon hook guard [--harness NAME]`: read the payload through the harness's edge, configure
     the project, judge the call (guard_event) and write the edge's refusal. Outside an ergon project
     it stays silent, but for the read-only guard (the breakdown and diagnose agents'), which fails
-    closed: with no project, or on a crash, it refuses. This process can't refuse once it is killed:
-    the dispatched guards' command (worker.fail_closed) turns its death into Claude Code's exit 2."""
+    closed: with no project, or on a crash, it refuses. A worker's guard (--worker) refuses on a crash
+    too, and records the refusal; only the interactive guard fails open on one. This process can't
+    refuse once it is killed: the dispatched guards' command (worker.fail_closed) turns its death into
+    Claude Code's exit 2."""
     harness = getattr(args, "harness", None) or DEFAULT_HARNESS
     edge = EDGES.get(harness)
     if edge is None:
@@ -5384,6 +5387,7 @@ def guard_hook(args):
               file=sys.stderr)
         sys.exit(2)
     read_only = getattr(args, "read_only", False)
+    ev = None
     try:
         text = sys.stdin.read()
         try:
@@ -5403,9 +5407,18 @@ def guard_hook(args):
         if why:
             record_refusal(ev, why, args.worker, harness)
             edge.deny(why)
-    except Exception as err:  # fail open, but for the read-only guard
+    except Exception as err:  # fail open, but for the read-only and the worker guards
+        # Invariant: after an unexpected exception a dispatched agent's guard (--worker, which the
+        # read-only guard also carries) never exits 0 silently, which is the allow: it refuses through
+        # its edge, as it refuses a payload it can't read (T-546). Only the interactive guard, a speed
+        # bump in a human's own session, fails open.
         if read_only:
             edge.deny(f"the read-only guard failed ({err}), so it refuses")
+        elif args.worker:
+            why = (f"the worker guard failed ({err}) before it judged this call, so it refuses the call. "
+                   "Retry it; if it keeps failing, stop and say so.")
+            record_refusal(ev, why, True, harness)  # never raises
+            edge.deny(why)
         else:
             print(f"ergon hook error (ignored): {err}", file=sys.stderr)
     sys.exit(0)
