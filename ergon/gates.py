@@ -1495,13 +1495,24 @@ def close(args):
 # what precedes the `>` doesn't matter (`echo x2>f` writes f). Not one to /dev/null or one that copies or
 # closes an fd (`2>&1`, `>&2`, `>&-`), which writes no file (T-529).
 _REDIRECT_WRITE = r"(?<!>)>(?![>|]?[ \t]*(?:/dev/null|&[ \t]*(?:[0-9]+-?|-))(?![^\s;&|()<>]))"
-# Shell writes: in-place editors, redirects, here-docs, inline code (python -c, node -e), and programs that
-# write a file they're given: tee, mv/cp/rm, ln, rsync, patch, git apply/am, dd of=, sort -o, curl -o, the
-# ed/ex/vi editors (each scripted from stdin or -c), awk -i inplace, perl/ruby -i.
+# `uniq [OPTION]... [INPUT [OUTPUT]]` writes its second operand (T-568). An operand is a word that isn't an
+# option, `-` included (stdin as INPUT), ending where the word does: `2` in `uniq f 2>/dev/null` is an fd, not
+# OUTPUT. -f/-s/-w N and their long forms take the next word as their value, so `uniq -f 2 f` has one operand.
+_UNIQ_VAL = r"(?:-[cdDiuz]*[fsw]|--(?:skip-fields|skip-chars|check-chars))(?=[ \t])"
+_UNIQ_OPTS = r"(?:[ \t]+(?:" + _UNIQ_VAL + r"[ \t]+[^\s;&|()<>]+|(?!" + _UNIQ_VAL + r")-[^\s;&|()<>]+))*"
+_UNIQ_OPERAND = _UNIQ_OPTS + r"[ \t]+(?:-|[^\s;&|()<>-][^\s;&|()<>]*)(?=[\s;&|()]|$)"
+# wget's short switches that take no value, so a bundle of them can end in -O/-P/-o/-a (`-qO`, `-nvP`).
+_WGET_FLAGS = r"-[46bcdEFhHkKLmnNpqrSvVx]*"
+# Shell writes: in-place editors, redirects, here-docs, inline code (python -c, node/bun -e, ruby -e, php -r,
+# deno eval), and programs that write a file they're given: tee, mv/cp/rm, ln, rsync, patch, git apply/am,
+# dd of=, sort -o, uniq IN OUT, curl -o, wget -O/-P/-o/-a, the ed/ex/vi editors (each scripted from stdin
+# or -c), awk -i inplace, perl/ruby -i.
 # Invariant: a match on the text, not a parse. It may count a writer's name in quoted text
 # (`grep 'rm ' f`), so the rules that use it pair it with a path the command must also name; a form
 # it misses is a write the guard lets through. tests/test_gates.py TestTaskFileShellWrites holds the
-# forms it must catch and the reads it must not (T-529).
+# forms it must catch and the reads it must not (T-529, T-568). Known misses, kept so common reads pass:
+# `ruby -ne`/`-pe` (a filter over the files it's given, like `perl -ne`, T-568) whatever its code does, and
+# a bare `wget URL`, which saves into the current directory (`grep wget <task file>` must stay a read).
 SHELL_WRITE = re.compile(
     r"\bsed\s+(-\w+\s+)*-i|\bperl\s+-\w*i|" + _REDIRECT_WRITE + r"|"
     r"\btee\b|\b(mv|cp|rm|truncate|install)\s|python[0-9.]*\s+-c|<<|"
@@ -1513,7 +1524,15 @@ SHELL_WRITE = re.compile(
     r"--(?:output|output-dir|remote-name|remote-name-all)(?![\w-]))|"
     r"\b[gmn]?awk\b[^;&|\n]*\binplace\b|"
     r"\b(?:perl|ruby)\b[^;&|\n]*(?<!\S)-[acdlnpsStTuUvwWXy0-9]*i|"  # an -i after other switches (-p -i, -pi)
-    r"\bnode(?:js)?\b[^;&|\n]*(?<!\S)(?:-[ep]+|--eval|--print)(?![\w-])")
+    r"\b(?:node(?:js)?|bun)\b[^;&|\n]*(?<!\S)(?:-[ep]+|--eval|--print)(?![\w-])|"
+    # ruby -e CODE, unless a -n/-p switch before it makes it a filter over files (`ruby -ne 'puts $_' f`)
+    r"\bruby[0-9.]*(?:[ \t]+(?!-[acdlnpsSvwy]*[np])[^\s;&|]+)*?[ \t]+-[acdlsSvwy]*e|"
+    r"\bphp[0-9.]*\s[^;&|\n]*(?<!\S)(?:-[aCehHilmnqsvw]*r|--run(?![\w-]))|"  # php -r CODE
+    r"\bdeno\b[^;&|\n]*(?<!\S)-{0,2}eval(?![\w-])|"  # deno eval CODE, deno repl --eval CODE
+    r"(?<![\w.-])uniq" + _UNIQ_OPERAND + _UNIQ_OPERAND + r"|"
+    r"\bwget\b[^;&|\n]*(?<!\S)(?:" + _WGET_FLAGS + r"O|--output-document(?![\w-]))"
+    r"(?![= \t]*-(?![^\s;&|()<>]))|"  # -O FILE, not -O - (stdout)
+    r"\bwget\b[^;&|\n]*(?<!\S)(?:" + _WGET_FLAGS + r"[Poa]|--(?:directory-prefix|output-file|append-output)(?![\w-]))")
 TAR_WRITE = re.compile(r"\btar\s+[xcru]|\btar\s[^;&|]*(\s-\w*[xcru]|--(extract|create|append|update|get))")
 # The human-only commands as plain text. human_cmd falls back to it for text it can't split into
 # words and for strings handed to a program that runs them as code (bash -c, python -c, ssh, ...).

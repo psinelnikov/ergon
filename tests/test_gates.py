@@ -2772,6 +2772,36 @@ class TestTaskFileShellWrites(Project):
                              f"node -e 'require(\"fs\").writeFileSync(\"{F}\", \"x\")'", f"node --eval 'x' {F}",
                              f"node -pe 'x' {F}"])
 
+    def test_wget_uniq_and_inline_code_are_refused(self):
+        """T-568: wget's output options, uniq's OUTPUT operand, and inline code to ruby -e, php -r, deno eval
+        and bun -e, as python -c is refused."""
+        F = self.F
+        self.assert_refused([f"wget -O {F} http://x", f"wget -qO {F} http://x",f"wget --output-document={F} http://x",
+                             "wget -P tasks/items http://x/T-1-x.md", "wget -nv --directory-prefix=tasks/items http://x",
+                             f"wget -o {F} http://x", f"wget -qO- -a {F} http://x",
+                             f"uniq new.md {F}", f"uniq -c new.md {F}", f"uniq -f 2 new.md {F}", f"uniq new.md -u {F}",
+                             f"uniq - {F} < new.md", f"uniq --skip-fields 1 new.md {F}",
+                             f"ruby -e 'File.write(\"{F}\", \"x\")'", f"ruby -rjson -e 'File.delete(\"{F}\")'",
+                             f"ruby3.3 -w -e 'x' {F}", f"php -r 'file_put_contents(\"{F}\", \"x\");'",
+                             f"php -n -r 'unlink(\"{F}\");'", f"php --run 'x' {F}",
+                             f"deno eval 'Deno.writeTextFileSync(\"{F}\", \"x\")'", f"deno -q eval 'x' {F}",
+                             f"bun -e 'Bun.write(\"{F}\", \"x\")'", f"bun --eval 'x' {F}",
+                             f"cd tasks/items && uniq new.md T-1-x.md", f"bash -c 'wget -O {F} http://x'"])
+
+    def test_reads_near_the_new_writers_stay_allowed(self):
+        """T-568: a filter over a task file (perl/ruby -n, uniq INPUT, wget to stdout) and text that only
+        mentions a writer's name are reads."""
+        F = self.F
+        for cmd in [f"perl -ne 'print if /x/' {F}", f"cat {F}", f"ruby -ne 'puts $_' {F}", f"ruby -n -e 'puts $_' {F}",
+                    f"ruby -lne 'puts $_' {F}", f"uniq {F}", f"uniq -c {F} | head", f"uniq -f 2 {F}",
+                    f"uniq -c {F} 2>/dev/null", f"sort {F} | uniq -c | sort -rn", f"cut -d: -f1 {F} | sort | uniq -c",
+                    f"wget -qO- http://x | diff - {F}", f"wget -O - http://x | diff - {F}",
+                    f"wget --output-document=- http://x | diff - {F}", f"grep wget {F}", f"grep -n php {F}",
+                    f"grep deno {F}", f"grep -c bun {F}", f"ruby script.rb {F}", f"php script.php {F}",
+                    f"deno run x.ts {F}"]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.reason(cmd), "")
+
     def test_bulk_edits_that_name_only_the_state_folder_are_refused(self):
         self.assert_refused(["find tasks -name 'T-1-*' -exec sed -i 's/a/b/' {} +",
                              "grep -rl 'status: proposed' tasks | xargs sed -i 's/proposed/ready/'",
