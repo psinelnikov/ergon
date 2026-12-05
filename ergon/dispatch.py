@@ -121,6 +121,8 @@ def history_since(offset):
 # Invariant: an `offline` row counts only while it is the task's newest `offline`, `dispatched`,
 # `approved` or `status` row (offline_row()): its relaunch, a re-approval or a status a human set
 # (`ergon set`) retires it, and the next launch starts afresh on the kept branch.
+# Shared mode (T-561): the row, branch and worktree stay in this clone, so the park Note names it
+# (claims.hold_parked) and every other clone's dispatch leaves the task alone (claims.offline_hold).
 OFFLINE = "offline"  # the verdict, and the history event park_offline records
 
 OUTAGE_PROMPT = ("Your work on {id} during {what} stopped because dispatch couldn't reach the API ({text}). It "
@@ -1488,6 +1490,8 @@ def run_dispatch(args):
                           f"{_limits.clock(info['resets_at'])}")
                 elif verdict == OFFLINE:  # not a fault: back to ready, no diagnosis, no human task (T-552)
                     park_offline(t, info, wt, branch, pubs, tier, escalated=why1 if up else None)
+                    if claims:  # T-561: only this clone carries it on, from its branch and `offline` row
+                        _claims.hold_parked(t["id"])
                     print(f"  offline  {t['id']}  {_usage_limit.limit_step_text(info.get('step'))}: {why}; back to "
                           "ready with its branch, carried on once a probe reaches the API")
                 elif verdict in ("done", "review"):
@@ -2071,6 +2075,7 @@ def run_dispatch(args):
                                 lim = _tasks.limited(t)  # the usage limit stopped it and has reset
                                 mark = t.get(_usage_limit.LIMITED) if lim else None
                                 off = None if lim else offline_row(t)  # T-552: an API outage stopped its last run
+                                off_held = bool(claims and _claims.offline_hold(t))  # T-561: the claim releases it
                                 if claims:  # pushed ready -> doing before anything else
                                     lost = _claims.claim(t["id"], mark)
                                     if lost:
@@ -2089,14 +2094,14 @@ def run_dispatch(args):
                                     if why:
                                         skipped[t["id"]] = why
                                         print(f"  skipped  {t['id']}  {why.split(':')[0]}", flush=True)
-                                        _claims.unclaim(t["id"], answered, push=True, limited=mark)
+                                        _claims.unclaim(t["id"], answered, push=True, limited=mark, held=off_held)
                                         continue
                                 try:
                                     base, wt, branch, pubs = _worker.prepare(t, epics)
                                 except _gitops.GitError as err:
                                     skipped[t["id"]] = f"couldn't make a worktree: {err}"
                                     if claims:
-                                        _claims.unclaim(t["id"], answered, push=True, limited=mark)
+                                        _claims.unclaim(t["id"], answered, push=True, limited=mark, held=off_held)
                                     continue
                                 if not claims:
                                     _worker.put_status(t["id"], "doing", drop=("answered", _usage_limit.LIMITED))
