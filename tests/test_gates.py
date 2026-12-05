@@ -2848,6 +2848,36 @@ class TestTaskFileShellWrites(Project):
             with self.subTest(cmd=cmd):
                 self.assertNotIn(self.MSG, self.reason(cmd))
 
+    def test_walks_feeding_an_editor_from_the_project_root_are_refused(self):
+        """T-582: a walk from the project root that hands its files to an in-place editor through $(...),
+        `...` or a pipe into a loop reaches every task file, as `| xargs sed -i` does."""
+        self.assert_refused(["sed -i 's/a/b/' $(grep -rl x .)",
+                             "grep -rl x . | while read f; do sed -i 's/a/b/' \"$f\"; done",
+                             "sed -i 's/a/b/' \"$(grep -rl x .)\"", "sed -i 's/a/b/' `grep -rl x .`",
+                             "perl -pi -e 's/a/b/' $(find . -name 'T-1*')", "sed -i s/a/b/ $(rg -l x)",
+                             "sed -i s/a/b/ $(cd / && grep -rl x .)", "sed -i s/a/b/ $(grep -rl x . | sort)",
+                             "grep -rl x . | sort | while read -r f; do sed -i 's/a/b/' \"$f\"; done",
+                             "find . -name '*.md' | while IFS= read -r f; do perl -pi -e 's/a/b/' \"$f\"; done",
+                             "{ grep -rl x .; } | while read f; do sed -i s/a/b/ \"$f\"; done",
+                             "(grep -rl x .) | while read f; do sed -i s/a/b/ \"$f\"; done",
+                             "grep -rl x . | until ! read f; do sed -i s/a/b/ \"$f\"; done",
+                             "for f in $(grep -rl x .); do sed -i 's/a/b/' \"$f\"; done",
+                             "bash -c 'sed -i s/a/b/ $(grep -rl x .)'",
+                             "sh -c 'grep -rl x . | while read f; do sed -i s/a/b/ \"$f\"; done'"])
+
+    def test_walks_beside_an_editor_they_do_not_feed_stay_allowed(self):
+        """T-582: a walk of another folder feeding an editor, or a walk of `.` that feeds none."""
+        for cmd in ["sed -i 's/a/b/' $(grep -rl x src)", "grep -rn foo . && sed -i 's/a/b/' src/x.py",
+                    "grep -rl x src | while read f; do sed -i 's/a/b/' \"$f\"; done",
+                    "for f in $(grep -rl x src); do sed -i 's/a/b/' \"$f\"; done",
+                    "grep -rn foo .; cat list | while read f; do sed -i 's/a/b/' \"$f\"; done",
+                    "grep -rl x . | while read f; do echo \"$f\"; done", "sed -n 1p $(grep -rl x .)",
+                    "sed -i \"s/$(date +%Y)/x/\" src/x.py", "sed -i s/a/b/ $(cat list)",
+                    "while grep -rq x .; do sed -i s/a/b/ src/x.py; done",
+                    "for f in src/*.py; do sed -i s/a/b/ \"$f\"; done", "wc -l $(grep -rl x .)"]:
+            with self.subTest(cmd=cmd):
+                self.assertNotIn(self.MSG, self.reason(cmd))
+
     def test_text_it_cannot_read_does_not_crash_the_guard(self):
         """T-569: a crash fails open in a human's session and skips the rules after this one, so a NUL (realpath
         raises on it) or text nested past Python's stack is read as text the guard can't split."""
