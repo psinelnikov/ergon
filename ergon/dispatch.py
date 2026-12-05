@@ -811,13 +811,13 @@ def run_dispatch(args):
             info["round_cost"] = round_cost
             with live_lock:
                 live[t["id"]] = info["cost"]
-            if isinstance(fixable, dict):  # the reviewer hit the usage limit: park, to review again
+            if isinstance(fixable, dict) and "limited" in fixable:  # the reviewer hit the usage limit: park, to review again
                 info.update(limited=fixable["limited"], step="review", kind=None, fixing=None,
                             vfixes=vfixes, vetoes=list(vetoes))
                 return "limited", failed
-            if failed and fixable is False and _limits.unreachable_text(failed):
-                # the reviewer couldn't reach the API: no verdict on the branch, so park to review again (T-552)
-                info.update(offline={"text": failed[:200]}, step="review", kind=None, fixing=None,
+            if isinstance(fixable, dict):
+                # the reviewer couldn't reach the API: no verdict on the branch, so park to review again (T-552, T-558)
+                info.update(offline=fixable["offline"], step="review", kind=None, fixing=None,
                             vfixes=vfixes, vetoes=list(vetoes))
                 return OFFLINE, failed
             if not failed:

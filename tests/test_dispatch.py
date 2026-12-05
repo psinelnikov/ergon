@@ -3090,6 +3090,7 @@ class TestApiOutage(DispatchProject):
         (off,) = self.rows("offline")
         self.assertEqual(off["step"], "review")
         self.assertEqual(self.rows("blocked"), [])
+        self.assertEqual([r["verdict"] for r in self.rows("review")], ["offline"])  # T-558
         self.down.unlink()
         next_second()
         out = self.ergon("dispatch", "--ids", "T-001").stdout
