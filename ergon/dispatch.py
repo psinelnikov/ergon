@@ -804,7 +804,8 @@ def run_dispatch(args):
             if first:  # the pass on the merge already ran the gates
                 (failed, fixable), rcost, first = first, 0, None
             else:
-                closed = closed_hold(t)
+                # a pass after a fix round is a review round; the first pass is the original gate (T-507's)
+                closed = closed_hold(t) if vfixes > vstart or vetoes else None
                 if closed:
                     return closed
                 held = outage_hold(info) if reviewed else None
