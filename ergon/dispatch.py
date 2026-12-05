@@ -830,7 +830,8 @@ def run_dispatch(args):
                 v, w = until_done(t, base, wt, branch, pubs, v, w, info, tier=tier,
                                   extra=f"The round it stopped in was fixing:\n{failed}\n")
                 rnd, round_cost = info["rnd"], info["round_cost"]
-            if v == "done" and tips is not None and not verify:
+            # a check-and-report task's answer to a review is a new report, with nothing to commit (T-584)
+            if v == "done" and tips is not None and not verify and not _fix_rounds.report_only(t):
                 try:
                     if [_gitops.git("rev-parse", branch, cwd=r) for r in repos] == tips:
                         v, w = "blocked", f"worker said done but committed nothing on {branch} since the review"

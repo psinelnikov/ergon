@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
 import forkcli  # noqa: E402
 import test_shared  # noqa: E402  (a module, not its classes: their tests stay test_shared's)
-from test_ergon import DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_CLAUDE, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, has_pty, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
+from test_ergon import DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_CLAUDE, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, has_pty, has_repro_sandbox, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
 
 
 class TestDispatchHelp(Project):
@@ -3693,6 +3693,97 @@ class TestAsking(DispatchProject):
         self.assertEqual(self.status("T-001"), "dropped")
         self.assertNotRegex(self.text(), r"(?m)^asking:")
         self.ergon("check")
+
+
+REPORT_WORKER = r'''
+import json, os, subprocess, sys
+REAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude-real")
+if "--agent" in sys.argv and "review" not in sys.argv[sys.argv.index("--agent") + 1]:
+    for path in os.environ.get("REPORT_DIRTY", "").split(";"):  # a file left uncommitted
+        if path:
+            open(path, "a").write("left over\n")
+    if os.environ.get("REPORT_COMMIT"):  # a commit that cites no task, in that worktree
+        subprocess.run(["git", "-C", os.environ["REPORT_COMMIT"], "commit", "-q", "--allow-empty", "-m", "Uncited"],
+                       check=True)
+    print(json.dumps({"result": "checked, nothing to change\nRESULT: done", "session_id": "s-1",
+                      "total_cost_usd": 0.01}))
+    sys.exit()
+os.execv(REAL, [REAL] + sys.argv[1:])
+'''
+
+
+class TestReportOnly(DispatchProject):
+    """T-584: a check-and-report task (`report_only: yes`) whose worker commits nothing and says
+    RESULT: done finishes; any other task, or one leaving uncommitted changes or an uncited
+    commit, is still refused. The worker here (REPORT_WORKER) commits nothing."""
+
+    def setUp(self):
+        super().setUp()
+        bindir = Path(self.tmp.name) / "bin"
+        (bindir / "claude").rename(bindir / "claude-real")
+        (bindir / "claude").write_text(FAKE_SHEBANG + REPORT_WORKER)
+        (bindir / "claude").chmod(0o755)
+
+    def tips(self):
+        return [sh("git", "rev-parse", "main", cwd=where).stdout.strip() for where in (self.root, self.root / "pub" / "src")]
+
+    def task(self, report_only):
+        # it touches the companion too, so the task has a companion worktree (pub/src) as well
+        self.ergon("new", "task", "Check the thing", "--tier", "sonnet", "--touches", "acme/public")
+        f = self.task_file("T-001")
+        stamp(f)
+        if report_only:
+            f.write_text(f.read_text().replace("\ntier:", "\nreport_only: yes\ntier:", 1))
+        return self.tips()
+
+    def test_a_report_only_task_finishes_without_a_commit(self):
+        before = self.task(report_only=True)
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertIn("merged into main", out)
+        self.assertEqual(self.tips(), before)  # nothing landed, in either repo
+        self.assertNotIn("task/T-001", sh("git", "branch", "--list", "task/T-001", cwd=self.root).stdout)
+        self.assertFalse((self.root / ".claude" / "worktrees" / "T-001").exists())
+
+    def test_an_ordinary_task_without_a_commit_is_refused(self):
+        self.task(report_only=False)
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertIn("worker said done but no commit on task/T-001 cites T-001", self.task_file("T-001").read_text())
+
+    def check_refused(self, want, **env):
+        self.task(report_only=True)
+        self.env.update(env)
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertIn(want, self.task_file("T-001").read_text())
+
+    def test_report_only_still_refuses_uncommitted_changes(self):
+        self.check_refused("worker said done but left uncommitted changes in", REPORT_DIRTY="README.md")
+
+    def test_report_only_still_refuses_uncommitted_changes_in_a_nested_worktree(self):
+        self.check_refused("left uncommitted changes in", REPORT_DIRTY=os.path.join("pub", "src", "README.md"))
+        self.assertIn(os.path.join("pub", "src"), self.task_file("T-001").read_text())
+
+    def test_report_only_still_needs_a_commit_it_lands_to_cite_it(self):
+        self.check_refused("worker said done but no commit on task/T-001 cites T-001", REPORT_COMMIT=".")
+
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
+    def test_report_only_answers_a_review_fail_with_a_new_report(self):
+        # its fix round commits nothing either: that's no "committed nothing since the review" block
+        # (a fail goes to a fix round only with a REPRO that fails on the tip)
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('review = ["sonnet"]\n' + cfg.read_text())
+        self.env.update(FAKE_REVIEWS="REPRO: false\nREVIEW: fail — the report skips the edge case|REVIEW: pass")
+        before = self.task(report_only=True)
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertIn("the report skips the edge case", out)
+        self.assertEqual(self.tips(), before)
+
+    def test_report_only_refuses_an_uncited_companion_commit(self):
+        self.check_refused("worker said done but no commit on task/T-001 cites T-001",
+                           REPORT_COMMIT=os.path.join("pub", "src"))
 
 
 class TestDispatchStatus(DispatchProject):

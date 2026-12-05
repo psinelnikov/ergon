@@ -20,7 +20,7 @@ from . import worker as _worker
 def done_checks(t, base, wt, branch, pubs):
     """A worker's done claim holds: no uncommitted changes in its worktrees, each gitlink it has a
     worktree of bumped to that worktree's tip (gitlink_problem), and a commit on the branch cites
-    the task. None, or why not. Raises GitError."""
+    the task, or a report_only task committed nothing. None, or why not. Raises GitError."""
     for tree in [pub for _, pub in pubs]:
         if _gitops.dirty_paths(tree):
             return f"worker said done but left uncommitted changes in {tree}"
@@ -31,9 +31,27 @@ def done_checks(t, base, wt, branch, pubs):
     if _gitops.dirty_paths(wt):
         return f"worker said done but left uncommitted changes in {wt}"
     msgs = _gitops.git("log", "--format=%B%x1e", f"{base}..{branch}", raw=True)
-    if not re.search(rf"\b{t['id']}\b", msgs):
+    if not re.search(rf"\b{t['id']}\b", msgs) and not reported_without_commits(t, msgs, branch, pubs):
         return f"worker said done but no commit on {branch} cites {t['id']}"
     return None
+
+
+def report_only(t):
+    """Is t a check-and-report task, one whose work is its report and may commit nothing (its own
+    `report_only: yes`, T-584)?"""
+    return str(t.get("report_only", "")).strip().lower() in _tasks.YES
+
+
+def reported_without_commits(t, msgs, branch, pubs):
+    """done_checks' one exception to "a commit on the branch cites the task" (T-584): a
+    report_only task whose branch has nothing committed at all, `msgs` (its `base..branch` log)
+    empty and no commit on a companion's branch past that companion's trunk. Invariant: a branch
+    that does carry commits still needs one citing the task, so everything that lands is traced
+    to it; the empty branch lands as a no-op (merge_into). Uncommitted changes were refused
+    before this runs. Raises GitError."""
+    if msgs.strip() or not report_only(t):
+        return False
+    return not any(_gitops.git("rev-list", f"{c['trunk']}..{branch}", cwd=c["path"]) for c, _ in pubs)
 
 
 def gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd=None, evidence=None, prove=True,
