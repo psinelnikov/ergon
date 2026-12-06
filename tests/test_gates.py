@@ -2878,6 +2878,30 @@ class TestTaskFileShellWrites(Project):
             with self.subTest(cmd=cmd):
                 self.assertNotIn(self.MSG, self.reason(cmd))
 
+    def test_loops_fed_by_a_redirect_from_a_walk_of_the_project_root_are_refused(self):
+        """T-585: a process substitution or here-string on the loop's `done` hands the walk's files to the
+        editor in its body, as a pipe into the loop does."""
+        self.assert_refused(["while read f; do sed -i 's/a/b/' \"$f\"; done < <(grep -rl x .)",
+                             "while read f; do sed -i 's/a/b/' \"$f\"; done <<< \"$(grep -rl x .)\"",
+                             "while read f; do sed -i s/a/b/ \"$f\"; done <<< `grep -rl x .`",
+                             "while read -r f; do perl -pi -e 's/a/b/' \"$f\"; done < <(find . -name '*.md')",
+                             "while read f; do sed -i s/a/b/ \"$f\"; done < <(grep -rl x . | sort) | cat",
+                             "while read f; do sed -i s/a/b/ \"$f\"; done < <(cat $(grep -rl x .))",
+                             "until ! read f; do sed -i s/a/b/ \"$f\"; done 0< <(rg -l x)",
+                             "if true; then while read f; do sed -i s/a/b/ \"$f\"; done < <(grep -rl x .); fi",
+                             "bash -c 'while read f; do sed -i s/a/b/ \"$f\"; done < <(grep -rl x .)'"])
+
+    def test_loops_fed_by_a_redirect_from_another_walk_stay_allowed(self):
+        """T-585: a redirect feeding the loop from a walk of another folder, a loop that edits nothing, and a
+        process substitution after the loop that feeds it nothing."""
+        for cmd in ["while read f; do sed -i 's/a/b/' \"$f\"; done < <(grep -rl x src)",
+                    "while read f; do sed -i 's/a/b/' \"$f\"; done <<< \"$(grep -rl x src)\"",
+                    "while read f; do echo \"$f\"; done < <(grep -rl x .)",
+                    "while read f; do sed -i s/a/b/ \"$f\"; done < <(grep -rl x src); echo $(find .)",
+                    "while read f; do sed -i s/a/b/ \"$f\"; done < list; diff <(grep -rl x .) b"]:
+            with self.subTest(cmd=cmd):
+                self.assertNotIn(self.MSG, self.reason(cmd))
+
     def test_text_it_cannot_read_does_not_crash_the_guard(self):
         """T-569: a crash fails open in a human's session and skips the rules after this one, so a NUL (realpath
         raises on it) or text nested past Python's stack is read as text the guard can't split."""

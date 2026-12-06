@@ -4880,7 +4880,9 @@ def _editing_loops(cmds, top, levels):
     commands a pipe feeds one from), T-582: `grep -rl x . | sort | while read f; do sed -i … "$f"; done` hands
     the walk's files to sed as `| xargs sed -i` does. A pipeline is followed back from the loop over `|`, a
     { ...; } or loop block counting as one member; a (...) group piped in is the commands between the entry
-    ahead and the loop. The loop's condition and other commands run ahead of it with `;` or `&&` are no
+    ahead and the loop. T-585: the loop's closing entry counts as a loop too (its here-string's $(...),
+    `done <<< "$(grep -rl x .)"`, is among its words), and a process substitution on it (`done < <(grep -rl
+    x .)`) counts as piped in. The loop's condition and other commands run ahead of it with `;` or `&&` are no
     feed (`grep -rn foo .; cat list | while …` passes)."""
     at = {id(words): j for j, (words, _) in enumerate(cmds)}
     loops, piped = set(), set()
@@ -4892,12 +4894,24 @@ def _editing_loops(cmds, top, levels):
         opened = _shell_blocks(lvl)
         opener = {b[2]: b[1] for mine in opened for b in mine if b[2] is not None}
         for i, mine in enumerate(opened):
-            for _, _, end, word in mine:
-                end = len(lvl) - 1 if end is None else end
+            for _, _, closed, word in mine:
+                end = len(lvl) - 1 if closed is None else closed
                 if word not in LOOP_WORDS or not any(_edits_in_place(w[_command_head(w):])
                                                      for w, _, _ in lvl[i:end + 1]):
                     continue
                 loops.add(idx[i])
+                if closed is not None:
+                    # T-585: the loop's end entry (`done`) carries its redirects: a here-string's $(...) is
+                    # among its words (`done <<< "$(grep -rl x .)"`), so it counts as a loop entry, and a
+                    # process substitution (`done < <(grep -rl x .)`) is the (...) right after it, with no
+                    # operator between (after == "("). Its commands are the outermost level starting
+                    # there (a nested $(...) in it starts there too, shorter). The split text drops `<` and
+                    # `>`, so `done > >(…)` counts too: an over-read, as this rule prefers.
+                    loops.add(idx[end])
+                    if lvl[end][2] == "(":
+                        s = idx[end] + 1
+                        piped.update(range(s, s + max((len(f) for _, f in levels if f and at[id(f[0][0])] == s),
+                                                      default=0)))
                 p = i
                 while p > 0 and lvl[p][1] == "|" and lvl[p - 1][2] == "|":
                     p = opener.get(p - 1, p - 1)
@@ -4959,10 +4973,10 @@ def bulk_edit_reason(cmd, cwd):
     than under: `find . -name '*.py' -exec sed -i …` from the project root is refused, though its filter can't
     match a task file, and so is `cd src && find . -exec sed -i …` there (a `cd` may fail, _bulk_walks).
     A walk that feeds an editor itself (T-582: `sed -i x $(grep -rl y .)`, `grep -rl y . | while read f; do
-    sed -i x "$f"; done`) is refused alone, with no bulk edit; a walk beside an editor it doesn't feed
-    (`grep -rn foo . && sed -i x src/x.py`) passes. Known misses: a walk the shell starts elsewhere
+    sed -i x "$f"; done`, `… done < <(grep -rl y .)`, T-585) is refused alone, with no bulk edit; a walk
+    beside an editor it doesn't feed (`grep -rn foo . && sed -i x src/x.py`) passes. Known misses: a walk the shell starts elsewhere
     (`env -C / find . …`, `git ls-files`, `**` globs), a path in a variable (`f=$(grep -rl y .); sed -i x
-    $f`), a loop fed another way (`done < <(grep -rl y .)`, `done <<< "$(…)"`, a pipe into a (...) group),
+    $f`), a loop fed another way (a pipe into a (...) group, a redirect from a FIFO or file the walk wrote),
     and grep's or rg's default walk of "." behind a value option _SEARCH_*_VALUES lacks. Text it can't split passes:
     the shell can't run it either (an open quote, an unclosed paren, a NUL).
     Invariant: it never raises, so the rules after it in guard_reason still run (a crash fails open in a
