@@ -5,6 +5,7 @@ Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discove
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -85,6 +86,64 @@ class TestEpicBranch(Project):
         self.ergon("set", "T-002", "status=done")  # set has no dropped move (AGENT_MOVES); close does that
         self.assertIn("status: done", self.task_file("T-002").read_text())
         self.assertIn("status: done", next((self.root / "tasks/epics").glob("E-001-*/EPIC.md")).read_text())
+
+
+class TestWorktreeAddRetried(Project):
+    """T-643: a parallel `git worktree prune` can fail any `git worktree add` once."""
+
+    def failing_first_add(self):
+        """Put a git on PATH whose first `worktree add` dies. Returns its count of tries."""
+        bin_dir = Path(self.tmp.name) / "shim"
+        bin_dir.mkdir()
+        count = bin_dir / "adds"
+        shim = bin_dir / "git"
+        shim.write_text(f"""#!/bin/sh
+case " $* " in *" worktree add "*)
+    echo x >> "{count}"
+    if [ "$(wc -l < "{count}")" -le 1 ]; then
+        echo "fatal: could not open '.git/worktrees/x/locked' for writing" >&2
+        exit 128
+    fi ;;
+esac
+exec "{shutil.which("git")}" "$@"
+""")
+        shim.chmod(0o755)
+        self.env = dict(self.env, PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}")
+        return lambda: len(count.read_text().splitlines())
+
+    def python(self, code):
+        env = dict(self.env, PYTHONPATH=str(Path(ergon.__file__).resolve().parent.parent))
+        code = "from ergon import config, fill, shared\nconfig.configure()\n" + textwrap.dedent(code)
+        return subprocess.run([sys.executable, "-c", code], cwd=self.root, env=env, capture_output=True, text=True)
+
+    def test_opening_an_epic(self):
+        self.ergon("new", "epic", "Big thing")
+        approve_epic(self)
+        tries = self.failing_first_add()
+        self.ergon("start", "E-001")
+        self.assertEqual(tries(), 2)
+        self.assertTrue((self.root / ".claude" / "worktrees" / "E-001" / ".git").is_file())
+
+    def test_fill_checking_out_an_epic_branch(self):
+        sh("git", "branch", "epic/x", cwd=self.root)
+        tries = self.failing_first_add()
+        r = self.python("""
+            with fill.checkout_of("epic/x") as folder:
+                assert (folder / ".git").is_file()
+        """)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(tries(), 2)
+
+    def test_attaching_the_shared_state_worktree(self):
+        sh("git", "branch", "state-x", cwd=self.root)
+        tries = self.failing_first_add()
+        r = self.python("""
+            shared.branch = lambda: "state-x"
+            shared.attach(checkout=False)
+        """)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(tries(), 2)
+        self.assertEqual(sh("git", "branch", "--show-current", cwd=self.root / "tasks").stdout.strip(), "state-x")
 
 
 class TestEpicQuestions(Project):

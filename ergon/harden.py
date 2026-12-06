@@ -174,6 +174,13 @@ def add_worktree(path, branch, base, cwd=None):
     _tried(add)
 
 
+def add_retried(*args, cwd=None):
+    """`git worktree add *args` in the repo `cwd`, tried again as add_scratch is (the same prune
+    race). It removes nothing between tries, so it is safe where another process may be adding the
+    same path. Relies on git removing what its own failed add made."""
+    _tried(lambda _: _gitops.git("worktree", "add", *args, cwd=cwd))
+
+
 @contextmanager
 def scratch_tree(t, ref, kind="harden"):
     """A detached worktree of `ref` at <worktrees>/<ID>-<kind>, removed after."""

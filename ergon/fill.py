@@ -47,6 +47,7 @@ from . import config as _config
 from . import found as _found
 from . import gitops as _gitops
 from . import grade as _grade
+from . import harden as _harden
 from . import history as _history
 from . import serve as _serve
 from . import tasks as _tasks
@@ -360,7 +361,7 @@ def checkout_of(branch):
         return
     with tempfile.TemporaryDirectory(prefix="ergon-fill-") as tmp:
         wt = Path(tmp) / "checkout"
-        _gitops.git("worktree", "add", "--detach", "--quiet", str(wt), branch, cwd=_config.HOME)
+        _harden.add_retried("--detach", "--quiet", str(wt), branch, cwd=_config.HOME)
         try:
             yield wt
         finally:

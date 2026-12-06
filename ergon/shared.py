@@ -31,6 +31,7 @@ from pathlib import Path
 from . import config as _config
 from . import gates as _gates
 from . import gitops as _gitops
+from . import harden as _harden
 from . import tasks as _tasks
 
 COMMAND = None  # the CLI command running, named in state commit messages
@@ -1092,7 +1093,7 @@ def attach(checkout):
     spare = Path(tempfile.mkdtemp(prefix=".ergon-attach-", dir=_config.HOME))
     try:
         tmp = spare / _config.STATE.name
-        git("worktree", "add", "-q", "--no-checkout", str(tmp), branch(), cwd=_config.HOME)
+        _harden.add_retried("-q", "--no-checkout", str(tmp), branch(), cwd=_config.HOME)
         os.replace(tmp / ".git", _config.STATE / ".git")
     finally:
         shutil.rmtree(spare, ignore_errors=True)

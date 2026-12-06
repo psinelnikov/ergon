@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config as _config
+from . import harden as _harden
 from . import history as _history
 from . import shared as _shared
 from . import tasks as _tasks
@@ -213,7 +214,7 @@ def open_epic(e):
     where = worktrees().get(branch)
     if not where:
         where = _config.WORKTREES / e["id"]
-        git("worktree", "add", str(where), branch)
+        _harden.add_retried(str(where), branch)
         print(f"checked out {branch} at {where}")
     return Path(where)
 
