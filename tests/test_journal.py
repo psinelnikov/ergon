@@ -169,8 +169,13 @@ class TestJournalFinish(JournalMixin, Project):
 
     def test_missing_claude(self):
         self.epic_with_task()
-        env = dict(self.env, PATH=os.pathsep.join(dict.fromkeys(
-            os.path.dirname(p) for p in (shutil.which("git"), sys.executable))))
+        # A PATH of only git and python, as links in a bin dir of their own: their real dirs can hold a
+        # `claude` too (uv's ~/.local/bin has both python3.14 and claude), so listing those dirs isn't enough.
+        bindir = Path(self.tmp.name) / "bin-noclaude"
+        bindir.mkdir()
+        for name, target in (("git", shutil.which("git")), (Path(sys.executable).name, sys.executable)):
+            (bindir / name).symlink_to(target)
+        env = dict(self.env, PATH=str(bindir))
         self.assertIsNone(shutil.which("claude", path=env["PATH"]))
         r = self.ergon("finish", "E-001", env=env)
         self.assertEqual(r.returncode, 0)
