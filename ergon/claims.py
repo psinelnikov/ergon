@@ -308,7 +308,9 @@ def release_breakdown(eid, mine, push=False):
 # A diagnosis (T-337) is claimed the same way (T-373): `diagnosing: <user>@<host> until <UTC deadline>
 # (<nonce>)` on the blocked task, pushed before the opus call and taken off when it ends, however it
 # ends. Task files merge every field three-way (shared.merge_item), so this one is compare-and-set as
-# the breakdown claim is: two claims from one tip both change it, and the remote's stands. While the
+# the breakdown claim is: two claims from one tip both change it, and the remote's stands. A claim the
+# remote took and released since this clone's fetch counts too (T-628, shared.claims_cycled), though
+# the remote's tip shows no claim, so the push races only a fetch, never a whole dispatch. While the
 # claim is held, no other dispatcher (another clone, or another dispatch in this checkout) starts a
 # diagnosis of the task. Once it ends, the `diagnosed` history row keeps this checkout from doing that
 # block again; another clone's history has its own blocks. In local mode (T-377) the claim is the same
