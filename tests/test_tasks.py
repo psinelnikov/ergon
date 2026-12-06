@@ -3005,6 +3005,28 @@ class TestCommonMarkHeadings(unittest.TestCase):
         self.assertTrue(tasks.html_left_open("<pre\x0c\n## Notes\n"))
         self.assertFalse(tasks.html_left_open("<pre\x0c\n## Notes\n</pre>\n"))
 
+    def test_a_heading_is_one_to_cmark_with_a_vertical_tab_or_form_feed_after_a_list_marker(self):
+        # T-591: cmark (blocks.c, parse_list_marker) takes cmark_isspace after a list marker, so `-\fa`
+        # opens an item whose content column is 2; the spec, pandoc and commonmark.js need a space or
+        # a tab, so to them `-\fa` is a paragraph and the fence below it is top-level. In cmark's
+        # reading the indented fence is in the item, the column 0 one opens a top-level fence, and
+        # `## Notes` is text in it. Not checked with cmark here (this machine has no cmark).
+        from ergon import tasks
+        f = "```"
+        for marker in ("-\f", "-\v", "*\f", "+\v", "1.\v", "1.\f", "1)\v"):
+            pad = " " * len(marker)
+            with self.subTest(marker=marker):
+                doc = f"{marker}a\n\n{pad}{f}\nx\n{f}\n## Notes\nhidden\n{f}"
+                self.assertEqual(self.names(doc), [])
+                self.assertIn("hidden", tasks.without_notes("## What\nDo it.\n" + doc + "\n"))
+                # the column 0 fence runs to the end in cmark's reading only
+                self.assertTrue(tasks.fence_left_open(f"{marker}a\n\n{pad}{f}\nx\n{f}\n"))
+        # with a space after the marker every reading is cmark's reading of `-\fa`
+        self.assertEqual(self.names(f"- a\n\n  {f}\nx\n{f}\n## Notes"), [])
+        # not whitespace to cmark either: \x1c leaves `-\x1ca` a paragraph to all of them
+        self.assertEqual(self.names(f"-\x1ca\n\n  {f}\nx\n{f}\n## Notes"), ["notes"])
+        self.assertFalse(tasks.fence_left_open(f"-\x1ca\n\n  {f}\nx\n{f}\n"))
+
     def test_the_html_start_readings_agree_on_lines_without_other_whitespace(self):
         # _readers adds the cmark and commonmark.js readings only for a line with an _HTML_PARTS
         # character: on every other line all three tables match alike

@@ -399,8 +399,12 @@ _HTML_START = _html_start(r" \t", r" \t", r"""^ \t"'=<>`""")
 _HTML_START_CMARK = _html_start(r" \t\v\f", r"\t\f ", r"""^ \t\v\f"'=<>`""")
 _JS_SPACE = r" \t\v\f   -     　﻿"
 _HTML_START_JS = _html_start(_JS_SPACE, _JS_SPACE, r"""^"'=<>`\x01-\x20""")
+_CMARK_MARKER_SPACE = " \t\v\f"  # cmark_isspace less \r and \n, which no line holds (_body_lines)
 _HTML_PARTS = re.compile(r"[\x01-\x08\x0b-\x1f   -     　﻿]")
-_HTML_END = (None, re.compile(r"</(?:pre|script|style|textarea)>", re.I | re.A), re.compile(r"-->"),
+# _readers adds cmark's reading only for a line with an _HTML_PARTS character: every character cmark
+# takes after a list marker and the others don't must be one
+assert all(c in " \t" or _HTML_PARTS.match(c) for c in _CMARK_MARKER_SPACE)
+_HTML_END = (None,re.compile(r"</(?:pre|script|style|textarea)>", re.I | re.A), re.compile(r"-->"),
              re.compile(r"\?>"), re.compile(r">"), re.compile(r"\]\]>"))
 # A link reference definition's parts, read from a paragraph's text (its lines, leading spaces off,
 # each ended by \n): `[label]:`, then a destination, then an optional title, then the line's end.
@@ -489,10 +493,17 @@ class _Reader:
     later blocks differently, so headings asks both.
 
     html: which whitespace an HTML block's start tag takes (_HTML_START, the spec's and pandoc's,
-    _HTML_START_CMARK or _HTML_START_JS)."""
+    _HTML_START_CMARK or _HTML_START_JS).
 
-    def __init__(self, lazy7=False, html=_HTML_START):
+    marker_space: the characters that may follow a list marker, besides the line's end (T-591). The
+    spec, pandoc and commonmark.js (blocks.js, parseListMarker): a space or a tab. cmark
+    (blocks.c, parse_list_marker): cmark_isspace, which also takes \\v and \\f (_CMARK_MARKER_SPACE).
+    Either way only spaces and tabs count toward the item's content column, so `-\\fa` is an item
+    whose content column is 2 and whose paragraph starts with the \\f."""
+
+    def __init__(self, lazy7=False, html=_HTML_START, marker_space=" \t"):
         self.open, self.lazy7, self.html = [_Open("document")], lazy7, html
+        self.marker_space = marker_space
 
     def line(self, ln):
         self.ln, self.offset, self.column, self.top_atx = ln, 0, 0, False
@@ -695,7 +706,8 @@ class _Reader:
             if not m or (container.kind == "paragraph" and int(m.group(1)) != 1):
                 return None
             key, n = m.group(2), m.end() - i
-        if ln[i + n:i + n + 1] not in ("", " ", "\t"):
+        after = ln[i + n:i + n + 1]
+        if after and after not in self.marker_space:
             return None
         if container.kind == "paragraph" and not ln[i + n:].strip(" \t"):
             return None  # an empty item can't interrupt a paragraph
@@ -757,8 +769,9 @@ def headings(lines):
     Where pandoc parts from cmark and commonmark.js on a lazy line (_Reader's lazy7), a line is a
     heading only if it is one in both readings. Where cmark or commonmark.js take whitespace other
     than spaces and tabs in an HTML block's start tag (`<div` then a form feed, T-573), a line is a
-    heading only if it is one in their readings too. Only pandoc's reading is tested against a
-    real reader."""
+    heading only if it is one in their readings too, and so where cmark takes a \\v or \\f after a
+    list marker (`-\\fa` opens an item, T-591). Only pandoc's reading is tested against a real
+    reader."""
     lines = list(lines)
     readers = _readers(lines)
     for l in lines:
@@ -768,16 +781,18 @@ def headings(lines):
 
 
 def _readers(lines):
-    """A _Reader for each reading of lines headings takes. Every reading parts from the first only
-    where a line opens an HTML block, which starts with `<`, so lines with no `<` need one. The
-    cmark and commonmark.js ones part from it only on a line with an _HTML_PARTS character, so
-    lines with none need no more than it and pandoc's. Each reading only adds: a reader more
-    reads no more headings, so a digest covers no less text."""
-    if not any("<" in l for l in lines):
-        return (_Reader(),)
-    readers = (_Reader(lazy7=False), _Reader(lazy7=True))
+    """A _Reader for each reading of lines headings takes. pandoc's (lazy7) parts from the first
+    only where a line opens an HTML block, which starts with `<`, so lines with no `<` don't need
+    it. The cmark and commonmark.js ones part from the first only on a line with an _HTML_PARTS
+    character: in an HTML block's start tag, or (cmark's) a \\v or \\f right after a list marker
+    (T-591), both in _HTML_PARTS; so lines with none don't need them. Each reading only adds: a
+    reader more reads no more headings, so a digest covers no less text."""
+    readers = (_Reader(),)
+    if any("<" in l for l in lines):
+        readers += (_Reader(lazy7=True),)
     if any(_HTML_PARTS.search(l) for l in lines):
-        readers += (_Reader(html=_HTML_START_CMARK), _Reader(html=_HTML_START_JS))
+        readers += (_Reader(html=_HTML_START_CMARK, marker_space=_CMARK_MARKER_SPACE),
+                    _Reader(html=_HTML_START_JS))
     return readers
 
 
