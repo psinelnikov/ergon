@@ -2393,6 +2393,51 @@ class TestGitlink(DispatchProject):
     def new(self, title, touches, tier="haiku"):
         self.ergon("new", "task", title, "--tier", tier, "--touches", touches)
 
+    def failing_adds(self, fails):
+        """T-638: a git whose first `fails` task-branch adds in each repo die as a parallel prune
+        makes them, leaving the new branch and a half-made directory. Returns its count of tries."""
+        count = Path(self.tmp.name) / "adds"
+        count.mkdir()
+        real = shutil.which("git")
+        shim = Path(self.tmp.name) / "bin" / "git"
+        shim.write_text(f"""#!/bin/sh
+# -C <repo> worktree add [-b] ...
+case "$3 $4 $*" in "worktree add "*task/T-001*)
+    log="{count}/$(basename "$2")"
+    echo x >> "$log"
+    if [ "$(wc -l < "$log")" -le {fails} ]; then
+        if [ "$5" = -b ]; then "{real}" -C "$2" branch "$6" "$8"; path="$7"; else path="$5"; fi
+        mkdir -p "$path" && echo junk > "$path/half-made"
+        echo "fatal: could not open '.git/worktrees/T-001/locked' for writing" >&2
+        exit 128
+    fi ;;
+esac
+exec "{real}" "$@"
+""")
+        shim.chmod(0o755)
+        return lambda: {f.name: len(f.read_text().splitlines()) for f in count.iterdir()}
+
+    def test_a_failing_task_or_companion_worktree_add_is_tried_again(self):
+        self.new("Docs", "app/docs/scripts/build.ts")
+        stamp(self.task_file("T-001"))
+        tries = self.failing_adds(1)
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual(tries(), {self.root.name: 2, "docs": 2})
+        self.assertTrue((self.docs / "T-001.txt").exists())
+
+    def test_a_worktree_add_never_deletes_files_that_were_already_there(self):
+        self.new("Docs", "app/docs/scripts/build.ts")
+        stamp(self.task_file("T-001"))
+        keep = self.root / ".claude" / "worktrees" / "T-001" / "keep.txt"
+        keep.parent.mkdir(parents=True)
+        keep.write_text("mine\n")
+        tries = self.failing_adds(99)
+        out = self.ergon("dispatch", check=False)
+        self.assertNotEqual(self.status("T-001"), "done", out.stdout)
+        self.assertGreater(tries()[self.root.name], 1)
+        self.assertEqual(keep.read_text(), "mine\n")
+
     def test_task_touching_a_gitlink_launches_and_lands_on_both_trunks(self):
         self.new("Docs", "app/docs/scripts/build.ts")
         stamp(self.task_file("T-001"))
