@@ -1,10 +1,12 @@
 # ergon: https://github.com/<you>/ergon. Paths are relative to this file (the main checkout).
-trunk = "main"                  # epics branch from and merge back into this
-state = "tasks"                 # task files: <state>/items, <state>/epics, dispatch logs <state>/runs
-worktrees = ".claude/worktrees" # one per started epic and per dispatched task
+trunk = "main"
+state = "tasks"
+worktrees = ".claude/worktrees"
 concepts = "concepts.toml"
-budget_cap = 100          # USD/24h, or "20%" of the 5-hour window
-worker_rules = ".ergon/WORKER.md" # inlined into every dispatched worker's prompt
+budget_cap = 200
+worker_rules = ".ergon/WORKER.md"
+follow_ups_default = ["bugfix", "refactor", "chore"]
+
 [gates]
 tests = ["tests/**"]
 runtime = "python3 tests/run_parallel.py"
@@ -12,8 +14,8 @@ protect = ["tests/run_parallel.py"]
 
 [standing]
 jobs = 3
+budget = 5
 interval = 30
-# budget = <usd per call>
 
 # An approval counts only if `ergon approve` signed it and the signature verifies
 # against the approvers file as committed on the trunk. The key needs a touch:
