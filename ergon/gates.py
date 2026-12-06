@@ -96,12 +96,16 @@ def setf(args):
             raise SystemExit(f"{args.id} is parked by the usage limit (`limited: {item['limited']}`): the next "
                              f"dispatch at or after the reset resumes it; a human's `ergon set {args.id} "
                              f"status=ready`, run in their own terminal, un-parks it now (`close` gives it up)")
+        released = is_task and key == "status" and val == "ready" and item.get("status") == "ready" and item.get("answered")
+        if released and in_agent_shell():  # T-574: releasing an answered task held elsewhere is a human's call
+            raise SystemExit(f"{args.id} is answered (`answered: {item['answered']}`): a human's `ergon set "
+                             f"{args.id} status=ready`, run in their own terminal, drops the mark")
         if is_task and key == "status" and _tasks.is_asking(item):
             raise SystemExit(f"{args.id} waits on an answer to its worker's question: a human runs "
                              f"`ergon answer {args.id}` in their own terminal (or `ergon close` to give it up)")
         if is_task and key == "accept" and val.lower() not in _tasks.YES:
             raise SystemExit("set can only turn `accept:` on (accept=yes); a human clears it by editing the file")
-        if is_task and key == "status":
+        if is_task and key == "status" and not released:
             if val not in _tasks.AGENT_MOVES.get(item["status"], set()):
                 raise SystemExit(f"{args.id}: {item['status']} -> {val} not allowed via set"
                                  + (" (needs human approve)" if item["status"] == "proposed" else "")
@@ -142,6 +146,13 @@ def setf(args):
     if unparked:
         _worker.add_note(item, f"un-parked from the usage limit (`limited: {unparked}`), now {new_status}",
                          who=f"set by {approver()}")
+    # T-574: a human's `status=ready` on a ready task with `answered:` drops the mark (the one move
+    # ready -> ready set allows); the answer stays in Notes, so any clone then starts the task afresh.
+    # Invariant: only a ready task gets here with the mark (check refuses it elsewhere).
+    freed = item.pop("answered", None) if is_task and new_status == "ready" and old_status == "ready" else None
+    if freed:
+        _worker.add_note(item, f"released from its answer (`answered: {freed}`): any clone may start it afresh",
+                         who=f"set by {approver()}")
     # only starting work is tied to the branch's checkout (T-451); un-parking is queue bookkeeping,
     # like `close`, and dispatch's own resume needs no checkout either (T-379)
     if epic and new_status == "doing" and not unparked:
@@ -159,6 +170,8 @@ def setf(args):
     if new_status and new_status != old_status:  # work moved outside dispatch leaves a row too
         _history.record("status", item, by=approver(), agent=in_agent_shell(),
                         **{"from": old_status, "to": new_status})
+    if freed:
+        print(f"{args.id}: dropped `answered: {freed}`; any clone may start it afresh")
     if unparked:
         print(f"{args.id}: un-parked from the usage limit (dropped `limited: {unparked}`); now {new_status}")
     if (epic and new_status == "done" and item["tier"] != "human"
