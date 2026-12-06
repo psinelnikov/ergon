@@ -38,6 +38,11 @@ and a `diagnosis_next` history row for it:
   follow_up_depth, approvals not signed or the category delegated, a Done when), as a worker's
   FOUND line is (found.file_found); otherwise its explanation says why. A block that
   depends on the blocked task, or on a task that leads back to it, is not filed (a cycle).
+  First found.arbitrate weighs it against the tracker (T-613): the exact same work as an open task
+  files nothing and the blocked task depends on that one instead (`joined` on the row); the same
+  work as a machine-filed task a human dropped files nothing (`suppressed`); a likely duplicate
+  (the same work as a done one, or a strong overlap with an open one) is filed `proposed` with the
+  candidates in its Notes (`held`), never approved by inheritance.
 - retry: the task goes blocked -> ready, only if its approval holds (tasks.approval_of) and, where
   approvals are signed, verifies; its brief digest is the one the approval recorded (the last
   `approved` row's `digest`, or for an approval from before rows held one the first launch's
@@ -688,30 +693,40 @@ def leads_to(start, target, tasks):
     return False
 
 
-def file_fix(t, b, epics, tasks):
-    """File a fix's checked TASK block as a follow-up of blocked task t, and make t depend on it.
-    Returns (id, status, why it isn't ready by inheritance or None). Caller holds the state lock."""
-    tid = _tasks.next_id(_config.ITEMS, "T")
+def fix_draft(t, b):
+    """The task a fix's checked TASK block files, as a dict with no id yet (arbitrate reads it)."""
     lens = _tasks.lens_section(*_tasks.parse_lens(b["options"])) if b.get("options") else ""
     body = (f"\n## What\n{b['what']}\n\n## Done when\n{b['done_when']}\n" + lens + "\n## Notes\n"
             + (f"{b['notes']}\n" if b.get("notes") else ""))
-    meta = {"id": tid, "title": b["title"], "tier": b["tier"], "category": b["category"], "status": "proposed",
+    return {"title": b["title"], "tier": b["tier"], "category": b["category"], "status": "proposed",
             "epic": t.get("epic") or "", "depends": list(b["depends"]), "touches": list(b["touches"]),
-            "source": t["id"], "created": _tasks.today(), "approved": "", "tier_why": b["tier_why"],
-            "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(b['title'])}.md", "_body": body}
+            "source": t["id"], "created": _tasks.today(), "approved": "", "tier_why": b["tier_why"], "_body": body}
+
+
+def file_fix(t, b, epics, tasks, a=None):
+    """File a fix's checked TASK block as a follow-up of blocked task t, and make t depend on it.
+    a: found.arbitrate's `hold` for it (T-613), or None: a held fix is filed proposed with a Notes
+    line naming the candidates, and never approved by inheritance. Returns (id, status, why it
+    isn't ready by inheritance or None). Caller holds the state lock."""
+    tid = _tasks.next_id(_config.ITEMS, "T")
+    meta = {"id": tid, **fix_draft(t, b), "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(b['title'])}.md"}
     _tasks.preset_follow_ups(meta)  # T-506: a fix block can be a feature
-    d = _tasks.decide_inheritance(meta, t, tasks)
-    if d.inherits:
+    held = a is not None and a.outcome == "hold"
+    d = None if held else _tasks.decide_inheritance(meta, t, tasks)
+    if held:
+        _worker.add_note(meta, _found.hold_note(a), who="diagnose")
+    elif d.inherits:
         meta["status"], meta["approved"] = "ready", d.stamp
     _tasks.dump(meta, _tasks.TASK_KEYS)
-    _history.record("created", meta, tier=meta["tier"], title=meta["title"], source=t["id"], by="diagnose")
-    if d.inherits:
+    _history.record("created", meta, tier=meta["tier"], title=meta["title"], source=t["id"], by="diagnose",
+                    **({"held": list(a.ids)} if held else {}))
+    if not held and d.inherits:
         _history.record("approved", meta, by="auto", tier=meta["tier"], category=meta["category"],
                         parent=t["id"], root=d.root, depth=d.depth, **d.record, **_weakening.approval_record(meta))
     cur = _tasks.load(_config.ITEMS)[t["id"]]
     cur["depends"] = list(cur.get("depends") or []) + [tid]
     _tasks.dump(cur, _tasks.TASK_KEYS)
-    return tid, meta["status"], None if d.inherits else d.explanation
+    return tid, meta["status"], _found.hold_note(a) if held else None if d.inherits else d.explanation
 
 
 def next_step(t, row, info, gate, epics):
@@ -731,11 +746,30 @@ def next_step(t, row, info, gate, epics):
                                                    "there is no next step") + "; it waits for a human")
     elif kind == "fix":
         b = info["block"]
+        # T-613: decided under the lock right before filing, against the tasks as they are now
+        a = _found.arbitrate(fix_draft(t, b), tasks, exclude=(tid,))
         if leads_to(b["depends"], tid, tasks):
             out["refused"] = f"its depends: ({', '.join(b['depends'])}) leads back to {tid}, a cycle"
             text = f"fix not filed — {out['refused']}; it waits for a human"
+        elif a.outcome == "suppress":
+            out.update(suppressed=a.ids[0], refused=a.why)
+            text = f"fix not filed — {a.why}; it waits for a human"
+        elif a.outcome == "join" and leads_to([a.ids[0]], tid, tasks):
+            out["refused"] = f"{a.why}, and {a.ids[0]} leads back to {tid}, a cycle"
+            text = f"fix not filed — {out['refused']}; it waits for a human"
+        elif a.outcome == "join":
+            # `filed` names the task tid now waits on, as for a filed fix: the board's next step reads it
+            jid = a.ids[0]
+            cur = _tasks.load(_config.ITEMS)[tid]
+            if jid not in (cur.get("depends") or []):
+                cur["depends"] = list(cur.get("depends") or []) + [jid]
+                _tasks.dump(cur, _tasks.TASK_KEYS)
+            out.update(joined=jid, filed=jid, status=tasks[jid].get("status"))
+            text = f"fix — joins {jid}, {a.why}: filed nothing; {tid} now depends on it"
         else:
-            fid, st, why = file_fix(t, b, epics, tasks)
+            fid, st, why = file_fix(t, b, epics, tasks, a)
+            if a.outcome == "hold":
+                out["held"] = list(a.ids)
             out.update(filed=fid, status=st, **({"not_auto": why} if why else {}))
             text = (f"fix — filed {fid} ({st}" + (", approved by inheritance" if st == "ready" else f": {why}")
                     + f"); {tid} now depends on it")

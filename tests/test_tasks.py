@@ -3521,10 +3521,12 @@ class TestInheritanceCallers(Project):
         no = T.Inheritance(T.NEEDS_HUMAN, (T.Reason("spy", "intent", "the seam says no"),), *[None] * 10)
         return mock.patch.object(T, "decide_inheritance", fn or (lambda *a, **kw: self.calls.append(a[0]["id"]) or no))
 
-    def file_found(self, **extra):
+    OTHER = ("Fix the parser", "it drops tabs")  # distinct work: the same FOUND line twice joins (T-613)
+
+    def file_found(self, title=FIX, why="y breaks", **extra):
         t = T.load(C.ITEMS)["T-001"]
         extra = {"touches": ["a.py"], "done": ["ok"], "category": "bugfix", **extra}
-        return self.found.file_found(t, [(self.FIX, "y breaks", extra)], T.load(C.EPICS))
+        return self.found.file_found(t, [(title, why, extra)], T.load(C.EPICS))
 
     def test_found_lines(self):
         with self.seam(self.spy):
@@ -3533,7 +3535,7 @@ class TestInheritanceCallers(Project):
         self.assertIn("\napproved: auto bugfix follow-up of T-001 (root T-001, Tester 2026-01-01)\n",
                       self.task_file("T-002").read_text())
         with self.seam():
-            self.assertEqual(self.file_found(), [("T-003", self.FIX, "proposed")])
+            self.assertEqual(self.file_found(*self.OTHER), [("T-003", self.OTHER[0], "proposed")])
         self.assertEqual(self.status("T-003"), "proposed")  # needs_human is no ban: it waits, as filed
 
     def test_a_diagnosis_fix(self):
@@ -3557,7 +3559,7 @@ class TestInheritanceCallers(Project):
 
     def test_fills_second_chance(self):
         self.file_found(touches=[])
-        self.file_found(touches=[])
+        self.file_found(*self.OTHER, touches=[])
         self.assertEqual([self.status("T-002"), self.status("T-003")], ["proposed", "proposed"])
         self.calls.clear()
         with self.seam(self.spy):

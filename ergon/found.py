@@ -1,4 +1,5 @@
 """A worker's reply: its FOUND and DECIDED lines, and filing follow-up tasks from them."""
+import collections
 import re
 import subprocess
 
@@ -158,6 +159,159 @@ def parse_decided(text):
     return out
 
 
+# ---------- arbitrating a machine-filed follow-up against the tracker (T-613) ----------
+# One seam for every follow-up a machine files (a worker's FOUND line, a diagnosis's NEXT: fix, a
+# red-base gate fix, a blocked worker's human task): asked before an ID is allocated or inheritance
+# is considered, by a caller that holds the state lock, against the tasks as they are on disk then.
+# So a repeat filing (the next round of the same worker, a second diagnosis) sees the first one.
+# The outcomes:
+#   join      the same work as an open task: file nothing; the caller reuses that task.
+#   suppress  the same work as a machine-filed task a human dropped: file nothing.
+#   hold      maybe the same work (an exact match of a done machine-filed task, or a strong overlap
+#             with an open one): file it proposed, name the candidates, never approve it by inheritance.
+#   file      nothing like it: file it as before.
+# Invariants: deterministic (no LLM call: the lock is held); it never closes, rewrites or merges an
+# existing task; a join needs an exact match (normalized title, category, touches, What and Done
+# when; for a FOUND line that includes the task that found it, see norm_text), a hold needs the
+# same title or a shared touch plus HOLD_SIMILARITY of the words, and anything else files as
+# before. A false hold costs a human one review; a false join or auto-approval starts duplicate
+# work, so both need far more than a hold does.
+
+MACHINE_BY = ("found", "diagnose", "blocked")  # the `by` of a machine-filed task's `created` row
+CLOSED = ("done", "dropped")
+# Jaccard of title+What+Done-when words that holds a follow-up sharing a touch with an open task. Set
+# from this tracker on 2026-12-06: the duplicates T-604/T-608 scored 0.31 and T-595/T-597 0.37,
+# unrelated tasks sharing tests/test_dispatch.py 0.14; 55 of 64727 touch-sharing pairs reach 0.3.
+HOLD_SIMILARITY = 0.3
+_STOP = frozenset("the and for with this that from into when then than not but are was were its has have "
+                  "can does should would will been being any all one".split())
+
+Arbitration = collections.namedtuple("Arbitration", "outcome ids why")
+FILE = Arbitration("file", (), "")
+
+
+def machine_filed():
+    """IDs of the tasks a machine filed: those whose `created` history row is by MACHINE_BY."""
+    return {r.get("task") for r in _history.read() if r.get("event") == "created" and r.get("by") in MACHINE_BY}
+
+
+def norm_text(text):
+    """Text as exact identity compares it: what varies between two filings of the same work goes.
+    The run log of file_found's `Found by T-x while working it (<log>).` line goes but its T-x
+    stays (`<foundbyt589>` for T-589): the same FOUND line from the next round of the same worker
+    is the same work, from another task's worker a lookalike (same title: held, never joined). Other task and
+    epic IDs, dates, commit hashes, absolute paths and run logs become placeholders; case and
+    spacing are dropped. A relative repo path (ergon/found.py) stays: two fixes to different files
+    are different work."""
+    text = re.sub(r"Found by ([TE])-(\d+) while working it \([^)]*\)\.?", r"<foundby\1\2>", str(text or ""))
+    text = text.lower()
+    text = re.sub(r"\b[te]-\d+\b", "<id>", text)
+    text = re.sub(r"\b\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}(?::\d{2})?)?\b", "<date>", text)
+    text = re.sub(r"(?<![\w/.~-])~?/\S+", "<path>", text)  # absolute: worktrees, temp dirs, logs
+    text = re.sub(r"\S*\.(?:log|jsonl)\b\S*", "<path>", text)  # a run log, wherever it is
+    text = re.sub(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b", "<sha>", text)
+    return " ".join(text.split())
+
+
+def norm_title(title):
+    """A title as exact identity compares it: case, spacing and a trailing full stop dropped. IDs
+    and paths stay: `Fix T-1's X` and `Fix T-2's X` are different work."""
+    return " ".join(str(title or "").lower().split()).rstrip(".")
+
+
+def fingerprint(t):
+    """What makes two tasks the same work: normalized title, category, touches (as a set), What
+    and Done when. Notes, tier, status, source, depends and dates are left out."""
+    body = t.get("_body") or ""
+    return (norm_title(t.get("title")), str(t.get("category") or "").strip(),
+            tuple(sorted({str(x).strip() for x in t.get("touches") or [] if str(x).strip()})),
+            norm_text(_tasks.sections(body, "what")), norm_text(_tasks.sections(body, "done when")))
+
+
+def words(t):
+    """The content words of t's title, What and Done when, placeholders and stop words left out."""
+    body = t.get("_body") or ""
+    text = norm_text(" ".join((str(t.get("title") or ""), _tasks.sections(body, "what"),
+                               _tasks.sections(body, "done when"))))
+    return {w for w in re.findall(r"[a-z][a-z0-9_]{2,}", re.sub(r"<\w+>", " ", text)) if w not in _STOP}
+
+
+def overlap(d, x, dw):
+    """Why draft d plausibly is the same work as open task x (dw: d's words), or None. The same
+    title, or a shared touch and at least HOLD_SIMILARITY of their words in common. A shared touch
+    alone (one broad file two distinct fixes both edit) is not enough."""
+    if norm_title(d.get("title")) == norm_title(x.get("title")):
+        return "the same title"
+    shared = {str(s).strip() for s in d.get("touches") or []} & {str(s).strip() for s in x.get("touches") or []}
+    shared.discard("")
+    if not shared:
+        return None
+    xw = words(x)
+    sim = len(dw & xw) / len(dw | xw) if dw | xw else 0
+    if sim < HOLD_SIMILARITY:
+        return None
+    return f"shares {', '.join(sorted(shared))} and {sim:.0%} of its words"
+
+
+def arbitrate(draft, items, exclude=(), by_title=False):
+    """Decide draft (a task dict, its id unset or excluded) against items, the tasks loaded under
+    the state lock. exclude: IDs never to compare with (the task that found it, the blocked task a
+    fix is for). by_title: a red-base gate fix, whose body is a fresh log each time, joins an open
+    task of the exact same title and is never held (file_gate_fix's rule since before T-613).
+    Returns an Arbitration(outcome, ids, why); see the block comment above."""
+    skip = set(exclude) | {draft.get("id")}
+    tasks = [x for i, x in sorted(items.items()) if str(i).startswith("T-") and i not in skip]
+    open_ = [x for x in tasks if x.get("status") not in CLOSED]
+    if by_title:
+        same = [x for x in open_ if x.get("title") == draft.get("title")]
+        return Arbitration("join", (same[0]["id"],), "the same title") if same else FILE
+    fp, machine = fingerprint(draft), machine_filed()
+    same = [x for x in tasks if fingerprint(x) == fp]
+    live = [x for x in same if x.get("status") not in CLOSED]
+    if live:
+        x = live[0]
+        return Arbitration("join", (x["id"],), f"the same work as {x['id']} ({x.get('status')})")
+    dropped = [x["id"] for x in same if x.get("status") == "dropped" and x["id"] in machine]
+    if dropped:
+        return Arbitration("suppress", tuple(dropped), f"the same work as {', '.join(dropped)}, which a human dropped")
+    held, why = [], []
+    done = [x["id"] for x in same if x.get("status") == "done" and x["id"] in machine]
+    if done:
+        held += done
+        why.append(f"the same work as {', '.join(done)}, which is done (a stale duplicate, or a regression)")
+    dw = words(draft)
+    for x in open_:
+        w = overlap(draft, x, dw)
+        if w:
+            held.append(x["id"])
+            why.append(f"{x['id']}: {w}")
+    if held:
+        return Arbitration("hold", tuple(held), "; ".join(why))
+    return FILE
+
+
+def hold_note(a):
+    """The Notes line of a follow-up arbitrate held."""
+    return (f"possible duplicate of {', '.join(a.ids)} ({a.why}): held proposed for a human, and never "
+            "approved by inheritance, now or after fill")
+
+
+def reuse(t, title, a):
+    """file_found's join or suppress of t's FOUND line `title`: record it rather than file a
+    duplicate. A Notes line on t, a history row on the matched task, a printed line."""
+    eid = a.ids[0]
+    if a.outcome == "join":
+        note, event = f"found: {title} — {a.why}, so not filed again", "found_reused"
+    else:
+        note, event = f"found: {title} — not filed: {a.why}", "found_suppressed"
+    items = _tasks.load(_config.ITEMS)
+    cur = items[t["id"]]
+    _worker.add_note(cur, note, who="dispatch")
+    _tasks.dump(cur, _tasks.TASK_KEYS)
+    _history.record(event, items.get(eid) or {"id": eid}, source=t["id"], title=title, why=a.why, matched=list(a.ids))
+    print(f"  {'reused' if a.outcome == 'join' else 'skipped':8} {eid}  (found by {t['id']} again: {a.why})  {title}")
+
+
 def file_found(t, found, epics, vouch=True):
     """Create each FOUND line a worker emitted as a task: its TIER line's tier or the finder's, same epic and a
     source: of the task that found it. It is `proposed`, unless it is approved by inheritance from t
@@ -165,12 +319,13 @@ def file_found(t, found, epics, vouch=True):
     protected, within follow_up_depth; in a signed mode only when t's signed brief delegates its
     category in `follow_ups:`, T-486): then it is `ready` with an `auto …` stamp and an `approved`
     history row by auto (naming the delegated category and t's signed digest, in a signed mode). vouch=False files every one proposed (the run that found them
-    didn't finish done or held for accept, so no reviewer passed what it reported). Returns
-    [(id, title, status)]. Caller holds the state lock."""
+    didn't finish done or held for accept, so no reviewer passed what it reported). Each is
+    arbitrated first (T-613): a join or suppress files nothing (a Notes line on t, a `found_reused`
+    or `found_suppressed` history row on the task it matched, a printed line), and a hold files it
+    proposed whatever its category. Returns [(id, title, status)] of the tasks it filed. Caller
+    holds the state lock."""
     made = []
-    tasks = _tasks.load(_config.ITEMS) if vouch and found else {}
     for title, why, extra in found:
-        tid = _tasks.next_id(_config.ITEMS, "T")
         why = why[:1].upper() + why[1:] if why else ""
         if why and why[-1] not in ".!?":
             why += "."
@@ -179,7 +334,15 @@ def file_found(t, found, epics, vouch=True):
         body = _tasks.TASK_BODY.replace("## What\n", f"## What\n{what}\n", 1)
         if extra.get("done"):
             body = body.replace("## Done when\n", "## Done when\n" + "".join(f"- {d}\n" for d in extra["done"]), 1)
-        else:
+        # under the lock and right before this one's ID is allocated: a task this loop just filed counts
+        tasks = _tasks.load(_config.ITEMS)
+        a = arbitrate({"title": title, "category": extra.get("category") or "", "status": "proposed",
+                       "touches": extra.get("touches") or [], "_body": body}, tasks, exclude=(t["id"],))
+        if a.outcome in ("join", "suppress"):
+            reuse(t, title, a)
+            continue
+        tid = _tasks.next_id(_config.ITEMS, "T")
+        if not extra.get("done"):
             body = body.rstrip("\n") + "\n" + NO_DONE_WHEN_NOTE.format(id=tid) + "\n"
         feature = (extra.get("category") or "feature") == "feature"
         lens = extra.get("lens") or []
@@ -205,8 +368,10 @@ def file_found(t, found, epics, vouch=True):
         # T-498: a feature (CATEGORY feature or none) gets follow_ups_default; decide_inheritance below
         # never lets a feature inherit, so the field never lands on an auto stamp here
         _tasks.preset_follow_ups(meta)
-        d = _tasks.decide_inheritance(meta, t, tasks) if vouch else None
+        d = _tasks.decide_inheritance(meta, t, tasks) if vouch and a.outcome == "file" else None
         auto = d if d is not None and d.inherits else None
+        if a.outcome == "hold":
+            _worker.add_note(meta, hold_note(a), who="dispatch")
         if auto is not None:
             meta["status"], meta["approved"] = "ready", auto.stamp
             if not sized:  # nobody approves it, so nobody sizes it then
@@ -226,7 +391,9 @@ def file_found(t, found, epics, vouch=True):
         _tasks.dump(meta, _tasks.TASK_KEYS)
         # vouch: the finding run passed, so fill may ask decide_inheritance again if it later writes the touches
         # (inherit_after_fill).
-        _history.record("created", meta, tier=meta["tier"], title=title, source=t["id"], by="found", vouch=bool(vouch))
+        # held: inherit_after_fill reads it, so a held follow-up stays proposed after fill too
+        _history.record("created", meta, tier=meta["tier"], title=title, source=t["id"], by="found", vouch=bool(vouch),
+                        **({"held": list(a.ids)} if a.outcome == "hold" else {}))
         if auto is not None:
             _history.record("approved", meta, by="auto", tier=meta["tier"], category=meta["category"],
                             parent=t["id"], root=auto.root, depth=auto.depth, **auto.record,
@@ -241,9 +408,12 @@ def inherit_after_fill(tid):
     (the finding run was done or held, so a reviewer passed it): a vetoed or unfinished run's
     follow-ups stay proposed. The same tasks.decide_inheritance decides, so a protect hit or a depth past
     follow_up_depth still fails. Invariant: the auto stamp then attests touches fill guessed, which
-    no human or finder saw. Returns True when it went ready. Caller holds the state lock."""
-    if not any(r.get("event") == "created" and r.get("task") == tid and r.get("by") == "found"
-               and r.get("vouch") is True for r in _history.read()):
+    no human or finder saw. T-613: a follow-up file_found held (its `created` row names `held`) never
+    qualifies, and one that fill's touches now make overlap other work is held here: it is
+    arbitrated again first, and anything but `file` leaves it proposed with a Notes line naming the
+    candidates. Returns True when it went ready. Caller holds the state lock."""
+    created = [r for r in _history.read() if r.get("event") == "created" and r.get("task") == tid]
+    if not any(r.get("by") == "found" and r.get("vouch") is True and not r.get("held") for r in created):
         return False
     tasks = _tasks.load(_config.ITEMS)
     t = tasks.get(tid)
@@ -251,6 +421,13 @@ def inherit_after_fill(tid):
         return False
     parent = tasks.get(str(t.get("source") or "").strip())
     if not parent:
+        return False
+    a = arbitrate(t, tasks, exclude=(parent["id"],))
+    if a.outcome != "file":
+        if a.outcome != "hold":  # a join or suppress of a task already filed: a human closes one of them
+            a = a._replace(why=a.why + "; a human closes one of them")
+        _worker.add_note(t, hold_note(a), who="fill")
+        _tasks.dump(t, _tasks.TASK_KEYS)
         return False
     auto = _tasks.decide_inheritance(t, parent, tasks)
     if not auto.inherits:
@@ -274,19 +451,25 @@ def inherit_after_fill(tid):
 def file_human(t, why, epics, by="blocked", title=None):
     """A worker reported `RESULT: blocked` (or a diagnosis said `NEXT: replan`, by="diagnose"):
     file a proposed human-tier task for what it asked for and make the blocked task depend on it.
-    Caller holds the state lock."""
-    tid = _tasks.next_id(_config.ITEMS, "T")
+    An open task that is exactly the same (arbitrate's join: same title and What) is reused
+    instead: the blocked task depends on it. Caller holds the state lock."""
     title = title or (why if len(why) <= 100 else why[:97].rstrip() + "...")
     body = _tasks.TASK_BODY.replace("## What\n", f"## What\n{why}\n", 1)
-    meta = {"id": tid, "title": title, "tier": "human", "status": "proposed",
-            "epic": t.get("epic") or "", "depends": [], "touches": [],
-            "source": t["id"], "created": _tasks.today(), "approved": "", "tier_why": "",
-            "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
-    _tasks.dump(meta, _tasks.TASK_KEYS)
-    _history.record("created", meta, tier="human", title=title, source=t["id"], by=by)
+    a = arbitrate({"title": title, "touches": [], "_body": body}, _tasks.load(_config.ITEMS), exclude=(t["id"],))
+    if a.outcome == "join":  # only an exact open duplicate; anything else is filed as before
+        tid = a.ids[0]
+    else:
+        tid = _tasks.next_id(_config.ITEMS, "T")
+        meta = {"id": tid, "title": title, "tier": "human", "status": "proposed",
+                "epic": t.get("epic") or "", "depends": [], "touches": [],
+                "source": t["id"], "created": _tasks.today(), "approved": "", "tier_why": "",
+                "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
+        _tasks.dump(meta, _tasks.TASK_KEYS)
+        _history.record("created", meta, tier="human", title=title, source=t["id"], by=by)
     cur = _tasks.load(_config.ITEMS)[t["id"]]
-    cur["depends"] = list(cur.get("depends") or []) + [tid]
-    _tasks.dump(cur, _tasks.TASK_KEYS)
+    if tid not in (cur.get("depends") or []):
+        cur["depends"] = list(cur.get("depends") or []) + [tid]
+        _tasks.dump(cur, _tasks.TASK_KEYS)
     return tid, title
 
 
@@ -296,11 +479,9 @@ def file_gate_fix(t, layer, base, why, log, epics):
     dropped) is reused: the blocked task joins its dependents. Returns (id, title, new).
     Caller holds the state lock."""
     title = f"Make {layer} gate green on {base}"
-    items = _tasks.load(_config.ITEMS)
-    old = next((x for x in items.values() if x.get("title") == title
-                and x.get("status") not in ("done", "dropped")), None)
-    if old:
-        tid, new = old["id"], False
+    a = arbitrate({"title": title}, _tasks.load(_config.ITEMS), by_title=True)  # as before T-613: t itself counts
+    if a.outcome == "join":
+        tid, new = a.ids[0], False
     else:
         tid, new = _tasks.next_id(_config.ITEMS, "T"), True
         what = (f"The {layer} gate is red on {base} itself, found while working {t['id']}. "
