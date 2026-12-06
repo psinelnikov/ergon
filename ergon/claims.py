@@ -145,8 +145,8 @@ def release_text(tid, answered, offline=False):
         return (f"a human who deletes the `(held: …)` from the end of {tid}'s latest `dispatch: offline:` Note "
                 "and syncs lets any clone start it afresh")
     if answered:
-        return (f"a human who deletes the `answered:` line from {tid}'s file and syncs lets any clone start it "
-                "afresh (the answer stays in its Notes)")
+        return (f"a human's `ergon set {tid} status=ready` (then sync) lets any clone start it afresh "
+                "(it drops `answered:`; the answer stays in its Notes)")
     return f"a human's `ergon set {tid} status=ready` lets any clone start it afresh"
 
 

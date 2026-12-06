@@ -926,7 +926,7 @@ class TestDispatchClaims(Shared):
         self.assertEqual(self.status(self.b, "T-001"), "ready")
         self.assertEqual(self.a_commits(), commits)
         self.assertIn(f"held     T-001  held on ann@{self.host}: its worker asked there", r.stdout)
-        self.assertIn("deletes the `answered:` line from T-001's file and syncs", r.stdout)
+        self.assertIn("`ergon set T-001 status=ready` (then sync) lets any clone", r.stdout)
         self.assertIn(f"(held: ann@{self.host})", self.task(self.b, "T-001").read_text())  # its park Note
         return commits
 
@@ -961,8 +961,14 @@ class TestDispatchClaims(Shared):
 
     def test_an_answered_task_held_elsewhere_is_released_by_dropping_its_mark(self):
         self.asked_answered_and_skipped_by_b()
-        f = self.task(self.b, "T-001")  # the release B's scan named
-        f.write_text(re.sub(r"(?m)^answered: .*\n", "", f.read_text()))
+        r = self.ergon(self.b, "set", "T-001", "status=ready", env=dict(self.env_b, CLAUDECODE="1"), check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("is answered", r.stderr)  # an agent shell can't release it
+        r = self.ergon(self.b, "set", "T-001", "status=ready", env=self.env_b)  # the release B's scan named
+        self.assertIn("dropped `answered:", r.stdout)
+        self.assertNotIn("answered:", self.task(self.b, "T-001").read_text().partition("## Notes")[0])
+        r = self.ergon(self.b, "set", "T-001", "status=ready", env=self.env_b, check=False)  # nothing left to drop
+        self.assertNotEqual(r.returncode, 0)
         self.ergon(self.b, "sync", env=self.env_b)
         r = self.ergon(self.b, "dispatch", "--max", "6", env=self.env_b)
         self.assertIn("doing    T-001", r.stdout)
