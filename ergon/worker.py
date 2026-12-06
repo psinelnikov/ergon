@@ -243,10 +243,8 @@ def prepare(t, epics):
               f"re-cut it from {base}")
     if _gitops.worktrees().get(branch):
         wt = Path(_gitops.worktrees()[branch])
-    elif _gitops.branch_exists(branch):
-        _gitops.git("worktree", "add", str(wt), branch)
     else:
-        _gitops.git("worktree", "add", "-b", branch, str(wt), base)
+        _harden.add_worktree(wt, branch, base)
     pubs = []
     for c in _config.COMPANIONS:
         if not _nested.companion_touch(t, c):
@@ -260,10 +258,7 @@ def prepare(t, epics):
                            f"{c['path']} worktree remove {held}`, or switch that checkout off it) and dispatch again")
         if not held:
             pub.parent.mkdir(parents=True, exist_ok=True)
-            if _gitops.branch_exists(branch, c["path"]):
-                _gitops.git("worktree", "add", str(pub), branch, cwd=c["path"])
-            else:
-                _gitops.git("worktree", "add", "-b", branch, str(pub), c["trunk"], cwd=c["path"])
+            _harden.add_worktree(pub, branch, c["trunk"], cwd=c["path"])
         pubs.append((c, pub))
     return base, wt, branch, pubs
 
