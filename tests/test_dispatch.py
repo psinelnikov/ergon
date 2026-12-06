@@ -673,6 +673,12 @@ print("BASE", base, wt)
             self.assertEqual(parse_found(f"FOUND: {t}\nRESULT: done"), [], t)
         self.assertEqual(len(parse_found("FOUND: none\nFOUND: Real — why\nDONE WHEN: x")), 1)
 
+    def test_parse_found_ignores_no_found_lines_sentinel(self):
+        from ergon.found import parse_found
+        for t in ("No FOUND lines.", "no found line", "No FOUND lines. Nothing to file"):
+            self.assertEqual(parse_found(f"FOUND: {t}\nRESULT: done"), [], t)
+        self.assertEqual(len(parse_found("FOUND: No FOUND lines in the log parse — x\nDONE WHEN: y")), 1)
+
     def test_parse_found_ignores_no_op_sentinel_with_prose(self):
         # T-533 ended with this prose after `FOUND: none` and no em dash: it was filed as T-535
         from ergon.found import parse_found
@@ -3793,11 +3799,16 @@ class TestReportOnly(DispatchProject):
         # (a fail goes to a fix round only with a REPRO that fails on the tip)
         cfg = self.root / ".ergon.toml"
         cfg.write_text('review = ["sonnet"]\n' + cfg.read_text())
-        self.env.update(FAKE_REVIEWS="REPRO: false\nREVIEW: fail — the report skips the edge case|REVIEW: pass")
+        # FAKE_SEEN is how the fake reviewer counts its calls: without it every review is the first, and fails
+        self.env.update(FAKE_SEEN=str(Path(self.tmp.name) / "seen.jsonl"),
+                        FAKE_REVIEWS="REPRO: false\nREVIEW: fail — the report skips the edge case|REVIEW: pass")
         before = self.task(report_only=True)
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
-        self.assertIn("the report skips the edge case", out)
+        # dispatch's output names a fail's reason only when the task blocks; a done task's file keeps it
+        self.assertIn("opus: pass (round 2)", out)
+        self.assertIn("review passed in round 2, after 1 fix round(s): round 1: review (opus) failed: "
+                      "the report skips the edge case", self.task_file("T-001").read_text())
         self.assertEqual(self.tips(), before)
 
     def test_report_only_refuses_an_uncited_companion_commit(self):
@@ -4284,10 +4295,14 @@ class TestStanding(DispatchProject):
         env = dict(self.env, FAKE_SLEEP="1.5")  # a worker runs long enough to be running at --stop
         out = Path(self.tmp.name) / "shell.out"
         began = time.time()
+        # T-589: a terminal's shell dies of SIGHUP, but an ignored signal is inherited, and this suite can
+        # run under one that ignores it (a standing dispatch's gate: its supervisor sets SIG_IGN), where a
+        # non-interactive sh can't reset it. So the shell starts with SIGHUP back at its default, via exec.
+        dfl_hup = "import os, signal, sys; signal.signal(signal.SIGHUP, signal.SIG_DFL); os.execvp('sh', sys.argv[1:])"
         with open(out, "w") as f:  # a terminal's shell: it lives on after the command, as a person's does
-            shell = subprocess.Popen(["sh", "-c", '"$0" "$1" dispatch --standing; sleep 60', sys.executable,
-                                      str(ERGON)], cwd=self.root, env=env, stdout=f, stderr=subprocess.STDOUT,
-                                     start_new_session=True)
+            shell = subprocess.Popen([sys.executable, "-c", dfl_hup, "sh", "-c", '"$0" "$1" dispatch --standing; sleep 60',
+                                      sys.executable, str(ERGON)], cwd=self.root, env=env, stdout=f,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
         # T-431: bounds widened so a busy machine (another suite running) can't fail them; each wait
         # returns as soon as its event happens, so a quiet machine pays nothing extra
         self.wait_until(lambda: "standing dispatch started" in out.read_text(), "the launcher returning", secs=60)
@@ -4325,6 +4340,33 @@ class TestStanding(DispatchProject):
         self.assertEqual((rec["state"], rec["why"]), ("stopped", "--stop"), rec)
         self.assertIn("dispatch: stopped (--stop)", self.ergon("dispatch", "--status").stdout)
         self.assertIn("no standing dispatch runs", self.ergon("dispatch", "--stop").stdout)
+
+    def test_the_loop_starts_with_sighup_default_though_the_supervisor_ignores_it(self):
+        """T-604: an ignored signal is inherited through exec, so the supervisor's SIG_IGN must not reach the
+        loop (and through it the workers and gate runs). Invariant: supervisor SIG_IGN, loop SIG_DFL."""
+        pkg = self.pkg_copy()
+        seen = Path(self.tmp.name) / "hup"
+        seen.mkdir()
+        main = pkg / "__main__.py"  # each ergon process the copy starts records its disposition at startup
+        # the supervisor sets SIG_IGN inside main(), so record from a thread after a short delay
+        main.write_text(main.read_text().replace(
+            "from ergon.cli import main\n",
+            "from ergon.cli import main\nimport os, signal, threading, time\n"
+            f"_seen = {str(seen)!r}\n"
+            "def _rec():\n"
+            "    time.sleep(2)\n"
+            "    open(_seen + '/' + str(os.getpid()), 'w').write(str(signal.getsignal(signal.SIGHUP)))\n"
+            "threading.Thread(target=_rec, daemon=True).start()\n"))
+        r = subprocess.run([sys.executable, str(pkg), "dispatch", "--standing"], cwd=self.root, env=self.env,
+                           text=True, capture_output=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        sup = int(re.search(r"pid (\d+)", r.stdout)[1])
+        first = wait_dispatch_json(self.root, lambda x: x.get("mode") == "standing" and x.get("pid") != sup
+                                   and x["state"] == "running" and x.get("last_scan"), standing_proc(sup))
+        self.wait_until(lambda: (seen / str(sup)).exists() and (seen / str(first["pid"])).exists(),
+                        "both processes recording their SIGHUP")
+        self.assertEqual((seen / str(sup)).read_text(), str(signal.SIG_IGN))
+        self.assertEqual((seen / str(first["pid"])).read_text(), str(signal.SIG_DFL))
 
     def test_a_crashed_loop_restarts_until_restarts_in_a_row(self):
         r = self.ergon("dispatch", "--standing")

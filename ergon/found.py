@@ -21,8 +21,9 @@ FOUND_CATEGORIES = ("feature", "bugfix", "refactor", "chore")  # tasks.CATEGORIE
 
 # A FOUND title that says there is nothing to file: one of these words, alone or followed by sentence
 # punctuation (`none.`, `None. The note is covered…`), never followed by more words (`none of the
-# entries expire` is a real title). Invariant: a no-op title is matched on its first word only.
-NO_FOUND = re.compile(r"(?:none|nothing|n/a|no|-)(?=[.!?,;:]|$)", re.I)
+# entries expire` is a real title). Also the fixed phrase `No FOUND lines.` (T-570 wrote it as a
+# sentinel). Invariant: apart from that one phrase, a no-op title is matched on its first word only.
+NO_FOUND = re.compile(r"(?:none|nothing|n/a|no|-|no found lines?)(?=[.!?,;:]|$)", re.I)
 
 
 _LENS_LABELS = (("optimizes for", "optimizes"), ("gives up", "gives_up"), ("regret if", "regret"))
