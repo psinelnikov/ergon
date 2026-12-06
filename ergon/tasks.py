@@ -2536,6 +2536,16 @@ def review(args):
             print(f"         question {hid}: {tasks[hid]['title']}")
             print(f"         act: ergon reject {hid} --reason R  (drops the question; {t['id']} runs at the next "
                   f"dispatch)   or   ergon approve {hid}, do it, then close it")
+    # T-590: shared mode, limited or answered tasks parked on another clone (no other section lists them).
+    # Invariant: parked_elsewhere is None in local mode and for a task held here.
+    from . import claims as _claims  # claims imports this module: bind late
+    parked = sorted((t for t in tasks.values() if t["status"] != "review" and _claims.parked_elsewhere(t)),
+                    key=lambda t: id_key(t["id"]))
+    if parked:
+        print(f"\nHELD ON ANOTHER CLONE ({len(parked)}): parked there by the usage limit or an answer; "
+              f"only that clone's dispatch resumes each")
+        for t in parked:
+            print(line(t, tasks))
     held =sorted((t for t in tasks.values() if t["status"] == "review"), key=lambda t: id_key(t["id"]))
     if held:
         print(f"\nAWAITING ACCEPTANCE ({len(held)}): finished branches, not merged")
