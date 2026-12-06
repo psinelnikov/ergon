@@ -561,7 +561,10 @@ def stamp(path, record=True):
     text = path.read_text()
     text = re.sub(r"^status: proposed$", "status: ready", text, flags=re.M)
     text = re.sub(r"^approved:.*$", "approved: Tester 2026-01-01", text, flags=re.M)
-    path.write_text(text)
+    # Atomic (temp + os.replace): a running --watch dispatch must never read a truncated file (T-607).
+    tmp = path.with_name(path.name + ".stamp.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
     if record:
         hist_row(path, event="approved")
 
