@@ -323,6 +323,13 @@ def today():
 # fence, and a heading after it come back. Outside the gaps headings names (container blocks, HTML
 # blocks of types 3 to 7), each heading that comes back is one CommonMark reads, so the text that
 # leaves the digest is text a rendered brief shows under Notes.
+#
+# Other whitespace in an HTML start tag (T-573). cmark and commonmark.js open an HTML block at
+# `<div` then a form feed (commonmark.js also at `<x-foo>` then a vertical tab, U+00A0, ...), where
+# the spec and pandoc read a paragraph that a `## Notes` line ends. headings now reads such a line
+# as text, so the digest covers the text under it. Their readings only take headings away, and
+# only from a brief with a `<` and an _HTML_PARTS character (no task file in this repo had one),
+# so every other brief keeps its digest byte for byte.
 
 DIGEST_SECTIONS = ("what", "done when")
 # The person's answers (E-011). In the digest only when non-empty, so an epic signed before they
@@ -365,17 +372,39 @@ _HTML6 = ("address|article|aside|base|basefont|blockquote|body|caption|center|co
 # Type 7 takes any tag name: the spec leaves out pre, script, style and textarea, but cmark,
 # commonmark.js and pandoc read `</pre>` alone on its line as type 7 (`<pre>` is type 1 first).
 _TAG7 = r"[A-Za-z][A-Za-z0-9-]*"
-_ATTR = r"""[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^ \t"'=<>`]+|'[^']*'|"[^"]*"))?"""
-_HTML_START = (None,
-               re.compile(r"<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.I | re.A),
-               re.compile(r"<!--"),
-               re.compile(r"<\?"),
-               re.compile(r"<![A-Za-z]", re.A),
-               re.compile(r"<!\[CDATA\["),
-               re.compile(rf"</?(?:{_HTML6})(?:[ \t]|/?>|$)", re.I | re.A),
-               # a complete open or closing tag alone on its line; it can't interrupt a paragraph
-               re.compile(rf"(?:<{_TAG7}(?:{_ATTR})*[ \t]*/?>|</{_TAG7}[ \t]*>)[ \t]*$", re.I | re.A))
-_HTML_END = (None, re.compile(r"</(?:pre|script|style|textarea)>", re.I | re.A), re.compile(r"-->"),
+
+
+def _html_start(ws, trail, value):
+    """The start of an HTML block of each type, where a tag takes the characters ws as whitespace,
+    a type 7 tag may be followed by trail ones, and an unquoted attribute value is value ones."""
+    attr = rf"""[{ws}]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[{ws}]*=[{ws}]*(?:[{value}]+|'[^']*'|"[^"]*"))?"""
+    return (None,
+            re.compile(rf"<(?:pre|script|style|textarea)(?:[{ws}>]|$)", re.I | re.A),
+            re.compile(r"<!--"),
+            re.compile(r"<\?"),
+            re.compile(r"<![A-Za-z]", re.A),
+            re.compile(r"<!\[CDATA\["),
+            re.compile(rf"</?(?:{_HTML6})(?:[{ws}]|/?>|$)", re.I | re.A),
+            # a complete open or closing tag alone on its line; it can't interrupt a paragraph
+            re.compile(rf"(?:<{_TAG7}(?:{attr})*[{ws}]*/?>|</{_TAG7}[{ws}]*>)[{trail}]*$", re.I | re.A))
+
+
+# Whitespace in a start tag, three ways (T-573). The spec and pandoc: spaces and tabs. cmark
+# (scanners.re): spacechar `[ \t\v\f\r\n]`, but only `[\t\n\f ]` after a type 7 tag, and an unquoted
+# value stops at `[ \t\r\n\v\f]`. commonmark.js (common.js, blocks.js): JavaScript's \s (not
+# Python's: \x1c-\x1f and \x85 aren't in it, U+FEFF is), and an unquoted value stops at any of
+# \x01-\x20. Both turn NUL into U+FFFD first, so NUL is a value character to all three. A line
+# never holds \r or \n here (_body_lines). The three agree on a line with no _HTML_PARTS character.
+_HTML_START = _html_start(r" \t", r" \t", r"""^ \t"'=<>`""")
+_HTML_START_CMARK = _html_start(r" \t\v\f", r"\t\f ", r"""^ \t\v\f"'=<>`""")
+_JS_SPACE = r" \t\v\f   -     　﻿"
+_HTML_START_JS = _html_start(_JS_SPACE, _JS_SPACE, r"""^"'=<>`\x01-\x20""")
+_CMARK_MARKER_SPACE = " \t\v\f"  # cmark_isspace less \r and \n, which no line holds (_body_lines)
+_HTML_PARTS = re.compile(r"[\x01-\x08\x0b-\x1f   -     　﻿]")
+# _readers adds cmark's reading only for a line with an _HTML_PARTS character: every character cmark
+# takes after a list marker and the others don't must be one
+assert all(c in " \t" or _HTML_PARTS.match(c) for c in _CMARK_MARKER_SPACE)
+_HTML_END = (None,re.compile(r"</(?:pre|script|style|textarea)>", re.I | re.A), re.compile(r"-->"),
              re.compile(r"\?>"), re.compile(r">"), re.compile(r"\]\]>"))
 # A link reference definition's parts, read from a paragraph's text (its lines, leading spaces off,
 # each ended by \n): `[label]:`, then a destination, then an optional title, then the line's end.
@@ -461,10 +490,20 @@ class _Reader:
     lazy7: may a line that could be a lazy continuation of a paragraph still open an HTML block of
     type 7 (`- a` then `<x-foo>` in column 0)? cmark and commonmark.js say no (the line is paragraph
     text), pandoc's CommonMark reader says yes (the line opens the block). The two readings place
-    later blocks differently, so headings asks both."""
+    later blocks differently, so headings asks both.
 
-    def __init__(self, lazy7=False):
-        self.open, self.lazy7 = [_Open("document")], lazy7
+    html: which whitespace an HTML block's start tag takes (_HTML_START, the spec's and pandoc's,
+    _HTML_START_CMARK or _HTML_START_JS).
+
+    marker_space: the characters that may follow a list marker, besides the line's end (T-591). The
+    spec, pandoc and commonmark.js (blocks.js, parseListMarker): a space or a tab. cmark
+    (blocks.c, parse_list_marker): cmark_isspace, which also takes \\v and \\f (_CMARK_MARKER_SPACE).
+    Either way only spaces and tabs count toward the item's content column, so `-\\fa` is an item
+    whose content column is 2 and whose paragraph starts with the \\f."""
+
+    def __init__(self, lazy7=False, html=_HTML_START, marker_space=" \t"):
+        self.open, self.lazy7, self.html = [_Open("document")], lazy7, html
+        self.marker_space = marker_space
 
     def line(self, ln):
         self.ln, self.offset, self.column, self.top_atx = ln, 0, 0, False
@@ -623,7 +662,7 @@ class _Reader:
             if c == "<":
                 lazy = not self.lazy7 and not self.all_closed and self.open[-1].kind == "paragraph"
                 for t in range(1, 8):
-                    if _HTML_START[t].match(ln, i) and (t < 7 or (container.kind != "paragraph" and not lazy)):
+                    if self.html[t].match(ln, i) and (t < 7 or (container.kind != "paragraph" and not lazy)):
                         self._close_unmatched()
                         self._add("html").html = t
                         return 2
@@ -667,7 +706,8 @@ class _Reader:
             if not m or (container.kind == "paragraph" and int(m.group(1)) != 1):
                 return None
             key, n = m.group(2), m.end() - i
-        if ln[i + n:i + n + 1] not in ("", " ", "\t"):
+        after = ln[i + n:i + n + 1]
+        if after and after not in self.marker_space:
             return None
         if container.kind == "paragraph" and not ln[i + n:].strip(" \t"):
             return None  # an empty item can't interrupt a paragraph
@@ -727,9 +767,11 @@ def headings(lines):
     block quote line starts with `>`, a list item's lines are indented), so every ATX heading in
     column 0 is a top-level one, and one is text only inside a top-level fence or HTML block.
     Where pandoc parts from cmark and commonmark.js on a lazy line (_Reader's lazy7), a line is a
-    heading only if it is one in both readings. Only pandoc's is tested; cmark and commonmark.js
-    also take whitespace other than spaces and tabs in an HTML block's start tag, which _Reader
-    doesn't."""
+    heading only if it is one in both readings. Where cmark or commonmark.js take whitespace other
+    than spaces and tabs in an HTML block's start tag (`<div` then a form feed, T-573), a line is a
+    heading only if it is one in their readings too, and so where cmark takes a \\v or \\f after a
+    list marker (`-\\fa` opens an item, T-591). Only pandoc's reading is tested against a real
+    reader."""
     lines = list(lines)
     readers = _readers(lines)
     for l in lines:
@@ -739,13 +781,23 @@ def headings(lines):
 
 
 def _readers(lines):
-    """A _Reader for each reading of lines headings takes. The two lazy7 readings part only where a
-    line opens an HTML block of type 7, which starts with `<`, so lines with no `<` need one."""
-    return (_Reader(lazy7=False), _Reader(lazy7=True)) if any("<" in l for l in lines) else (_Reader(),)
+    """A _Reader for each reading of lines headings takes. pandoc's (lazy7) parts from the first
+    only where a line opens an HTML block, which starts with `<`, so lines with no `<` don't need
+    it. The cmark and commonmark.js ones part from the first only on a line with an _HTML_PARTS
+    character: in an HTML block's start tag, or (cmark's) a \\v or \\f right after a list marker
+    (T-591), both in _HTML_PARTS; so lines with none don't need them. Each reading only adds: a
+    reader more reads no more headings, so a digest covers no less text."""
+    readers = (_Reader(),)
+    if any("<" in l for l in lines):
+        readers += (_Reader(lazy7=True),)
+    if any(_HTML_PARTS.search(l) for l in lines):
+        readers += (_Reader(html=_HTML_START_CMARK, marker_space=_CMARK_MARKER_SPACE),
+                    _Reader(html=_HTML_START_JS))
+    return readers
 
 
 def _left_open(body, kind):
-    """Does a block of this kind ("fence" or "html") of body run to its end in either of headings'
+    """Does a block of this kind ("fence" or "html") of body run to its end in any of headings'
     readings? Only a fence, or an HTML block of types 1 to 5, does: a blank line ends types 6 and 7."""
     lines = _body_lines(body)
     readers = _readers(lines)
@@ -1792,7 +1844,9 @@ def line(t, tasks):
     flags = []
     if t.get("epic"):
         flags.append(t["epic"])
-    if who := held_elsewhere(t):
+    from . import claims as _claims  # claims imports this module: bind late
+    # review holds (held_elsewhere) and limited / answered parks (parked_elsewhere, T-575)
+    if who := held_elsewhere(t) or _claims.parked_elsewhere(t):
         flags.append(f"held on {who}")
     if t["status"] == "ready" and not deps_done(t, tasks):
         flags.append("waits on " + ",".join(d for d in t["depends"]
@@ -2534,6 +2588,16 @@ def review(args):
             print(f"         question {hid}: {tasks[hid]['title']}")
             print(f"         act: ergon reject {hid} --reason R  (drops the question; {t['id']} runs at the next "
                   f"dispatch)   or   ergon approve {hid}, do it, then close it")
+    # T-590: shared mode, limited or answered tasks parked on another clone (no other section lists them).
+    # Invariant: parked_elsewhere is None in local mode and for a task held here.
+    from . import claims as _claims  # claims imports this module: bind late
+    parked = sorted((t for t in tasks.values() if t["status"] != "review" and _claims.parked_elsewhere(t)),
+                    key=lambda t: id_key(t["id"]))
+    if parked:
+        print(f"\nHELD ON ANOTHER CLONE ({len(parked)}): parked there by the usage limit or an answer; "
+              f"only that clone's dispatch resumes each")
+        for t in parked:
+            print(line(t, tasks))
     held =sorted((t for t in tasks.values() if t["status"] == "review"), key=lambda t: id_key(t["id"]))
     if held:
         print(f"\nAWAITING ACCEPTANCE ({len(held)}): finished branches, not merged")

@@ -88,6 +88,131 @@ class TestDispatchInheritanceSeam(DispatchProject):
         self.assertIn(f"T-002: its `approved: auto …` stamp doesn't hold: {why}", r.stdout)
 
 
+class TestFoundArbitration(DispatchProject):
+    """T-613: a worker's FOUND line is arbitrated against the tracker (found.arbitrate) before an ID
+    is allocated: the same work as an open task joins it, as a dropped machine-filed one is
+    suppressed, as a done one or a strong overlap with an open one is held proposed."""
+    SIGHUP = ("Restore SIGHUP after the child exits — the handler stays SIG_IGN after a worker ends\n"
+              "TOUCHES: ergon/dispatch.py\nDONE WHEN: a dispatch after a child exit still stops on SIGHUP\n"
+              "CATEGORY: bugfix")
+
+    def again(self):
+        """Another round of T-001's worker: back to ready with its human task out of the way, dispatched."""
+        f = self.task_file("T-001")
+        f.write_text(re.sub(r"(?m)^depends:.*$", "depends: []", f.read_text().replace("status: blocked", "status: ready")))
+        return self.ergon("dispatch", "--ids", "T-001").stdout
+
+    def test_successive_rounds_of_one_worker_join_their_first_follow_up(self):
+        # T-604/T-606/T-608: three rounds of T-589 each filed the same SIGHUP fix; T-604 landed, the
+        # other two ran with nothing to commit and spawned cleanup tasks
+        self.ergon("new", "task", "Keep dispatch alive across SIGHUP", "--tier", "sonnet")
+        stamp(self.task_file("T-001"))
+        self.env.update(FAKE_FOUND=self.SIGHUP, FAKE_RESULT="RESULT: blocked — needs a hand")
+        self.ergon("dispatch", "--ids", "T-001")
+        self.assertEqual(self.status("T-002"), "proposed")  # the fix; T-003 the human task
+        out = self.again()  # round 2: the same line, with another run log
+        self.assertIn("reused   T-002  (found by T-001 again: the same work as T-002 (proposed))", out)
+        stamp(self.task_file("T-002"))  # a human approves it, as T-604 was
+        out = self.again()  # round 3
+        self.assertIn("reused   T-002  (found by T-001 again: the same work as T-002 (ready))", out)
+        self.assertEqual(sorted(p.name[:5] for p in (self.root / "tasks").rglob("T-*.md")), ["T-001", "T-002", "T-003"])
+        reused = [r for r in history(self.root) if r["event"] == "found_reused"]
+        self.assertEqual([(r["task"], r["source"]) for r in reused], [("T-002", "T-001")] * 2)
+        self.assertIn("found: Restore SIGHUP after the child exits — the same work as T-002 (ready), so not filed again",
+                      self.task_file("T-001").read_text())
+        # once T-002 is done, finding it again may be a regression: held proposed, never joined or approved
+        f = self.task_file("T-002")
+        f.write_text(f.read_text().replace("status: ready", "status: done"))
+        self.again()
+        text = self.task_file("T-004").read_text()
+        self.assertEqual(self.status("T-004"), "proposed")
+        self.assertIn("possible duplicate of T-002 (the same work as T-002, which is done (a stale duplicate, or a "
+                      "regression)): held proposed for a human", text)
+        [created] = [r for r in history(self.root) if r["event"] == "created" and r["task"] == "T-004"]
+        self.assertEqual(created["held"], ["T-002"])
+
+    # ---------- in-process: file_found from a finished (vouched) run ----------
+
+    def setUp(self):
+        super().setUp()
+        from ergon import config, found, tasks
+        self.C, self.F, self.T = config, found, tasks
+
+    def source(self, title="Source"):
+        self.ergon("new", "task", title, "--tier", "sonnet", "--touches", "src.py")
+        tid = max(p.name[:5] for p in (self.root / "tasks").rglob("T-*.md"))
+        stamp(self.task_file(tid))
+        self.C.configure(self.root)
+        return tid
+
+    def file(self, src, *found):
+        """file_found from task src's finished run: each found is (title, why, touches, done)."""
+        t = self.T.load(self.C.ITEMS)[src]
+        lines = [(ti, why, {"touches": list(tou), "done": [done], "category": "bugfix", "log": f"runs/{src}-{n}.log"})
+                 for n, (ti, why, tou, done) in enumerate(found)]
+        return self.F.file_found(t, lines, self.T.load(self.C.EPICS))
+
+    def set_status(self, tid, st):
+        f = self.task_file(tid)
+        f.write_text(re.sub(r"(?m)^status:.*$", f"status: {st}", f.read_text(), count=1))
+
+    FIX = ("Keep tabs in the parser", "the parser drops tabs", ["ergon/tasks.py"], "a tab survives a round trip")
+
+    def test_the_same_line_twice_in_one_reply_files_once(self):
+        # the decision is made again right before each task is written: one filed a moment ago counts
+        src = self.source()
+        self.assertEqual(self.file(src, self.FIX, self.FIX), [("T-002", self.FIX[0], "ready")])
+        self.assertFalse(list((self.root / "tasks").rglob("T-003-*.md")))
+        self.assertEqual(self.file(src, self.FIX), [])  # and a repeat call (the next round) joins it too
+        self.assertEqual(len([r for r in history(self.root) if r["event"] == "found_reused"]), 2)
+
+    def test_the_same_line_as_a_dropped_follow_up_is_suppressed(self):
+        src = self.source()
+        self.file(src, self.FIX)
+        self.set_status("T-002", "dropped")
+        self.assertEqual(self.file(src, self.FIX), [])
+        self.assertFalse(list((self.root / "tasks").rglob("T-003-*.md")))
+        self.assertIn("found: Keep tabs in the parser — not filed: the same work as T-002, which a human dropped",
+                      self.task_file(src).read_text())
+        [row] = [r for r in history(self.root) if r["event"] == "found_suppressed"]
+        self.assertEqual((row["task"], row["source"]), ("T-002", src))
+
+    def test_a_lookalike_from_another_task_is_held_and_never_inherits(self):
+        # T-595/T-597: two tasks find the same fix in other words; the second waits for a human
+        self.file(self.source(), self.FIX)
+        other = self.source("Other source")
+        reworded = ("Stop the parser dropping tabs", "tabs are dropped by the parser", ["ergon/tasks.py"],
+                    "a tab survives a parser round trip")
+        self.assertEqual(self.file(other, reworded), [("T-004", reworded[0], "proposed")])
+        text = self.task_file("T-004").read_text()
+        self.assertRegex(text, r"possible duplicate of T-002 \(T-002: shares ergon/tasks.py and \d+% of its words\)")
+        self.assertRegex(text, r"(?m)^approved:\s*$")
+        self.assertEqual([r for r in history(self.root) if r["event"] == "approved" and r["task"] == "T-004"], [])
+        self.assertFalse(self.F.inherit_after_fill("T-004"))  # nor after fill
+        self.assertEqual(self.status("T-004"), "proposed")
+        # the same title from another task is held too, even in other words
+        self.assertEqual(self.file(other, (self.FIX[0], "something else", ["b.py"], "b works"))[0][2], "proposed")
+
+    def test_fill_writing_overlapping_touches_holds_it(self):
+        self.file(self.source(), self.FIX)
+        other = self.source("Other source")
+        self.file(other, ("Stop the parser dropping tabs", "tabs are dropped by the parser", [],
+                          "a tab survives a parser round trip"))
+        self.assertEqual(self.status("T-004"), "proposed")  # no touches: nothing to inherit yet
+        f = self.task_file("T-004")
+        f.write_text(re.sub(r"(?m)^touches:.*$", "touches: [ergon/tasks.py]", f.read_text(), count=1))
+        self.assertFalse(self.F.inherit_after_fill("T-004"))
+        self.assertEqual(self.status("T-004"), "proposed")
+        self.assertIn("fill: possible duplicate of T-002", self.task_file("T-004").read_text())
+
+    def test_a_distinct_follow_up_sharing_a_file_still_inherits(self):
+        src = self.source()
+        self.file(src, self.FIX)
+        distinct = ("Name the epic in the board header", "the board header shows no epic", ["ergon/tasks.py"],
+                    "the header names the epic")
+        self.assertEqual(self.file(src, distinct), [("T-003", distinct[0], "ready")])
+
+
 class TestDispatch(DispatchProject):
     def test_dispatch_lands_on_both_sides(self):
         self.ergon("new", "task", "Private only", "--tier", "haiku")
@@ -672,6 +797,12 @@ print("BASE", base, wt)
         for t in ("none", "None.", "**nothing**", "N/A", "no", "-"):
             self.assertEqual(parse_found(f"FOUND: {t}\nRESULT: done"), [], t)
         self.assertEqual(len(parse_found("FOUND: none\nFOUND: Real — why\nDONE WHEN: x")), 1)
+
+    def test_parse_found_ignores_no_found_lines_sentinel(self):
+        from ergon.found import parse_found
+        for t in ("No FOUND lines.", "no found line", "No FOUND lines. Nothing to file"):
+            self.assertEqual(parse_found(f"FOUND: {t}\nRESULT: done"), [], t)
+        self.assertEqual(len(parse_found("FOUND: No FOUND lines in the log parse — x\nDONE WHEN: y")), 1)
 
     def test_parse_found_ignores_no_op_sentinel_with_prose(self):
         # T-533 ended with this prose after `FOUND: none` and no em dash: it was filed as T-535
@@ -4334,6 +4465,35 @@ class TestStanding(DispatchProject):
         self.assertEqual((rec["state"], rec["why"]), ("stopped", "--stop"), rec)
         self.assertIn("dispatch: stopped (--stop)", self.ergon("dispatch", "--status").stdout)
         self.assertIn("no standing dispatch runs", self.ergon("dispatch", "--stop").stdout)
+
+    def test_the_loop_starts_with_sighup_default_though_the_supervisor_ignores_it(self):
+        """T-604: an ignored signal is inherited through exec, so the supervisor's SIG_IGN must not reach the
+        loop (and through it the workers and gate runs). Invariant: supervisor SIG_IGN, loop SIG_DFL."""
+        pkg = self.pkg_copy()
+        seen = Path(self.tmp.name) / "hup"
+        seen.mkdir()
+        main = pkg / "__main__.py"  # each ergon process the copy starts records its disposition at startup
+        # the supervisor sets SIG_IGN inside main(), so record from a thread after a short delay
+        main.write_text(main.read_text().replace(
+            "from ergon.cli import main\n",
+            "from ergon.cli import main\nimport os, signal, threading, time\n"
+            f"_seen = {str(seen)!r}\n"
+            "def _rec():\n"
+            "    time.sleep(2)\n"
+            "    _p = _seen + '/' + str(os.getpid())\n"
+            "    open(_p + '.tmp', 'w').write(str(signal.getsignal(signal.SIGHUP)))\n"
+            "    os.replace(_p + '.tmp', _p)  # the test waits for the final name, so it appears only fully written\n"
+            "threading.Thread(target=_rec, daemon=True).start()\n"))
+        r = subprocess.run([sys.executable, str(pkg), "dispatch", "--standing"], cwd=self.root, env=self.env,
+                           text=True, capture_output=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        sup = int(re.search(r"pid (\d+)", r.stdout)[1])
+        first = wait_dispatch_json(self.root, lambda x: x.get("mode") == "standing" and x.get("pid") != sup
+                                   and x["state"] == "running" and x.get("last_scan"), standing_proc(sup))
+        self.wait_until(lambda: (seen / str(sup)).exists() and (seen / str(first["pid"])).exists(),
+                        "both processes recording their SIGHUP")
+        self.assertEqual((seen / str(sup)).read_text(), str(signal.SIG_IGN))
+        self.assertEqual((seen / str(first["pid"])).read_text(), str(signal.SIG_DFL))
 
     def test_a_crashed_loop_restarts_until_restarts_in_a_row(self):
         r = self.ergon("dispatch", "--standing")

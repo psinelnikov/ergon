@@ -562,7 +562,7 @@ def stamp(path, record=True):
     text = re.sub(r"^status: proposed$", "status: ready", text, flags=re.M)
     text = re.sub(r"^approved:.*$", "approved: Tester 2026-01-01", text, flags=re.M)
     # Atomic (temp file + os.replace): a running `--watch` dispatch must never read the file
-    # truncated, or it sees "missing frontmatter" and skips the task for good (T-605).
+    # truncated, or it sees "missing frontmatter" and skips the task for good (T-605, T-607).
     tmp = path.with_name(path.name + ".stamp.tmp")
     tmp.write_text(text)
     os.replace(tmp, path)

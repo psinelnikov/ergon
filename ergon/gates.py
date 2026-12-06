@@ -96,12 +96,16 @@ def setf(args):
             raise SystemExit(f"{args.id} is parked by the usage limit (`limited: {item['limited']}`): the next "
                              f"dispatch at or after the reset resumes it; a human's `ergon set {args.id} "
                              f"status=ready`, run in their own terminal, un-parks it now (`close` gives it up)")
+        released = is_task and key == "status" and val == "ready" and item.get("status") == "ready" and item.get("answered")
+        if released and in_agent_shell():  # T-574: releasing an answered task held elsewhere is a human's call
+            raise SystemExit(f"{args.id} is answered (`answered: {item['answered']}`): a human's `ergon set "
+                             f"{args.id} status=ready`, run in their own terminal, drops the mark")
         if is_task and key == "status" and _tasks.is_asking(item):
             raise SystemExit(f"{args.id} waits on an answer to its worker's question: a human runs "
                              f"`ergon answer {args.id}` in their own terminal (or `ergon close` to give it up)")
         if is_task and key == "accept" and val.lower() not in _tasks.YES:
             raise SystemExit("set can only turn `accept:` on (accept=yes); a human clears it by editing the file")
-        if is_task and key == "status":
+        if is_task and key == "status" and not released:
             if val not in _tasks.AGENT_MOVES.get(item["status"], set()):
                 raise SystemExit(f"{args.id}: {item['status']} -> {val} not allowed via set"
                                  + (" (needs human approve)" if item["status"] == "proposed" else "")
@@ -142,6 +146,13 @@ def setf(args):
     if unparked:
         _worker.add_note(item, f"un-parked from the usage limit (`limited: {unparked}`), now {new_status}",
                          who=f"set by {approver()}")
+    # T-574: a human's `status=ready` on a ready task with `answered:` drops the mark (the one move
+    # ready -> ready set allows); the answer stays in Notes, so any clone then starts the task afresh.
+    # Invariant: only a ready task gets here with the mark (check refuses it elsewhere).
+    freed = item.pop("answered", None) if is_task and new_status == "ready" and old_status == "ready" else None
+    if freed:
+        _worker.add_note(item, f"released from its answer (`answered: {freed}`): any clone may start it afresh",
+                         who=f"set by {approver()}")
     # only starting work is tied to the branch's checkout (T-451); un-parking is queue bookkeeping,
     # like `close`, and dispatch's own resume needs no checkout either (T-379)
     if epic and new_status == "doing" and not unparked:
@@ -159,6 +170,8 @@ def setf(args):
     if new_status and new_status != old_status:  # work moved outside dispatch leaves a row too
         _history.record("status", item, by=approver(), agent=in_agent_shell(),
                         **{"from": old_status, "to": new_status})
+    if freed:
+        print(f"{args.id}: dropped `answered: {freed}`; any clone may start it afresh")
     if unparked:
         print(f"{args.id}: un-parked from the usage limit (dropped `limited: {unparked}`); now {new_status}")
     if (epic and new_status == "done" and item["tier"] != "human"
@@ -998,12 +1011,6 @@ def reject(args):
                                     f"send {len(back)} in review back to ready" if back else "") if x)
     if not human_gate(f"{what[0].upper() + what[1:]}?"):
         raise SystemExit("aborted")
-    for t in back:  # keep the rejected diff before anything moves; only git diff, offline
-        try:
-            ibase, _wt, ibranch, ipubs = held_branch(t, epics)
-            _weakening.save_incident(t, "reject", args.reason, ibase, ibranch, ipubs)
-        except _gitops.GitError as err:
-            print(f"ergon: no incident saved for {t['id']}: {err}", file=sys.stderr)
     with _gitops.state_lock():  # in shared mode, commits the change on the state branch, signed
         if sign:
             _shared.commit_pending()  # hand edits go in a commit of their own, not the signed one
@@ -1012,6 +1019,14 @@ def reject(args):
         # out. Its brief may differ: the signed decision below is over the brief written.
         fresh = {t["id"]: t for t in reread(briefs + todo + back, same_status, "reject")}
         briefs, todo, back = ([fresh[t["id"]] for t in ts if t["id"] in fresh] for ts in (briefs, todo, back))
+        # T-572: keep the rejected diff (only git diff, offline) before anything is written, and only
+        # for a send-back that survived the re-read: one left out has no incident row.
+        for t in back:
+            try:
+                ibase, _wt, ibranch, ipubs = held_branch(t, epics)
+                _weakening.save_incident(t, "reject", args.reason, ibase, ibranch, ipubs)
+            except _gitops.GitError as err:
+                print(f"ergon: no incident saved for {t['id']}: {err}", file=sys.stderr)
         for t in briefs + todo:
             t["status"] = "dropped"
             t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {args.reason}\n"
@@ -4880,7 +4895,9 @@ def _editing_loops(cmds, top, levels):
     commands a pipe feeds one from), T-582: `grep -rl x . | sort | while read f; do sed -i … "$f"; done` hands
     the walk's files to sed as `| xargs sed -i` does. A pipeline is followed back from the loop over `|`, a
     { ...; } or loop block counting as one member; a (...) group piped in is the commands between the entry
-    ahead and the loop. The loop's condition and other commands run ahead of it with `;` or `&&` are no
+    ahead and the loop. T-585: the loop's closing entry counts as a loop too (its here-string's $(...),
+    `done <<< "$(grep -rl x .)"`, is among its words), and a process substitution on it (`done < <(grep -rl
+    x .)`) counts as piped in. The loop's condition and other commands run ahead of it with `;` or `&&` are no
     feed (`grep -rn foo .; cat list | while …` passes)."""
     at = {id(words): j for j, (words, _) in enumerate(cmds)}
     loops, piped = set(), set()
@@ -4892,12 +4909,24 @@ def _editing_loops(cmds, top, levels):
         opened = _shell_blocks(lvl)
         opener = {b[2]: b[1] for mine in opened for b in mine if b[2] is not None}
         for i, mine in enumerate(opened):
-            for _, _, end, word in mine:
-                end = len(lvl) - 1 if end is None else end
+            for _, _, closed, word in mine:
+                end = len(lvl) - 1 if closed is None else closed
                 if word not in LOOP_WORDS or not any(_edits_in_place(w[_command_head(w):])
                                                      for w, _, _ in lvl[i:end + 1]):
                     continue
                 loops.add(idx[i])
+                if closed is not None:
+                    # T-585: the loop's end entry (`done`) carries its redirects: a here-string's $(...) is
+                    # among its words (`done <<< "$(grep -rl x .)"`), so it counts as a loop entry, and a
+                    # process substitution (`done < <(grep -rl x .)`) is the (...) right after it, with no
+                    # operator between (after == "("). Its commands are the outermost level starting
+                    # there (a nested $(...) in it starts there too, shorter). The split text drops `<` and
+                    # `>`, so `done > >(…)` counts too: an over-read, as this rule prefers.
+                    loops.add(idx[end])
+                    if lvl[end][2] == "(":
+                        s = idx[end] + 1
+                        piped.update(range(s, s + max((len(f) for _, f in levels if f and at[id(f[0][0])] == s),
+                                                      default=0)))
                 p = i
                 while p > 0 and lvl[p][1] == "|" and lvl[p - 1][2] == "|":
                     p = opener.get(p - 1, p - 1)
@@ -4959,10 +4988,10 @@ def bulk_edit_reason(cmd, cwd):
     than under: `find . -name '*.py' -exec sed -i …` from the project root is refused, though its filter can't
     match a task file, and so is `cd src && find . -exec sed -i …` there (a `cd` may fail, _bulk_walks).
     A walk that feeds an editor itself (T-582: `sed -i x $(grep -rl y .)`, `grep -rl y . | while read f; do
-    sed -i x "$f"; done`) is refused alone, with no bulk edit; a walk beside an editor it doesn't feed
-    (`grep -rn foo . && sed -i x src/x.py`) passes. Known misses: a walk the shell starts elsewhere
+    sed -i x "$f"; done`, `… done < <(grep -rl y .)`, T-585) is refused alone, with no bulk edit; a walk
+    beside an editor it doesn't feed (`grep -rn foo . && sed -i x src/x.py`) passes. Known misses: a walk the shell starts elsewhere
     (`env -C / find . …`, `git ls-files`, `**` globs), a path in a variable (`f=$(grep -rl y .); sed -i x
-    $f`), a loop fed another way (`done < <(grep -rl y .)`, `done <<< "$(…)"`, a pipe into a (...) group),
+    $f`), a loop fed another way (a pipe into a (...) group, a redirect from a FIFO or file the walk wrote),
     and grep's or rg's default walk of "." behind a value option _SEARCH_*_VALUES lacks. Text it can't split passes:
     the shell can't run it either (an open quote, an unclosed paren, a NUL).
     Invariant: it never raises, so the rules after it in guard_reason still run (a crash fails open in a

@@ -2530,6 +2530,25 @@ class TestWriteBackUnderLock(Project):
         self.assertIn(PREP_NOTE.strip(), two.read_text())
         self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "rejected"], ["T-002"])
 
+    def test_reject_saves_no_incident_for_a_send_back_left_out(self):
+        """T-572: the rejected diff is kept under the lock, after the re-read: a review task whose status
+        moved meanwhile is left out and gets no `incident` row; the one sent back does."""
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        for f in (one, two):
+            stamp(f)
+            f.write_text(re.sub(r"\nstatus: \w+\n", "\nstatus: review\n", f.read_text(), count=1))
+        for tid in ("T-001", "T-002"):
+            sh("git", "checkout", "-q", "-b", f"task/{tid}", cwd=self.root)
+            (self.root / f"{tid}.txt").write_text("x\n")
+            sh("git", "add", f"{tid}.txt", cwd=self.root)
+            sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", tid, cwd=self.root)
+            sh("git", "checkout", "-q", "-", cwd=self.root)
+        r = meanwhile(self, [(one, "\nstatus: review\n", "\nstatus: ready\n")],
+                      "reject", "T-001", "T-002", "--reason", "no")
+        self.assertIn("left out, changed since you were shown it: T-001 (now ready)", r.stdout, r.stdout + r.stderr)
+        self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "incident"], ["T-002"])
+        self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "rejected"], ["T-002"])
+
     def test_review_i_reject_writes_onto_the_file_as_it_reads_after_the_reason(self):
         """T-553: review -i's reject does the same once the reason is given; a task whose status moved
         meanwhile is left as its file says, and the walk goes on."""
@@ -2875,6 +2894,30 @@ class TestTaskFileShellWrites(Project):
                     "sed -i \"s/$(date +%Y)/x/\" src/x.py", "sed -i s/a/b/ $(cat list)",
                     "while grep -rq x .; do sed -i s/a/b/ src/x.py; done",
                     "for f in src/*.py; do sed -i s/a/b/ \"$f\"; done", "wc -l $(grep -rl x .)"]:
+            with self.subTest(cmd=cmd):
+                self.assertNotIn(self.MSG, self.reason(cmd))
+
+    def test_loops_fed_by_a_redirect_from_a_walk_of_the_project_root_are_refused(self):
+        """T-585: a process substitution or here-string on the loop's `done` hands the walk's files to the
+        editor in its body, as a pipe into the loop does."""
+        self.assert_refused(["while read f; do sed -i 's/a/b/' \"$f\"; done < <(grep -rl x .)",
+                             "while read f; do sed -i 's/a/b/' \"$f\"; done <<< \"$(grep -rl x .)\"",
+                             "while read f; do sed -i s/a/b/ \"$f\"; done <<< `grep -rl x .`",
+                             "while read -r f; do perl -pi -e 's/a/b/' \"$f\"; done < <(find . -name '*.md')",
+                             "while read f; do sed -i s/a/b/ \"$f\"; done < <(grep -rl x . | sort) | cat",
+                             "while read f; do sed -i s/a/b/ \"$f\"; done < <(cat $(grep -rl x .))",
+                             "until ! read f; do sed -i s/a/b/ \"$f\"; done 0< <(rg -l x)",
+                             "if true; then while read f; do sed -i s/a/b/ \"$f\"; done < <(grep -rl x .); fi",
+                             "bash -c 'while read f; do sed -i s/a/b/ \"$f\"; done < <(grep -rl x .)'"])
+
+    def test_loops_fed_by_a_redirect_from_another_walk_stay_allowed(self):
+        """T-585: a redirect feeding the loop from a walk of another folder, a loop that edits nothing, and a
+        process substitution after the loop that feeds it nothing."""
+        for cmd in ["while read f; do sed -i 's/a/b/' \"$f\"; done < <(grep -rl x src)",
+                    "while read f; do sed -i 's/a/b/' \"$f\"; done <<< \"$(grep -rl x src)\"",
+                    "while read f; do echo \"$f\"; done < <(grep -rl x .)",
+                    "while read f; do sed -i s/a/b/ \"$f\"; done < <(grep -rl x src); echo $(find .)",
+                    "while read f; do sed -i s/a/b/ \"$f\"; done < list; diff <(grep -rl x .) b"]:
             with self.subTest(cmd=cmd):
                 self.assertNotIn(self.MSG, self.reason(cmd))
 

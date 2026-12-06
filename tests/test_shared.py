@@ -926,9 +926,42 @@ class TestDispatchClaims(Shared):
         self.assertEqual(self.status(self.b, "T-001"), "ready")
         self.assertEqual(self.a_commits(), commits)
         self.assertIn(f"held     T-001  held on ann@{self.host}: its worker asked there", r.stdout)
-        self.assertIn("deletes the `answered:` line from T-001's file and syncs", r.stdout)
+        self.assertIn("`ergon set T-001 status=ready` (then sync) lets any clone", r.stdout)
         self.assertIn(f"(held: ann@{self.host})", self.task(self.b, "T-001").read_text())  # its park Note
         return commits
+
+    def test_board_marks_an_answered_task_held_elsewhere(self):  # T-575
+        self.asked_answered_and_skipped_by_b()
+        out = self.ergon(self.b, "board", env=self.env_b).stdout
+        self.assertRegex(out, rf"T-001.*held on ann@{self.host}")
+        self.ergon(self.a, "sync", env=self.env_a)
+        out = self.ergon(self.a, "board", env=self.env_a).stdout  # the holder: no marker
+        self.assertIn("T-001", out)
+        self.assertNotIn("held on", out)
+
+    def test_review_lists_an_answered_task_held_elsewhere(self):  # T-590
+        self.asked_answered_and_skipped_by_b()
+        out = self.ergon(self.b, "review", env=self.env_b).stdout
+        self.assertRegex(out, rf"T-001.*held on ann@{self.host}")
+        self.ergon(self.a, "sync", env=self.env_a)
+        self.assertNotIn("held on", self.ergon(self.a, "review", env=self.env_a).stdout)
+
+    def test_board_marks_a_limited_task_held_elsewhere(self):  # T-575
+        self.start()
+        cfg = self.a / ".ergon.toml"
+        cfg.write_text('review = ["haiku"]\nverify = "true"\n' + cfg.read_text())
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        env_a = dict(self.env_a, FAKE_REVIEWS="LIMIT|REVIEW: pass", FAKE_PROBE_LIMIT="1",
+                     FAKE_LIMIT_TEXT=f"Claude AI usage limit reached|{int(time.time() + 3600)}")
+        self.ergon(self.a, "dispatch", "--max", "6", env=env_a)
+        self.ergon(self.b, "sync", env=self.env_b)
+        out = self.ergon(self.b, "board", env=self.env_b).stdout
+        self.assertRegex(out, rf"T-001.*held on ann@{self.host}")
+        out = self.ergon(self.a, "board", env=self.env_a).stdout
+        self.assertNotIn("held on", out)
+        out = self.ergon(self.b, "review", env=self.env_b).stdout  # T-590
+        self.assertRegex(out, rf"T-001.*held on ann@{self.host}")
+        self.assertNotIn("held on", self.ergon(self.a, "review", env=self.env_a).stdout)
 
     def test_an_answered_task_resumes_only_on_the_clone_whose_worker_asked(self):
         self.asked_answered_and_skipped_by_b()
@@ -938,8 +971,14 @@ class TestDispatchClaims(Shared):
 
     def test_an_answered_task_held_elsewhere_is_released_by_dropping_its_mark(self):
         self.asked_answered_and_skipped_by_b()
-        f = self.task(self.b, "T-001")  # the release B's scan named
-        f.write_text(re.sub(r"(?m)^answered: .*\n", "", f.read_text()))
+        r = self.ergon(self.b, "set", "T-001", "status=ready", env=dict(self.env_b, CLAUDECODE="1"), check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("is answered", r.stderr)  # an agent shell can't release it
+        r = self.ergon(self.b, "set", "T-001", "status=ready", env=self.env_b)  # the release B's scan named
+        self.assertIn("dropped `answered:", r.stdout)
+        self.assertNotIn("answered:", self.task(self.b, "T-001").read_text().partition("## Notes")[0])
+        r = self.ergon(self.b, "set", "T-001", "status=ready", env=self.env_b, check=False)  # nothing left to drop
+        self.assertNotEqual(r.returncode, 0)
         self.ergon(self.b, "sync", env=self.env_b)
         r = self.ergon(self.b, "dispatch", "--max", "6", env=self.env_b)
         self.assertIn("doing    T-001", r.stdout)
