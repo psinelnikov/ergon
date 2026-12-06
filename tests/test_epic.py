@@ -318,6 +318,25 @@ class TestEpicQuestions(Project):
             seen = seen.split(text, 1)[1]
         return until
 
+    def pty_reap(self, pid, fd, limit=10):
+        """Kill the child and reap it, polling up to `limit` s (never blocks forever, T-610).
+        Closing the master first matters: a child stuck in exit() flushing to the pty (tcdrain) ignores
+        SIGKILL until the terminal is closed, and a bare waitpid(pid, 0) then hung for 300 s under load.
+        It also closes `fd`."""
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+        os.close(fd)
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    return
+            except ChildProcessError:
+                return
+            time.sleep(0.05)
+
     def pty_wait(self, pid, limit=30):
         """The child's exit code, polling waitpid up to `limit` s; then kill it and fail (never blocks forever).
         The caller's finally reaps the killed child."""
@@ -350,9 +369,9 @@ class TestEpicQuestions(Project):
             pid = None
         finally:
             if pid:
-                os.kill(pid, 9)
-                os.waitpid(pid, 0)
-            os.close(fd)
+                self.pty_reap(pid, fd)
+            else:
+                os.close(fd)
         self.assertEqual(self.brief(), ["Mike Shorter reviews for people who wait", ""])
 
     @unittest.skipUnless(has_pty(), "no pseudo-terminal here (a dispatched worker's sandboxed Bash, T-464)")
@@ -380,9 +399,9 @@ class TestEpicQuestions(Project):
             pid = None
         finally:
             if pid:
-                os.kill(pid, 9)
-                os.waitpid(pid, 0)
-            os.close(fd)
+                self.pty_reap(pid, fd)
+            else:
+                os.close(fd)
         self.assertEqual(self.brief(), ["OKAY users can't find the export button", ""])
 
     def test_escape_sequences_read_without_line_editing_are_dropped(self):  # T-302
