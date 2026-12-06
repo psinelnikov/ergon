@@ -3396,6 +3396,8 @@ class TestOutageHeldInSharedMode(test_shared.Shared):
 
     def test_an_outage_parked_task_is_carried_on_only_by_the_clone_that_ran_it(self):
         commits = self.parked_on_a_and_left_by_b()
+        r = self.ergon(self.a, "dispatch", "--dry-run", env=self.env_a)
+        self.assertIn("carries on its run (an API outage stopped it; a probe first)", r.stdout)
         r = self.ergon(self.a, "dispatch", env=self.env_a)
         self.assertIn("(after an API outage: its run)", r.stdout)  # on its own branch, where it stopped
         self.assertEqual(self.status(self.a), "done", r.stdout)
@@ -3424,6 +3426,9 @@ class TestOutageHeldInSharedMode(test_shared.Shared):
         self.ergon(self.b, "sync", env=self.env_b)
         self.ergon(self.a, "sync", env=self.env_a)
         self.assertNotIn(f"(held: {self.ann})", self.task(self.a, "T-001").read_text())
+        r = self.ergon(self.a, "dispatch", "--dry-run", env=self.env_a)
+        self.assertIn("would run  T-001", r.stdout)
+        self.assertNotIn("an API outage stopped it", r.stdout)  # T-631: the preview agrees with the launch
         r = self.ergon(self.a, "dispatch", "--max", "6", env=self.env_a)
         self.assertIn("doing    T-001", r.stdout)
         self.assertNotIn("(after an API outage:", r.stdout)

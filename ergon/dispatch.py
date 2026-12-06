@@ -142,6 +142,17 @@ def offline_row(t, rows=None):
     return None
 
 
+def carried_row(t, rows=None):
+    """offline_row(), if this clone's next launch of t carries on from it, else None. In shared mode
+    the row is local and can be stale (T-580: a human released the hold and another clone ran it), so
+    only a hold on this clone, which the claim refuses to anyone else, says it still stands. The
+    launch and the dry run both ask here."""
+    row = offline_row(t, rows)
+    if row and _config.SHARED and _claims.offline_hold(t) != _tasks.clone_id():
+        return None
+    return row
+
+
 def parked_offline(tasks):
     """IDs of the ready tasks an API outage stopped, which wait to restart (offline_row())."""
     rows = _history.read()
@@ -1724,7 +1735,7 @@ def run_dispatch(args):
         tasks = _tasks.load(_config.ITEMS)
         plan = list(eligible(tasks))
         hrows = _history.read()
-        offs = {t["id"]: offline_row(t, hrows) for t in plan}  # T-552: those an outage stopped
+        offs = {t["id"]: carried_row(t, hrows) for t in plan}  # T-552: those an outage stopped
         rr = _config.REVIEW_ROUNDS
         rounds = f"up to {rr} fix round{'s' if rr != 1 else ''}" if rr else "no fix rounds"
         cr = _config.CONFLICT_ROUNDS
@@ -2102,13 +2113,8 @@ def run_dispatch(args):
                                 answered = t.get("answered") or None
                                 lim = _tasks.limited(t)  # the usage limit stopped it and has reset
                                 mark = t.get(_usage_limit.LIMITED) if lim else None
-                                off = None if lim else offline_row(t)  # T-552: an API outage stopped its last run
+                                off = None if lim else carried_row(t)  # T-552: an API outage stopped its last run
                                 off_held = bool(claims and _claims.offline_hold(t))  # T-561: the claim releases it
-                                # T-580: in shared mode this clone's local `offline` row can be stale (a human
-                                # released the hold and another clone ran it); only a hold on this clone,
-                                # which the claim refuses to anyone else, says the row still stands.
-                                if claims and off and _claims.offline_hold(t) != _tasks.clone_id():
-                                    off = None
                                 if claims:  # pushed ready -> doing before anything else
                                     lost = _claims.claim(t["id"], mark)
                                     if lost:
