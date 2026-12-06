@@ -813,9 +813,38 @@ print("BASE", base, wt)
                      "FOUND: No! Nothing to file\nRESULT: done", "FOUND: n/a: covered\nRESULT: done"):
             self.assertEqual(parse_found(text), [], text)
 
+    def test_parse_found_ignores_self_cancelling_lines(self):
+        from ergon.found import parse_found
+        for t in ("none of the findings here are separate work.",
+                  "**None of these findings are separate work**",
+                  "None of the above is separate work — all fixed here",
+                  "No findings here are separate work.",
+                  "These findings are not separate work; fixed in this branch",
+                  "The findings above aren't separate work",
+                  "Nothing to file.",
+                  "nothing else to file",
+                  "There is nothing to file here. All covered",
+                  "there's nothing further to file!"):
+            self.assertEqual(parse_found(f"FOUND: {t}\nRESULT: done"), [], t)
+
+    def test_self_cancelling_found_line_files_no_task(self):
+        self.ergon("new", "task", "Source", "--tier", "sonnet")
+        stamp(self.task_file("T-001"))
+        # the exact line T-619's worker wrote, filed as T-620
+        self.env.update(FAKE_FOUND="none of the findings here are separate work.\nFOUND: Real — why")
+        self.ergon("dispatch")
+        self.assertIn("title: Real\n", self.task_file("T-002").read_text())
+        self.assertEqual(list(self.task_file("T-002").parent.glob("T-003*")), [])
+
     def test_parse_found_keeps_titles_that_start_with_a_sentinel_word(self):
         from ergon.found import parse_found
         for title in ("NoneType errors crash the parser — bad input",
+                      "none of the findings here are separate work items in the report — wrong count",
+                      "None of these findings are separate work, yet each files a task — noise",
+                      "Nothing to file crashes the filer — traceback",
+                      "nothing to file, but a task is still filed — junk",
+                      "no findings are shown after a retry — lost output",
+                      "n/a cells sort above numbers — wrong order",
                       "none of the cache entries expire — stale reads",
                       "nothing-to-file helper is dead code — remove it",
                       "Nonexistent config key is read — drop it"):
