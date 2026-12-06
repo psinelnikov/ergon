@@ -932,12 +932,19 @@ class TestDispatchClaims(Shared):
 
     def test_board_marks_an_answered_task_held_elsewhere(self):  # T-575
         self.asked_answered_and_skipped_by_b()
-        out = self.ergon(self.b, "board", env=self.env_b).stdout  # (review lists neither: no section for them)
+        out = self.ergon(self.b, "board", env=self.env_b).stdout
         self.assertRegex(out, rf"T-001.*held on ann@{self.host}")
         self.ergon(self.a, "sync", env=self.env_a)
         out = self.ergon(self.a, "board", env=self.env_a).stdout  # the holder: no marker
         self.assertIn("T-001", out)
         self.assertNotIn("held on", out)
+
+    def test_review_lists_an_answered_task_held_elsewhere(self):  # T-590
+        self.asked_answered_and_skipped_by_b()
+        out = self.ergon(self.b, "review", env=self.env_b).stdout
+        self.assertRegex(out, rf"T-001.*held on ann@{self.host}")
+        self.ergon(self.a, "sync", env=self.env_a)
+        self.assertNotIn("held on", self.ergon(self.a, "review", env=self.env_a).stdout)
 
     def test_board_marks_a_limited_task_held_elsewhere(self):  # T-575
         self.start()
@@ -952,6 +959,9 @@ class TestDispatchClaims(Shared):
         self.assertRegex(out, rf"T-001.*held on ann@{self.host}")
         out = self.ergon(self.a, "board", env=self.env_a).stdout
         self.assertNotIn("held on", out)
+        out = self.ergon(self.b, "review", env=self.env_b).stdout  # T-590
+        self.assertRegex(out, rf"T-001.*held on ann@{self.host}")
+        self.assertNotIn("held on", self.ergon(self.a, "review", env=self.env_a).stdout)
 
     def test_an_answered_task_resumes_only_on_the_clone_whose_worker_asked(self):
         self.asked_answered_and_skipped_by_b()

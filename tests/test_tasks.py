@@ -2973,6 +2973,54 @@ class TestCommonMarkHeadings(unittest.TestCase):
         self.assertFalse(tasks.html_left_open("<div>\n## Notes\n"))
         self.assertTrue(tasks.html_left_open("<?x\n## Notes\n"))
 
+    def test_a_heading_is_one_to_cmark_and_commonmark_js_with_other_whitespace_in_a_start_tag(self):
+        # T-573: cmark (scanners.re) takes [ \t\v\f] as a start tag's whitespace, commonmark.js
+        # JavaScript's \s; pandoc and the spec only spaces and tabs, so to pandoc each `## Notes`
+        # below is a heading. The commonmark.js readings were checked with commonmark.js 0.31.2.
+        from ergon import tasks
+        t = {**self.T}
+        for name, shape in {
+            "type 6, form feed (both)": "<div\x0c\n## Notes\n\nhidden text\n",
+            "type 1, form feed (both)": "<pre\x0c\n## Notes\n</pre>\nhidden text\n",
+            "type 6, no-break space (commonmark.js)": "<div\xa0\n## Notes\n\nhidden text\n",
+            "type 7, vertical tab after (commonmark.js)": "\n<x-foo>\x0b\n## Notes\n\nhidden text\n",
+            "type 7, form feed between attributes (both)": "\n<a\x0cb=c>\n## Notes\n\nhidden text\n",
+            # the spec, pandoc and cmark let a value hold \x01, commonmark.js doesn't; only cmark
+            # also takes the form feed, so only its reading makes this text
+            "type 7, form feed and \\x01 (cmark)": "\n<a\x0cb=x\x01>\n## Notes\n\nhidden text\n",
+            "type 7, ideographic space after (commonmark.js)": "\n<x-foo>　\n## Notes\n\nhidden text\n",
+        }.items():
+            with self.subTest(name):
+                t["_body"] = ("## What\nDo it.\n" + shape + "\n## Done when\n- it works\n\n"
+                              "## Notes\n- 2026-01-01 a note\n")
+                self.assertEqual(self.names(t["_body"]), ["what", "done when", "notes"])
+                self.assertIn("hidden text", tasks.sections(t["_body"], "what"))
+                self.assertNotIn("a note", tasks.without_notes(t["_body"]))
+        # not whitespace to any of them: U+0085 (Python's \s has it, JavaScript's doesn't), and \x1c
+        self.assertEqual(self.names("<div\x85\n## Notes"), ["notes"])
+        self.assertEqual(self.names("<div\x1c\n## Notes"), ["notes"])
+        # cmark ends a type 7 line only at [\t\f ], but commonmark.js still makes this text
+        self.assertEqual(self.names("\n<x-foo>\x0b\n## Notes"), [])
+        # a type 1 block left open in one of their readings is left open
+        self.assertTrue(tasks.html_left_open("<pre\x0c\n## Notes\n"))
+        self.assertFalse(tasks.html_left_open("<pre\x0c\n## Notes\n</pre>\n"))
+
+    def test_the_html_start_readings_agree_on_lines_without_other_whitespace(self):
+        # _readers adds the cmark and commonmark.js readings only for a line with an _HTML_PARTS
+        # character: on every other line all three tables match alike
+        from ergon import tasks
+        # NUL is a value character to all three (cmark and commonmark.js read it as U+FFFD), U+0085
+        # whitespace to none
+        lines = [p + c for p in self.PREFIXES for c in self.CONTENTS] + [
+            "<a b=x\x00>", "<div\x00", "<a b=\x85>", "<div\x85", "<x-foo>\x85"]
+        for l in lines:
+            self.assertIsNone(tasks._HTML_PARTS.search(l), l)
+            for i in range(len(l)):
+                for t in range(1, 8):
+                    m = {bool(h[t].match(l, i)) for h in
+                         (tasks._HTML_START, tasks._HTML_START_CMARK, tasks._HTML_START_JS)}
+                    self.assertEqual(len(m), 1, (l, i, t))
+
     # line fragments for random documents: list markers, block quote markers and indents to nest
     # them, and contents that open or end every block, HTML blocks of all seven types included
     PREFIXES = ["- ", "* ", "+ ", "1. ", "2) ", "10. ", "-", "- \t", "1.  ", "-     ", "> ", ">", ">\t", "  ",
