@@ -588,7 +588,7 @@ def run_dispatch(args):
 
     def diag_key(tid, row):
         """A block, as diag_asked holds it: the task and the blocked row's id (or `at`, for a row with none)."""
-        return tid, row.get("id") or row.get("at")
+        return tid, row.get("id") or row.get("at"), row.get("_stage")  # T-614: each base-red stage once a run
 
     def diagnose_due(tasks):
         """[(task, its newest blocked row)] to diagnose now, by ID (T-337): `diagnose = true`, a blocked
@@ -602,6 +602,12 @@ def run_dispatch(args):
         for t in sorted(tasks.values(), key=lambda t: _priority.sort_key(t, tasks)):
             if (t.get("status") != "blocked" or (ids and t["id"] not in ids)
                     or (args.tier and t["tier"] != args.tier) or (args.epic and t.get("epic") != args.epic)):
+                continue
+            red = _diagnose.base_red_stage(t, tasks)
+            if red:  # T-614: the clean base explains it; a system step, never an agent, settles it
+                row = dict(red[0], _stage=red[2])
+                if red[2] in ("wait", "settle") and diag_key(t["id"], row) not in diag_asked:
+                    out.append((t, row))
                 continue
             why, row = _diagnose.refusal(t, t["id"])
             if why or "killed by a second Ctrl-C" in str(row.get("reason") or "") \
@@ -639,9 +645,19 @@ def run_dispatch(args):
         """One diagnosis of task t's block `row` (diagnose.run), its call capped at --budget and at
         what's left of the caps. Never raises. A cap spent before it starts takes the block out of
         diag_asked, so the next scan that can run it does."""
+        info = {"id": t["id"], "ok": False, "cost": 0}
+        if row.get("_stage"):  # T-614: a base-red block, no agent and no cost
+            try:
+                step = _diagnose.base_red_step(t, {k: v for k, v in row.items() if k != "_stage"}, row["_stage"])
+            except Exception as err:  # noqa: BLE001 - never takes dispatch down; the next run tries again
+                print(f"  warning: base-red step of {t['id']} crashed: {err}", file=sys.stderr, flush=True)
+                return info
+            if step:
+                info["ok"] = True
+                print(f"  {'waiting' if step['step'] == 'wait' else 'settled'}  {t['id']}  {step['text']}", flush=True)
+            return info
         left = left_usd()
         budget = args.budget if left is None else min(args.budget, left) if args.budget else left
-        info = {"id": t["id"], "ok": False, "cost": 0}
         st = pstate()
         if (budget is not None and budget <= 0) or (st and not st["ok"]):
             print(f"  diagnose {t['id']}  held: " + (f"the ${cap:.2f} cap is spent" if cap is not None
@@ -1515,7 +1531,8 @@ def run_dispatch(args):
                                + (f", `claude --resume {info['session']}` in {wt}" if info.get("session") else "") + ")")
                     gate = re.search(r"verify \((\w+) gate\)", f"{why}{info.get('rounds', '')}")
                     # id: names this block for diagnose, which a second-resolution `at` can't (T-363)
-                    _history.record("blocked", t, id=os.urandom(6).hex(), reason=why, log=info.get("log"),
+                    info["block_id"] = os.urandom(6).hex()  # T-614: the base_red row names this block by it
+                    _history.record("blocked", t, id=info["block_id"], reason=why, log=info.get("log"),
                                     session=info.get("session"),
                                     asked=bool(info.get("asked")),  # gate: the layer a red gate blocked it on
                                     **({"gate": gate[1]} if gate else {}))
@@ -1557,6 +1574,8 @@ def run_dispatch(args):
                     layer, bbase, blog = info["base_red"]
                     hid, title, new = _found.file_gate_fix(t, layer, bbase, why, blog, epics)
                     print(f"  proposed {hid}  ({'sonnet' if new else 'already open'}, {t['id']} now depends on it)  {title}")
+                    if info.get("block_id"):  # T-614: the victim waits on hid, with no agent diagnosis
+                        _history.record("base_red", t, block_id=info["block_id"], fix=hid, layer=layer, base=bbase)
                 elif verdict == "blocked" and info.get("asked") and _config.DIAGNOSE:
                     # durable (T-337): one next step per block, the diagnosis's; its replan files the human task
                     print(f"  pending  {t['id']}  no human task: its diagnosis decides the next step", flush=True)
@@ -1749,6 +1768,9 @@ def run_dispatch(args):
                   "one `claude -p` with no tools, only proposing")
         dplan = diagnose_due(tasks)
         for d, drow in dplan:
+            if drow.get("_stage"):
+                print(f"  would run  the base-red {drow['_stage']} step of {d['id']}, no agent")
+                continue
             print(f"  would run  diagnose {d['id']}  {_diagnose.agent()['model']}, read-only, the block of "
                   f"{drow.get('at')}, in a --jobs slot" + (f", at most ${args.budget:g}" if args.budget else ""))
         pstale = {s: got for s, got in _prep.due().items() if got} if _config.PREP else {}
@@ -2170,7 +2192,9 @@ def run_dispatch(args):
                                 d, drow = dq.pop(0)
                                 diag_asked.add(diag_key(d["id"], drow))
                                 dmine = None
-                                if not args.dry_run:  # shared: pushed before the opus call, as a breakdown's
+                                # T-614: a base-red step takes no claim (claims.claim_diagnosis's refusal
+                                # check refuses a base-red block); it re-checks its stage under the lock instead
+                                if not args.dry_run and not drow.get("_stage"):  # shared: pushed before the opus call, as a breakdown's
                                     # claim is (T-373); local: written under this lock for this checkout's
                                     # other dispatch processes (T-377)
                                     dmine, lost = _claims.claim_diagnosis(d["id"], drow, args.timeout)

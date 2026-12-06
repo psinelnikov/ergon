@@ -649,6 +649,87 @@ class TestDiagnose(DispatchProject):
         self.assertIn("act: ergon approve T-003", blocked)
 
 
+class TestBaseRedVictims(DispatchProject):
+    """T-614: tasks blocked on a gate that is red on a clean base too wait on the one gate-fix task,
+    with no agent diagnosis, and are retried with no agent once it is done and the gate is green."""
+
+    diagnose = True  # dispatch's standing diagnosis is on: the base-red step takes its place
+    calls, rows = TestDiagnose.calls, TestDiagnose.rows
+
+    def setUp(self):
+        super().setUp()
+        self.seen = Path(self.tmp.name) / "diagnose.jsonl"
+        self.env["FAKE_DIAGNOSE_SEEN"] = str(self.seen)
+        self.env["FAKE_DIAGNOSE"] = "Looked.\nDIAGNOSIS: the trunk is red\nNEXT: replan — fix the trunk"
+        home = Path(self.tmp.name) / "home"  # a fix round resumes the worker's session (FAKE_FIX_RESULT)
+        home.mkdir()
+        self.env.update(HOME=str(home), FAKE_TRANSCRIPT_AGE="0")
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
+
+    def victims(self):
+        toml = self.root / ".ergon.toml"
+        toml.write_text('verify = "test -f fixed.txt"\n' + toml.read_text())
+        for n in (1, 2):
+            self.ergon("new", "task", f"Victim {n}", "--tier", "haiku")
+            stamp(self.task_file(f"T-00{n}"))
+        self.env["FAKE_FIX_RESULT"] = "looked\nRESULT: blocked \u2014 outside: trunk is broken"
+        out = self.ergon("dispatch").stdout
+        [fix] = [p for p in (self.root / "tasks").rglob("T-*.md") if "gate green on" in p.read_text()]
+        fid = fix.name[:5]
+        for tid in ("T-001", "T-002"):
+            self.assertEqual(self.status(tid), "blocked", out)
+            self.assertIn(fid, self.task_file(tid).read_text())
+            [d] = self.rows("diagnosed", tid)
+            self.assertEqual((d["next"], d["cost"], d["fix"]), ("wait", 0, fid), out)
+            self.assertIn(f"it waits on {fid}", self.task_file(tid).read_text())
+        self.assertEqual(self.calls(), [], out)  # no agent diagnosis
+        self.assertFalse([p for p in (self.root / "tasks").rglob("T-*.md")
+                          if "tier: human" in p.read_text() or "by: diagnose" in p.read_text()])
+        r = self.ergon("diagnose", "T-001", check=False)
+        self.assertIn(f"it waits on {fid}", r.stderr)
+        self.assertEqual(self.calls(), [])
+        out = self.ergon("dispatch").stdout  # a second scan writes nothing again
+        self.assertEqual(len(self.rows("diagnosed")), 1, out)
+        self.assertEqual(self.rows("diagnosis_next"), [], out)
+        return fid
+
+    def close(self, fid, st):
+        """Close the gate fix as its own worker or a human would (status only: what the step reads)."""
+        f = self.task_file(fid)
+        f.write_text(f.read_text().replace("status: proposed", f"status: {st}", 1))
+
+    def test_victims_wait_then_retry_once_the_fix_is_done_and_the_gate_green(self):
+        fid = self.victims()
+        (self.root / "fixed.txt").write_text("ok\n")
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "gate fixed", cwd=self.root)
+        self.close(fid, "done")
+        out = self.ergon("dispatch").stdout
+        for tid in ("T-001", "T-002"):
+            [step] = self.rows("diagnosis_next", tid)
+            self.assertEqual((step["step"], step.get("moved"), step["gate"]),
+                             ("retry", True, {"layer": "runtime", "green": True}), out)
+        self.assertEqual(self.calls(), [], out)
+
+    def test_a_fix_done_with_the_gate_still_red_or_dropped_retries_nothing(self):
+        for st in ("done", "dropped"):
+            with self.subTest(st):
+                self.setUp()
+                fid = self.victims()
+                self.close(fid, st)
+                out = self.ergon("dispatch").stdout
+                for tid in ("T-001", "T-002"):
+                    self.assertEqual(self.status(tid), "blocked", out)
+                    [step] = self.rows("diagnosis_next", tid)
+                    self.assertFalse(step.get("moved"), out)
+                    self.assertIn("still red" if st == "done" else f"{fid}, the gate fix", step["refused"])
+                    self.assertIn("waits for a human", self.task_file(tid).read_text())
+                self.assertEqual(self.calls(), [], out)
+                self.assertFalse([p for p in (self.root / "tasks").rglob("T-*.md") if "tier: human" in p.read_text()])
+                out = self.ergon("dispatch").stdout  # visible once, not looping
+                self.assertEqual(len(self.rows("diagnosis_next")), 1, out)
+
+
 class TestDiagnoseDelegatedFix(DispatchProject):
     """T-493: in a signed mode ([signing] in local mode), a fix that `ergon diagnose` files and approves
     by delegation writes the `approved` history row with auto_approval's extra fields (`delegated`,

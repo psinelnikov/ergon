@@ -217,11 +217,108 @@ def refusal(t, tid):
     row = blocked_row(tid)
     if not row:
         return f"{tid} has no `blocked` history row to diagnose (blocked by hand?)", None
+    br = base_red_of(tid, row)
+    if br:  # T-614: no agent for a block the clean base explains
+        return (f"{tid}'s block of {row.get('at')} is its {br.get('layer')} gate, red on a clean "
+                f"{br.get('base')} too, so it says nothing about the branch: it waits on {br.get('fix')}, and "
+                f"dispatch retries it once {br.get('fix')} is done and that gate is green there"), None
     done = [r for r in rows_of(tid, "diagnosed") if names_block(r, row)]
     if done:
         return (f"{tid}'s block of {row.get('at')} was already diagnosed at {done[-1].get('at')} "
                 f"(next: {done[-1].get('next')}); a new block can be diagnosed once it blocks again"), None
     return None, row
+
+
+# ---------- a block the clean base explains (T-614) ----------
+# Invariants: dispatch writes a `base_red` row (block_id, fix, layer, base) only after proving the
+# block's gate red on a clean base, right after the `blocked` row it names, under the state lock.
+# Such a block never gets an agent: it is settled by base_red_step, in two steps, each written once:
+# a zero-cost `diagnosed` row (next: wait) while its gate fix is open, then one `diagnosis_next` row
+# once the fix is closed (a retry through the same checks and once-only caps as a diagnosis's, or a
+# refusal that waits for a human). A block with no `base_red` row keeps the agent path.
+
+def base_red_of(tid, row):
+    """The `base_red` row dispatch wrote for task tid's blocked row `row`, or None."""
+    return next((r for r in reversed(rows_of(tid, "base_red")) if row.get("id") and names_block(r, row)), None)
+
+
+def base_red_stage(t, tasks):
+    """(blocked row, base_red row, stage) for blocked task t whose newest block the clean base explains,
+    or None. stage: `wait` (nothing written yet), `waiting` (its fix is open), `settle` (its fix is
+    closed, done or not, or gone) or `settled` (its `diagnosis_next` row is written)."""
+    if (not t or t.get("status") != "blocked" or t.get(_usage_limit.LIMITED) or _tasks.is_asking(t)):
+        return None
+    row = blocked_row(t["id"])
+    br = row and base_red_of(t["id"], row)
+    if not br:
+        return None
+    if not any(names_block(r, row) for r in rows_of(t["id"], "diagnosed")):
+        return row, br, "wait"
+    if any(names_block(r, row) for r in rows_of(t["id"], "diagnosis_next")):
+        return row, br, "settled"
+    fix = tasks.get(br.get("fix"))
+    return row, br, "settle" if not fix or fix.get("status") in ("done", "dropped") else "waiting"
+
+
+def base_red_step(t, row, stage):
+    """Take stage `wait` or `settle` (base_red_stage) of task t's block `row`, with no agent and no
+    cost. Returns {step, text, …} or None when the task moved on meanwhile. The gate runs outside
+    the lock; everything is written under it, after reading the task again."""
+    tid = t["id"]
+    br = base_red_of(tid, row)
+    key = reason_key(row.get("reason"))
+    gate = None
+    if stage == "settle":
+        fix = _tasks.load(_config.ITEMS).get(br["fix"]) or {}
+        once = retried_for(tid, key) or retried_since_approval(tid)
+        if fix.get("status") == "done" and not once:
+            gate = gate_check(t, row, br.get("base") or _config.MAIN)
+    with _gitops.state_lock("diagnose"):
+        tasks = _tasks.load(_config.ITEMS)
+        cur = tasks.get(tid)
+        now = base_red_stage(cur, tasks)
+        if not now or not same_block(now[0], row) or now[2] != stage:
+            return None
+        fid, layer, base = br["fix"], br.get("layer"), br.get("base")
+        if stage == "wait":
+            text = (f"the {layer} gate is red on a clean {base} too, so this block says nothing about the branch; "
+                    f"it waits on {fid}, and dispatch retries it once {fid} is done and that gate is green there "
+                    "(no agent diagnosis)")
+            _worker.add_note(cur, f"diagnosis: {text}", who="dispatch")
+            _tasks.dump(cur, _tasks.TASK_KEYS)
+            _history.record("diagnosed", cur, **block_fields(row), diagnosis=text, next="wait", by="system",
+                            fix=fid, cost=0, seconds=0, warning=None)
+            return {"step": "wait", "text": text, "fix": fid}
+        fst = (tasks.get(fid) or {}).get("status")
+        out = {"step": "retry", **block_fields(row), "reason_key": key, "by": "system", "fix": fid}
+        if fst != "done":
+            out.update(step="none", refused=f"{fid}, the gate fix it waited on, is {fst or 'gone'}, not done, "
+                       "so it isn't retried automatically")
+            text = f"none — {out['refused']}; it waits for a human"
+        else:
+            before, prior = retried_for(tid, key), retried_since_approval(tid)
+            why = ((before and f"it blocked again for the same reason ({key}) after the retry of {before.get('at')}")
+                   or (prior and f"it was already retried once since its approval (the retry of {prior.get('at')}), "
+                       "and a second retry needs a new approval")
+                   or (not gate and f"its block names no gate to rerun on a clean {base}")
+                   or retry_problem(cur, tasks, gate))
+            if gate:
+                out["gate"] = {"layer": gate[0], "green": not gate[1]}
+            if why:
+                out["refused"] = why
+                text = f"retry refused — {why}; it waits for a human"
+            else:
+                _worker.put_status(tid, "ready")
+                _history.record("status", cur, by="diagnose", **{"from": "blocked", "to": "ready"})
+                out["moved"] = True
+                text = (f"retry — moved to ready ({fid} is done and the {gate[0]} gate is green on a clean {base}); "
+                        "a second block for the same reason, or a second retry, waits for a human")
+        cur = _tasks.load(_config.ITEMS)[tid]
+        _worker.add_note(cur, f"diagnosis next: {text}", who="dispatch")
+        _tasks.dump(cur, _tasks.TASK_KEYS)
+        _history.record("diagnosis_next", cur, **out)
+        out["text"] = text
+        return out
 
 
 def base_of(t, epics):
