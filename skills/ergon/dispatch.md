@@ -356,7 +356,8 @@ ergon board / ergon review               # both start with dispatch's state line
   running dispatch's `capped` line also names what its calls hold.
 - **Approver signals.** `ergon stats` prints a `red-on-base proof` section once the proof has run
   (runs, red, green on the base, waived, its time, and the count, cost and time of the fix rounds it
-  sent back), then a `trust pyramid` section (catches per layer per week from the history: failed
+  sent back; a branch that changes only test files skips the proof, and that skip counts as waived),
+  then a `trust pyramid` section (catches per layer per week from the history: failed
   `verify` rows by their `layer`, old rows with none counting as `runtime`, failed `prove` rows as
   `prove`, review fails as `review`, rejects from review as `human`, guard refusals (`guard` rows,
   written by `ergon hook guard`) as `guard`; answers counted apart; layers it doesn't know are shown
