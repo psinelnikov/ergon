@@ -998,12 +998,6 @@ def reject(args):
                                     f"send {len(back)} in review back to ready" if back else "") if x)
     if not human_gate(f"{what[0].upper() + what[1:]}?"):
         raise SystemExit("aborted")
-    for t in back:  # keep the rejected diff before anything moves; only git diff, offline
-        try:
-            ibase, _wt, ibranch, ipubs = held_branch(t, epics)
-            _weakening.save_incident(t, "reject", args.reason, ibase, ibranch, ipubs)
-        except _gitops.GitError as err:
-            print(f"ergon: no incident saved for {t['id']}: {err}", file=sys.stderr)
     with _gitops.state_lock():  # in shared mode, commits the change on the state branch, signed
         if sign:
             _shared.commit_pending()  # hand edits go in a commit of their own, not the signed one
@@ -1012,6 +1006,14 @@ def reject(args):
         # out. Its brief may differ: the signed decision below is over the brief written.
         fresh = {t["id"]: t for t in reread(briefs + todo + back, same_status, "reject")}
         briefs, todo, back = ([fresh[t["id"]] for t in ts if t["id"] in fresh] for ts in (briefs, todo, back))
+        # T-572: keep the rejected diff (only git diff, offline) before anything is written, and only
+        # for a send-back that survived the re-read: one left out has no incident row.
+        for t in back:
+            try:
+                ibase, _wt, ibranch, ipubs = held_branch(t, epics)
+                _weakening.save_incident(t, "reject", args.reason, ibase, ibranch, ipubs)
+            except _gitops.GitError as err:
+                print(f"ergon: no incident saved for {t['id']}: {err}", file=sys.stderr)
         for t in briefs + todo:
             t["status"] = "dropped"
             t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {args.reason}\n"

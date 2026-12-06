@@ -2530,6 +2530,25 @@ class TestWriteBackUnderLock(Project):
         self.assertIn(PREP_NOTE.strip(), two.read_text())
         self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "rejected"], ["T-002"])
 
+    def test_reject_saves_no_incident_for_a_send_back_left_out(self):
+        """T-572: the rejected diff is kept under the lock, after the re-read: a review task whose status
+        moved meanwhile is left out and gets no `incident` row; the one sent back does."""
+        one, two = self.task_file("T-001"), self.task_file("T-002")
+        for f in (one, two):
+            stamp(f)
+            f.write_text(re.sub(r"\nstatus: \w+\n", "\nstatus: review\n", f.read_text(), count=1))
+        for tid in ("T-001", "T-002"):
+            sh("git", "checkout", "-q", "-b", f"task/{tid}", cwd=self.root)
+            (self.root / f"{tid}.txt").write_text("x\n")
+            sh("git", "add", f"{tid}.txt", cwd=self.root)
+            sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", tid, cwd=self.root)
+            sh("git", "checkout", "-q", "-", cwd=self.root)
+        r = meanwhile(self, [(one, "\nstatus: review\n", "\nstatus: ready\n")],
+                      "reject", "T-001", "T-002", "--reason", "no")
+        self.assertIn("left out, changed since you were shown it: T-001 (now ready)", r.stdout, r.stdout + r.stderr)
+        self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "incident"], ["T-002"])
+        self.assertEqual([x["task"] for x in history(self.root) if x["event"] == "rejected"], ["T-002"])
+
     def test_review_i_reject_writes_onto_the_file_as_it_reads_after_the_reason(self):
         """T-553: review -i's reject does the same once the reason is given; a task whose status moved
         meanwhile is left as its file says, and the walk goes on."""
