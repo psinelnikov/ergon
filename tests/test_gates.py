@@ -2821,6 +2821,27 @@ class TestTaskFileShellWrites(Project):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.reason(cmd), "")
 
+    def test_tar_uniq_and_git_apply_with_quoted_separators_or_spaces_are_refused(self):
+        """T-635: quoted text holding a separator or a space stays one word of tar, uniq and git."""
+        F = self.F
+        self.assert_refused([f"tar -f 'a;b.tar' --extract -C tasks/items", f"tar -f 'a|b.tar' -x {F}",
+                             f'tar -f "a&b.tar" --get {F}', f"'tar' -f 'a;b' -x {F}",
+                             f"uniq 'a;b' {F}", f'uniq "a|b" {F}', f"uniq a\\;b {F}", f"uniq -f '1' 'a&b' {F}",
+                             f"uniq in 'tasks/items/a;b.md'", f"bash -c \"uniq 'a;b' {F}\"",
+                             "git -c 'a.b=c d' apply --directory=tasks/items p",
+                             'git -c "a.b=c;d" am --directory=tasks/items p',
+                             "git -c a.b='c d' -c 'e.f=g|h' apply --directory=tasks/items p"])
+
+    def test_tar_uniq_and_git_reads_before_an_unrelated_command_stay_allowed(self):
+        """T-635: an unquoted separator still ends the command, after quoted text too."""
+        F = self.F
+        for cmd in [f"tar -tf 'a;b.tar'; ls -r {F}", f"tar -f 'a;b.tar' --list | diff - {F}; ls -u",
+                    f"ls 'a.tar' -r {F}", f"uniq 'a;b'; cat {F}", f"uniq -c 'a|b' | diff - {F}",
+                    f"uniq 'a;b' 2>/dev/null && cat {F}", f"git -c 'a.b=c d' log {F}; echo apply",
+                    f"git -c 'a.b=c;d' diff {F} | grep am"]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.reason(cmd), "")
+
     def test_writers_missing_from_the_list_are_refused(self):
         F = self.F
         self.assert_refused([f"dd if=new.md of={F}", f"sort -o {F} new.md", f"sort new.md -uo {F}",

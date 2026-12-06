@@ -1510,12 +1510,6 @@ def close(args):
 # what precedes the `>` doesn't matter (`echo x2>f` writes f). Not one to /dev/null or one that copies or
 # closes an fd (`2>&1`, `>&2`, `>&-`), which writes no file (T-529).
 _REDIRECT_WRITE = r"(?<!>)>(?![>|]?[ \t]*(?:/dev/null|&[ \t]*(?:[0-9]+-?|-))(?![^\s;&|()<>]))"
-# `uniq [OPTION]... [INPUT [OUTPUT]]` writes its second operand (T-568). An operand is a word that isn't an
-# option, `-` included (stdin as INPUT), ending where the word does: `2` in `uniq f 2>/dev/null` is an fd, not
-# OUTPUT. -f/-s/-w N and their long forms take the next word as their value, so `uniq -f 2 f` has one operand.
-_UNIQ_VAL = r"(?:-[cdDiuz]*[fsw]|--(?:skip-fields|skip-chars|check-chars))(?=[ \t])"
-_UNIQ_OPTS = r"(?:[ \t]+(?:" + _UNIQ_VAL + r"[ \t]+[^\s;&|()<>]+|(?!" + _UNIQ_VAL + r")-[^\s;&|()<>]+))*"
-_UNIQ_OPERAND = _UNIQ_OPTS + r"[ \t]+(?:-|[^\s;&|()<>-][^\s;&|()<>]*)(?=[\s;&|()]|$)"
 # wget's short switches that take no value, so a bundle of them can end in -O/-P/-o/-a (`-qO`, `-nvP`).
 _WGET_FLAGS = r"-[46bcdEFhHkKLmnNpqrSvVx]*"
 # sed's in-place switch.
@@ -1526,6 +1520,28 @@ _SED_I = r"(?<!\S)(?:-[a-zA-Z]*i|--in-place(?![\w-]))"
 # different character, so matching never backtracks between them.
 _QUOTED = r"""'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]"""
 _CMD_WORDS = r"(?:" + _QUOTED + r"""|[^;&|\n'"\\])*"""
+
+
+# One character, or one quoted or escaped piece, of a shell word (T-635). The same invariant as _CMD_WORDS.
+_WORD_PART = r"(?:" + _QUOTED + r"""|[^\s;&|()<>'"\\])"""
+
+# `uniq [OPTION]... [INPUT [OUTPUT]]` writes its second operand (T-568). An operand is a word that isn't an
+# option, `-` included (stdin as INPUT), ending where the word does: `2` in `uniq f 2>/dev/null` is an fd, not
+# OUTPUT. -f/-s/-w N and their long forms take the next word as their value, so `uniq -f 2 f` has one operand.
+_UNIQ_VAL = r"(?:-[cdDiuz]*[fsw]|--(?:skip-fields|skip-chars|check-chars))(?=[ \t])"
+
+
+def _uniq_write(part):
+    """uniq with two operands, its words made of `part`."""
+    opts = r"(?:[ \t]+(?:" + _UNIQ_VAL + r"[ \t]+" + part + r"+|(?!" + _UNIQ_VAL + r")-" + part + r"+))*"
+    # The last operand may end at the quote that closes a string run as code (`bash -c "uniq 'a;b' f"`).
+    operand = opts + r"[ \t]+(?:-|(?!-)" + part + r"""+)(?=[\s;&|()"']|$)"""
+    return r"(?<![\w.-])uniq" + operand + operand
+
+
+def _git_apply(part):
+    """git apply/am, past git's own options (-C dir, -c k=v), its words made of `part`."""
+    return r"\bgit\b(?:\s+-" + part + r"+(?:\s+(?!-)" + part + r"+)?)*\s+(?:apply|am)\b"
 
 
 def _writer(name, option):
@@ -1550,7 +1566,8 @@ SHELL_WRITE = re.compile("|".join((
     r"\bperl\s+-\w*i", _REDIRECT_WRITE,
     r"\btee\b|\b(mv|cp|rm|truncate|install)\s|python[0-9.]*\s+-c|<<",
     r"(?<![\w.-])(?:ln|rsync|patch|ed|ex|n?vim?)(?=[\s<]|$)",
-    r"\bgit\b(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+(?:apply|am)\b",  # past git's own options (-C dir, -c k=v)
+    # git and uniq read their words twice, as in _writer: quotes as plain text, then as quoting.
+    _git_apply(r"\S"), _git_apply(_WORD_PART),
     _writer(r"\bdd\b", r"\bof="),
     _writer(r"\bsort\b", r"\s(?:-[a-zA-Z]*o|--output\b)"),
     _writer(r"\bcurl\b", r"\s(?:-[0-6aBfgGIijJklLnNpqRsSvZ#]*[oO]|"  # -o / -O after curl's flags that take no value
@@ -1564,13 +1581,17 @@ SHELL_WRITE = re.compile("|".join((
       for word in (r"[^\s;&|]+", r"(?:" + _QUOTED + r"""|[^\s;&|'"\\])+""")),
     _writer(r"\bphp[0-9.]*(?=\s)", r"(?<!\S)(?:-[aCehHilmnqsvw]*r|--run(?![\w-]))"),  # php -r CODE
     _writer(r"\bdeno\b", r"(?<!\S)-{0,2}eval(?![\w-])"),  # deno eval CODE, deno repl --eval CODE
-    r"(?<![\w.-])uniq" + _UNIQ_OPERAND + _UNIQ_OPERAND,
+    _uniq_write(r"[^\s;&|()<>]"), _uniq_write(_WORD_PART),
     _writer(r"\bwget\b", r"(?<!\S)(?:" + _WGET_FLAGS + r"O|--output-document(?![\w-]))"
                          r"(?![= \t]*-(?![^\s;&|()<>]))"),  # -O FILE, not -O - (stdout)
     _writer(r"\bwget\b", r"(?<!\S)(?:" + _WGET_FLAGS + r"[Poa]|"
                          r"--(?:directory-prefix|output-file|append-output)(?![\w-]))"),
 )))
-TAR_WRITE = re.compile(r"\btar\s+[xcru]|\btar\s[^;&|]*(\s-\w*[xcru]|--(extract|create|append|update|get))")
+_TAR_MODE = r"(\s-\w*[xcru]|--(extract|create|append|update|get))"
+# Read twice, as in _writer. The quote-aware reading takes `tar` as a program's name only, not a file's suffix
+# (`ls 'a.tar' -r` is a read).
+TAR_WRITE = re.compile(r"\btar\s+[xcru]|\btar\s[^;&|]*" + _TAR_MODE +
+                       r"""|(?<![\w.-])tar(?=["']?\s)["']?""" + _CMD_WORDS + _TAR_MODE)
 # The human-only commands as plain text. human_cmd falls back to it for text it can't split into
 # words and for strings handed to a program that runs them as code (bash -c, python -c, ssh, ...).
 HUMAN_CMD = re.compile(r"\bergon(?:\.py)?[\"']?\s+(approve|reject|close|accept|answer|sync|pin|choose|init)\b|"
