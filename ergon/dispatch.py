@@ -287,6 +287,10 @@ def run_dispatch(args):
     capped = stopped = False
     reloading = False  # T-524: a standing loop whose code changed on disk: it drains, then exits STANDING_RELOAD
     paused = 0.0
+    # T-630: the latest reset a finished task's hit was announced for. Apart from `paused`, which a scan's
+    # probe also sets: a worker's mark is on disk before its result is handled, so the probe can be first.
+    # Invariant: only the result handler raises it, and a probe that finds the login free zeroes both.
+    hit_said = 0.0
     probing = not args.dry_run and _limits.enabled()  # the 5-hour window, read before and after
     window = None
     # T-552: while the API can't be reached, nothing that calls it launches (see OFFLINE). `outage`:
@@ -2001,6 +2005,7 @@ def run_dispatch(args):
                             chk = _limits.active()
                             if chk and chk.get("free"):
                                 limit_free, paused, limit_wait, probe_limited_said = True, 0.0, False, False
+                                hit_said = 0.0
                                 print("  limit    probe: this login isn't limited; resuming parked work",
                                       flush=True)
                             elif chk and chk.get("limited"):
@@ -2313,8 +2318,9 @@ def run_dispatch(args):
                             backoff = 0.0  # its calls reached the API: the next outage's probes start at --interval
                         if res[1] == "limited":
                             tried.discard(tid)  # its mark holds it until the reset; a scan after it resumes it
-                            if res[3].get("resets_at", 0) > paused:
-                                paused = res[3]["resets_at"]
+                            paused = max(paused, res[3].get("resets_at", 0))
+                            if res[3].get("resets_at", 0) > hit_said:
+                                hit_said = res[3]["resets_at"]
                                 print(f"  limit    the usage limit is hit: nothing launches before "
                                       f"{_limits.clock(paused)}" + ("; --watch waits for it" if args.watch else
                                                                     "; the drain waits for it" if args.drain else

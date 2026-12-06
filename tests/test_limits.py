@@ -569,6 +569,28 @@ class TestOutageShapes(unittest.TestCase):
         self.assertEqual(set(seen), {True})  # probes even with `limit_probe = false`
 
 
+# T-630: `ergon` with one ordering forced. A worker's limit mark is on disk before its future is done, so
+# a scan's probe can set the pause first. This holds back the first `limited` result for one more scan.
+PROBE_BEFORE_RESULT = """
+import sys, time
+sys.path.insert(0, sys.argv.pop(1))
+from ergon import cli, dispatch
+real, held = dispatch.wait, []
+
+def wait(fs, **kw):
+    done, rest = real(fs, **kw)
+    limited = [f for f in done if isinstance(f.result(), tuple) and f.result()[1] == "limited"]
+    if limited and not held:
+        held.append(True)
+        time.sleep(0.5)  # past --interval, so the next iteration scans (and probes) first
+        return set(), set(fs)
+    return done, rest
+
+dispatch.wait = wait
+cli.main()
+"""
+
+
 class TestUsageLimit(DispatchProject):
     """T-166: a task the usage limit stops parks `blocked` with a `limited:` mark; a scan at or
     after the reset restarts the step it stopped at."""
@@ -746,7 +768,7 @@ class TestUsageLimit(DispatchProject):
         # the parallel runner can't put it in the past (which made dispatch wait RETRY_MINUTES instead)
         at_file = Path(self.tmp.name) / "limit_at"
         self.env.update(FAKE_LIMIT_IN="4", FAKE_LIMIT_AT=str(at_file))
-        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2", "--jobs", "1",
+        p = subprocess.Popen([sys.executable, "-c", PROBE_BEFORE_RESULT, str(ERGON.parent), "dispatch", "--watch", "--interval", "0.2", "--jobs", "1",
                               "--budget-total", "5"], cwd=self.root, env=self.env, text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
@@ -755,7 +777,10 @@ class TestUsageLimit(DispatchProject):
         finally:
             p.send_signal(signal.SIGINT)
         out = p.communicate(timeout=30)[0]
-        self.assertIn("--watch waits for it", out)
+        # T-630: the ordering was forced (a scan's probe set the pause before the result was handled),
+        # and the hit is still said, once
+        self.assertIn("probe: still limited", out.partition("the usage limit is hit")[0], out)
+        self.assertEqual(out.count("--watch waits for it"), 1, out)
         at = int(at_file.read_text())
         import datetime
         launches = [datetime.datetime.fromisoformat(r["at"]).timestamp()
