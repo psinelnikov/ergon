@@ -1518,11 +1518,23 @@ _UNIQ_OPTS = r"(?:[ \t]+(?:" + _UNIQ_VAL + r"[ \t]+[^\s;&|()<>]+|(?!" + _UNIQ_VA
 _UNIQ_OPERAND = _UNIQ_OPTS + r"[ \t]+(?:-|[^\s;&|()<>-][^\s;&|()<>]*)(?=[\s;&|()]|$)"
 # wget's short switches that take no value, so a bundle of them can end in -O/-P/-o/-a (`-qO`, `-nvP`).
 _WGET_FLAGS = r"-[46bcdEFhHkKLmnNpqrSvVx]*"
-# sed's in-place switch, and the words that may stand between `sed` and it with quoted or escaped text kept whole,
-# so a `;`, `&` or `|` in a script doesn't end the command (`sed 's|a|b|' -i f`, T-629). Invariant: each
-# alternative starts with a different character, so matching never backtracks between them.
+# sed's in-place switch.
 _SED_I = r"(?<!\S)(?:-[a-zA-Z]*i|--in-place(?![\w-]))"
-_SED_WORDS = r"""(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^;&|\n'"\\])*"""
+# One quoted or escaped piece of a command, and the text that may stand between a writer's name and the option
+# that makes it write, with such pieces kept whole, so a `;`, `&` or `|` in one doesn't end the command
+# (`sed 's|a|b|' -i f`, T-629; `curl -H 'a;b' -o f u`, T-632). Invariant: each alternative starts with a
+# different character, so matching never backtracks between them.
+_QUOTED = r"""'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]"""
+_CMD_WORDS = r"(?:" + _QUOTED + r"""|[^;&|\n'"\\])*"""
+
+
+def _writer(name, option):
+    """A writer's name, then later in the same command the option that makes it write. Tried twice: quotes
+    read as plain text (the name itself inside quotes: `ssh h "sed" -i f`), then as quoting. Invariant:
+    a writer that may have any words between its name and that option goes through here."""
+    return name + r"[^;&|\n]*" + option + "|" + name + r"""["']?""" + _CMD_WORDS + option
+
+
 # Shell writes: in-place editors, redirects, here-docs, inline code (python -c, node/bun -e, ruby -e, php -r,
 # deno eval), and programs that write a file they're given: tee, mv/cp/rm, ln, rsync, patch, git apply/am,
 # dd of=, sort -o, uniq IN OUT, curl -o, wget -O/-P/-o/-a, the ed/ex/vi editors (each scripted from stdin
@@ -1533,28 +1545,31 @@ _SED_WORDS = r"""(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^;&|\n'"\\])*"""
 # forms it must catch and the reads it must not (T-529, T-568). Known misses, kept so common reads pass:
 # `ruby -ne`/`-pe` (a filter over the files it's given, like `perl -ne`, T-568) whatever its code does, and
 # a bare `wget URL`, which saves into the current directory (`grep wget <task file>` must stay a read).
-SHELL_WRITE = re.compile(
-    # sed twice: quotes read as plain text (sed itself inside quotes: `ssh h "sed" -i f`), then as quoting
-    r"\bsed\b[^;&|\n]*" + _SED_I + r"|\bsed\b[\"']?" + _SED_WORDS + _SED_I + r"|"
-    r"\bperl\s+-\w*i|" + _REDIRECT_WRITE + r"|"
-    r"\btee\b|\b(mv|cp|rm|truncate|install)\s|python[0-9.]*\s+-c|<<|"
-    r"(?<![\w.-])(?:ln|rsync|patch|ed|ex|n?vim?)(?=[\s<]|$)|"
-    r"\bgit\b(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+(?:apply|am)\b|"  # past git's own options (-C dir, -c k=v)
-    r"\bdd\b[^;&|\n]*\bof=|"
-    r"\bsort\b[^;&|\n]*\s(?:-[a-zA-Z]*o|--output\b)|"
-    r"\bcurl\b[^;&|\n]*\s(?:-[0-6aBfgGIijJklLnNpqRsSvZ#]*[oO]|"  # -o / -O after curl's flags that take no value
-    r"--(?:output|output-dir|remote-name|remote-name-all)(?![\w-]))|"
-    r"\b[gmn]?awk\b[^;&|\n]*\binplace\b|"
-    r"\b(?:perl|ruby)\b[^;&|\n]*(?<!\S)-[acdlnpsStTuUvwWXy0-9]*i|"  # an -i after other switches (-p -i, -pi)
-    r"\b(?:node(?:js)?|bun)\b[^;&|\n]*(?<!\S)(?:-[ep]+|--eval|--print)(?![\w-])|"
-    # ruby -e CODE, unless a -n/-p switch before it makes it a filter over files (`ruby -ne 'puts $_' f`)
-    r"\bruby[0-9.]*(?:[ \t]+(?!-[acdlnpsSvwy]*[np])[^\s;&|]+)*?[ \t]+-[acdlsSvwy]*e|"
-    r"\bphp[0-9.]*\s[^;&|\n]*(?<!\S)(?:-[aCehHilmnqsvw]*r|--run(?![\w-]))|"  # php -r CODE
-    r"\bdeno\b[^;&|\n]*(?<!\S)-{0,2}eval(?![\w-])|"  # deno eval CODE, deno repl --eval CODE
-    r"(?<![\w.-])uniq" + _UNIQ_OPERAND + _UNIQ_OPERAND + r"|"
-    r"\bwget\b[^;&|\n]*(?<!\S)(?:" + _WGET_FLAGS + r"O|--output-document(?![\w-]))"
-    r"(?![= \t]*-(?![^\s;&|()<>]))|"  # -O FILE, not -O - (stdout)
-    r"\bwget\b[^;&|\n]*(?<!\S)(?:" + _WGET_FLAGS + r"[Poa]|--(?:directory-prefix|output-file|append-output)(?![\w-]))")
+SHELL_WRITE = re.compile("|".join((
+    _writer(r"\bsed\b", _SED_I),
+    r"\bperl\s+-\w*i", _REDIRECT_WRITE,
+    r"\btee\b|\b(mv|cp|rm|truncate|install)\s|python[0-9.]*\s+-c|<<",
+    r"(?<![\w.-])(?:ln|rsync|patch|ed|ex|n?vim?)(?=[\s<]|$)",
+    r"\bgit\b(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+(?:apply|am)\b",  # past git's own options (-C dir, -c k=v)
+    _writer(r"\bdd\b", r"\bof="),
+    _writer(r"\bsort\b", r"\s(?:-[a-zA-Z]*o|--output\b)"),
+    _writer(r"\bcurl\b", r"\s(?:-[0-6aBfgGIijJklLnNpqRsSvZ#]*[oO]|"  # -o / -O after curl's flags that take no value
+                         r"--(?:output|output-dir|remote-name|remote-name-all)(?![\w-]))"),
+    _writer(r"\b[gmn]?awk\b", r"\binplace\b"),
+    _writer(r"\b(?:perl|ruby)\b", r"(?<!\S)-[acdlnpsStTuUvwWXy0-9]*i"),  # an -i after other switches (-p -i, -pi)
+    _writer(r"\b(?:node(?:js)?|bun)\b", r"(?<!\S)(?:-[ep]+|--eval|--print)(?![\w-])"),
+    # ruby -e CODE, unless a -n/-p switch before it makes it a filter over files (`ruby -ne 'puts $_' f`).
+    # Its words are read twice, as in _writer.
+    *(r"\bruby[0-9.]*(?:[ \t]+(?!-[acdlnpsSvwy]*[np])" + word + r")*?[ \t]+-[acdlsSvwy]*e"
+      for word in (r"[^\s;&|]+", r"(?:" + _QUOTED + r"""|[^\s;&|'"\\])+""")),
+    _writer(r"\bphp[0-9.]*(?=\s)", r"(?<!\S)(?:-[aCehHilmnqsvw]*r|--run(?![\w-]))"),  # php -r CODE
+    _writer(r"\bdeno\b", r"(?<!\S)-{0,2}eval(?![\w-])"),  # deno eval CODE, deno repl --eval CODE
+    r"(?<![\w.-])uniq" + _UNIQ_OPERAND + _UNIQ_OPERAND,
+    _writer(r"\bwget\b", r"(?<!\S)(?:" + _WGET_FLAGS + r"O|--output-document(?![\w-]))"
+                         r"(?![= \t]*-(?![^\s;&|()<>]))"),  # -O FILE, not -O - (stdout)
+    _writer(r"\bwget\b", r"(?<!\S)(?:" + _WGET_FLAGS + r"[Poa]|"
+                         r"--(?:directory-prefix|output-file|append-output)(?![\w-]))"),
+)))
 TAR_WRITE = re.compile(r"\btar\s+[xcru]|\btar\s[^;&|]*(\s-\w*[xcru]|--(extract|create|append|update|get))")
 # The human-only commands as plain text. human_cmd falls back to it for text it can't split into
 # words and for strings handed to a program that runs them as code (bash -c, python -c, ssh, ...).
