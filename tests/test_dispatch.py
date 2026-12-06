@@ -1199,6 +1199,24 @@ print("BASE", base, wt)
         self.assertIn("doesn't name acme/public", prompt)
         self.assertEqual(self.status("T-001"), "blocked")
 
+    def test_worker_gets_no_mcp_and_knows_its_worktree(self):
+        # T-634: no MCP server loads for a worker, and its guard learns the worktree from the env
+        self.ergon("new", "task", "Private only", "--tier", "haiku")
+        stamp(self.task_file("T-001"))
+        out = Path(self.tmp.name) / "launch.json"
+        (Path(self.tmp.name) / "bin" / "claude").write_text(
+            f"#!{sys.executable}\nimport sys, json, os\n"
+            f"open({str(out)!r}, 'w').write(json.dumps([sys.argv, os.environ.get('ERGON_WORKTREE'), os.getcwd()]))\n"
+            "print(json.dumps({'result': 'RESULT: blocked — testing'}))\n")
+        self.ergon("dispatch")
+        argv, wt, cwd = json.loads(out.read_text())
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertNotIn("--mcp-config", argv)
+        self.assertEqual(wt, str(Path(cwd).resolve()))
+        self.assertNotEqual(Path(wt), self.root.resolve())
+        hooks = json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"][0]
+        self.assertIn("Monitor", hooks["matcher"].split("|"))
+
 
 REPO_ROOT = ERGON.parent
 

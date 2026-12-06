@@ -3033,3 +3033,70 @@ class TestTaskFileShellWrites(Project):
             with self.subTest(cmd=cmd):
                 self.assertIn(self.MSG, self.guard("Bash", {"command": cmd}) or "")
         self.assertIsNone(self.guard("Bash", {"command": f"cat {self.F} 2>&1 | head"}))
+
+
+class TestWorkerFileToolsStayInWorktree(Project):
+    """T-634: a dispatched worker's Edit/Write/MultiEdit/NotebookEdit change only its worktree
+    (companion worktrees inside it) and the temp dirs; Monitor is judged as Bash; MCP tools are
+    refused. The temp dirs are pinned to one folder here, since the test's own tree lives in temp."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+        from ergon import config as _config
+        from ergon import gates as _gates
+        _config.configure(self.root)
+        self.g = _gates
+        base = Path(self.tmp.name).resolve()
+        self.wt, self.tmpd = base / "wt", base / "tmpd"
+        (self.wt / "companion").mkdir(parents=True)
+        self.tmpd.mkdir()
+        p = mock.patch.object(_gates, "worker_temp_dirs", return_value=[str(self.tmpd)])
+        p.start()
+        self.addCleanup(p.stop)
+        e = mock.patch.dict("os.environ", {_gates.WORKTREE_ENV: str(self.wt)})
+        e.start()
+        self.addCleanup(e.stop)
+
+    def reason(self, tool, path, **kw):
+        key = "notebook_path" if tool == "NotebookEdit" else "file_path"
+        return self.g.guard_reason(tool, {key: str(path), "content": "x", "old_string": "a", "new_string": "b"},
+                                   worker=True, cwd=str(self.wt), **kw)
+
+    def test_outside_paths_are_refused(self):
+        link = self.wt / "rc"
+        link.symlink_to(Path.home() / ".zshrc")
+        for path in [Path.home() / ".zshrc", self.root / ".git" / "hooks" / "pre-commit",
+                     Path.home() / ".claude" / "settings.json", link]:
+            for tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                with self.subTest(path=path, tool=tool):
+                    why = self.reason(tool, path) or ""
+                    self.assertIn("outside your worktree", why)
+                    self.assertIn("report", why)
+        self.assertIn(str(Path.home() / ".zshrc"), self.reason("Write", link))
+
+    def test_worktree_companion_and_temp_are_allowed(self):
+        for path in [self.wt / "src" / "new.py", self.wt / "companion" / "a.py", self.tmpd / "scratch.txt"]:
+            with self.subTest(path=path):
+                self.assertIsNone(self.reason("Write", path))
+
+    def test_without_worker_flag_the_rule_is_off(self):
+        self.assertIsNone(self.g.guard_reason("Write", {"file_path": str(self.tmpd.parent / "x"), "content": ""},
+                                              cwd=str(self.wt)))
+
+    def event(self, tool, inp, read_only=False):
+        ev = self.g.GuardEvent(tool, inp, str(self.wt), None)
+        return self.g.guard_event("claude", ev, worker=True, read_only=read_only)
+
+    def test_mcp_call_is_refused_and_matched(self):
+        self.assertIn("can't map", self.event("mcp__github__push_files", {"repo": "x"}) or "")
+        self.assertTrue(re.fullmatch(self.g.WORKER_GUARD_TOOLS, "mcp__github__push_files"))
+        self.assertTrue(re.fullmatch(self.g.WORKER_GUARD_TOOLS, "Monitor"))
+
+    def test_monitor_command_is_judged_as_bash(self):
+        cmd = "ergon approve T-1"
+        bash = self.g.guard_reason("Bash", {"command": cmd}, worker=True, cwd=str(self.wt))
+        self.assertTrue(bash)
+        self.assertEqual(self.event("Monitor", {"command": cmd, "description": "d"}), bash)
+        self.assertIsNone(self.event("Monitor", {"command": "tail -f log.txt", "description": "d"}))
+        self.assertIn("isn't a read-only tool", self.event("Monitor", {"command": "tail -f x"}, read_only=True))

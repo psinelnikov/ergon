@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import namedtuple
@@ -1607,6 +1608,9 @@ CODE_RUNNER = re.compile(r"(?:ba|da|z|k|mk|c|tc|fi|a)?sh|busybox|eval|env|ssh|su
                          r"parallel|flock|expect|osascript|python[0-9.]*|pypy[0-9.]*|perl|ruby|node|nodejs|"
                          r"deno|bun|php|lua|tclsh|[gmn]?awk")
 GUARD_TOOLS = "Edit|Write|MultiEdit|NotebookEdit|Bash"
+# A dispatched worker's guard also sees Monitor (a shell command, judged as Bash) and every MCP
+# tool (unmapped, so refused: _claude_map), T-634. The plugin's own matcher stays GUARD_TOOLS.
+WORKER_GUARD_TOOLS = GUARD_TOOLS + "|Monitor|mcp__.*"
 GIT_WRITE = re.compile(r"\bgit\b[^;&|]*\s(add|commit|checkout|switch|reset|restore|merge|rebase|"
                        r"cherry-pick|revert|stash|apply|am|pull|push|fetch|branch|tag|worktree|"
                        r"clean|update-ref|commit-tree|notes|gc|prune)\b")
@@ -4128,6 +4132,48 @@ def shared_companion_reason(tool, inp):
     return None
 
 
+# The dispatched worker's worktree, set by worker.run_proc in the agent's environment (T-634). The
+# guard's process inherits it from Claude Code, whose environment the worker's own shell can't change.
+WORKTREE_ENV = "ERGON_WORKTREE"
+
+
+def worker_temp_dirs():
+    """The temp dirs a worker may write: those worker_sandbox gives its shell, plus $TMPDIR."""
+    return ["/tmp", tempfile.gettempdir(), os.environ.get("TMPDIR")]
+
+
+def worker_write_roots(cwd):
+    """The real paths a worker's file tools may change: its worktree (companion worktrees live
+    inside it) and the temp dirs worker_sandbox lets its shell write. The worktree is WORKTREE_ENV,
+    else the call's cwd; with neither, only the temp dirs."""
+    wt = os.environ.get(WORKTREE_ENV) or cwd
+    roots = [wt, *worker_temp_dirs()]
+    return list(dict.fromkeys(os.path.realpath(r) for r in roots if r and os.path.isabs(r)))
+
+
+def outside_worktree_reason(inp, cwd):
+    """Why a worker's Edit, Write, MultiEdit or NotebookEdit must not run because its target lies
+    outside worker_write_roots, or None (T-634): shell config, LaunchAgents, the main checkout's
+    .git/hooks, ~/.claude/settings.json and the like would outlive the task unapproved.
+    Invariants: the target is judged by its realpath, so a symlink inside the worktree counts as
+    where it points, and a file that doesn't exist yet as where its (resolved) parent is; a relative
+    path is taken from the call's cwd, as the tool would; no target at all is refused (fail closed)."""
+    path = inp.get("file_path") or inp.get("notebook_path") or ""
+    roots = worker_write_roots(cwd)
+    base = cwd or os.environ.get(WORKTREE_ENV)
+    real = None
+    if path and (os.path.isabs(path) or base):
+        real = os.path.realpath(os.path.join(base or "", path))
+        if any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
+            return None
+    shown = path or "(no path)"
+    if real and real != os.path.normpath(path):
+        shown += f" (really {real})"
+    return (f"{shown} is outside your worktree; a dispatched worker's file tools change only the worktree "
+            "and the temp dirs. If the task needs that file changed, don't work around this: say so in "
+            "your report (a FOUND line, or RESULT: blocked)")
+
+
 # ---------- the trunk's checkout (T-346) ----------
 # Code changes only through an approved task, worked in its own worktree (dispatch makes one per
 # task, `ergon start` one per epic). An agent's edit of a tracked file in the main checkout leaves a
@@ -5066,6 +5112,10 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
         why = shared_companion_reason(tool, inp)
         if why:
             return why
+        if tool in RULE_EDITS:
+            why = outside_worktree_reason(inp, cwd)
+            if why:
+                return why
     if tool == "Bash":
         cmd = inp.get("command", "")
         why = state_git_reason(cmd, cwd) or ergon_ref_reason(cmd, cwd)
@@ -5339,6 +5389,9 @@ def _claude_map(tool, inp):
     """Claude Code's names are the rule's own, so a known one maps to itself. Any other (WebFetch,
     Task, an MCP tool) is refused: the plugin's matcher (GUARD_TOOLS) never sends one to the plain
     guard, and the read-only guard (matcher `*`) refused each before edges existed."""
+    if tool == "Monitor":  # a shell command run in the background: the Bash rule judges it (T-634)
+        cmd = inp.get("command")
+        return [("Bash", {"command": cmd})] if isinstance(cmd, str) and cmd else None
     return [(tool, inp)] if tool in RULE_TOOLS else None
 
 
@@ -5633,6 +5686,8 @@ def guard_event(harness, ev, worker=False, read_only=False):
     Code's, the edge's name as `harness`: a row without `harness` is Claude Code's, as every row from
     before edges existed is.
     """
+    if read_only and harness == "claude" and ev.tool == "Monitor":  # as before T-634: not a read-only tool
+        return READ_ONLY_MSG.format(what="Monitor isn't a read-only tool")
     try:
         calls = EDGES[harness].map(ev.tool, ev.inp)
     except Exception:  # noqa: BLE001 - an edge that can't map a tool refuses it

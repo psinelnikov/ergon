@@ -162,7 +162,7 @@ def worker_settings(read_only=False):
     cmd = fail_closed(f'python3 "{_config.PKG}" hook guard --worker{" --read-only" if read_only else ""} '
                       f'--project "{_config.HOME}"')
     out = {"hooks": {"PreToolUse": [
-        {"matcher": "*" if read_only else _gates.GUARD_TOOLS, "hooks": [{"type": "command", "command": cmd}]}]}}
+        {"matcher": "*" if read_only else _gates.WORKER_GUARD_TOOLS, "hooks": [{"type": "command", "command": cmd}]}]}}
     if not read_only:
         out["sandbox"] = worker_sandbox()
     return json.dumps(out)
@@ -295,6 +295,8 @@ def run_proc(cmd, cwd, timeout):
     `.git` file, which it can rewrite."""
     home = getattr(_config, "HOME", None)  # None before configure(): the limits probe may run first
     env = {**os.environ, _config.MAIN_CHECKOUT_ENV: str(home)} if home else None
+    if env is not None:  # the worker guard's own worktree (gates.outside_worktree_reason, T-634)
+        env[_gates.WORKTREE_ENV] = str(Path(cwd).resolve())
     with PROCS_LOCK:
         if KILL_ALL.is_set():
             return "", KILLED
@@ -532,7 +534,9 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
     # A resumed session gets the same agent, permission mode and guard hook as a fresh one.
     cmd = ["claude", "-p", "--agents", json.dumps(agents), "--agent", f"task-{t['tier']}",
            "--permission-mode", args.permission_mode, "--settings", settings,
-           "--output-format", "json"]
+           # No MCP servers (T-634): --strict-mcp-config with no --mcp-config loads none of the
+           # user's or the repo's, so no MCP tool can write or push past the guard.
+           "--strict-mcp-config", "--output-format", "json"]
     if resume:
         cmd += ["--resume", resume]
         session = resume

@@ -555,7 +555,7 @@ class TestBasics(Project):
                 f"config.configure({str(self.root)!r}); print(worker.worker_settings())")
         worker = json.loads(sh(sys.executable, "-c", code, cwd=self.root, env=self.env).stdout)["hooks"]["PreToolUse"][0]
         self.assertNotIn("--read-only", worker["hooks"][0]["command"])
-        self.assertEqual(worker["matcher"], "Edit|Write|MultiEdit|NotebookEdit|Bash")
+        self.assertEqual(worker["matcher"], "Edit|Write|MultiEdit|NotebookEdit|Bash|Monitor|mcp__.*")
 
     def test_guard_refuses_agent_code_edits_in_the_trunk_checkout(self):
         """T-346: code changes only inside a task's worktree. In the trunk's checkout an agent's Edit,
