@@ -613,6 +613,45 @@ class TestDiagnose(DispatchProject):
                     self.assertIn("diagnosis next: retry refused — the runtime gate is still red on a clean main: "
                                   "still-red; it waits for a human", out)
 
+    def test_a_failing_worktree_add_in_the_gate_rerun_is_tried_again(self):
+        """T-637: a parallel prune can make the first add die. A fake git fails the gate rerun's
+        first `fails` adds: one is retried past; one that keeps failing refuses with git's whole
+        `fatal:` line."""
+        fatal = ("fatal: could not open '/a/long/path/" + "x" * 200 + "/.git/worktrees/T-001-harden/locked' "
+                 "for writing: No such file or directory")
+        for fails, want in ((1, "ready"), (99, "blocked")):
+            with self.subTest(fails=fails):
+                self.setUp()
+                toml = self.root / ".ergon.toml"
+                toml.write_text('verify_rounds = 0\nverify = "test ! -f T-001.txt"\n' + toml.read_text())
+                self.ergon("new", "task", "Gated", "--tier", "sonnet")
+                stamp(self.task_file("T-001"))
+                self.ergon("dispatch")
+                self.assertEqual(self.status("T-001"), "blocked")
+                count = Path(self.tmp.name) / "adds"
+                shim = Path(self.tmp.name) / "bin" / "git"
+                shim.write_text(f"""#!/bin/sh
+case "$*" in *"worktree add --detach"*T-001-harden*)
+    echo x >> "{count}"
+    if [ "$(wc -l < "{count}")" -le {fails} ]; then
+        echo "Preparing worktree (detached HEAD 007a3e9)" >&2
+        echo "{fatal}" >&2
+        exit 128
+    fi ;;
+esac
+exec "{shutil.which("git")}" "$@"
+""")
+                shim.chmod(0o755)
+                out = self.ergon("diagnose", "T-001").stdout
+                self.assertEqual(self.status("T-001"), want, out)
+                tries = len(count.read_text().splitlines())
+                if want == "ready":
+                    self.assertEqual(tries, 2)
+                else:
+                    self.assertGreater(tries, 1)
+                    self.assertIn("retry refused — couldn't rerun the runtime gate on a clean main: "
+                                  f"{fatal}; it waits for a human", out)
+
     def test_a_long_replan_files_a_whole_title_and_an_uncut_what(self):
         self.block()
         note = ("Pick the db the tests run against. " + "Option A keeps the shared one and adds a retry, "
