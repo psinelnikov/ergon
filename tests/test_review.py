@@ -657,6 +657,22 @@ class TestReproSandbox(DispatchProject):
                 "in its scratch worktree and its own temp directory, reach no network but loopback and read no "
                 "credentials, so a red caused by that proves nothing")
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and has_repro_sandbox(), "no bwrap (Linux)")
+    def test_bwrap_hides_host_processes(self):
+        """T-641: under bwrap (--unshare-pid) a REPRO neither sees a process outside its sandbox in /proc
+        nor can signal it: the outside `sleep` survives, and the REPRO, seeing nothing, exits 1 (a kept red)."""
+        host = subprocess.Popen(["sleep", "60"])
+        try:
+            cmd = (f"if test ! -e /proc/{host.pid} && ! kill -0 {host.pid} 2>/dev/null; then exit 1; fi; "
+                   f"kill -9 {host.pid}; exit 0")
+            row, why, fixable = self.check(cmd)
+            self.assertIsNone(host.poll())  # still running
+            self.assertEqual(row["exit"], 1, why)
+            self.assertEqual(row["sandbox"], "bwrap")
+        finally:
+            host.kill()
+            host.wait()
+
     @unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux)")
     def test_credential_reads_and_the_network_are_denied_and_prove_nothing(self):
         """T-463: `cat ~/.ssh/id_rsa` (and the other credential paths) and a connection beyond loopback fail
@@ -874,6 +890,7 @@ class TestReproUnits(unittest.TestCase):
                     name, argv = repro.repro_sandbox(tree, tmp)
             self.assertEqual(name, "bwrap")
             self.assertIn("--unshare-net", argv)
+            self.assertIn("--unshare-pid", argv)  # T-641: no host process visible or signalable
             # T-636: no capabilities left, a root caller's included (bwrap keeps root's by default)
             self.assertEqual(argv[1:3], ["--cap-drop", "ALL"])
             binds = {argv[i + 2]: argv[i + 1] for i, a in enumerate(argv) if a == "--ro-bind" and argv[i + 2] != "/"}
