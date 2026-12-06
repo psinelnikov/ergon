@@ -616,13 +616,34 @@ class TestServe(ServeFixture):
         self.assertIn('<div class=lhead>operator: a short table <span class="tier chosen-mark">chosen by '
                       'A &lt;i&gt;B&lt;/i&gt; 2026-11-27</span></div>', li)
 
+    def test_long_lens_options_stack(self):
+        """T-646: a lens option carrying a long passage does not squeeze it into a narrow column:
+        the whole set stacks so every option can use the page's width, whatever the task is."""
+        long = ("the worker that writes the follow-up also writes the text the classifier reads, "
+                "so a fluent correction label can carry a widening chain past approval without a "
+                "human reading what the change really does; the audit display is the last defence. " * 2).strip()
+        self.add_lens_options("T-004", "what carries authority down a chain",
+                              ("minimal", "extend the signed preset", "the smallest diff",
+                               "chains still break at auto-approved tasks", "follow-ups keep waiting"),
+                              ("durable", "classify each relation at the seam", "one signature covers the chain",
+                               long, "the machinery outweighs the friction it removes"),
+                              ("operator", "infer the relation structurally", "no model call or cache",
+                               "expansion still reads as correction", "a plausible chain widens the mandate"))
+        for path in ("/review", "/t/T-004"):
+            _, _, page = self.req("GET", path)
+            sec = page.split('<ol class="options lensgrid stacked">')[1].split("</ol>")[0]
+            self.assertIn("durable: classify each relation at the seam", sec)
+            self.assertIn(long, sec)
+
     def test_lens_grid_css_spans_every_field(self):
         """T-323: each lens column is a subgrid spanning its head and every OPTION_FIELDS row, so
-        cells line up across columns; a narrow screen stacks the columns into a list."""
+        cells line up across columns; long text (T-646) or a narrow screen stacks the columns into a list."""
         css = (Path(S.__file__).parent / "serve.css").read_text()
         span = int(re.search(r"\.lensgrid \.lensopt \{[^}]*grid-row: span (\d+)", css)[1])
         self.assertEqual(span, 1 + len(S._tasks.OPTION_FIELDS))
         self.assertIn("grid-template-rows: subgrid", css)
+        self.assertIn(".lensgrid.stacked { display: flex; flex-direction: column", css)
+        self.assertIn(".lensgrid.stacked .lensopt { display: block; }", css)
         narrow = css.split("@media (max-width: 560px)")[-1]
         self.assertIn(".lensgrid { display: flex; flex-direction: column", narrow)
 

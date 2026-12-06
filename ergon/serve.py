@@ -414,15 +414,34 @@ def options_html(t, page_open=False):
     return "".join(o)
 
 
+LENS_FULL_WIDTH_CHARS = 125  # the page's maximum width in average characters at the body font
+LENS_STACK_LINES = 6  # a passage wrapping to this many narrow-column lines reads better full-width
+
+
+def lens_grid_stacks(lens):
+    """Do these lens options carry a passage long enough that side-by-side columns squeeze it into
+    a wall of text? The estimate scales the page's full-width character count by the column count,
+    so the same text stacks sooner in four columns than in two."""
+    width = max(24, LENS_FULL_WIDTH_CHARS // max(1, len(lens)))
+    lengths = []
+    for x in lens:
+        lengths.append(len(str(x)))
+        lengths += [len(f.label) + 2 + len(getattr(x, f.key))
+                    for f in _tasks.OPTION_FIELDS if getattr(x, f.key)]
+    return any((n + width - 1) // width >= LENS_STACK_LINES for n in lengths)
+
+
 def lens_grid(opts, is_chosen, mark, mocks=None):
-    """Lens options side by side: one <li> column per option in the order given (LENSES order), its
-    `<lens>: <approach>` on top and then a cell per field that any option has, in OPTION_FIELDS
-    order, empty where this option lacks it. serve.css lines the cells up into rows across the
-    columns (a subgrid) on a wide screen and stacks the columns into a list on a narrow one. A
-    measured field (OPTION_FIELDS' .measure) gets its measure as a .meas bar before its text: `n/m`
-    fills n/m of it, a count the option's share of the biggest count any option gives. mocks,
-    {lens: html} from option_mocks, adds a last row with each option's mock; when every field row
-    is in use (the subgrid spans one row per field and the head) it goes in the last field cell."""
+    """Lens options side by side when their passages stay short: one <li> column per option in the
+    order given (LENSES order), its `<lens>: <approach>` on top and then a cell per field that any
+    option has, in OPTION_FIELDS order, empty where this option lacks it. serve.css lines the cells
+    up into rows across the columns (a subgrid) on a wide screen and stacks the columns into a list
+    on a narrow one. A set whose text is long (lens_grid_stacks) carries .stacked, which lays every
+    option out full-width whatever the viewport. A measured field (OPTION_FIELDS' .measure) gets its
+    measure as a .meas bar before its text: `n/m` fills n/m of it, a count the option's share of the
+    biggest count any option gives. mocks, {lens: html} from option_mocks, adds a last row with each
+    option's mock; when every field row is in use (the subgrid spans one row per field and the head)
+    it goes in the last field cell."""
     lens = [x for x in opts if isinstance(x, _tasks.LensOption)]
     # T-549: Size is expected of every option, so its row always shows, labelled where an option has none.
     keys = [f for f in _tasks.OPTION_FIELDS if any(getattr(x, f.key) for x in lens) or f.required or f.key == "size"]
@@ -441,7 +460,7 @@ def lens_grid(opts, is_chosen, mark, mocks=None):
         den = m and (m[1] or tops.get(f.key) or 0)
         return f'<span class=meas><i style="width:{100 * m[0] / den:.0f}%"></i></span>' if den else ""
 
-    o = ["<ol class=\"options lensgrid\">"]
+    o = [f'<ol class="options lensgrid{" stacked" if lens_grid_stacks(lens) else ""}">']
     for n, text in enumerate(opts, 1):
         o.append(f'<li class="option lensopt{" chosen" if is_chosen(n, text) else ""}">'
                  f'<div class=lhead>{esc(text)}{mark(n, text)}</div>')
