@@ -1120,6 +1120,57 @@ class TestDispatchClaims(Shared):
         self.assertEqual(text.count("diagnosis: the runtime gate is red"), 1, text)
         self.assertNotIn("\ndiagnosing:", text)
 
+    def test_a_claim_taken_and_released_since_the_fetch_still_beats_this_clones(self):
+        # T-628: A's whole base-red step (claim, step, release) runs between B's fetch and B's claim
+        # push. The remote's tip then shows no claim, as B's base did; the merge must still see that
+        # the remote held it since, so B's claim is lost and B writes nothing.
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        env = dict(self.env_a, FAKE_RESULT="RESULT: blocked — the trunk is red")
+        self.ergon(self.a, "dispatch", "--budget-total", "0.01", env=env)  # the cap holds any diagnosis
+        self.assertEqual(self.status(self.a, "T-001"), "blocked")
+        history = self.a / "tasks" / "runs" / "history.jsonl"
+        rows = lambda p, event: [r for r in map(json.loads, p.read_text().splitlines()) if r["event"] == event]
+        block = rows(history, "blocked")[-1]
+        with history.open("a") as f:  # as dispatch writes it once the gate is red on a clean base too
+            f.write(json.dumps({"at": block["at"], "task": "T-001", "epic": None, "event": "base_red",
+                                "block": block["at"], "block_id": block["id"], "fix": "T-099",
+                                "layer": "runtime", "base": "main"}) + "\n")
+        self.ergon(self.b, "sync", env=self.env_b)
+        theirs = self.b / "tasks" / "runs" / "history.jsonl"
+        theirs.parent.mkdir(parents=True, exist_ok=True)
+        theirs.write_text(history.read_text())
+        mark, a_out = Path(self.tmp.name) / "raced", Path(self.tmp.name) / "a-dispatch.txt"
+        hook = self.b / ".git" / "hooks" / "pre-push"
+        hook.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            [ -e "{mark}" ] && exit 0
+            git log -1 --format=%B HEAD | grep -q 'Diagnosis of T-001 claimed' || exit 0
+            touch "{mark}"
+            unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+            cd "{self.a}" && USER=ann LOGNAME=ann "{sys.executable}" "{ERGON}" dispatch > "{a_out}" 2>&1
+            exit 0
+            """))
+        hook.chmod(0o755)
+        path = self.task(self.a, "T-001").relative_to(self.a / "tasks").as_posix()
+        r = self.ergon(self.b, "dispatch", env=dict(env, **{k: self.env_b[k] for k in ("USER", "LOGNAME")}))
+        self.assertTrue(mark.exists(), r.stdout + r.stderr)
+        a = a_out.read_text()
+        self.assertIn("waiting  T-001", a)  # A's step ran in full while B's claim was on its way
+        self.assertEqual(len(rows(history, "diagnosed")), 1)
+        log = sh("git", "log", "--format=%B", "ergon-state", cwd=self.remote).stdout
+        self.assertIn(f"Diagnosis of T-001 claimed by ann@{self.host}", log)
+        self.assertIn(f"another dispatcher claimed it first ({self.remote} had it claimed and released); "
+                      f"not started", r.stdout)
+        self.assertIn(f"merged: T-001: dropped this clone's diagnosis claim: {self.remote} had it claimed and "
+                      f"released first", r.stdout)
+        self.assertNotIn("waiting  T-001", r.stdout)
+        self.assertEqual(rows(theirs, "diagnosed"), [])  # B wrote no step rows
+        text = sh("git", "show", f"ergon-state:{path}", cwd=self.remote).stdout
+        self.assertEqual(text.count("diagnosis: the runtime gate is red"), 1, text)
+        self.assertNotIn("\ndiagnosing:", text)  # nor a claim
+        self.assertNotIn("\ndiagnosing:", self.task(self.b, "T-001").read_text())
+
     # --- accept / reject / close sync before and after (T-064)
     def remote_status(self, tid):
         names = sh("git", "ls-tree", "-r", "--name-only", "ergon-state", cwd=self.remote).stdout.split()
@@ -1306,8 +1357,11 @@ class TestBreakdownClaims(Shared):
         self.assertIn("proposed T-001  (breakdown E-001)  Add the schema", a)
         self.assertEqual(self.breakdowns(), [str(self.a)])  # one breakdown: A's
         self.assertIn("push rejected", r.stdout)
-        self.assertIn("claimed  breakdown E-001  E-001 got tasks from another clone; claim released, not started",
-                      r.stdout)
+        # T-628: the merge sees A's claim came and went since B's fetch, so B's claim is lost there
+        self.assertIn(f"merged: E-001: dropped this clone's breakdown claim: {self.remote} had it claimed and "
+                      f"released first", r.stdout)
+        self.assertIn(f"claimed  breakdown E-001  another dispatcher claimed it first ({self.remote} had it "
+                      f"claimed and released); not started", r.stdout)
         self.assertNotIn("read-only in", r.stdout)
         self.assertEqual(self.remote_tasks(), ["T-001"])
         # both claims went out and came off again: the remote holds none

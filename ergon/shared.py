@@ -481,10 +481,32 @@ def fmt(v):
     return "[" + ", ".join(v) + "]" if isinstance(v, list) else str(v)
 
 
-def merge_item(key, base, ours, theirs, epic=False):
+def claims_cycled(base, theirs, key, paths, b, o, epic):
+    """The claim fields of item `key` (CLAIMS) that this clone changed (b -> o, parsed fields) and
+    that the remote took and gave back between `base` and `theirs` (T-628): its tip shows the base's
+    value, but some remote commit in between had another. A three-way merge sees only the ends, so
+    without this it keeps this clone's claim although the remote held the claim and acted on it
+    since (the ABA case of compare-and-set). Invariant: the file is read at each remote commit that
+    touched `paths` (its base and tip paths); a claim made while it sat at a third name isn't seen."""
+    fields = [f for (f, e) in CLAIMS if e == epic and o.get(f) != b.get(f)]
+    if not fields:
+        return set()
+    out = set()
+    for c in git("rev-list", f"{base}..{theirs}", "--", *sorted(set(paths))).split():
+        for p in sorted(set(paths)):
+            r = run("cat-file", "blob", f"{c}:{p}")
+            if r.returncode:
+                continue
+            m = _tasks.parse_text(r.stdout, key)
+            out.update(f for f in fields if m.get(f) != b.get(f))
+    return out
+
+
+def merge_item(key, base, ours, theirs, epic=False, cycled=()):
     """Merge one task or epic file changed on both sides. Returns (text, [what to report],
     brief_lost, dropped): brief_lost means What / Done when conflicted and the remote's was kept,
-    dropped that this clone's status move lost to the remote's."""
+    dropped that this clone's status move lost to the remote's. `cycled` names the claim fields
+    the remote changed and changed back since the base (claims_cycled): each is a clash."""
     keys = _tasks.EPIC_KEYS if epic else _tasks.TASK_KEYS
     b, o, t = (_tasks.parse_text(x, key) for x in (base, ours, theirs))
     said, out, extra_note = [], {}, []
@@ -517,6 +539,8 @@ def merge_item(key, base, ours, theirs, epic=False):
         if k in out or k == "id":
             continue
         out[k], clash = three_way(b.get(k), o.get(k), t.get(k))
+        if k in cycled and (k, epic) in CLAIMS and o.get(k) != b.get(k):
+            out[k], clash = t.get(k), True  # the remote held it since the base: its push came first
         if clash and (k, epic) in CLAIMS:
             # a breakdown or diagnosis claim is compare-and-set like status: each claim is a different
             # value, so two clones claiming from one tip both change it, and the remote's push came first
@@ -572,7 +596,12 @@ def merged_tree(base, ours, theirs):
         sb, so, st = (pb, tb.get(pb)), (po, to.get(po)), (pt, tt.get(pt))
         if so == sb:
             return (pt, tt[pt], None) if pt else None
-        if st == sb:
+        cycled = set()
+        if pb and po and pt:  # T-628: a claim the remote took and gave back since the base
+            epic = pt.endswith("/" + _config.EPIC_FILE)
+            cycled = claims_cycled(base, theirs, k, (pb, pt), _tasks.parse_text(cat(tb[pb][1]), k),
+                                   _tasks.parse_text(cat(to[po][1]), k), epic)
+        if st == sb and not cycled:
             return (po, to[po], None) if po else None
         if po is None or pt is None:
             said.append(f"{k}: removed {'on ' + remote() if po else 'here'} but changed "
@@ -582,7 +611,7 @@ def merged_tree(base, ours, theirs):
             return pt, tt[pt], None
         epic = pt.endswith("/" + _config.EPIC_FILE)
         ours_text = cat(to[po][1])
-        text, notes, lost, moved_lost = merge_item(k, cat(tb[pb][1]), ours_text, cat(tt[pt][1]), epic)
+        text, notes, lost, moved_lost = merge_item(k, cat(tb[pb][1]), ours_text, cat(tt[pt][1]), epic, cycled)
         said.extend(notes)
         if moved_lost:
             dropped.add(k)
