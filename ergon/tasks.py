@@ -1792,7 +1792,9 @@ def line(t, tasks):
     flags = []
     if t.get("epic"):
         flags.append(t["epic"])
-    if who := held_elsewhere(t):
+    from . import claims as _claims  # claims imports this module: bind late
+    # review holds (held_elsewhere) and limited / answered parks (parked_elsewhere, T-575)
+    if who := held_elsewhere(t) or _claims.parked_elsewhere(t):
         flags.append(f"held on {who}")
     if t["status"] == "ready" and not deps_done(t, tasks):
         flags.append("waits on " + ",".join(d for d in t["depends"]
