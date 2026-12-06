@@ -2810,11 +2810,15 @@ class TestAccept(DispatchProject):
         touches = ["server/**"]
     '''
 
-    def human(self, *args, answer="y"):
-        """Run ergon the way a human does: on a terminal of its own, answering the [y/N] prompt."""
+    def human(self, *args, answer="y", limit=60, reap_limit=10):
+        """Run ergon the way a human does: on a terminal of its own, answering the [y/N] prompt.
+        Never blocks forever (T-610, T-626): the reads share one `limit` s deadline and the reap polls
+        up to `reap_limit` s after it; past either, the test fails with the output seen. The master is
+        closed before a killed child is reaped, since one stuck flushing to the pty ignores SIGKILL."""
         if not has_pty():
             self.skipTest("no pseudo-terminal here (a dispatched worker's sandboxed Bash, T-464)")
         import pty
+        import select
         pid, fd = pty.fork()
         if pid == 0:
             try:
@@ -2823,18 +2827,42 @@ class TestAccept(DispatchProject):
                 os.execve(sys.executable, [sys.executable, str(ERGON), *args], env)
             finally:
                 os._exit(127)
-        os.write(fd, (answer + "\n").encode())
         out = b""
-        while True:
-            try:
-                chunk = os.read(fd, 4096)
-            except OSError:
-                break
-            if not chunk:
-                break
-            out += chunk
-        _, status = os.waitpid(pid, 0)
-        return os.waitstatus_to_exitcode(status), out.decode(errors="replace")
+        reaped = False
+        try:
+            os.write(fd, (answer + "\n").encode())
+            end = time.monotonic() + limit
+            while True:
+                left = end - time.monotonic()
+                if left <= 0 or not select.select([fd], [], [], left)[0]:
+                    self.fail(f"ergon {args} still had the terminal after {limit} s; seen: {out.decode(errors='replace')!r}")
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+            end = time.monotonic() + reap_limit
+            while True:
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    reaped = True
+                    return os.waitstatus_to_exitcode(status), out.decode(errors="replace")
+                if time.monotonic() > end:
+                    self.fail(f"ergon {args} did not exit within {reap_limit} s of closing the terminal; "
+                              f"seen: {out.decode(errors='replace')!r}")
+                time.sleep(0.05)
+        finally:
+            os.close(fd)
+            if not reaped:
+                try:
+                    os.kill(pid, 9)
+                    end = time.monotonic() + reap_limit
+                    while not os.waitpid(pid, os.WNOHANG)[0] and time.monotonic() < end:
+                        time.sleep(0.05)
+                except OSError:
+                    pass
 
     def has_branch(self, name):
         return bool(sh("git", "branch", "--list", name, cwd=self.root).stdout.strip())
