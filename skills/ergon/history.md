@@ -93,7 +93,8 @@ commits are).
   files, or a worker waived it. Fields beyond at / task / epic: `ok` (true: red on the base, proved;
   false: green or timed out; null on a waiver), `cmd`, `files` (the overlaid test files, first 20),
   `nfiles`, `exit`, `seconds`, `log`, `round`; on a waiver only `waived` (the worker's `outside:`
-  reason) and `round`
+  reason) and `round`. A branch that changes only test files skips the proof and writes the same
+  row with `waived: "skipped: the branch changes only test files"` (`round` only when set)
 - **`guard`**: when `ergon hook guard` refused a tool call (`task` from the worktree's `task/<ID>`
   branch, else null). Fields beyond at / task / epic: `tool`, `reason` (first 200 chars of the
   refusal), `worker` (true under `--worker`)
