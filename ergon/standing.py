@@ -309,7 +309,10 @@ def standing_supervise(args):
         began = time.monotonic()
         fp = code_fingerprint()  # T-524: taken before the loop reads its code, so never newer than it
         child[0] = subprocess.Popen(argv, cwd=_config.HOME, stdin=subprocess.DEVNULL,  # output: this log
-                                    env=dict(os.environ, **({CODE_ENV: fp} if fp else {})))
+                                    env=dict(os.environ, **({CODE_ENV: fp} if fp else {})),
+                                    # T-604: an ignored signal survives exec, so without this the loop, its workers
+                                    # and their gates would all start with SIGHUP ignored; only the supervisor does
+                                    preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL))
         if stop.is_set():  # a --stop that came while it started
             child[0].send_signal(signal.SIGINT)
         rc = child[0].wait()
