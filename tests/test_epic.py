@@ -145,6 +145,36 @@ exec "{shutil.which("git")}" "$@"
         self.assertEqual(tries(), 2)
         self.assertEqual(sh("git", "branch", "--show-current", cwd=self.root / "tasks").stdout.strip(), "state-x")
 
+    def test_a_prune_between_the_move_and_the_repair(self):
+        """T-645: until the repair, the state worktree's entry points at a path that is gone."""
+        sh("git", "branch", "state-x", cwd=self.root)
+        r = self.python("""
+            shared.branch = lambda: "state-x"
+            real = shared.git
+            def git(*args, **kw):
+                if args[:2] == ("worktree", "repair"):
+                    real("worktree", "prune", cwd=config.HOME)
+                return real(*args, **kw)
+            shared.git = git
+            shared.attach(checkout=False)
+        """)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sh("git", "branch", "--show-current", cwd=self.root / "tasks").stdout.strip(), "state-x")
+        self.assertNotIn("locked", sh("git", "worktree", "list", "--porcelain", cwd=self.root).stdout)
+
+    def test_a_failed_move_leaves_an_entry_a_prune_clears(self):
+        sh("git", "branch", "state-x", cwd=self.root)
+        r = self.python("""
+            shared.branch = lambda: "state-x"
+            def fail(*args):
+                raise OSError("no move")
+            shared.os.replace = fail
+            shared.attach(checkout=False)
+        """)
+        self.assertIn("no move", r.stderr)
+        sh("git", "worktree", "prune", cwd=self.root)
+        self.assertNotIn("state-x", sh("git", "worktree", "list", "--porcelain", cwd=self.root).stdout)
+
 
 class TestEpicQuestions(Project):
     """`ergon new epic` in a person's terminal asks why and when it's done (T-286)."""

@@ -1088,16 +1088,25 @@ def attach(checkout):
     """Make <state>/ a worktree of the state branch where it stands. `git worktree add` refuses a
     folder that has files in it (the ones the branch was built from, run logs), so add one with
     no checkout in a spare folder, move its .git link into <state>/, repair the link, and load the
-    index from the branch. `checkout` also writes the branch's files out."""
+    index from the branch. `checkout` also writes the branch's files out.
+    Invariant: from the add until the repair the entry is locked, because between the move and the
+    repair it points at a path that is gone and another process's `git worktree prune` would delete
+    it. It is unlocked on failure too, so a prune can still clear what a failed attach left; only
+    a killed process leaves the lock, whose reason says where it came from."""
     _config.STATE.mkdir(parents=True, exist_ok=True)
     spare = Path(tempfile.mkdtemp(prefix=".ergon-attach-", dir=_config.HOME))
+    admin = None
     try:
         tmp = spare / _config.STATE.name
-        _harden.add_retried("-q", "--no-checkout", str(tmp), branch(), cwd=_config.HOME)
+        _harden.add_retried("-q", "--no-checkout", "--lock", "--reason", "ergon sync: attaching the state worktree",
+                            str(tmp), branch(), cwd=_config.HOME)
+        admin = Path(git("rev-parse", "--absolute-git-dir", cwd=tmp))
         os.replace(tmp / ".git", _config.STATE / ".git")
+        git("worktree", "repair", str(_config.STATE), cwd=_config.HOME)
     finally:
         shutil.rmtree(spare, ignore_errors=True)
-    git("worktree", "repair", str(_config.STATE), cwd=_config.HOME)
+        if admin:  # not `git worktree unlock`: after a failed move no path names the entry
+            (admin / "locked").unlink(missing_ok=True)
     git("reset", "-q")
     if checkout:
         git("checkout", "-q", "--", ".")
