@@ -5,6 +5,10 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 concepts = "concepts.toml"
 budget_cap = 100          # USD/24h, or "20%" of the 5-hour window
 worker_rules = ".ergon/WORKER.md" # inlined into every dispatched worker's prompt
+[gates]
+runtime = "python3 tests/run_parallel.py"
+protect = ["tests/run_parallel.py"]
+
 [standing]
 jobs = 3
 interval = 30

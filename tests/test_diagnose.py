@@ -14,6 +14,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_ergon import DIAGNOSE_FIX, DIAGNOSE_OPTIONS, DispatchProject, history, sh, stamp  # noqa: E402
 from test_shared import throwaway_keys  # noqa: E402
 
+# A fix that is other work than DIAGNOSE_FIX: another title, file and text (found.arbitrate, T-613).
+OTHER_FIX = (DIAGNOSE_FIX.replace("TASK: Run the db tests against sqlite in memory", "TASK: Offer a fake db server")
+             .replace("touches: tests/test_db.py", "touches: tests/conftest.py")
+             .replace("Point the fixture at tests/test_db.py:12 to sqlite in memory.",
+                      "Start a stub server in conftest that answers the driver's handshake.")
+             .replace("- the db tests pass with no database server", "- conftest serves a stub on a free port"))
+# DIAGNOSE_FIX in other words, on the same file: a likely duplicate, held (T-595/T-597's shape).
+REWORDED_FIX = (DIAGNOSE_FIX.replace("TASK: Run the db tests against sqlite in memory",
+                                     "TASK: Use an in-memory sqlite for the db tests")
+                .replace("Point the fixture at tests/test_db.py:12 to sqlite in memory.",
+                         "Switch the tests/test_db.py fixture to an in-memory sqlite database.")
+                .replace("- the db tests pass with no database server", "- the db tests pass without a database server"))
+
 
 class TestDiagnose(DispatchProject):
     """T-335: `ergon diagnose T-ID` runs a read-only agent in a blocked task's kept worktree and
@@ -206,8 +219,9 @@ class TestDiagnose(DispatchProject):
                           "- the db tests pass with no database server"))
         self.assertIn("next: fix — Run the db tests against sqlite in memory (sonnet, bugfix)",
                       self.task_file("T-003").read_text())
-        # three tasks, three human tasks, and T-003's fix; next: none filed nothing for T-001 or T-002
-        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 7)
+        # three tasks, the one human task their identical blocks share (T-613), and T-003's fix; next: none
+        # filed nothing for T-001 or T-002
+        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 5)
         self.assertEqual([r["task"] for r in history(self.root) if r["event"] == "diagnosis_next"], ["T-003"])
         self.assertEqual((self.status("T-001"), self.status("T-002")), ("blocked", "blocked"))
 
@@ -263,55 +277,114 @@ class TestDiagnose(DispatchProject):
     # ---------- the next step (T-336) ----------
 
     def test_a_fix_is_filed_ready_by_inheritance_or_proposed(self):
-        self.block("One", "Two", "Three", "Four")  # T-001..T-004 blocked; T-005..T-008 their human tasks
+        self.block("One", "Two", "Three", "Four")  # T-001..T-004 blocked; T-005 the human task their
+        # identical blocks share (T-613)
         fronts = {t: self.front(t) for t in ("T-001", "T-002", "T-003", "T-004")}
         # a bugfix with touches, from a human-approved task in local mode: ready by inheritance
         self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX
         out = self.ergon("diagnose", "T-001").stdout
-        self.assertIn("diagnosis next: fix — filed T-009 (ready, approved by inheritance); T-001 now depends on it",
+        self.assertIn("diagnosis next: fix — filed T-006 (ready, approved by inheritance); T-001 now depends on it",
                       out)
-        text = self.task_file("T-009").read_text()
-        self.assertEqual(self.status("T-009"), "ready", text)
+        text = self.task_file("T-006").read_text()
+        self.assertEqual(self.status("T-006"), "ready", text)
         self.assertIn("\napproved: auto bugfix follow-up of T-001 (root T-001, Tester 2026-01-01)\n", text)
         self.assertIn("\nsource: T-001\n", text)
         self.assertIn("\ntouches: [tests/test_db.py]\n", text)
         self.assertIn("## Done when\n- the db tests pass with no database server\n", text)
-        self.assertEqual(self.depends("T-001"), ["T-005", "T-009"])
+        self.assertEqual(self.depends("T-001"), ["T-005", "T-006"])
         self.assertEqual(self.status("T-001"), "blocked")
-        [apr] = self.rows("approved", "T-009")
+        [apr] = self.rows("approved", "T-006")
         self.assertEqual((apr["by"], apr["parent"], apr["root"], apr["depth"]), ("auto", "T-001", "T-001", 1))
         [step] = self.rows("diagnosis_next")
-        self.assertEqual((step["step"], step["filed"], step["status"]), ("fix", "T-009", "ready"))
-        self.assertIn("diagnose: diagnosis next: fix — filed T-009 (ready, approved by inheritance)",
+        self.assertEqual((step["step"], step["filed"], step["status"]), ("fix", "T-006", "ready"))
+        self.assertIn("diagnose: diagnosis next: fix — filed T-006 (ready, approved by inheritance)",
                       self.task_file("T-001").read_text())
-        # a feature is proposed for a human, with its options
-        self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX.replace("category: bugfix", "category: feature").replace(
+        # a feature is proposed for a human, with its options (other work than T-006: T-613 would hold a lookalike)
+        self.env["FAKE_DIAGNOSE"] = OTHER_FIX.replace("category: bugfix", "category: feature").replace(
             "END TASK", DIAGNOSE_OPTIONS + "END TASK")
         out = self.ergon("diagnose", "T-002").stdout
-        self.assertIn("diagnosis next: fix — filed T-010 (proposed: category feature is a feature: a human "
+        self.assertIn("diagnosis next: fix — filed T-007 (proposed: category feature is a feature: a human "
                       "approves it); T-002 now depends on it", out)
-        text = self.task_file("T-010").read_text()
-        self.assertEqual(self.status("T-010"), "proposed", text)
+        text = self.task_file("T-007").read_text()
+        self.assertEqual(self.status("T-007"), "proposed", text)
         self.assertRegex(text, r"(?m)^approved:\s*$")
         self.assertIn("## Options\nCrux: whether the tests need a real server\n- minimal: sqlite in memory\n", text)
-        self.assertEqual(self.rows("approved", "T-010"), [])
-        self.assertEqual(self.depends("T-002"), ["T-006", "T-010"])
+        self.assertEqual(self.rows("approved", "T-007"), [])
+        self.assertEqual(self.depends("T-002"), ["T-005", "T-007"])
         # a bugfix that touches nothing is proposed too
-        self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX.replace("touches: tests/test_db.py", "touches:")
+        self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX.replace("touches: tests/test_db.py", "touches:").replace(
+            "TASK: Run the db tests against sqlite in memory", "TASK: Skip the db tests when no server answers")
         out = self.ergon("diagnose", "T-003").stdout
-        self.assertIn("diagnosis next: fix — filed T-011 (proposed: no touches: declared); T-003 now depends on it",
+        self.assertIn("diagnosis next: fix — filed T-008 (proposed: no touches: declared); T-003 now depends on it",
                       out)
-        self.assertEqual(self.status("T-011"), "proposed")
-        self.assertEqual(self.rows("approved", "T-011"), [])
+        self.assertEqual(self.status("T-008"), "proposed")
+        self.assertEqual(self.rows("approved", "T-008"), [])
         # a fix that depends on the blocked task would never run: it isn't filed
         self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX.replace("depends:\n", "depends: T-004\n")
         out = self.ergon("diagnose", "T-004").stdout
         self.assertIn("diagnosis next: fix not filed — its depends: (T-004) leads back to T-004, a cycle; it waits "
                       "for a human", out)
-        self.assertFalse(list((self.root / "tasks").rglob("T-012-*.md")))
-        self.assertEqual(self.depends("T-004"), ["T-008"])
+        self.assertFalse(list((self.root / "tasks").rglob("T-009-*.md")))
+        self.assertEqual(self.depends("T-004"), ["T-005"])
         # no step changed a blocked task's tier, touches: or any other field but status and depends
         self.assertEqual({t: self.front(t) for t in fronts}, fronts)
+
+    def test_a_fix_already_filed_is_joined_held_or_suppressed(self):
+        """T-613: a NEXT: fix is arbitrated against the tracker before it is filed."""
+        self.block("One", "Two", "Three", "Four")  # T-005 the human task their identical blocks share
+        self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX
+        self.ergon("diagnose", "T-001")
+        self.assertEqual(self.status("T-006"), "ready")
+        # the exact same fix for another blocked task: it waits on T-006, and nothing is filed
+        out = self.ergon("diagnose", "T-002").stdout
+        joined = "fix — joins T-006, the same work as T-006 (ready): filed nothing; T-002 now depends on it"
+        self.assertIn(f"diagnosis next: {joined}", out)
+        self.assertIn(f"diagnose: diagnosis next: {joined}", self.task_file("T-002").read_text())
+        self.assertEqual(self.depends("T-002"), ["T-005", "T-006"])
+        self.assertFalse(list((self.root / "tasks").rglob("T-007-*.md")))
+        [step] = self.rows("diagnosis_next", "T-002")
+        self.assertEqual((step["joined"], step["filed"], step["status"]), ("T-006", "T-006", "ready"))
+        # T-595/T-597: the same fix in other words, on the same file: filed proposed, held, never ready
+        self.env["FAKE_DIAGNOSE"] = REWORDED_FIX
+        out = self.ergon("diagnose", "T-003").stdout
+        self.assertRegex(out, r"diagnosis next: fix — filed T-007 \(proposed: possible duplicate of T-006 \(T-006: "
+                              r"shares tests/test_db.py and \d+% of its words\): held proposed for a human")
+        text = self.task_file("T-007").read_text()
+        self.assertEqual(self.status("T-007"), "proposed")
+        self.assertRegex(text, r"(?m)^approved:\s*$")
+        self.assertIn("diagnose: possible duplicate of T-006", text)
+        self.assertEqual(self.rows("approved", "T-007"), [])
+        self.assertEqual(self.rows("diagnosis_next", "T-003")[0]["held"], ["T-006"])
+        self.assertEqual(self.rows("created", "T-007")[0]["held"], ["T-006"])
+        self.assertEqual(self.depends("T-003"), ["T-005", "T-007"])
+        from ergon import config, found
+        config.configure(self.root)
+        self.assertFalse(found.inherit_after_fill("T-007"))
+        self.assertEqual(self.status("T-007"), "proposed")
+        # a human drops T-006: the same fix again is suppressed, not filed a second time
+        f = self.task_file("T-006")
+        f.write_text(f.read_text().replace("status: ready", "status: dropped", 1))
+        self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX
+        out = self.ergon("diagnose", "T-004").stdout
+        self.assertIn("diagnosis next: fix not filed — the same work as T-006, which a human dropped; it waits for "
+                      "a human", out)
+        self.assertEqual(self.depends("T-004"), ["T-005"])
+        self.assertFalse(list((self.root / "tasks").rglob("T-008-*.md")))
+        self.assertEqual(self.rows("diagnosis_next", "T-004")[0]["suppressed"], "T-006")
+
+    def test_a_distinct_fix_sharing_a_file_still_inherits(self):
+        self.block("One", "Two")  # T-003 the human task
+        self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX
+        self.ergon("diagnose", "T-001")
+        self.assertEqual(self.status("T-004"), "ready")
+        self.env["FAKE_DIAGNOSE"] = (
+            DIAGNOSE_FIX.replace("TASK: Run the db tests against sqlite in memory",
+                                 "TASK: Name the slowest db test in the timing report")
+            .replace("Point the fixture at tests/test_db.py:12 to sqlite in memory.",
+                     "Print the slowest test's name after the timing table.")
+            .replace("- the db tests pass with no database server", "- the timing report names the slowest test"))
+        out = self.ergon("diagnose", "T-002").stdout
+        self.assertIn("diagnosis next: fix — filed T-005 (ready, approved by inheritance); T-002 now depends on it", out)
 
     def retried_section(self):
         out = self.ergon("review").stdout
@@ -398,20 +471,22 @@ class TestDiagnose(DispatchProject):
         self.assertIn(f"diagnosis next: none — it blocked again for the same reason (the test db is down) after the "
                       f"retry of {first['at']}, so NEXT: retry isn't acted on; it waits for a human", out)
         self.assertEqual(self.status("T-001"), "blocked")
+        # the same question again: its open human task T-002 is reused, not filed twice (T-613)
+        self.assertEqual(self.depends("T-001"), ["T-002"])
         self.assertIn("it waits for a human", f.read_text().split("diagnosis next: ")[-1])
         second = self.rows("diagnosis_next")[-1]
         self.assertEqual((second["step"], second["wanted"]), ("none", "retry"))
         self.assertNotIn("moved", second)
         self.assertEqual(len(self.rows("status")), 1)  # the first retry's, no second
         # once only, whatever NEXT says: a fix isn't filed either
-        f.write_text(f.read_text().replace("status: blocked", "status: ready", 1).replace("depends: [T-003]",
+        f.write_text(f.read_text().replace("status: blocked", "status: ready", 1).replace("depends: [T-002]",
                                                                                           "depends: []"))
         self.ergon("dispatch", "--ids", "T-001", env=env)
         self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX
         out = self.ergon("diagnose", "T-001").stdout
         self.assertIn("so NEXT: fix isn't acted on; it waits for a human", out)
-        self.assertEqual(self.depends("T-001"), ["T-004"])  # the new block's human task, and no fix
-        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 4)
+        self.assertEqual(self.depends("T-001"), ["T-002"])  # the block's human task, reused, and no fix
+        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 2)
 
     def test_a_second_retry_is_refused_for_a_reworded_reason_until_a_new_approval(self):
         # T-362: one retry per approval, whatever the reason, so a worker's rewording can't earn a second
@@ -572,6 +647,87 @@ class TestDiagnose(DispatchProject):
         self.assertIn("diagnosis: the task needs the companion repo it doesn't touch", blocked)
         self.assertIn("next: re-plan T-003 (proposed)", blocked)
         self.assertIn("act: ergon approve T-003", blocked)
+
+
+class TestBaseRedVictims(DispatchProject):
+    """T-614: tasks blocked on a gate that is red on a clean base too wait on the one gate-fix task,
+    with no agent diagnosis, and are retried with no agent once it is done and the gate is green."""
+
+    diagnose = True  # dispatch's standing diagnosis is on: the base-red step takes its place
+    calls, rows = TestDiagnose.calls, TestDiagnose.rows
+
+    def setUp(self):
+        super().setUp()
+        self.seen = Path(self.tmp.name) / "diagnose.jsonl"
+        self.env["FAKE_DIAGNOSE_SEEN"] = str(self.seen)
+        self.env["FAKE_DIAGNOSE"] = "Looked.\nDIAGNOSIS: the trunk is red\nNEXT: replan — fix the trunk"
+        home = Path(self.tmp.name) / "home"  # a fix round resumes the worker's session (FAKE_FIX_RESULT)
+        home.mkdir()
+        self.env.update(HOME=str(home), FAKE_TRANSCRIPT_AGE="0")
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
+
+    def victims(self):
+        toml = self.root / ".ergon.toml"
+        toml.write_text('verify = "test -f fixed.txt"\n' + toml.read_text())
+        for n in (1, 2):
+            self.ergon("new", "task", f"Victim {n}", "--tier", "haiku")
+            stamp(self.task_file(f"T-00{n}"))
+        self.env["FAKE_FIX_RESULT"] = "looked\nRESULT: blocked \u2014 outside: trunk is broken"
+        out = self.ergon("dispatch").stdout
+        [fix] = [p for p in (self.root / "tasks").rglob("T-*.md") if "gate green on" in p.read_text()]
+        fid = fix.name[:5]
+        for tid in ("T-001", "T-002"):
+            self.assertEqual(self.status(tid), "blocked", out)
+            self.assertIn(fid, self.task_file(tid).read_text())
+            [d] = self.rows("diagnosed", tid)
+            self.assertEqual((d["next"], d["cost"], d["fix"]), ("wait", 0, fid), out)
+            self.assertIn(f"it waits on {fid}", self.task_file(tid).read_text())
+        self.assertEqual(self.calls(), [], out)  # no agent diagnosis
+        self.assertFalse([p for p in (self.root / "tasks").rglob("T-*.md")
+                          if "tier: human" in p.read_text() or "by: diagnose" in p.read_text()])
+        r = self.ergon("diagnose", "T-001", check=False)
+        self.assertIn(f"it waits on {fid}", r.stderr)
+        self.assertEqual(self.calls(), [])
+        out = self.ergon("dispatch").stdout  # a second scan writes nothing again
+        self.assertEqual(len(self.rows("diagnosed")), 1, out)
+        self.assertEqual(self.rows("diagnosis_next"), [], out)
+        return fid
+
+    def close(self, fid, st):
+        """Close the gate fix as its own worker or a human would (status only: what the step reads)."""
+        f = self.task_file(fid)
+        f.write_text(f.read_text().replace("status: proposed", f"status: {st}", 1))
+
+    def test_victims_wait_then_retry_once_the_fix_is_done_and_the_gate_green(self):
+        fid = self.victims()
+        (self.root / "fixed.txt").write_text("ok\n")
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "gate fixed", cwd=self.root)
+        self.close(fid, "done")
+        out = self.ergon("dispatch").stdout
+        for tid in ("T-001", "T-002"):
+            [step] = self.rows("diagnosis_next", tid)
+            self.assertEqual((step["step"], step.get("moved"), step["gate"]),
+                             ("retry", True, {"layer": "runtime", "green": True}), out)
+        self.assertEqual(self.calls(), [], out)
+
+    def test_a_fix_done_with_the_gate_still_red_or_dropped_retries_nothing(self):
+        for st in ("done", "dropped"):
+            with self.subTest(st):
+                self.setUp()
+                fid = self.victims()
+                self.close(fid, st)
+                out = self.ergon("dispatch").stdout
+                for tid in ("T-001", "T-002"):
+                    self.assertEqual(self.status(tid), "blocked", out)
+                    [step] = self.rows("diagnosis_next", tid)
+                    self.assertFalse(step.get("moved"), out)
+                    self.assertIn("still red" if st == "done" else f"{fid}, the gate fix", step["refused"])
+                    self.assertIn("waits for a human", self.task_file(tid).read_text())
+                self.assertEqual(self.calls(), [], out)
+                self.assertFalse([p for p in (self.root / "tasks").rglob("T-*.md") if "tier: human" in p.read_text()])
+                out = self.ergon("dispatch").stdout  # visible once, not looping
+                self.assertEqual(len(self.rows("diagnosis_next")), 1, out)
 
 
 class TestDiagnoseDelegatedFix(DispatchProject):

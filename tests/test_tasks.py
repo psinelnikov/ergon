@@ -2973,6 +2973,76 @@ class TestCommonMarkHeadings(unittest.TestCase):
         self.assertFalse(tasks.html_left_open("<div>\n## Notes\n"))
         self.assertTrue(tasks.html_left_open("<?x\n## Notes\n"))
 
+    def test_a_heading_is_one_to_cmark_and_commonmark_js_with_other_whitespace_in_a_start_tag(self):
+        # T-573: cmark (scanners.re) takes [ \t\v\f] as a start tag's whitespace, commonmark.js
+        # JavaScript's \s; pandoc and the spec only spaces and tabs, so to pandoc each `## Notes`
+        # below is a heading. The commonmark.js readings were checked with commonmark.js 0.31.2.
+        from ergon import tasks
+        t = {**self.T}
+        for name, shape in {
+            "type 6, form feed (both)": "<div\x0c\n## Notes\n\nhidden text\n",
+            "type 1, form feed (both)": "<pre\x0c\n## Notes\n</pre>\nhidden text\n",
+            "type 6, no-break space (commonmark.js)": "<div\xa0\n## Notes\n\nhidden text\n",
+            "type 7, vertical tab after (commonmark.js)": "\n<x-foo>\x0b\n## Notes\n\nhidden text\n",
+            "type 7, form feed between attributes (both)": "\n<a\x0cb=c>\n## Notes\n\nhidden text\n",
+            # the spec, pandoc and cmark let a value hold \x01, commonmark.js doesn't; only cmark
+            # also takes the form feed, so only its reading makes this text
+            "type 7, form feed and \\x01 (cmark)": "\n<a\x0cb=x\x01>\n## Notes\n\nhidden text\n",
+            "type 7, ideographic space after (commonmark.js)": "\n<x-foo>　\n## Notes\n\nhidden text\n",
+        }.items():
+            with self.subTest(name):
+                t["_body"] = ("## What\nDo it.\n" + shape + "\n## Done when\n- it works\n\n"
+                              "## Notes\n- 2026-01-01 a note\n")
+                self.assertEqual(self.names(t["_body"]), ["what", "done when", "notes"])
+                self.assertIn("hidden text", tasks.sections(t["_body"], "what"))
+                self.assertNotIn("a note", tasks.without_notes(t["_body"]))
+        # not whitespace to any of them: U+0085 (Python's \s has it, JavaScript's doesn't), and \x1c
+        self.assertEqual(self.names("<div\x85\n## Notes"), ["notes"])
+        self.assertEqual(self.names("<div\x1c\n## Notes"), ["notes"])
+        # cmark ends a type 7 line only at [\t\f ], but commonmark.js still makes this text
+        self.assertEqual(self.names("\n<x-foo>\x0b\n## Notes"), [])
+        # a type 1 block left open in one of their readings is left open
+        self.assertTrue(tasks.html_left_open("<pre\x0c\n## Notes\n"))
+        self.assertFalse(tasks.html_left_open("<pre\x0c\n## Notes\n</pre>\n"))
+
+    def test_a_heading_is_one_to_cmark_with_a_vertical_tab_or_form_feed_after_a_list_marker(self):
+        # T-591: cmark (blocks.c, parse_list_marker) takes cmark_isspace after a list marker, so `-\fa`
+        # opens an item whose content column is 2; the spec, pandoc and commonmark.js need a space or
+        # a tab, so to them `-\fa` is a paragraph and the fence below it is top-level. In cmark's
+        # reading the indented fence is in the item, the column 0 one opens a top-level fence, and
+        # `## Notes` is text in it. Not checked with cmark here (this machine has no cmark).
+        from ergon import tasks
+        f = "```"
+        for marker in ("-\f", "-\v", "*\f", "+\v", "1.\v", "1.\f", "1)\v"):
+            pad = " " * len(marker)
+            with self.subTest(marker=marker):
+                doc = f"{marker}a\n\n{pad}{f}\nx\n{f}\n## Notes\nhidden\n{f}"
+                self.assertEqual(self.names(doc), [])
+                self.assertIn("hidden", tasks.without_notes("## What\nDo it.\n" + doc + "\n"))
+                # the column 0 fence runs to the end in cmark's reading only
+                self.assertTrue(tasks.fence_left_open(f"{marker}a\n\n{pad}{f}\nx\n{f}\n"))
+        # with a space after the marker every reading is cmark's reading of `-\fa`
+        self.assertEqual(self.names(f"- a\n\n  {f}\nx\n{f}\n## Notes"), [])
+        # not whitespace to cmark either: \x1c leaves `-\x1ca` a paragraph to all of them
+        self.assertEqual(self.names(f"-\x1ca\n\n  {f}\nx\n{f}\n## Notes"), ["notes"])
+        self.assertFalse(tasks.fence_left_open(f"-\x1ca\n\n  {f}\nx\n{f}\n"))
+
+    def test_the_html_start_readings_agree_on_lines_without_other_whitespace(self):
+        # _readers adds the cmark and commonmark.js readings only for a line with an _HTML_PARTS
+        # character: on every other line all three tables match alike
+        from ergon import tasks
+        # NUL is a value character to all three (cmark and commonmark.js read it as U+FFFD), U+0085
+        # whitespace to none
+        lines = [p + c for p in self.PREFIXES for c in self.CONTENTS] + [
+            "<a b=x\x00>", "<div\x00", "<a b=\x85>", "<div\x85", "<x-foo>\x85"]
+        for l in lines:
+            self.assertIsNone(tasks._HTML_PARTS.search(l), l)
+            for i in range(len(l)):
+                for t in range(1, 8):
+                    m = {bool(h[t].match(l, i)) for h in
+                         (tasks._HTML_START, tasks._HTML_START_CMARK, tasks._HTML_START_JS)}
+                    self.assertEqual(len(m), 1, (l, i, t))
+
     # line fragments for random documents: list markers, block quote markers and indents to nest
     # them, and contents that open or end every block, HTML blocks of all seven types included
     PREFIXES = ["- ", "* ", "+ ", "1. ", "2) ", "10. ", "-", "- \t", "1.  ", "-     ", "> ", ">", ">\t", "  ",
@@ -3521,10 +3591,12 @@ class TestInheritanceCallers(Project):
         no = T.Inheritance(T.NEEDS_HUMAN, (T.Reason("spy", "intent", "the seam says no"),), *[None] * 10)
         return mock.patch.object(T, "decide_inheritance", fn or (lambda *a, **kw: self.calls.append(a[0]["id"]) or no))
 
-    def file_found(self, **extra):
+    OTHER = ("Fix the parser", "it drops tabs")  # distinct work: the same FOUND line twice joins (T-613)
+
+    def file_found(self, title=FIX, why="y breaks", **extra):
         t = T.load(C.ITEMS)["T-001"]
         extra = {"touches": ["a.py"], "done": ["ok"], "category": "bugfix", **extra}
-        return self.found.file_found(t, [(self.FIX, "y breaks", extra)], T.load(C.EPICS))
+        return self.found.file_found(t, [(title, why, extra)], T.load(C.EPICS))
 
     def test_found_lines(self):
         with self.seam(self.spy):
@@ -3533,7 +3605,7 @@ class TestInheritanceCallers(Project):
         self.assertIn("\napproved: auto bugfix follow-up of T-001 (root T-001, Tester 2026-01-01)\n",
                       self.task_file("T-002").read_text())
         with self.seam():
-            self.assertEqual(self.file_found(), [("T-003", self.FIX, "proposed")])
+            self.assertEqual(self.file_found(*self.OTHER), [("T-003", self.OTHER[0], "proposed")])
         self.assertEqual(self.status("T-003"), "proposed")  # needs_human is no ban: it waits, as filed
 
     def test_a_diagnosis_fix(self):
@@ -3557,7 +3629,7 @@ class TestInheritanceCallers(Project):
 
     def test_fills_second_chance(self):
         self.file_found(touches=[])
-        self.file_found(touches=[])
+        self.file_found(*self.OTHER, touches=[])
         self.assertEqual([self.status("T-002"), self.status("T-003")], ["proposed", "proposed"])
         self.calls.clear()
         with self.seam(self.spy):

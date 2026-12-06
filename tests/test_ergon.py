@@ -561,7 +561,8 @@ def stamp(path, record=True):
     text = path.read_text()
     text = re.sub(r"^status: proposed$", "status: ready", text, flags=re.M)
     text = re.sub(r"^approved:.*$", "approved: Tester 2026-01-01", text, flags=re.M)
-    # Atomic (temp + os.replace): a running --watch dispatch must never read a truncated file (T-607).
+    # Atomic (temp file + os.replace): a running `--watch` dispatch must never read the file
+    # truncated, or it sees "missing frontmatter" and skips the task for good (T-605, T-607).
     tmp = path.with_name(path.name + ".stamp.tmp")
     tmp.write_text(text)
     os.replace(tmp, path)
@@ -795,15 +796,19 @@ def has_pty():
         pid = None
         return False
     finally:
-        if pid:
-            try:
-                os.kill(pid, 9)
-                os.waitpid(pid, 0)
-            except OSError:
-                pass
+        # The master closes before the reap: a child stuck flushing to the pty in exit() ignores
+        # SIGKILL until then (T-610). The reap polls with a deadline, so it can't block forever.
         if fd is not None:
             try:
                 os.close(fd)
+            except OSError:
+                pass
+        if pid:
+            try:
+                os.kill(pid, 9)
+                deadline = time.monotonic() + 5
+                while not os.waitpid(pid, os.WNOHANG)[0] and time.monotonic() < deadline:
+                    time.sleep(0.01)
             except OSError:
                 pass
 
