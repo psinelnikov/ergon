@@ -796,15 +796,19 @@ def has_pty():
         pid = None
         return False
     finally:
-        if pid:
-            try:
-                os.kill(pid, 9)
-                os.waitpid(pid, 0)
-            except OSError:
-                pass
+        # The master closes before the reap: a child stuck flushing to the pty in exit() ignores
+        # SIGKILL until then (T-610). The reap polls with a deadline, so it can't block forever.
         if fd is not None:
             try:
                 os.close(fd)
+            except OSError:
+                pass
+        if pid:
+            try:
+                os.kill(pid, 9)
+                deadline = time.monotonic() + 5
+                while not os.waitpid(pid, os.WNOHANG)[0] and time.monotonic() < deadline:
+                    time.sleep(0.01)
             except OSError:
                 pass
 
