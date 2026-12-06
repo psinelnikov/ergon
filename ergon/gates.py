@@ -1518,6 +1518,11 @@ _UNIQ_OPTS = r"(?:[ \t]+(?:" + _UNIQ_VAL + r"[ \t]+[^\s;&|()<>]+|(?!" + _UNIQ_VA
 _UNIQ_OPERAND = _UNIQ_OPTS + r"[ \t]+(?:-|[^\s;&|()<>-][^\s;&|()<>]*)(?=[\s;&|()]|$)"
 # wget's short switches that take no value, so a bundle of them can end in -O/-P/-o/-a (`-qO`, `-nvP`).
 _WGET_FLAGS = r"-[46bcdEFhHkKLmnNpqrSvVx]*"
+# sed's in-place switch, and the words that may stand between `sed` and it with quoted or escaped text kept whole,
+# so a `;`, `&` or `|` in a script doesn't end the command (`sed 's|a|b|' -i f`, T-629). Invariant: each
+# alternative starts with a different character, so matching never backtracks between them.
+_SED_I = r"(?<!\S)(?:-[a-zA-Z]*i|--in-place(?![\w-]))"
+_SED_WORDS = r"""(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^;&|\n'"\\])*"""
 # Shell writes: in-place editors, redirects, here-docs, inline code (python -c, node/bun -e, ruby -e, php -r,
 # deno eval), and programs that write a file they're given: tee, mv/cp/rm, ln, rsync, patch, git apply/am,
 # dd of=, sort -o, uniq IN OUT, curl -o, wget -O/-P/-o/-a, the ed/ex/vi editors (each scripted from stdin
@@ -1529,7 +1534,9 @@ _WGET_FLAGS = r"-[46bcdEFhHkKLmnNpqrSvVx]*"
 # `ruby -ne`/`-pe` (a filter over the files it's given, like `perl -ne`, T-568) whatever its code does, and
 # a bare `wget URL`, which saves into the current directory (`grep wget <task file>` must stay a read).
 SHELL_WRITE = re.compile(
-    r"\bsed\b[^;&|\n]*(?<!\S)(?:-[a-zA-Z]*i|--in-place(?![\w-]))|\bperl\s+-\w*i|" + _REDIRECT_WRITE + r"|"
+    # sed twice: quotes read as plain text (sed itself inside quotes: `ssh h "sed" -i f`), then as quoting
+    r"\bsed\b[^;&|\n]*" + _SED_I + r"|\bsed\b[\"']?" + _SED_WORDS + _SED_I + r"|"
+    r"\bperl\s+-\w*i|" + _REDIRECT_WRITE + r"|"
     r"\btee\b|\b(mv|cp|rm|truncate|install)\s|python[0-9.]*\s+-c|<<|"
     r"(?<![\w.-])(?:ln|rsync|patch|ed|ex|n?vim?)(?=[\s<]|$)|"
     r"\bgit\b(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+(?:apply|am)\b|"  # past git's own options (-C dir, -c k=v)

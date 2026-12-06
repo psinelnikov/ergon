@@ -2786,6 +2786,18 @@ class TestTaskFileShellWrites(Project):
             with self.subTest(cmd=cmd):
                 self.assertNotIn(self.MSG, self.reason(cmd))
 
+    def test_sed_in_place_after_a_quoted_script_with_separators_is_refused(self):
+        """T-629: `;`, `&` or `|` inside a quoted or escaped script doesn't end the sed command."""
+        F = self.F
+        self.assert_refused([f"sed -e 's/a/b/;s/c/d/' -i {F}", f"sed 's|a|b|' -i {F}", f'sed "s|a|b|" -i {F}',
+                             f"sed 's/a/&/' --in-place {F}", f"sed s\\|a\\|b\\| -i {F}",
+                             f'sed "s/\\"/;/" -i {F}', f"'sed' 's|a|b|' -i {F}",
+                             f"bash -c \"sed 's|a|b|' -i {F}\"", f'"sed" -i s/a/b/ {F}'])
+        for cmd in (f"sed -n 1p {F}; grep -i x other.txt", f"sed -n '/a;b/p' {F}; grep -i x other.txt",
+                    f"sed 's|a|b|' {F} | grep -i x", f'sed "s/a/;/" {F} && ls -i'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.reason(cmd), "")
+
     def test_writers_missing_from_the_list_are_refused(self):
         F = self.F
         self.assert_refused([f"dd if=new.md of={F}", f"sort -o {F} new.md", f"sort new.md -uo {F}",
