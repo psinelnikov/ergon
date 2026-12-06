@@ -4355,7 +4355,9 @@ class TestStanding(DispatchProject):
             f"_seen = {str(seen)!r}\n"
             "def _rec():\n"
             "    time.sleep(2)\n"
-            "    open(_seen + '/' + str(os.getpid()), 'w').write(str(signal.getsignal(signal.SIGHUP)))\n"
+            "    _p = _seen + '/' + str(os.getpid())\n"
+            "    open(_p + '.tmp', 'w').write(str(signal.getsignal(signal.SIGHUP)))\n"
+            "    os.replace(_p + '.tmp', _p)  # the test waits for the final name, so it appears only fully written\n"
             "threading.Thread(target=_rec, daemon=True).start()\n"))
         r = subprocess.run([sys.executable, str(pkg), "dispatch", "--standing"], cwd=self.root, env=self.env,
                            text=True, capture_output=True, timeout=60)
