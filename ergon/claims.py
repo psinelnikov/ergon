@@ -145,8 +145,8 @@ def release_text(tid, answered, offline=False):
         return (f"a human who deletes the `(held: …)` from the end of {tid}'s latest `dispatch: offline:` Note "
                 "and syncs lets any clone start it afresh")
     if answered:
-        return (f"a human who deletes the `answered:` line from {tid}'s file and syncs lets any clone start it "
-                "afresh (the answer stays in its Notes)")
+        return (f"a human's `ergon set {tid} status=ready` (then sync) lets any clone start it afresh "
+                "(it drops `answered:`; the answer stays in its Notes)")
     return f"a human's `ergon set {tid} status=ready` lets any clone start it afresh"
 
 
@@ -316,6 +316,9 @@ def release_breakdown(eid, mine, push=False):
 # processes in one checkout (only a standing dispatch refuses a second, T-374) check and take it under
 # that one lock, so only one of them diagnoses a block. Invariant: only dispatch takes or checks it, in
 # either mode; `ergon diagnose T-ID` by hand neither takes nor checks one.
+# A base-red step (T-614) takes the same claim (T-622). Its rows are in this clone's history, so across
+# clones the claim stops a dispatcher that sees it on the remote; once released it leaves nothing to
+# tell another clone, whose history lacks the step's rows, that the step was taken.
 
 DIAGNOSE_CLAIM = "diagnosing"
 
@@ -327,7 +330,8 @@ def diagnose_claim(t, now=None):
 
 def claim_diagnosis(tid, row, minutes):
     """Under the state lock, after the scan (and in shared mode its sync): write a diagnosis claim on
-    task tid (whose newest block is history row `row`). Shared mode commits it naming this clone and
+    task tid (whose newest block is history row `row`; a base-red step's row also carries its stage as
+    `_stage`, T-622). Shared mode commits it naming this clone and
     pushes it; local mode only writes the task file, which the other dispatch processes of this
     checkout read under the same lock (T-377). Returns (the claim's value, None) if this dispatcher
     holds it now, else (None, why not): then no claim of this clone's is left."""
@@ -360,7 +364,12 @@ def claim_diagnosis(tid, row, minutes):
                       + (f" has it held by {claim_holder(now)}" if now else " had it claimed and released")
                       + "); not started")
     # what the claim's merge brought in: a teammate's answer or retry that moved the task, a new block
-    why, now_row = _diagnose.refusal(cur, tid)
+    if row.get("_stage"):  # T-622: refusal() refuses a base-red block, so it's checked by its stage
+        red = _diagnose.base_red_stage(cur, _tasks.load(_config.ITEMS))
+        why = None if red and red[2] == row["_stage"] else f"{tid}'s base-red {row['_stage']} step is no longer due"
+        now_row = red and red[0]
+    else:
+        why, now_row = _diagnose.refusal(cur, tid)
     if not why and not _diagnose.same_block(now_row, row):
         why = f"{tid} blocked again since the scan"
     if why:
