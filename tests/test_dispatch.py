@@ -3793,7 +3793,9 @@ class TestReportOnly(DispatchProject):
         # (a fail goes to a fix round only with a REPRO that fails on the tip)
         cfg = self.root / ".ergon.toml"
         cfg.write_text('review = ["sonnet"]\n' + cfg.read_text())
-        self.env.update(FAKE_REVIEWS="REPRO: false\nREVIEW: fail — the report skips the edge case|REVIEW: pass")
+        # FAKE_SEEN is how the fake reviewer counts its calls: without it every review is the first, and fails
+        self.env.update(FAKE_SEEN=str(Path(self.tmp.name) / "seen.jsonl"),
+                        FAKE_REVIEWS="REPRO: false\nREVIEW: fail — the report skips the edge case|REVIEW: pass")
         before = self.task(report_only=True)
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
@@ -4284,10 +4286,14 @@ class TestStanding(DispatchProject):
         env = dict(self.env, FAKE_SLEEP="1.5")  # a worker runs long enough to be running at --stop
         out = Path(self.tmp.name) / "shell.out"
         began = time.time()
+        # T-589: a terminal's shell dies of SIGHUP, but an ignored signal is inherited, and this suite can
+        # run under one that ignores it (a standing dispatch's gate: its supervisor sets SIG_IGN), where a
+        # non-interactive sh can't reset it. So the shell starts with SIGHUP back at its default, via exec.
+        dfl_hup = "import os, signal, sys; signal.signal(signal.SIGHUP, signal.SIG_DFL); os.execvp('sh', sys.argv[1:])"
         with open(out, "w") as f:  # a terminal's shell: it lives on after the command, as a person's does
-            shell = subprocess.Popen(["sh", "-c", '"$0" "$1" dispatch --standing; sleep 60', sys.executable,
-                                      str(ERGON)], cwd=self.root, env=env, stdout=f, stderr=subprocess.STDOUT,
-                                     start_new_session=True)
+            shell = subprocess.Popen([sys.executable, "-c", dfl_hup, "sh", "-c", '"$0" "$1" dispatch --standing; sleep 60',
+                                      sys.executable, str(ERGON)], cwd=self.root, env=env, stdout=f,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
         # T-431: bounds widened so a busy machine (another suite running) can't fail them; each wait
         # returns as soon as its event happens, so a quiet machine pays nothing extra
         self.wait_until(lambda: "standing dispatch started" in out.read_text(), "the launcher returning", secs=60)
