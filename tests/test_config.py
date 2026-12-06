@@ -219,6 +219,17 @@ class TestAgentPinnedConfig(unittest.TestCase):
         self.assertEqual(sorted(c.split()[1] for c in worker.SANDBOX_EXCLUDED), sorted(config.AGENT_PINNED))
 
 
+class TestCleanEnvDropsWorkerVars(unittest.TestCase):
+    def test_clean_env_leaves_out_the_worker_checkout_and_worktree(self):
+        # T-639: a dispatched worker's ERGON_WORKTREE (gates.WORKTREE_ENV) names its own worktree; like
+        # ERGON_MAIN_CHECKOUT it must not reach test subprocesses.
+        from ergon import config, gates
+        with mock.patch.dict(os.environ, {config.MAIN_CHECKOUT_ENV: "/x/main", gates.WORKTREE_ENV: "/x/wt"}):
+            env = clean_env()
+        self.assertNotIn(config.MAIN_CHECKOUT_ENV, env)
+        self.assertNotIn(gates.WORKTREE_ENV, env)
+
+
 class TestConfigOnABranch(unittest.TestCase):
     def test_worktree_config_before_it_merges(self):
         """Adopting ergon on a branch: the config exists only in that worktree, state is shared."""
