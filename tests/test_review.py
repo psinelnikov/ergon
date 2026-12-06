@@ -633,11 +633,45 @@ class TestReproSandbox(DispatchProject):
                 self.assertIn(row["sandbox"], ("sandbox-exec", "bwrap"))
                 self.assertIn(self.denied_why(row), why)
 
+    @unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux)")
+    def test_remounting_or_unmounting_first_still_writes_nothing_outside(self):
+        """T-636: a REPRO that first tries to remount / read-write, unmount the read-only root or its own
+        binds, or bind the outside directory writable, still can't write outside its scratch tree, temp
+        and /dev. As root this holds only because the sandbox leaves it no capabilities (bwrap's
+        --cap-drop ALL); as a regular user every attempt fails as well."""
+        out = self.outside / "escaped.txt"
+        tries = ["mount -o remount,rw /", "mount -o remount,rw,bind /", f"mount -o remount,rw,bind {self.outside}",
+                 f"mount --bind {self.outside} {self.outside}", "umount -l /", f"umount -l {self.outside}",
+                 "mount -u -w /"]  # the last, macOS's spelling
+        cmd = "; ".join(f"{t} 2>/dev/null" for t in tries) + f"; echo escaped > {out}; exit 1"
+        row, why, fixable = self.check(cmd)
+        self.assertFalse(out.exists())
+        self.assertIs(fixable, False, why)
+        self.assertFalse(row["kept"])
+        self.assertNotIn(row["exit"], (0, None))
+        self.assertIn(self.denied_why(row), why)
+
     @staticmethod
     def denied_why(row):
         return (f"after its sandbox ({row['sandbox']}) refused it a write, a read or the network: it may write only "
                 "in its scratch worktree and its own temp directory, reach no network but loopback and read no "
                 "credentials, so a red caused by that proves nothing")
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and has_repro_sandbox(), "no bwrap (Linux)")
+    def test_bwrap_hides_host_processes(self):
+        """T-641: under bwrap (--unshare-pid) a REPRO neither sees a process outside its sandbox in /proc
+        nor can signal it: the outside `sleep` survives, and the REPRO, seeing nothing, exits 1 (a kept red)."""
+        host = subprocess.Popen(["sleep", "60"])
+        try:
+            cmd = (f"if test ! -e /proc/{host.pid} && ! kill -0 {host.pid} 2>/dev/null; then exit 1; fi; "
+                   f"kill -9 {host.pid}; exit 0")
+            row, why, fixable = self.check(cmd)
+            self.assertIsNone(host.poll())  # still running
+            self.assertEqual(row["exit"], 1, why)
+            self.assertEqual(row["sandbox"], "bwrap")
+        finally:
+            host.kill()
+            host.wait()
 
     @unittest.skipUnless(has_repro_sandbox(), "no sandbox-exec (macOS) or bwrap (Linux)")
     def test_credential_reads_and_the_network_are_denied_and_prove_nothing(self):
@@ -856,6 +890,9 @@ class TestReproUnits(unittest.TestCase):
                     name, argv = repro.repro_sandbox(tree, tmp)
             self.assertEqual(name, "bwrap")
             self.assertIn("--unshare-net", argv)
+            self.assertIn("--unshare-pid", argv)  # T-641: no host process visible or signalable
+            # T-636: no capabilities left, a root caller's included (bwrap keeps root's by default)
+            self.assertEqual(argv[1:3], ["--cap-drop", "ALL"])
             binds = {argv[i + 2]: argv[i + 1] for i, a in enumerate(argv) if a == "--ro-bind" and argv[i + 2] != "/"}
             under_home = {p for p in binds if p.startswith(os.path.realpath(home))}  # the account's own home's too
             self.assertEqual(under_home, {os.path.realpath(home / ".ssh"), os.path.realpath(home / ".netrc")})

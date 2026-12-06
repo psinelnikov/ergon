@@ -120,26 +120,65 @@ def harden_text(t):
 ADD_TRIES = 5
 
 
+def _tried(add):
+    """add(try number), run again after a GitError up to ADD_TRIES times in all; the last one is raised."""
+    for n in range(1, ADD_TRIES + 1):
+        try:
+            return add(n)
+        except _gitops.GitError:
+            if n == ADD_TRIES:
+                raise
+            time.sleep(0.1 * n)
+
+
+def _clear_tree(path, cwd=None):
+    """Remove whatever is at `path`, registered worktree or not."""
+    try:
+        _gitops.git("worktree", "remove", "--force", str(path), cwd=cwd)
+    except _gitops.GitError:  # a failed add can leave a directory git doesn't know
+        if path.exists():
+            shutil.rmtree(path)
+
+
 def add_scratch(path, ref):
     """`git worktree add --detach path ref`, tried up to ADD_TRIES times. Git doesn't lock
     .git/worktrees: a `git worktree prune` from another scratch tree (diagnoses run in parallel) can
     delete this one's half-made entry, and the add dies with "fatal: could not open
     '.git/worktrees/…' for writing". Relies on `path` being this scratch tree's alone, so whatever
     is left there is removed before a try. The last try's GitError is raised."""
-    for n in range(1, ADD_TRIES + 1):
-        try:
-            if path.exists():
-                try:
-                    _gitops.git("worktree", "remove", "--force", str(path))
-                except _gitops.GitError:  # a failed add can leave a directory git doesn't know
-                    shutil.rmtree(path)
-            _gitops.git("worktree", "prune")  # a scratch tree a crash left behind is still registered
-            _gitops.git("worktree", "add", "--detach", str(path), ref)
-            return
-        except _gitops.GitError:
-            if n == ADD_TRIES:
-                raise
-            time.sleep(0.1 * n)
+    def add(_):
+        if path.exists():
+            _clear_tree(path)
+        _gitops.git("worktree", "prune")  # a scratch tree a crash left behind is still registered
+        _gitops.git("worktree", "add", "--detach", str(path), ref)
+
+    _tried(add)
+
+
+def add_worktree(path, branch, base, cwd=None):
+    """`git worktree add` of `branch` at `path` in the repo `cwd`, cutting the branch from `base` if
+    there is none, tried again as add_scratch is: the same prune race can fail a task's add.
+    Invariants: a failed try may have made the branch, so each try looks again; what a failed try
+    left at `path` is removed only if nothing, or an empty directory (a gitlink's), was there before
+    the first, so files that were already there are never deleted; and no one else makes a worktree
+    at `path` meanwhile (it is one task's, and one launch runs per task)."""
+    fresh = not path.exists() or (path.is_dir() and not any(path.iterdir()))
+
+    def add(n):
+        if n > 1 and fresh:
+            _clear_tree(path, cwd)
+        new = not _gitops.branch_exists(branch, cwd)
+        args = ["-b", branch, str(path), base] if new else [str(path), branch]
+        _gitops.git("worktree", "add", *args, cwd=cwd)
+
+    _tried(add)
+
+
+def add_retried(*args, cwd=None):
+    """`git worktree add *args` in the repo `cwd`, tried again as add_scratch is (the same prune
+    race). It removes nothing between tries, so it is safe where another process may be adding the
+    same path. Relies on git removing what its own failed add made."""
+    _tried(lambda _: _gitops.git("worktree", "add", *args, cwd=cwd))
 
 
 @contextmanager

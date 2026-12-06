@@ -49,7 +49,8 @@ from . import worker as _worker
 #      (tree_state) and blocks if not.
 #   1a. (T-463) The sandbox also denies the network but loopback, both ways: sandbox-exec allows only
 #      a localhost peer and a localhost bind (and unix sockets under the scratch tree and its temp),
-#      bwrap runs it in a network namespace of its own (--unshare-net: only `lo`, up). It denies
+#      bwrap runs it in a network namespace of its own (--unshare-net: only `lo`, up) and a PID one
+#      (--unshare-pid, T-641: it sees and signals only its own processes, as root too). It denies
 #      reads of the credential paths (repro_cred_paths: ~/.ssh, ~/.aws, ~/.gnupg, ~/.netrc, … and
 #      the keychain files; sandbox-exec also denies the keychain's securityd lookup). Other reads stay
 #      open: toolchains read wide. These cost nothing a REPRO may need, since the reviewer's contract
@@ -147,8 +148,9 @@ def repro_cred_paths():
 
 def bwrap_stand_ins(tmp):
     """A mode-000 empty directory and file under `tmp` that bwrap binds over the credential paths, so a
-    read of one fails (EACCES): bwrap drops every capability, so its uid can't pass mode 000. A REPRO that
-    chmods them reads only these empty stand-ins, never what they cover."""
+    read of one fails (EACCES): bwrap runs it with no capabilities (`--cap-drop ALL`, T-636: a root caller's
+    are otherwise kept), so its uid, root's included, can't pass mode 000. A REPRO that chmods them reads
+    only these empty stand-ins, never what they cover."""
     d, f = os.path.join(tmp, ".denied", "d"), os.path.join(tmp, ".denied", "f")
     os.makedirs(d, exist_ok=True)
     if not os.path.lexists(f):
@@ -229,8 +231,16 @@ def repro_sandbox(tree, tmp):
         # ~/.ssh) is bound first, then covered by that directory's stand-in, instead of being a mount point
         # bwrap can't find inside the mode-000 stand-in.
         socks = [a for p in repro_sockets(tree, tmp) for a in ("--ro-bind", f, p)]
-        return "bwrap", [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net",
-                         "--bind", tree, tree, "--bind", tmp, tmp, *socks, *hide, "--die-with-parent", "--"]
+        # --cap-drop ALL (T-636): bwrap keeps a root caller's capabilities unless told otherwise, and with
+        # them root reads past the mode-000 stand-ins (CAP_DAC_OVERRIDE) and remounts / read-write or
+        # unmounts a bind (CAP_SYS_ADMIN). Invariant: the REPRO runs with no capabilities whatever its uid,
+        # so it is held by DAC and the read-only mounts alone. For a regular user it changes nothing: bwrap
+        # leaves it none already.
+        # --unshare-pid (T-641): a PID namespace of its own, so the REPRO sees (the fresh /proc --proc
+        # mounts in it) and signals only its own processes. Without it a root REPRO, even capability-less,
+        # can kill every other uid-0 process on the host. Invariant: no host process is visible to it.
+        return "bwrap", [bwrap, "--cap-drop", "ALL", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                         "--unshare-net", "--unshare-pid", "--bind", tree, tree, "--bind", tmp, tmp, *socks, *hide, "--die-with-parent", "--"]
     return None
 
 
