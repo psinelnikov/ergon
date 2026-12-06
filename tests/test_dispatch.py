@@ -3399,6 +3399,7 @@ class TestOutageHeldInSharedMode(test_shared.Shared):
         r = self.ergon(self.a, "dispatch", "--dry-run", env=self.env_a)
         self.assertIn("carries on its run (an API outage stopped it; a probe first)", r.stdout)
         r = self.ergon(self.a, "dispatch", env=self.env_a)
+        self.assertIn("T-001 wait at ready after an API outage", r.stdout)  # T-633: A holds it, so it probes first
         self.assertIn("(after an API outage: its run)", r.stdout)  # on its own branch, where it stopped
         self.assertEqual(self.status(self.a), "done", r.stdout)
         self.assertIn(commits[0], sh("git", "log", "--format=%s", "main", cwd=self.a).stdout)  # its first run's work landed
@@ -3432,6 +3433,7 @@ class TestOutageHeldInSharedMode(test_shared.Shared):
         r = self.ergon(self.a, "dispatch", "--max", "6", env=self.env_a)
         self.assertIn("doing    T-001", r.stdout)
         self.assertNotIn("(after an API outage:", r.stdout)
+        self.assertNotIn("wait at ready after an API outage", r.stdout)  # T-633: no notice, no probe
 
 
 class TestDispatchDiagnose(DispatchProject):

@@ -146,7 +146,7 @@ def carried_row(t, rows=None):
     """offline_row(), if this clone's next launch of t carries on from it, else None. In shared mode
     the row is local and can be stale (T-580: a human released the hold and another clone ran it), so
     only a hold on this clone, which the claim refuses to anyone else, says it still stands. The
-    launch and the dry run both ask here."""
+    launch, the dry run and parked_offline() all ask here."""
     row = offline_row(t, rows)
     if row and _config.SHARED and _claims.offline_hold(t) != _tasks.clone_id():
         return None
@@ -154,9 +154,10 @@ def carried_row(t, rows=None):
 
 
 def parked_offline(tasks):
-    """IDs of the ready tasks an API outage stopped, which wait to restart (offline_row())."""
+    """IDs of the ready tasks an API outage stopped, which this clone's next launch carries on
+    (carried_row(): in shared mode only those it holds)."""
     rows = _history.read()
-    return sorted(i for i, t in tasks.items() if t.get("status") == "ready" and offline_row(t, rows))
+    return sorted(i for i, t in tasks.items() if t.get("status") == "ready" and carried_row(t, rows))
 
 
 def park_offline(t, info, wt, branch, pubs, tier, escalated=None):
