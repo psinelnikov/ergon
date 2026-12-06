@@ -337,15 +337,23 @@ class TestEpicQuestions(Project):
                 return
             time.sleep(0.05)
 
-    def pty_wait(self, pid, limit=30):
+    def pty_wait(self, pid, fd, limit=30):
         """The child's exit code, polling waitpid up to `limit` s; then kill it and fail (never blocks forever).
         The caller's finally reaps the killed child."""
+        import select
         end = time.monotonic() + limit
         while time.monotonic() < end:
             done, status = os.waitpid(pid, os.WNOHANG)
             if done:
                 return os.waitstatus_to_exitcode(status)
-            time.sleep(0.05)
+            # Keep draining the master: a child exiting with unread output on its pty can sit in close()
+            # (tcdrain) until someone reads, which looked like a hang under load (T-610).
+            if select.select([fd], [], [], 0.05)[0]:
+                try:
+                    if not os.read(fd, 4096):
+                        time.sleep(0.05)
+                except OSError:
+                    time.sleep(0.05)
         os.kill(pid, 9)
         self.fail(f"child {pid} still running after {limit} s")
 
@@ -365,7 +373,7 @@ class TestEpicQuestions(Project):
             os.write(fd, b"\n")
             until("breakdown will ask for it later")
             until("EPIC.md")
-            self.assertEqual(self.pty_wait(pid), 0)
+            self.assertEqual(self.pty_wait(pid, fd), 0)
             pid = None
         finally:
             if pid:
@@ -395,7 +403,7 @@ class TestEpicQuestions(Project):
             until("leave it empty]")
             os.write(fd, b"\n")
             until("EPIC.md")
-            self.assertEqual(self.pty_wait(pid), 0)
+            self.assertEqual(self.pty_wait(pid, fd), 0)
             pid = None
         finally:
             if pid:
