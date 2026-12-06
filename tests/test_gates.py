@@ -2798,6 +2798,29 @@ class TestTaskFileShellWrites(Project):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.reason(cmd), "")
 
+    def test_other_writers_after_quoted_separators_are_refused(self):
+        """T-632: as T-629 for sed, `;`, `&` or `|` in quoted or escaped text doesn't end another writer's
+        command."""
+        F = self.F
+        self.assert_refused([f"perl -e 's|a|b|' -i {F}", f"sort -t'|' g -o {F}", f"curl -H 'a;b' -o {F} u",
+                             f"dd if='a;b' of={F}", f"awk '{{a;b}}' -i inplace {F}",
+                             f"wget --header 'a;b' -O {F} u", "wget --header 'a&b' -P tasks/items u",
+                             f'curl -H "a;b" --output {F} u', f"sort -t\\| g -o {F}",
+                             f"node -r 'a;b' -e x {F}", f"bun -r 'a|b' --eval x {F}", f"php -d 'a;b' -r x {F}",
+                             f"deno -L 'a;b' eval x {F}", f"ruby -I 'a;b' -e x {F}",
+                             f"bash -c \"curl -H 'a;b' -o {F} u\""])
+
+    def test_reads_before_an_unrelated_i_or_o_command_stay_allowed(self):
+        """T-632: an unquoted `;` or `|` still ends the writer's command, after quoted text too."""
+        F = self.F
+        for cmd in [f"perl -ne 'print' {F}; grep -i x g", f"sort -t'|' {F} | grep -o x",
+                    f"sort {F}; grep -o x g", f"curl -H 'a;b' u | diff - {F}; ls -o",
+                    f"dd if='a;b' | grep of= {F}", f"awk '{{a;b}}' {F}; grep inplace g",
+                    f"wget -qO- --header 'a;b' u | grep -o x - {F}", f"grep 'sort' {F}; ls -o",
+                    f'grep "curl" {F} | grep -o x', f"ruby s.rb 'a;b' {F}; ls -e"]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.reason(cmd), "")
+
     def test_writers_missing_from_the_list_are_refused(self):
         F = self.F
         self.assert_refused([f"dd if=new.md of={F}", f"sort -o {F} new.md", f"sort new.md -uo {F}",
