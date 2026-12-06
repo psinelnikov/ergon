@@ -22,9 +22,13 @@ from . import worker as _worker
 # (no behaviour to test: docs, a refactor) waives the proof for the rest of that dispatch, and the
 # Notes say why. A task's `prove: no` (as at launch), a tier outside [gates] prove_tiers, a harden
 # task (its own proof replays its incidents) or no runtime gate skips it.
+# A branch whose every changed or deleted path is a test file is skipped too: the base with the
+# overlay is then the tip's own tree, so the runtime gate would only repeat the green it just had.
+# That skip gets a `prove` row (ok null, `waived` saying why), so stats count it as no run.
 
 PROVE_NO = ("no", "false", "0")
 PROVE_FILES_MAX = 20  # test files named in the reason and the history row; the rest are counted
+PROVE_TESTS_ONLY = "skipped: the branch changes only test files"
 
 
 def test_file_hit(path):
@@ -54,14 +58,19 @@ def prove_skip(t, tier=None):
 
 
 def test_changes(mb, tip):
-    """The test files the branch changed since its merge-base: (added or changed, deleted)."""
+    """What the branch changed since its merge-base: (test files added or changed, test files
+    deleted, whether it also changed any other path)."""
     out = _gitops.git("diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", mb, tip, raw=True)
     fields = out.split("\0")
-    changed, deleted = [], []
+    changed, deleted, other = [], [], False
     for st, path in zip(fields[0::2], fields[1::2]):
-        if path and test_file_hit(path):
+        if not path:
+            continue
+        if test_file_hit(path):
             (deleted if st.startswith("D") else changed).append(path)
-    return changed, deleted
+        else:
+            other = True
+    return changed, deleted, other
 
 
 def overlay(tree, tip, changed, deleted):
@@ -81,13 +90,18 @@ def files_text(files):
 
 def run_prove(t, base, branch, rnd=None, tier=None):
     """The red-on-base proof (above) on t's branch, after its gates passed. Returns None if it holds,
-    doesn't apply, or the branch changes no test file; else the reason, for a fix round. Records a
-    `prove` history row whenever the gate runs. Git errors propagate: the caller blocks on them."""
+    doesn't apply, or the branch changes no test file or only test files; else the reason, for a fix
+    round. Records a `prove` history row whenever the gate runs, and when it is skipped for a
+    test-only branch. Git errors propagate: the caller blocks on them."""
     if prove_skip(t, tier):
         return None
     tip = _gitops.git("rev-parse", branch)
     mb = _gitops.git("merge-base", base, tip)
-    changed, deleted = test_changes(mb, tip)
+    changed, deleted, other = test_changes(mb, tip)
+    if (changed or deleted) and not other:
+        _history.record("prove", t, ok=None, waived=PROVE_TESTS_ONLY, **_worker._round(rnd))
+        print(f"  prove    {t['id']}  {PROVE_TESTS_ONLY}", flush=True)
+        return None
     if not changed:
         return None
     cmd = dict(_worker.gate_cmds(t))["runtime"]

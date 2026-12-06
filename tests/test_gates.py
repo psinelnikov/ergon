@@ -1045,6 +1045,22 @@ class TestProve(DispatchProject):
         self.assertNotIn("red-on-base proof", self.ergon("stats").stdout)
         self.scratch_gone()
 
+    def test_test_only_branch_skips_the_proof_and_history_says_why(self):
+        """Every changed path is a test file (here an edit and a deletion), so base + overlay is the
+        tip's tree and the proof could only go green: it is skipped, with no fix round."""
+        cfg = self.root / ".ergon.toml"  # the fake worker also commits T-001.txt: count it as a test file
+        cfg.write_text(cfg.read_text().replace('tests = ["tests/**"]', 'tests = ["tests/**", "T-001.txt"]'))
+        sh("git", "commit", "-qam", "T-001.txt is a test file", cwd=self.root)
+        self.task()
+        self.env["FAKE_WRITES"] = "tests/t_base.sh|true # fixture fix;tests/t_old.sh|-"
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual([(r["ok"], r.get("waived"), r.get("round")) for r in self.rows()],
+                         [(None, "skipped: the branch changes only test files", None)])
+        self.assertEqual([r for r in self.rows("worker_end") if r.get("after")], [])  # no fix round
+        self.assertIn("runs 0  red (proved) 0  green on the base 0  waived 1", self.ergon("stats").stdout)
+        self.scratch_gone()
+
     def test_deleting_tests_alone_proves_nothing(self):
         self.task()
         self.env["FAKE_WRITES"] = "app.txt|new;tests/t_old.sh|-"
