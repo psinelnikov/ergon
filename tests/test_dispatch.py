@@ -3799,7 +3799,10 @@ class TestReportOnly(DispatchProject):
         before = self.task(report_only=True)
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
-        self.assertIn("the report skips the edge case", out)
+        # dispatch's output names a fail's reason only when the task blocks; a done task's file keeps it
+        self.assertIn("opus: pass (round 2)", out)
+        self.assertIn("review passed in round 2, after 1 fix round(s): round 1: review (opus) failed: "
+                      "the report skips the edge case", self.task_file("T-001").read_text())
         self.assertEqual(self.tips(), before)
 
     def test_report_only_refuses_an_uncited_companion_commit(self):
