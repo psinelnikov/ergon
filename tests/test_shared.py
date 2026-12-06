@@ -1074,6 +1074,52 @@ class TestDispatchClaims(Shared):
         self.ergon(self.a, "dispatch", env=env)  # diagnosed now: no dispatcher runs it again
         self.assertEqual(len(seen.read_text().splitlines()), 1)
 
+    def test_two_dispatchers_racing_for_a_base_red_step_write_its_rows_once(self):
+        # T-622: a base-red step takes the diagnosis claim too. History is per clone, so B is given
+        # A's rows: only the claim keeps B from writing the step A is writing.
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        env = dict(self.env_a, FAKE_RESULT="RESULT: blocked — the trunk is red")
+        self.ergon(self.a, "dispatch", "--budget-total", "0.01", env=env)  # the cap holds any diagnosis
+        self.assertEqual(self.status(self.a, "T-001"), "blocked")
+        history = self.a / "tasks" / "runs" / "history.jsonl"
+        rows = lambda p, event: [r for r in map(json.loads, p.read_text().splitlines()) if r["event"] == event]
+        block = rows(history, "blocked")[-1]
+        with history.open("a") as f:  # as dispatch writes it once the gate is red on a clean base too
+            f.write(json.dumps({"at": block["at"], "task": "T-001", "epic": None, "event": "base_red",
+                                "block": block["at"], "block_id": block["id"], "fix": "T-099",
+                                "layer": "runtime", "base": "main"}) + "\n")
+        self.ergon(self.b, "sync", env=self.env_b)
+        theirs = self.b / "tasks" / "runs" / "history.jsonl"
+        theirs.parent.mkdir(parents=True, exist_ok=True)
+        theirs.write_text(history.read_text())
+        # A runs the step; B's whole dispatch runs before A pushes its release, so the remote still
+        # holds A's claim then
+        mark, b_out = Path(self.tmp.name) / "raced", Path(self.tmp.name) / "b-dispatch.txt"
+        hook = self.a / ".git" / "hooks" / "pre-push"
+        hook.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            [ -e "{mark}" ] && exit 0
+            grep -q '"event": "diagnosed"' "{history}" || exit 0
+            touch "{mark}"
+            unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+            cd "{self.b}" && USER=dana LOGNAME=dana "{sys.executable}" "{ERGON}" dispatch > "{b_out}" 2>&1
+            exit 0
+            """))
+        hook.chmod(0o755)
+        r = self.ergon(self.a, "dispatch", env=env)
+        self.assertTrue(mark.exists(), r.stdout)
+        self.assertIn("waiting  T-001", r.stdout)
+        b = b_out.read_text()
+        self.assertIn(f"claimed  diagnose T-001  another dispatcher holds it (ann@{self.host} until ", b)
+        self.assertNotIn("waiting  T-001", b)
+        self.assertEqual(len(rows(history, "diagnosed")), 1)
+        self.assertEqual(rows(theirs, "diagnosed"), [])
+        self.ergon(self.b, "sync", env=self.env_b)
+        text = self.task(self.b, "T-001").read_text()
+        self.assertEqual(text.count("diagnosis: the runtime gate is red"), 1, text)
+        self.assertNotIn("\ndiagnosing:", text)
+
     # --- accept / reject / close sync before and after (T-064)
     def remote_status(self, tid):
         names = sh("git", "ls-tree", "-r", "--name-only", "ergon-state", cwd=self.remote).stdout.split()

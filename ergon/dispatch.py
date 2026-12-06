@@ -606,13 +606,13 @@ def run_dispatch(args):
             red = _diagnose.base_red_stage(t, tasks)
             if red:  # T-614: the clean base explains it; a system step, never an agent, settles it
                 row = dict(red[0], _stage=red[2])
-                if red[2] in ("wait", "settle") and diag_key(t["id"], row) not in diag_asked:
-                    out.append((t, row))
-                continue
-            why, row = _diagnose.refusal(t, t["id"])
-            if why or "killed by a second Ctrl-C" in str(row.get("reason") or "") \
-                    or diag_key(t["id"], row) in diag_asked:
-                continue
+                if red[2] not in ("wait", "settle") or diag_key(t["id"], row) in diag_asked:
+                    continue
+            else:
+                why, row = _diagnose.refusal(t, t["id"])
+                if why or "killed by a second Ctrl-C" in str(row.get("reason") or "") \
+                        or diag_key(t["id"], row) in diag_asked:
+                    continue
             held = _claims.diagnose_claim(t)
             if held:  # another dispatcher (another clone, or another dispatch here) is diagnosing it now (T-373, T-377)
                 if dheld.get(t["id"]) != held:  # once per claim, not per scan
@@ -2192,9 +2192,8 @@ def run_dispatch(args):
                                 d, drow = dq.pop(0)
                                 diag_asked.add(diag_key(d["id"], drow))
                                 dmine = None
-                                # T-614: a base-red step takes no claim (claims.claim_diagnosis's refusal
-                                # check refuses a base-red block); it re-checks its stage under the lock instead
-                                if not args.dry_run and not drow.get("_stage"):  # shared: pushed before the opus call, as a breakdown's
+                                # a base-red step is claimed too (T-622), and re-checks its stage under the lock
+                                if not args.dry_run:  # shared: pushed before the opus call, as a breakdown's
                                     # claim is (T-373); local: written under this lock for this checkout's
                                     # other dispatch processes (T-377)
                                     dmine, lost = _claims.claim_diagnosis(d["id"], drow, args.timeout)
