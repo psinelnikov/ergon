@@ -117,15 +117,37 @@ def harden_text(t):
                                 incidents="\n".join(lines), repros=_config.REPROS)
 
 
+ADD_TRIES = 5
+
+
+def add_scratch(path, ref):
+    """`git worktree add --detach path ref`, tried up to ADD_TRIES times. Git doesn't lock
+    .git/worktrees: a `git worktree prune` from another scratch tree (diagnoses run in parallel) can
+    delete this one's half-made entry, and the add dies with "fatal: could not open
+    '.git/worktrees/…' for writing". Relies on `path` being this scratch tree's alone, so whatever
+    is left there is removed before a try. The last try's GitError is raised."""
+    for n in range(1, ADD_TRIES + 1):
+        try:
+            if path.exists():
+                try:
+                    _gitops.git("worktree", "remove", "--force", str(path))
+                except _gitops.GitError:  # a failed add can leave a directory git doesn't know
+                    shutil.rmtree(path)
+            _gitops.git("worktree", "prune")  # a scratch tree a crash left behind is still registered
+            _gitops.git("worktree", "add", "--detach", str(path), ref)
+            return
+        except _gitops.GitError:
+            if n == ADD_TRIES:
+                raise
+            time.sleep(0.1 * n)
+
+
 @contextmanager
 def scratch_tree(t, ref, kind="harden"):
     """A detached worktree of `ref` at <worktrees>/<ID>-<kind>, removed after."""
     path = _config.WORKTREES / f"{t['id']}-{kind}"
-    if path.exists():
-        _gitops.git("worktree", "remove", "--force", str(path))
     _config.WORKTREES.mkdir(parents=True, exist_ok=True)
-    _gitops.git("worktree", "prune")  # a scratch tree a crash left behind is still registered
-    _gitops.git("worktree", "add", "--detach", str(path), ref)
+    add_scratch(path, ref)
     try:
         yield path
     finally:

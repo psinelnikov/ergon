@@ -726,7 +726,9 @@ def gate_check(t, row, base):
     try:
         ran, out = _found.base_gate_log(t, f"verify ({layer} gate)", base)
     except Exception as err:  # noqa: BLE001 - a rerun that can't run refuses the retry, never the diagnosis
-        return layer, f"couldn't rerun the {layer} gate on a clean {base}: {one_line(str(err), 200)}"
+        # git names the cause on its `fatal:` line, after the command and its progress: never cut that one
+        fatal = " ".join(l.strip() for l in str(err).splitlines() if l.startswith("fatal: "))
+        return layer, f"couldn't rerun the {layer} gate on a clean {base}: {fatal or one_line(str(err), 200)}"
     if not ran:
         return layer, f"no {layer} gate is configured now, so it can't be rerun on a clean {base}"
     if out:
