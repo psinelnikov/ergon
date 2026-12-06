@@ -20,11 +20,24 @@ FOUND_TIERS = ("haiku", "sonnet", "opus", "human")
 FOUND_CATEGORIES = ("feature", "bugfix", "refactor", "chore")  # tasks.CATEGORIES; a circular import
 
 
-# A FOUND title that says there is nothing to file: one of these words, alone or followed by sentence
-# punctuation (`none.`, `None. The note is covered…`), never followed by more words (`none of the
-# entries expire` is a real title). Also the fixed phrase `No FOUND lines.` (T-570 wrote it as a
-# sentinel). Invariant: apart from that one phrase, a no-op title is matched on its first word only.
-NO_FOUND = re.compile(r"(?:none|nothing|n/a|no|-|no found lines?)(?=[.!?,;:]|$)", re.I)
+# A FOUND title that says there is nothing to file, in one of two shapes:
+# - a sentinel word, alone or followed by sentence punctuation (`none.`, `None. The note is covered…`),
+#   never followed by more words (`none of the entries expire` is a real title). Also the fixed phrase
+#   `No FOUND lines.` (T-570 wrote it as a sentinel).
+# - a whole sentence that cancels itself (_SELF_CANCEL: the findings are not separate work, or there is
+#   nothing to file; T-619's was filed as T-620). It must end the title or stop at `.`, `!` or `;`: any
+#   other word or mark after it (`nothing to file, yet a task is filed`) makes it a real title.
+# Invariant: both are closed lists anchored at the title's start. A missed wording files a junk task a
+# human can drop; a loose match silently loses a real finding, so don't widen them to keywords.
+_SELF_CANCEL = (
+    r"(?:none of (?:the|these|those)(?: findings)?(?: here| above)? (?:is|are)"
+    r"|no findings?(?: here| above)? (?:is|are)"
+    r"|(?:the|these|those) findings(?: here| above)? (?:are not|aren['’]t)) separate work"
+    r"|(?:there(?: is|['’]s) )?nothing(?: else| new| further| more)?(?: here)? to file(?: here)?"
+)
+NO_FOUND = re.compile(
+    r"(?:none|nothing|n/a|no|-|no found lines?)(?=[.!?,;:]|$)"
+    rf"|(?:{_SELF_CANCEL})(?=[.!;]|$)", re.I)
 
 
 _LENS_LABELS = (("optimizes for", "optimizes"), ("gives up", "gives_up"), ("regret if", "regret"))
