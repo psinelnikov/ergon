@@ -117,7 +117,10 @@ def setf(args):
         if is_task and key in ("category", "touches") and _tasks.is_auto(item) and in_agent_shell():
             raise SystemExit(f"{args.id} was approved by inheritance (`approved: auto …`), so its `{key}:` is fixed: "
                              f"file a new task, or ask a human to change it")
-        if (is_task and key in ("touches", "tier") and item.get("status") != "proposed"
+        # T-649: category is a re-plan field too (the approval signs it); a no-op relabel such as
+        # empty -> feature changes no canonical category, so it passes.
+        if (is_task and key in ("touches", "tier", "category") and item.get("status") != "proposed"
+                and (key != "category" or _tasks.category({"category": val}) != _tasks.category(item))
                 and (in_agent_shell() or _gitops.current_branch().startswith(_config.TASK_BRANCH))):
             raise SystemExit(f"{args.id}: " + replan_reason(key, item.get("status")).replace("<ID>", args.id))
         if is_task and key == "tier" and val not in _tasks.TIERS:
@@ -602,6 +605,9 @@ def approve(args):
         print(_tasks.line(t, tasks) + (f"  (approve again: {again[t['id']]})" if t["id"] in again else "")
               + (f"  (ratify: {ratify[t['id']]})" if t["id"] in ratify else "")
               + (f"  (two-person: {apr.tally(t)})" if _tasks.two_person(t) else ""))
+        if _tasks.signed_mode():  # T-649: the approval signs the canonical category with the digest
+            print(f"      category: {_gitops.signed_category(t)}  (signed with the brief: a later change "
+                  f"un-approves it)")
         if str(t.get("verify") or "").strip():  # both are signed by the approval, so show them
             print(f"      verify: {str(t['verify']).strip()}  (replaces the runtime gate)")
         if _tasks.prove_off(t):
@@ -5201,6 +5207,9 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
         for key in ("touches", "tier"):
             if fm_value(fb, key) != fm_value(fa, key):
                 return replan_reason(key, fb.get("status") or "approved")
+        # T-649: the signed approval records the canonical category, which decides corrective reach
+        if _tasks.category(fb) != _tasks.category(fa):
+            return replan_reason("category", fb.get("status") or "approved")
     # The two fields that weaken a gate, as `set` refuses them: the digest catches them in shared
     # mode only, so in local mode this is what stops an edit to an approved task's gate (T-150).
     # A new file counts too: a brief that arrives with its own gate is a human's to write.
@@ -5360,9 +5369,10 @@ def fm_value(fm, key):
 
 
 def replan_reason(key, status):
-    """Why an agent may not change `key` (touches or tier) of a task that is `status`, past proposed."""
+    """Why an agent may not change `key` (touches, tier or category) of a task that is `status`, past proposed."""
     return (f"`{key}:` of a {status} task is part of what a human approved (touches: names the gate files the "
-            f"weakening check lets it change; tier: picks the model), so an agent doesn't change it: that's a "
+            f"weakening check lets it change; tier: picks the model; category: is signed with the brief and "
+            f"decides its follow-ups' corrective reach), so an agent doesn't change it: that's a "
             f"re-plan. A dispatched worker ends `RESULT: blocked — re-plan: <why>`; otherwise ask the user to "
             f"edit it and run `ergon approve <ID>` again")
 

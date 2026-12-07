@@ -3686,6 +3686,61 @@ class TestClassifyIntent(Seam):
         return T.decide_inheritance(t, self.tasks["T-637"], self.tasks, self.apr)
 
 
+class TestSignedCategory(Seam):
+    """T-649: a parent's corrective reach holds only for the canonical category its verified signature
+    records. Real gitops.Approvals here, not FakeApprovals: the approval fact is (digest, category)."""
+    mode = "signing"
+
+    def signed_as(self, cat):
+        """T-637 approved as `cat` (its digest and canonical category, as approve signs them)."""
+        t637 = follow_up("T-637", source="", category=cat, approved="Tester 2026-01-01 sha256:1a2b3c4d", status="done")
+        self.tasks = {"T-637": t637}
+        self.apr = G.Approvals(good={"T-637": {G.approval_fact(t637): [("key", "Tester", "2026-01-01")]}})
+        return t637
+
+    def decide_637(self):
+        return self.decide("T-637", intent="correction")
+
+    def test_a_signed_bugfix_relabelled_feature_loses_its_corrective_mandate(self):
+        self.signed_as("bugfix")
+        self.assertTrue(self.decide_637().inherits)
+        self.tasks["T-637"]["category"] = "feature"
+        self.assertFalse(self.decide_637().inherits)  # a feature has no mandate, and nothing signed it as one
+        self.assertIn("category changed after approval (approved as bugfix, now feature",
+                      self.apr.approval_problem(self.tasks["T-637"]))
+
+    def test_a_signed_feature_relabelled_bugfix_gains_no_corrective_mandate(self):
+        self.signed_as("feature")
+        self.assertFalse(self.decide_637().inherits)  # a feature carries no corrective mandate
+        self.tasks["T-637"]["category"] = "bugfix"  # the relabel a signer never saw
+        d = self.decide_637()
+        self.assert_stops(d, T.NEEDS_HUMAN, "authority", "parent_unverified")
+        self.assertIn("category changed after approval (approved as feature, now bugfix", d.explanation)
+
+    def test_bugfix_to_chore_un_approves_under_exact_equality(self):
+        self.signed_as("bugfix")
+        self.tasks["T-637"]["category"] = "chore"  # still corrective, but not the category signed
+        self.assert_stops(self.decide_637(), T.NEEDS_HUMAN, "authority", "parent_unverified")
+
+    def test_empty_and_feature_canonicalise_alike(self):
+        t = self.signed_as("")
+        self.assertEqual(G.approval_fact(t), G.approval_fact(dict(t, category="feature")))
+        self.assertEqual(G.approval_fact(t), G.approval_fact(dict(t, category=" Feature ")))
+        self.assertIsNone(self.apr.approval_problem(dict(t, category="feature")))
+        self.assertTrue(G.approve_value(t).endswith(" category:feature"))
+        self.assertTrue(G.approve_value(dict(t, category="BugFix")).endswith(" category:bugfix"))
+
+    def test_the_signed_categories_are_the_task_categories(self):
+        # gitops can't import tasks at load time, so it keeps its own copy: held equal here
+        self.assertEqual(G.SIGNED_CATEGORIES, tuple(T.CATEGORIES))
+
+    def test_the_approval_format_leaves_the_brief_digest_alone(self):
+        # the digest decisions embed (accept, reject, close, answer, pin) is brief_digest, unchanged
+        t = self.signed_as("bugfix")
+        self.assertEqual(T.brief_digest(t), T.brief_digest(dict(t, category="feature")))
+        self.assertEqual(G.approve_value(t), f"T-637 {T.digest_label(t)}:{T.brief_digest(t)} category:bugfix")
+
+
 class TestInheritanceParity(unittest.TestCase):
     """The migration widens and narrows nothing: over a grid of modes, categories, tiers, touches,
     Done whens, parents, delegations, depths, two-person rules and signatures, the seam gives the

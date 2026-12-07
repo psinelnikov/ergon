@@ -186,9 +186,9 @@ grading never un-approves a task and a signed approval still holds.
 ## Filling in thin briefs
 
 Every task has a `category:` (feature, bugfix, refactor or chore; `ergon new --category`, `ergon set
-T-NNN category=…` on any status). It is outside the brief digest, so setting it never un-approves a
-task. `ergon fill` writes a blank category on a task of any status; `ergon stats` counts done tasks
-per category.
+T-NNN category=…` while proposed). A signed approval records it (`category:<cat>` after the
+digest, T-649): a relabel un-approves; a line without it grants nothing. Past proposed, `set`, the
+guard and `fill` leave it. `ergon stats` counts done tasks per category.
 
 Some fields weaken a gate: `verify:`, `prove: no`, `harden:`, `harden_layer:`, `suppress_ok:`. `ergon
 set` refuses them, the guard hook refuses an agent's file edit that touches them, and a human

@@ -21,10 +21,11 @@ What counts as a gap, per task (`gaps`):
   never replaced and a value `tasks.measure` doesn't accept is dropped. A missing Complexity,
   Uncertainty or Reuse is no gap. When claude can't estimate `Size:` honestly it says why, the Notes
   line records it (NO_SIZE) and nothing is invented; that line also stops the task being asked again.
-- category: `category:` is empty. Unlike the rest it is filled on a task of any status, since
-  category is not in the brief digest: one `ergon fill` backfills the existing tasks.
+- category: `category:` is empty. Like the rest it is filled only while the task is proposed: a
+  signed approval records the task's canonical category beside its brief digest (T-649), so past
+  proposed `category:` is a re-plan field, as touches: and tier: are.
 
-Only proposed tasks are filled (any task, for category alone), and only their blank parts: nothing already written is replaced.
+Only proposed tasks are filled, and only their blank parts: nothing already written is replaced.
 An approved brief is what a human approved (in shared mode its digest is signed), so `fill` never
 edits one. The briefs are someone else's text, so they're fenced with a random marker and labelled
 as data; the reply is trusted only for the tasks and parts that were asked, and each value is
@@ -150,8 +151,7 @@ def pick(tasks, ids=(), epic=None):
     out = {}
     for i in dict.fromkeys(want):
         t = tasks[i]
-        g = gaps(t) if t.get("status") == "proposed" else [p for p in gaps(t) if p == "category"] \
-            if t.get("status") in _tasks.TASK_STATUSES else None
+        g = gaps(t) if t.get("status") == "proposed" else None  # T-649: category too, only while proposed
         if g:
             out[i] = g
         elif i in named:
@@ -338,7 +338,7 @@ def apply(text, got, model):
         wrote.append("category")
     if not wrote:
         return text, [], ""
-    if wrote == ["category"]:  # not part of the brief: no Notes line to read before approving
+    if wrote == ["category"]:  # not in the brief digest (approve shows the category it signs): no Notes line
         return _grade.set_fields(head + body, fields), wrote, note
     body = add_note(body, f"- fill: {', '.join(wrote)} written by {model} on {_tasks.today()}; "
                           f"read them before approving.")
@@ -393,8 +393,7 @@ def run_batch(batch, tasks, epics, model, budget=None, where=None, folder=None):
             t = now.get(i)
             if not part:
                 continue
-            if not t or (t.get("status") != "proposed" and set(part) != {"category"}) \
-                    or _tasks.brief_digest(t) != digests[i]:
+            if not t or t.get("status") != "proposed" or _tasks.brief_digest(t) != digests[i]:
                 skipped.append(i)
                 continue
             path = t["_path"]
@@ -416,7 +415,7 @@ def run_batch(batch, tasks, epics, model, budget=None, where=None, folder=None):
 
 def due(tasks=None):
     """{id: [blank parts]} for every task fill would ask about with no IDs: proposed tasks with a
-    gap, and any task with no category."""
+    gap (a missing category among them)."""
     return pick(_tasks.load(_config.ITEMS) if tasks is None else tasks)[0]
 
 

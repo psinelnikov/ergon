@@ -1477,13 +1477,14 @@ class TestSignedApprovals(Shared):
         self.assertNotIn(f"would run  {tid}", r.stdout)
         self.assertIn(f"skipped  {tid}  approval doesn't verify: {why}", r.stdout)
 
-    def signed_by_hand(self, where, tid, key, digest=None):
+    def signed_by_hand(self, where, tid, key, digest=None, cat="feature"):
         """A stamp plus a commit signed with `key` whose trailer approves tid's current brief (or
-        names `digest`, `sha256:<hex>`, instead)."""
+        names `digest`, `sha256:<hex>`, instead) as category `cat` (none: the format before T-649)."""
         stamp(self.task(where, tid))
         sh("git", "-C", "tasks", "-c", "gpg.format=ssh", "-c", f"user.signingkey={self.keys / key}",
-           "commit", "-qa", "-S", "--no-verify", "-m",
-           f"approve by hand\n\nErgon-Approve: {tid} {digest or 'sha256:' + self.digest(where, tid)}", cwd=where)
+           "commit", "-qa", "-S", "--no-verify", "--allow-empty", "-m",
+           f"approve by hand\n\nErgon-Approve: {tid} {digest or 'sha256:' + self.digest(where, tid)}"
+           + (f" category:{cat}" if cat else ""), cwd=where)
 
     def head(self, where, fmt="%B"):
         return sh("git", "-C", "tasks", "log", "-1", f"--format={fmt}", cwd=where).stdout
@@ -1493,16 +1494,28 @@ class TestSignedApprovals(Shared):
 
     def test_a_signed_approval_verifies_here_and_in_the_other_clone(self):
         self.start()
-        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        r = self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.assertIn("      category: feature  (signed with the brief", r.stdout)  # T-649: empty reads as feature
         d = self.digest(self.a, "T-001")
         self.assertRegex(self.task(self.a, "T-001").read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256:{d[:8]}\n")
-        self.assertIn(f"\n\nErgon-Approve: T-001 sha256:{d}\n", self.head(self.a))
+        self.assertIn(f"\n\nErgon-Approve: T-001 sha256:{d} category:feature\n", self.head(self.a))
         self.assertTrue(self.signed(self.a))
         self.counts(self.a, "T-001")
         self.ergon(self.a, "sync")
         r = self.ergon(self.b, "sync")
         self.assertNotIn("restamped", r.stdout)  # the stamp approve wrote is what verifies
         self.counts(self.b, "T-001")
+
+    def test_an_old_format_approval_grants_nothing_and_a_relabel_un_approves(self):
+        """T-649: an approval line without a category (the format before it) grants nothing, hard cut;
+        a signed approval stops verifying once the category changes, and check says that is why."""
+        self.start()
+        self.signed_by_hand(self.a, "T-001", "a", cat=None)
+        self.doesnt_count(self.a, "T-001", "its only approval is in the old format, without the category")
+        self.signed_by_hand(self.a, "T-001", "a")  # the same digest, signed with its category
+        self.counts(self.a, "T-001")
+        self.edit(self.a, "T-001", "\ncategory:\n", "\ncategory: bugfix\n")
+        self.doesnt_count(self.a, "T-001", "category changed after approval (approved as feature, now bugfix; brief sha256")
 
     def test_a_stamp_written_by_hand_doesnt_count(self):
         self.start()
@@ -1805,7 +1818,7 @@ class TestSignedApprovals(Shared):
         self.doesnt_count(self.a, "T-001", f"brief changed after approval (approved sha256:{v2[:8]}, now sha256v2:{v2[:8]})")
         r = self.ergon(self.a, "approve", "T-001", inp="y\n")
         self.assertIn("(approve again: brief changed after approval", r.stdout)
-        self.assertIn(f"\n\nErgon-Approve: T-001 sha256v2:{v2}\n", self.head(self.a))
+        self.assertIn(f"\n\nErgon-Approve: T-001 sha256v2:{v2} category:feature\n", self.head(self.a))
         self.assertRegex(self.task(self.a, "T-001").read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256v2:{v2[:8]}\n")
         self.counts(self.a, "T-001")
         self.edit(self.a, "T-001", "- 2026-12-03 dispatch: a note\n", "- 2026-12-03 dispatch: a note\n- another\n")
@@ -1889,7 +1902,7 @@ class TestApprovalVerdictCache(Shared):
         tid = f"T-{100 + self.n:03d}"
         sign = ["-c", "gpg.format=ssh", "-c", f"user.signingkey={self.keys / key}", "commit", "-S"] if key else ["commit"]
         sh("git", "-C", "tasks", *sign, "-q", "--allow-empty", "--no-verify", "-m",
-           f"approve {tid}\n\nErgon-Approve: {tid} sha256:{'0' * 63}{self.n % 10}", cwd=self.a)
+           f"approve {tid}\n\nErgon-Approve: {tid} sha256:{'0' * 63}{self.n % 10} category:feature", cwd=self.a)
         return tid
 
     def approvals(self):
@@ -2301,7 +2314,7 @@ class TestDigestVersionsSignedLocal(DispatchProject):
         v1 = legacy_v1_digest(self.parsed(f))
         from ergon import gitops as G, tasks as T
         self.assertEqual((G.V1_LABEL, T.DIGEST_LABELS), ("sha256", {1: "sha256", 2: "sha256v2"}))
-        self.sign_by_hand("T-001", f"T-001 sha256:{v1}")  # an approval file as made before T-071
+        self.sign_by_hand("T-001", f"T-001 sha256:{v1} category:feature")  # a v1 digest, as made before T-071
         self.counts("T-001")
         self.edit(f, "## Notes\n", "## Notes\n- 2026-12-03 dispatch: a note\n")
         self.counts("T-001")  # Notes never count
@@ -2310,7 +2323,7 @@ class TestDigestVersionsSignedLocal(DispatchProject):
         self.doesnt_count("T-001", f"brief changed after approval (approved sha256:{v1[:8]}, now sha256v2:{v2[:8]})")
         self.approve("T-001")
         msgs = self.messages("sha256v2:")
-        self.assertEqual([m.read_text() for m in msgs], [f"T-001 sha256v2:{v2}\n"])
+        self.assertEqual([m.read_text() for m in msgs], [f"T-001 sha256v2:{v2} category:feature\n"])
         self.assertRegex(f.read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256v2:{v2[:8]}\n")
         self.counts("T-001")
         self.edit(f, "- 2026-12-03 dispatch: a note\n", "- 2026-12-03 dispatch: a note\n- another\n")
@@ -2323,7 +2336,7 @@ class TestDigestVersionsSignedLocal(DispatchProject):
         options = ("## Notes\n", "## Options\nChosen: 1 by Tester 2026-12-03\n1. a\n2. b\n\n## Notes\n")
         for old, new in (V1_WHAT, V1_DONE, options, ("\ntier: haiku\n", "\ntier: haiku\nverify: python3 -c pass\n")):
             self.edit(f, old, new)
-        self.sign_by_hand("T-001", f"T-001 sha256:{legacy_v1_digest(self.parsed(f))}")
+        self.sign_by_hand("T-001", f"T-001 sha256:{legacy_v1_digest(self.parsed(f))} category:feature")
         self.counts("T-001")
 
     def test_a_v1_epic_approval_keeps_verifying_and_a_new_section_needs_a_v2_one(self):

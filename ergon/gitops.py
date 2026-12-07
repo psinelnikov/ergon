@@ -526,8 +526,9 @@ def flush_journals(budget=None):
 # ---------- signed approvals (shared mode) ----------
 # docs/shared-state.md, "Trusting approval stamps". In shared mode a task counts as approved only
 # if a commit on the state branch with a good SSH signature from a key in the approvers file
-# carries an `Ergon-Approve: <ID> sha256:<digest>` trailer for the task's current brief digest
-# (tasks.brief_digest; `sha256v2:` when the digest is the v2 one, T-071). The approvers file is a
+# carries an `Ergon-Approve: <ID> sha256:<digest> category:<category>` trailer for the task's current
+# brief digest (tasks.brief_digest; `sha256v2:` when the digest is the v2 one, T-071) and its
+# canonical category (tasks.category, T-649; an epic's line is digest-only). The approvers file is a
 # git allowed_signers file read from the trunk as fetched from the [shared] remote
 # (refs/ergon/trunk, which `ergon sync` and `approve` refresh), never from the working tree, so a
 # change to it counts only once it is merged upstream. The `approved:` field is a display copy: sync rewrites it from what verifies, and editing it does
@@ -540,8 +541,22 @@ ACCEPT_TRAILER, REJECT_TRAILER, CLOSE_TRAILER = "Ergon-Accept", "Ergon-Reject", 
 TRUNK_REF = "refs/ergon/trunk"  # the trunk as last fetched from the [shared] remote
 GATED = ("ready", "doing", "review", "blocked")  # open statuses whose approval must verify
 # A task's brief, or an epic's: the ID, then the digest with its version's label (T-071).
-APPROVE_VALUE = re.compile(r"^([TE]-\d{3,})\s+(sha256|sha256v2):([0-9a-f]{64})$")
+# T-649: a task's line also names its canonical category, so the approval fact is the digest plus
+# the category, and a relabel after signing (which the digest doesn't cover) un-approves it.
+APPROVE_VALUE = re.compile(r"^([TE]-\d{3,})\s+(sha256|sha256v2):([0-9a-f]{64})(?:\s+category:(\S+))?$")
 V1_LABEL = "sha256"  # tasks.DIGEST_LABELS[1] (tasks imports this module, so not read from it)
+SIGNED_CATEGORIES = ("feature", "bugfix", "refactor", "chore")  # tasks.CATEGORIES, as above
+
+
+def approval_key(m):
+    """Approvals.good's key for one parsed approval line (an APPROVE_VALUE match), or None if the
+    line grants nothing: (digest_key, canonical category) for a task, the digest_key alone for an
+    epic (as before). Hard cut (T-649): a task's line without a category (the format before it), a
+    category that isn't canonical, or an epic's line naming one, grants no approval. No dual format."""
+    epic, cat = m[1].startswith("E-"), m[4]
+    if epic != (cat is None) or (cat is not None and cat not in SIGNED_CATEGORIES):
+        return None
+    return digest_key(m[2], m[3]) if epic else (digest_key(m[2], m[3]), cat)
 
 
 def digest_key(label, digest):
@@ -555,6 +570,21 @@ def brief_key(t):
     return digest_key(_tasks.digest_label(t), _tasks.brief_digest(t))
 
 
+def signed_category(t):
+    """The category t's approval signs: tasks.category (empty or unknown reads as feature; case and
+    whitespace normalised), or None for an epic, whose approval is of its brief digest alone."""
+    return None if _tasks.is_epic(t) else _tasks.category(t)
+
+
+def approval_fact(t):
+    """Approvals.good's key t's verified approval must carry, as t is now: (brief_key, category) for
+    a task, brief_key for an epic (approval_key). Verification is exact equality of both (T-649), so
+    bugfix -> chore un-approves as surely as bugfix -> feature does, while empty and `feature` are
+    one category."""
+    cat = signed_category(t)
+    return brief_key(t) if cat is None else (brief_key(t), cat)
+
+
 def shown(key):
     """`sha256:1a2b3c4d` or `sha256v2:1a2b3c4d` for a digest_key: its label and first 8 hex digits."""
     label, _, digest = key.rpartition(":")
@@ -562,9 +592,10 @@ def shown(key):
 
 
 def approve_value(t):
-    """`<ID> sha256:<hex>` (`sha256v2:` for a v2 digest): what an Ergon-Approve trailer or a
-    [signing] approval line says of t's brief."""
-    return f"{t['id']} {_tasks.digest_label(t)}:{_tasks.brief_digest(t)}"
+    """`<ID> sha256:<hex> category:<category>` (`sha256v2:` for a v2 digest; an epic's has no
+    category): what an Ergon-Approve trailer or a [signing] approval line says of t (T-649)."""
+    cat = signed_category(t)
+    return f"{t['id']} {_tasks.digest_label(t)}:{_tasks.brief_digest(t)}" + (f" category:{cat}" if cat else "")
 
 
 def approvers_path():
@@ -715,11 +746,13 @@ class Approvals:
 
     def __init__(self, error=None, good=None, seen=None):
         self.error = error  # why nothing verifies, or None
-        # {task ID: {digest_key: [(principal, signer name, date), ...]}}, newest approval first. The
+        # {task ID: {(digest_key, category): [(principal, signer name, date), ...]}} (approval_key;
+        # an epic's key is the digest_key alone), newest approval first. The
         # principal is who the approvers file says the key belongs to (%GS), so one person's two
         # keys are one principal; the name is the signed commit's author, for display.
         self.good = good or {}
         self.seen = seen or set()  # task IDs some Ergon-Approve trailer names, signed or not
+        self.legacy = set()  # task IDs only an approval line without a category names (T-649)
 
     def load(self, tid):
         """Make good and seen complete for tid. Shared mode reads every approval up front."""
@@ -733,7 +766,7 @@ class Approvals:
         brief verifies, each at its first approval, oldest first."""
         self.load(t["id"])
         out = {}
-        for who in reversed((self.good.get(t["id"]) or {}).get(brief_key(t)) or []):
+        for who in reversed((self.good.get(t["id"]) or {}).get(approval_fact(t)) or []):
             out.setdefault(who[0], who)
         return list(out.values())
 
@@ -769,7 +802,8 @@ class Approvals:
         if _tasks.is_auto(t) and not _tasks.is_epic(t):
             why = _tasks.approval_of(t, _tasks.load(_config.ITEMS), apr=self)[2]
             return why and f"no signed approval, and its auto stamp doesn't hold by delegation: {why}"
-        tid, d = t["id"], brief_key(t)
+        tid, fact = t["id"], approval_fact(t)
+        d, cat = fact if isinstance(fact, tuple) else (fact, None)
         self.load(tid)
         who, need = self.signers(t), self.needed(t)
         if len(who) >= need:
@@ -780,8 +814,15 @@ class Approvals:
         mine = self.good.get(tid) or {}
         if mine:
             old = next(iter(mine))
+            old, old_cat = old if isinstance(old, tuple) else (old, None)
+            if old == d and old_cat != cat:  # T-649: the brief is as signed, its category isn't
+                return (f"category changed after approval (approved as {old_cat}, now {cat}; brief "
+                        f"{shown(d)} unchanged): a human re-approves it with `ergon approve {tid}`")
             return (f"brief changed after approval (approved {shown(old)}, now {shown(d)}): "
                     f"a human re-approves it with `ergon approve {tid}`")
+        if tid in self.legacy and tid not in self.seen:
+            return (f"its only approval is in the old format, without the category it was approved as, "
+                    f"which grants nothing (T-649): a human re-approves it with `ergon approve {tid}`")
         if tid in self.seen:
             return (f"approval not signed by an approver: no good signature from a key in "
                     f"{approvers_path()} on {where()}")
@@ -940,17 +981,24 @@ def approvals():
             return Approvals(error=f"reading approvals failed: {(records.stderr or records.stdout).strip()[:300]}")
         if key:
             _APPROVALS_LOG[0] = (key, records)
-    good, seen = {}, set()
+    good, seen, legacy = {}, set(), set()
     for status, principal, key, name, date, values in records:
         principal = principal.strip() or key.strip()  # who the approvers file says signed it
         for v in values.split("\x1e"):
             m = APPROVE_VALUE.match(v.strip())
             if not m:
                 continue
-            seen.add(m.group(1))
+            fact = approval_key(m)
+            if fact is None:  # T-649: grants nothing; an old-format line is named in check's reason
+                if m[4] is None:
+                    legacy.add(m[1])
+                continue
+            seen.add(m[1])
             if status == "G" and principal:
-                good.setdefault(m.group(1), {}).setdefault(digest_key(m[2], m[3]), []).append((principal, name, date))
-    return Approvals(good=good, seen=seen)
+                good.setdefault(m[1], {}).setdefault(fact, []).append((principal, name, date))
+    out = Approvals(good=good, seen=seen)
+    out.legacy = legacy
+    return out
 
 
 # ---------- signed approvals (local mode, [signing]) ----------
@@ -989,8 +1037,8 @@ def approvals_dir():
 
 
 def approval_message(items):
-    """What an approval signs: one `<ID> sha256:<digest>` line (`sha256v2:` for a v2 digest,
-    T-071) per task or epic brief in `items` (approve_value)."""
+    """What an approval signs: one `<ID> sha256:<digest> category:<category>` line (`sha256v2:` for
+    a v2 digest, T-071; an epic's without category, T-649) per task or epic in `items` (approve_value)."""
     return "".join(approve_value(t) + "\n" for t in items)
 
 
@@ -1095,9 +1143,12 @@ class LocalApprovals(Approvals):
             at = next((m[1] for l in lines if (m := AT_LINE.match(l))), None)
             for line in lines:
                 m = APPROVE_VALUE.match(line)
-                if m:
+                if m and (fact := approval_key(m)) is None:  # T-649: grants nothing (hard cut)
+                    if m[4] is None:
+                        self.legacy.add(m[1])
+                elif m:
                     self.seen.add(m[1])
-                    self.files.setdefault(m[1], []).append((name, msg, digest_key(m[2], m[3])))
+                    self.files.setdefault(m[1], []).append((name, msg, fact))
                 elif m := DECISION_VALUE.match(line):
                     self.decisions.setdefault((m[1], m[2]), []).append((name, msg, m[3], at))
 

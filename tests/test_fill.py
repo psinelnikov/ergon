@@ -199,7 +199,7 @@ class TestFill(Project):
         out = self.ergon("fill", "--dry-run").stdout
         self.assertIn("T-001  done_when, touches, tier, category  (Bare one)", out)
         self.assertIn("T-002  done_when, tier, category  (Has touches)", out)
-        self.assertIn("T-003  category  (Approved bare)", out)  # approved: only the category, which is no part of the brief
+        self.assertNotIn("T-003", out)  # T-649: approved, so not even its category (signed with the brief)
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(list(Path(self.tmp.name).glob("fill-prompt*")))
 
@@ -237,17 +237,16 @@ class TestFill(Project):
         self.assertIn("touches: [ergon/gates.py]\n", t2)  # already written: not replaced
         self.assertIn("tier: opus\n", t2)  # haiku raised to the [[protect]] floor
         self.assertIn("tier_why: small; raised to opus: touches ergon/gates.py (protect ergon/gates.py)\n", t2)
-        self.assertEqual(self.task_file("T-003").read_text(),
-                         re.sub(r"(?m)^category:.*$", "category: chore", approved))  # only the category, on a ready task
+        self.assertEqual(self.task_file("T-003").read_text(), approved)  # T-649: a ready task's category is a re-plan field
         self.assertIn("T-002  filled Done when, tier, category  (raised to opus", out)
-        self.assertIn("filled 3 task(s); $0.05", out)
+        self.assertIn("filled 2 task(s); $0.05", out)  # T-649: not the approved T-003
         self.ergon("check")
 
         rows = [json.loads(l) for l in (self.runs / "history.jsonl").read_text().splitlines()]
         row = [r for r in rows if r["event"] == "filled"][-1]
         self.assertEqual(row["tasks"], {"T-001": ["Done when", "touches", "tier", "category"],
-                                    "T-002": ["Done when", "tier", "category"], "T-003": ["category"]})
-        self.assertEqual(row["dropped"], 1)  # T-404 wasn't asked
+                                    "T-002": ["Done when", "tier", "category"]})
+        self.assertEqual(row["dropped"], 2)  # T-404 and (T-649) the approved T-003 weren't asked
         rec = json.loads(next((self.runs / "fill").glob("fill-*.json")).read_text())
         self.assertEqual(rec["batches"][0]["written"], row["tasks"])
 
@@ -331,9 +330,10 @@ class TestFill(Project):
             f.write_text(f.read_text().replace("status: proposed", "status: done"))
         reply = {i: {"category": "chore"} for i in ("T-003", "T-004", "T-005")}
         out = self.ergon("fill", "T-003", "T-004", "T-005", env=dict(self.env, FILL_REPLY=json.dumps(reply))).stdout
-        self.assertIn("category: chore\n", self.task_file("T-005").read_text())  # a done task
+        self.assertRegex(self.task_file("T-005").read_text(), r"(?m)^category:\s*$")  # T-649: a done task isn't labelled
+        self.assertIn("skip T-005: done, not proposed", out)
         self.assertIn("category: feature\n", self.task_file("T-004").read_text())  # written: kept
-        self.assertIn("skip T-004: nothing missing", out)
+        self.assertIn("skip T-004: done, not proposed", out)
         self.assertRegex(self.task_file("T-001").read_text(), r"(?m)^category:\s*$")
         self.ergon("fill", "T-001", env=dict(self.env, FILL_REPLY=json.dumps({"T-001": {"category": "bugfix"}})))
         self.assertIn("category: bugfix\n", self.task_file("T-001").read_text())

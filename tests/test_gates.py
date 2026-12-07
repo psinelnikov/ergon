@@ -1549,7 +1549,7 @@ class TestSignedLocal(DispatchProject):
         folder = self.root / "tasks" / "approvals"
         folder.mkdir(exist_ok=True)
         msg = folder / "2099-01-01-000000-1-0.txt"
-        msg.write_text(f"{tid} sha256:{self.digest(tid)}\n")
+        msg.write_text(f"{tid} sha256:{self.digest(tid)} category:feature\n")
         sh("ssh-keygen", "-Y", "sign", "-n", "ergon", "-f", str(self.keys / key), str(msg), cwd=folder)
 
     def test_ratifying_a_done_task_is_signed_like_any_approval(self):
@@ -1564,7 +1564,7 @@ class TestSignedLocal(DispatchProject):
         d = self.digest("T-001")
         self.assertRegex(f.read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256:{d[:8]}\n")
         msgs = list((self.root / "tasks" / "approvals").glob("*.txt"))
-        self.assertEqual([m.read_text() for m in msgs], [f"T-001 sha256:{d}\n"])
+        self.assertEqual([m.read_text() for m in msgs], [f"T-001 sha256:{d} category:feature\n"])
         rows = [x for x in history(self.root) if x.get("task") == "T-001" and x["event"] == "approved"]
         self.assertEqual([(x.get("ratified"), x.get("signature")) for x in rows], [(True, msgs[0].name)])
 
@@ -1575,7 +1575,7 @@ class TestSignedLocal(DispatchProject):
         self.assertRegex(self.task_file("T-001").read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256:{d[:8]}\n")
         msgs = list((self.root / "tasks" / "approvals").glob("*.txt"))
         self.assertEqual(len(msgs), 1)
-        self.assertEqual(msgs[0].read_text(), f"T-001 sha256:{d}\n")
+        self.assertEqual(msgs[0].read_text(), f"T-001 sha256:{d} category:feature\n")
         self.assertTrue(msgs[0].with_name(msgs[0].name + ".sig").is_file())
         row = [r for r in history(self.root) if r["task"] == "T-001" and r["event"] == "approved"]
         self.assertEqual([r.get("signature") for r in row], [msgs[0].name])  # the audit row names it
@@ -1596,7 +1596,7 @@ class TestSignedLocal(DispatchProject):
         d = self.digest("T-001")
         self.assertRegex(one.read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256:{d[:8]}\n")
         msgs = list((self.root / "tasks" / "approvals").glob("*.txt"))
-        self.assertEqual([m.read_text() for m in msgs], [f"T-001 sha256:{d}\n"])
+        self.assertEqual([m.read_text() for m in msgs], [f"T-001 sha256:{d} category:feature\n"])
         self.assertEqual(self.status("T-002"), "proposed")
         self.counts("T-001")
 
@@ -1643,7 +1643,7 @@ class TestSignedLocal(DispatchProject):
         self.approve("T-001", "T-002")
         msgs = list((self.root / "tasks" / "approvals").glob("*.txt"))
         self.assertEqual(len(msgs), 1)  # one touch of a hardware key, however many it approves
-        self.assertEqual(msgs[0].read_text(), f"T-001 sha256:{self.digest('T-001')}\nT-002 sha256:{self.digest('T-002')}\n")
+        self.assertEqual(msgs[0].read_text(), f"T-001 sha256:{self.digest('T-001')} category:feature\nT-002 sha256:{self.digest('T-002')} category:feature\n")
         self.counts("T-001")
         self.counts("T-002")
 
@@ -1849,6 +1849,25 @@ class TestSignedLocal(DispatchProject):
         f = self.task_file("T-001")
         f.write_text(f.read_text().replace("\ntier:", "\npin: first\ntier:", 1))
         self.undecided("T-001", "pin: first without a signed `ergon pin`")
+
+    def test_an_old_format_approval_line_grants_nothing_while_a_decision_beside_it_verifies(self):
+        """T-649, hard cut: in one message signed by a listed key, an approval line without its
+        category grants nothing, while a decision line (whose digest the format doesn't touch) counts."""
+        from ergon import gitops as G
+        self.ergon("new", "task", "Two", "--tier", "haiku")
+        self.approve("T-001")
+        stamp(self.task_file("T-002"))
+        at = "2026-11-22T10:00:00.000000Z"
+        folder = self.root / "tasks" / "approvals"
+        msg = folder / "2026-11-22-100000-1-0.txt"
+        msg.write_text(f"at {at}\nT-002 sha256:{self.digest('T-002')}\n"
+                       f"pin T-001 sha256:{G.pin_digest('T-001', 'first', at)}\n")
+        sh("ssh-keygen", "-Y", "sign", "-n", "ergon", "-f", str(self.keys / "a"), str(msg), cwd=folder)
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("\ntier:", "\npin: first\ntier:", 1))
+        out = self.ergon("check", check=False).stdout
+        self.assertIn("T-002: ready, but its approval doesn't verify: its only approval is in the old format", out)
+        self.assertNotIn("T-001:", out)  # the signed pin verifies, and T-001's category-aware approval does
 
     def test_a_close_or_reject_written_by_hand_doesnt_count(self):
         for title in ("Two", "Three", "Four"):
@@ -2311,10 +2330,20 @@ class TestAutoApprove(DispatchProject):
         r = self.ergon("set", "T-002", "category=feature", env=agent, check=False)
         self.assertIn("approved by inheritance", r.stderr)
         self.assertIn("touches: [a.py]\n", self.task_file("T-002").read_text())
-        # the guard has nothing to say about a human-approved task's category
+        # T-649: a human-approved task's category is signed with its brief, so past proposed an
+        # agent's change to it is a re-plan, by hand or by `set`; a no-op relabel (empty -> feature) passes
         why = self.guard("Edit", {"file_path": str(self.task_file("T-001")), "old_string": "category:",
                                   "new_string": "category: chore"})
-        self.assertIsNone(why)
+        self.assertIn("`category:` of a ready task is part of what a human approved", why or "")
+        self.assertIsNone(self.guard("Edit", {"file_path": str(self.task_file("T-001")), "old_string": "category:",
+                                              "new_string": "category: feature"}))
+        r = self.ergon("set", "T-001", "category=chore", env=agent, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("`category:` of a ready task is part of what a human approved", r.stderr)
+        self.ergon("set", "T-001", "category=feature", env=agent)
+        self.ergon("new", "task", "Third", "--tier", "sonnet")
+        self.ergon("set", "T-003", "category=chore", env=agent)  # proposed: not yet approved, so not a re-plan
+        self.assertIn("category: chore\n", self.task_file("T-003").read_text())
 
 
 class TestAutoApproveReview(DispatchProject):
