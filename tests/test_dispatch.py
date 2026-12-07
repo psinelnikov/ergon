@@ -5114,3 +5114,187 @@ class TestIntentInheritanceDispatch(DispatchProject):
         text = self.task_file("T-002").read_text()
         self.assertEqual(self.status("T-002"), "proposed", out + text)
         self.assertNotIn("\nintent:", text)
+
+
+# T-650: `ergon dispatch` run as `python3 -c`, with one ergon function patched first: a system sleep
+# can't be slept in a test, and a dispatch can't be made to crash on cue, so the patch stands in for each.
+PATCHED_DISPATCH = """
+import os, sys
+sys.path.insert(0, {root!r})
+from ergon import cli, dispatch as D, worker as W
+{patch}
+sys.argv = ["ergon", *sys.argv[1:]]
+cli.main()
+"""
+
+# the loop's first iteration sees a 1h gap in wall time, as after a system sleep: its `slept` lines print
+SLEEP_ONCE = """
+_gap, _n = D.slept_gap, [0]
+def _slept(prev, now, interval):
+    _n[0] += 1
+    return 3600 if _n[0] == 1 else _gap(prev, now, interval)
+D.slept_gap = _slept
+"""
+
+# the dispatch process dies (as kill -9 would leave it) right after a worker finished, before any gate or landing
+CRASH_AFTER_WORKER = """
+_run = W.run_worker
+def _crash(*a, **k):
+    _run(*a, **k)
+    sys.stdout.flush()
+    os._exit(9)
+W.run_worker = _crash
+"""
+
+
+class TestStrandedDoing(DispatchProject):
+    """T-650: a sleep gap no longer breaks the landing line, and a `doing` task whose dispatch died is
+    put back to ready and carried on by the next run, through every gate, review and accept, on its
+    kept branch; one a live dispatch still runs, or one with no dispatch on record, is left alone."""
+    config = DispatchProject.config + '''
+        [[accept]]
+        tiers = ["opus"]
+
+        [gates]
+        runtime = 'sh -c "echo ran >> $GATE_LOG"'
+    '''
+
+    def setUp(self):
+        super().setUp()
+        self.gate_log = Path(self.tmp.name) / "gate.log"
+        self.env["GATE_LOG"] = str(self.gate_log)
+        self.ergon("new", "task", "Job", "--tier", "sonnet")
+        stamp(self.task_file("T-001"))
+
+    def patched(self, patch, *args):
+        code = PATCHED_DISPATCH.format(root=str(ERGON.parent), patch=patch)
+        return subprocess.run([sys.executable, "-c", code, "dispatch", *args], cwd=self.root, env=self.env,
+                              text=True, capture_output=True, timeout=120)
+
+    def rows(self, event):
+        return [r for r in history(self.root) if r["task"] == "T-001" and r["event"] == event]
+
+    def branch_log(self):
+        return sh("git", "log", "--format=%s", "main..task/T-001", cwd=self.root, check=False).stdout
+
+    def crash(self):
+        r = self.patched(CRASH_AFTER_WORKER)
+        self.assertEqual(r.returncode, 9, r.stdout + r.stderr)
+        self.assertEqual(self.status("T-001"), "doing", r.stdout)
+        self.assertTrue(self.branch_log(), r.stdout)  # the worker's commit, not landed
+        self.assertFalse((self.root / "T-001.txt").exists())
+        self.assertFalse(self.gate_log.exists())  # it died before any gate
+        (row,) = self.rows("dispatched")
+        self.assertIsInstance(row.get("pid"), int)
+        return row
+
+    def set_pid(self, pid):
+        """Rewrite the launch row's pid (None drops it, as a row from before T-650)."""
+        path = self.root / "tasks" / "runs" / "history.jsonl"
+        out = []
+        for line in path.read_text().splitlines():
+            r = json.loads(line)
+            if r.get("event") == "dispatched" and r.get("task") == "T-001":
+                r.pop("pid")
+                if pid is not None:
+                    r["pid"] = pid
+            out.append(json.dumps(r))
+        path.write_text("\n".join(out) + "\n")
+
+    def test_a_sleep_gap_before_a_task_finishes_does_not_break_its_landing(self):
+        r = self.patched(SLEEP_ONCE)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("  slept    ", r.stdout)
+        self.assertTrue(self.rows("dispatched"))
+        self.assertTrue([x for x in history(self.root) if x["event"] == "slept"])
+        self.assertNotIn("AttributeError", r.stdout + r.stderr)
+        self.assertEqual(self.status("T-001"), "done", r.stdout + r.stderr)
+        self.assertTrue((self.root / "T-001.txt").exists())
+
+    def test_a_task_whose_dispatch_died_is_carried_on_by_the_next_run(self):
+        first = self.crash()
+        commits = self.branch_log()
+        out = self.ergon("dispatch").stdout
+        self.assertIn(f"stranded T-001  its dispatch (pid {first['pid']}) stopped before it ended: back to ready; "
+                      "Branch task/T-001 and worktree .claude/worktrees/T-001 kept", out)
+        (row,) = self.rows("stranded")
+        self.assertEqual((row["pid"], row["branch"]), (first["pid"], "task/T-001"))
+        self.assertEqual(len(self.rows("dispatched")), 2, out)  # launched again, as any launch
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertTrue(self.gate_log.exists(), out)  # its gate ran before it landed
+        log = sh("git", "log", "--format=%s", "main", cwd=self.root).stdout
+        self.assertIn(commits.splitlines()[-1], log)  # the dead run's commit landed with it
+        self.assertRegex(self.task_file("T-001").read_text(),
+                         r"dispatch: stranded: the dispatch that ran it \(pid \d+\) stopped before the task ended; "
+                         r"back to ready.*Branch task/T-001 and worktree \.claude/worktrees/T-001 kept")
+
+    def test_recovery_lands_nothing_that_needs_a_human_accept(self):
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("tier: sonnet", "tier: opus"))
+        stamp(f)
+        self.crash()
+        commits = self.branch_log()
+        out = self.ergon("dispatch").stdout
+        self.assertIn("stranded T-001", out)
+        self.assertEqual(self.status("T-001"), "review", out)  # held for the human, as any opus task is
+        self.assertTrue(self.gate_log.exists(), out)
+        self.assertFalse((self.root / "T-001.txt").exists())  # nothing landed
+        self.assertTrue(set(commits.splitlines()) <= set(self.branch_log().splitlines()))  # its commits kept
+        self.assertTrue((self.root / ".claude" / "worktrees" / "T-001").is_dir())
+
+    def test_a_task_a_live_dispatch_runs_or_with_no_dispatch_on_record_is_left_alone(self):
+        self.crash()
+        commits = self.branch_log()
+        live = subprocess.Popen(["sleep", "60"])  # stands in for a dispatch still running it
+        try:
+            self.set_pid(live.pid)
+            out = self.ergon("dispatch").stdout
+        finally:
+            live.kill()
+            live.wait()
+        self.assertNotIn("stranded", out)
+        self.assertEqual(self.status("T-001"), "doing", out)
+        self.assertEqual(self.rows("stranded"), [])
+        self.assertEqual(len(self.rows("dispatched")), 1, out)
+        self.assertEqual(self.branch_log(), commits)
+        self.set_pid(None)  # a launch from before T-650: no process on record
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "doing", out)
+        self.assertIn("doing    T-001  left at doing: its launch predates T-650, so no dispatch process is on "
+                      "record for it. If no dispatch is running it, `ergon set T-001 status=ready`", out)
+        self.assertEqual(self.branch_log(), commits)
+
+
+class TestStrandedInSharedMode(test_shared.Shared):
+    """T-650 in shared mode: the clone whose dispatch died carries its task on (the claim on the state
+    branch is its own); another clone, which never ran it and has none of its work, leaves it at doing."""
+
+    def setUp(self):
+        super().setUp()
+        bindir = Path(self.tmp.name) / "bin"
+        bindir.mkdir()
+        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+        (bindir / "claude").chmod(0o755)
+        common = dict(ERGON_ASK_STDIN="1", PATH=f"{bindir}:{os.environ['PATH']}")
+        self.env_a = clean_env(USER="ann", LOGNAME="ann", **common)
+        self.env_b = clean_env(USER="dana", LOGNAME="dana", **common)
+
+    def status(self, where):
+        return re.search(r"^status: (\S+)", self.task(where, "T-001").read_text(), re.M).group(1)
+
+    def test_only_the_clone_whose_dispatch_died_carries_it_on(self):
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        code = PATCHED_DISPATCH.format(root=str(ERGON.parent), patch=CRASH_AFTER_WORKER)
+        r = subprocess.run([sys.executable, "-c", code, "dispatch"], cwd=self.a, env=self.env_a, text=True,
+                           capture_output=True, timeout=120)
+        self.assertEqual(r.returncode, 9, r.stdout + r.stderr)
+        self.ergon(self.b, "sync", env=self.env_b)
+        self.assertEqual(self.status(self.b), "doing")  # A's claim was pushed before its worker ran
+        r = self.ergon(self.b, "dispatch", env=self.env_b)
+        self.assertNotIn("stranded", r.stdout)
+        self.assertEqual(self.status(self.b), "doing", r.stdout)  # B never ran it: left alone
+        self.assertFalse((self.b / ".claude" / "worktrees" / "T-001").exists())
+        r = self.ergon(self.a, "dispatch", env=self.env_a)
+        self.assertIn("stranded T-001", r.stdout)
+        self.assertEqual(self.status(self.a), "done", r.stdout)

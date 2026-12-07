@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
 
 from . import awake as _awake
 from . import breakdown as _breakdown
@@ -183,6 +184,95 @@ def park_offline(t, info, wt, branch, pubs, tier, escalated=None):
                     gate_fails=info.get("gate_fails"),
                     **({"conflict": info["conflict"]} if info.get("conflict") and str(step).startswith("conflict ")
                        else {}))
+
+
+# ---------- a doing task whose dispatch died (T-650) ----------
+# A dispatch that dies between a task's launch and its end (a crash, kill -9, a reboot) leaves the
+# task at `doing` with its branch and worktree, and nothing else ever moves it again. The next
+# dispatch run in this clone, at its first scan (in shared mode, after that scan's sync), puts each
+# such task back to `ready` with a Notes line naming its branch and worktree and a `stranded`
+# history row. Its next launch reuses both (worker.prepare), so the earlier run's commits stay, and
+# it goes through the worker, gates, review and human accept like any launch: recovery itself lands
+# nothing, merges nothing and deletes nothing.
+# Invariants:
+# - a task is stranded only if it is at `doing`, its newest `dispatched`, `status` or `approved` row
+#   in this clone's history is a `dispatched` row (this clone launched it, and no human set its
+#   status or approved it since), and the process of the dispatch that launched it is gone. That is
+#   the `pid` of its launch's `dispatched` row (written since T-650; a fix, conflict or until-done
+#   round's own `dispatched` row comes from the same process and carries none). A live pid, this
+#   run's own included, is a dispatch still running it: left alone. A launch row with no pid (from
+#   before T-650) names no process, so that task is left alone too, and the scan says how to free it.
+# - in shared mode the task's newest claim commit on the state branch (claims.claim's body: "Claimed
+#   by <clone> in <checkout> (<pid>-<nonce>)"), read after the sync, must be this clone's, in this
+#   checkout, by that pid. A claim another clone or checkout made since holds the task there.
+STRANDED = "stranded"  # the history event recover_stranded records
+
+
+def stranded(tasks, rows=None):
+    """[(task, pid)] for each `doing` task in `tasks` this clone launched whose dispatch process is gone
+    (see the invariants above), and [(task, why)] for those left alone that a human may need to free."""
+    rows = _history.read() if rows is None else rows
+    newest, pid = {}, {}
+    for r in rows:
+        tid = r.get("task")
+        if tid and r.get("event") in ("dispatched", "status", "approved"):
+            newest[tid] = r
+            if r["event"] != "dispatched":
+                pid.pop(tid, None)
+            elif isinstance(r.get("pid"), int) and not isinstance(r.get("pid"), bool):
+                pid[tid] = r["pid"]  # the launch's; a round's row carries none, so it keeps the launch's
+    gone, unknown = [], []
+    for tid, t in sorted(tasks.items(), key=lambda kv: _tasks.id_key(kv[0])):
+        r = newest.get(tid)
+        if t.get("status") != "doing" or not r or r["event"] != "dispatched":
+            continue
+        if tid not in pid:
+            unknown.append((t, "its launch predates T-650, so no dispatch process is on record for it"))
+        elif not _status.pid_alive(pid[tid]):
+            gone.append((t, pid[tid]))
+    return gone, unknown
+
+
+def claim_is_ours(t, pid):
+    """Shared mode: t's newest claim commit on the state branch was made by this clone, in this
+    checkout, by dispatch process `pid` (claims.claim's commit body)."""
+    try:
+        rel = Path(t["_path"]).resolve().relative_to(_config.STATE.resolve()).as_posix()
+        body = _shared.git("log", "-1", "--format=%B", "--grep=^Claimed by ", "--", rel, raw=True)
+    except (ValueError, _gitops.GitError):
+        return False
+    return f"Claimed by {_tasks.clone_id()} in {_config.HOME} ({pid}-" in body
+
+
+def recover_stranded():
+    """Put each stranded task (stranded()) back to ready with a Notes line, a `stranded` history row
+    and a line on stdout; say why each other `doing` task this clone launched is left alone. Returns
+    the IDs put back. Caller holds the state lock (in shared mode, after the scan's sync)."""
+    gone, unknown = stranded(_tasks.load(_config.ITEMS))
+    rows = {r["task"]: r for r in _history.read() if r.get("event") == "dispatched" and r.get("task")}
+    back = []
+    for t, pid in gone:
+        if _config.SHARED and not claim_is_ours(t, pid):
+            unknown.append((t, "its newest claim on the state branch isn't this clone's dispatch that launched it"))
+            continue
+        r = rows[t["id"]]
+        wt, branch = r.get("worktree"), r.get("branch")
+        kept = (f"Branch {branch} and worktree {wt} kept"
+                + "".join(f" ({c} worktree {wt}/{c})" for c in r.get("companions") or []))
+        cur = _tasks.load(_config.ITEMS)[t["id"]]
+        cur["status"] = "ready"
+        _worker.add_note(cur, f"stranded: the dispatch that ran it (pid {pid}) stopped before the task ended; "
+                              f"back to ready, and the next launch carries it on from its kept work through the "
+                              f"gates, review and accept any launch needs. {kept}")
+        _tasks.dump(cur, _tasks.TASK_KEYS)
+        _history.record(STRANDED, cur, pid=pid, branch=branch, worktree=wt, dispatched=r.get("at"))
+        print(f"  stranded {t['id']}  its dispatch (pid {pid}) stopped before it ended: back to ready; "
+              f"{kept}, and its next launch carries it on", flush=True)
+        back.append(t["id"])
+    for t, why in unknown:
+        print(f"  doing    {t['id']}  left at doing: {why}. If no dispatch is running it, "
+              f"`ergon set {t['id']} status=ready` lets one launch it again on its kept branch", flush=True)
+    return back
 
 
 def dispatch(args):
@@ -1959,14 +2049,16 @@ def run_dispatch(args):
         try:
             with ThreadPoolExecutor(max_workers=args.jobs) as pool:
                 last_iter = time.time()
+                recovered = False  # T-650: recover_stranded ran this run
                 while True:
                     stopping = bool(stops) or reloading
                     # the monotonic clock stops in system sleep (macOS), so next_scan would lag by the
                     # sleep: a gap in wall time scans at once, which resumes a limit that reset meanwhile
                     woke = time.time()
                     if slept_gap(last_iter, woke, args.interval):
-                        for line in slept_lines(last_iter, woke, paused):
-                            print(line, flush=True)
+                        # T-650: not `line`, which is the run's LandingLine every finished task lands through
+                        for said in slept_lines(last_iter, woke, paused):
+                            print(said, flush=True)
                         _history.record("slept", start=_history.iso(last_iter), end=_history.iso(woke),
                                         seconds=int(woke - last_iter))
                         scan = True
@@ -1992,6 +2084,13 @@ def run_dispatch(args):
                             and not capped else None
                         if unsynced:
                             _claims.say_sync(f"failed, so nothing launches this scan: {unsynced}")
+                        # T-650: once a run, before its first launch (in shared mode once a sync held),
+                        # what a dead dispatch left at doing goes back to ready, to be carried on
+                        if not recovered and not unsynced and \
+                                (not claims or ((launched < args.max or fu_launched < fu_cap) and not capped)):
+                            recovered = True
+                            with _gitops.state_lock("dispatch"):
+                                recover_stranded()
                         # T-552: while an API outage pauses launches, one probe once its wait is up: an
                         # answer resumes them; no answer (or an inconclusive probe) waits twice as long
                         if outage and time.time() >= outage["next"]:
@@ -2146,7 +2245,7 @@ def run_dispatch(args):
                                 if not claims:
                                     _worker.put_status(t["id"], "doing", drop=("answered", _usage_limit.LIMITED))
                                 _history.record("dispatched", t, tier=t["tier"], model=agents[f"task-{t['tier']}"]["model"],
-                                                base=base, branch=branch, worktree=wt,
+                                                base=base, branch=branch, worktree=wt, pid=os.getpid(),  # T-650: stranded()
                                                 companions=[c["name"] for c, _ in pubs],
                                                 **_weakening.approval_record(t),  # approved_touches, _harden, _suppress_ok
                                                 **({"answered": True} if answered else {}),
