@@ -2676,7 +2676,7 @@ def review(args):
     parked = sorted((t for t in tasks.values() if t["status"] != "review" and _claims.parked_elsewhere(t)),
                     key=lambda t: id_key(t["id"]))
     if parked:
-        print(f"\nHELD ON ANOTHER CLONE ({len(parked)}): parked there by the usage limit or an answer; "
+        print(f"\nHELD ON ANOTHER CLONE ({len(parked)}): parked there by the usage limit, an answer, an API outage or a stranded dispatch; "
               f"only that clone's dispatch resumes each")
         for t in parked:
             print(line(t, tasks))
