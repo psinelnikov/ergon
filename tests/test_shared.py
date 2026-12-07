@@ -2442,12 +2442,14 @@ class TestFollowUpsSignedLocal(DispatchProject):
         self.assertEqual(self.status("T-001"), "done", out)
         text = self.task_file("T-002").read_text()
         self.assertEqual(self.status("T-002"), "ready", text)
-        self.assertRegex(text, r"\napproved: auto bugfix follow-up of T-001 \(root T-001, a@example\.com \d{4}-\d\d-\d\d, "
+        self.assertRegex(text, r"\napproved: auto bugfix follow-up of T-001 \(root T-001, intent correction, "
+                               r"a@example\.com \d{4}-\d\d-\d\d, "
                                rf"delegated bugfix by follow_ups: of sha256:{d[:8]}\)\n")
+        self.assertRegex(text, r"\nintent: correction [0-9a-f]{12}\n")
         self.assertEqual(self.status("T-003"), "proposed")  # chore isn't delegated
         row = [r for r in history(self.root) if r["task"] == "T-002" and r["event"] == "approved"]
-        self.assertEqual([(r["by"], r["category"], r["delegated"], r["parent_digest"]) for r in row],
-                         [("auto", "bugfix", "bugfix", d)])
+        self.assertEqual([(r["by"], r["category"], r["delegated"], r["parent_digest"], r["intent"], r["intent_chain"])
+                          for r in row], [("auto", "bugfix", "bugfix", d, "correction", ["T-002 correction"])])
         self.assertFalse([r for r in history(self.root) if r["task"] == "T-003" and r["event"] == "approved"])
         self.assertIn("  T-002  ", self.ergon("next").stdout)
         self.ergon("check")
@@ -2473,19 +2475,24 @@ class TestFollowUpsSignedLocal(DispatchProject):
         self.assertEqual(self.status("T-002"), "proposed")
         self.assertRegex(self.task_file("T-002").read_text(), r"(?m)^approved:\s*$")
 
-    def test_delegation_covers_direct_follow_ups_only(self):
+    def test_only_a_corrective_chain_passes_on(self):
+        # T-642: past an auto-approved hop, approval passes on only while every hop is a correction or containment
         self.delegate()
         self.ergon("approve", "T-001", inp="y\n")
         self.found("bugfix")
         self.assertEqual(self.status("T-002"), "ready")
         self.ergon("check")
-        self.delegate("T-002")  # an auto-approved task has no key to delegate with
-        r = self.ergon("check", check=False)
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("T-002: follow_ups: on a task approved by inheritance delegates nothing", r.stdout)
-        self.env.update(FAKE_FOUND=self.FOUND.format("bugfix"))
-        self.ergon("dispatch", "--ids", "T-002", check=False)
-        self.assertEqual(self.status("T-003"), "proposed")
+        self.env.update(FAKE_INTENT="containment")
+        out = self.ergon("dispatch", "--ids", "T-002", check=False)
+        self.assertEqual(self.status("T-003"), "ready", out.stdout)
+        self.assertIn("(root T-001, intent T-002 correction > T-003 containment, a@example.com",
+                      self.task_file("T-003").read_text())
+        self.ergon("check")
+        self.env.update(FAKE_FOUND="Fix Y — y still breaks\nTOUCHES: b.py\nDONE WHEN: ok\nCATEGORY: bugfix",
+                        FAKE_INTENT="expansion")
+        out = self.ergon("dispatch", "--ids", "T-003", check=False).stdout
+        self.assertEqual(self.status("T-004"), "proposed", out)  # an expansion never inherits
+        self.assertRegex(self.task_file("T-004").read_text(), r"\nintent: expansion [0-9a-f]{12}\n")
 
     def test_check_flags_a_category_that_cant_inherit(self):
         self.delegate(value="[feature, bugfix]")
@@ -2493,6 +2500,30 @@ class TestFollowUpsSignedLocal(DispatchProject):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("T-001: follow_ups: 'feature' isn't a category a follow-up can inherit approval in", r.stdout)
         self.assertNotIn("'bugfix'", r.stdout)
+
+    def test_agents_cant_state_an_intent_relation(self):
+        # T-642: the relation narrows or passes on what a mandate covers, so only dispatch's classifier writes it
+        f = self.task_file("T-001")
+        why = self.guard("Edit", {"file_path": str(f), "old_string": "\ntier_why:",
+                                  "new_string": "\nintent: correction 0123456789ab\ntier_why:"})
+        self.assertIn("`intent:` is the classified intent relation", why or "")
+        content = f.read_text().replace("T-001", "T-009").replace("\ntier_why:", "\nintent: containment x\ntier_why:")
+        why = self.guard("Write", {"file_path": str(f.with_name("T-009-sneak.md")), "content": content})
+        self.assertIn("`intent:` is the classified intent relation", why or "")
+        r = self.ergon("set", "T-001", "intent", "correction", check=False)
+        self.assertIn("`intent:` is the classified intent relation", r.stderr + r.stdout)
+
+    def test_check_flags_an_auto_stamp_whose_relation_no_longer_holds(self):
+        self.delegate()
+        self.ergon("approve", "T-001", inp="y\n")
+        self.found("bugfix")
+        self.assertEqual(self.status("T-002"), "ready")
+        self.ergon("check")
+        f = self.task_file("T-002")  # its brief edited after it was classified: the relation is stale
+        f.write_text(f.read_text().replace("## What\n", "## What\nAnd the neighbouring module.\n", 1))
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("no intent relation to T-001 is classified for its brief as it stands", r.stdout)
 
     def test_agents_cant_write_follow_ups(self):
         f = self.task_file("T-001")
@@ -2530,6 +2561,10 @@ class TestFollowUpsShared(Shared):
         text = f.read_text().replace("status: proposed", "status: ready").replace("## Done when\n", "## Done when\n- ok\n", 1)
         f.write_text(re.sub(r"(?m)^approved:.*$", "approved: auto bugfix follow-up of T-001 (root T-001, Tester "
                                                    "2026-01-01, delegated bugfix by follow_ups: of sha256:00000000)", text))
+        # T-642: in a signed mode an auto stamp holds only with a classified relation over both briefs
+        from ergon import tasks as T
+        key = T.intent_key(T.parse(f), T.parse(self.task(self.a, "T-001")))
+        f.write_text(f.read_text().replace("\ntier_why:", f"\nintent: correction {key}\ntier_why:", 1))
 
     def delegate(self):
         f = self.task(self.a, "T-001")

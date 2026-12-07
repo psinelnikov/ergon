@@ -811,6 +811,8 @@ def file_fix(t, b, epics, tasks, a=None):
     meta = {"id": tid, **fix_draft(t, b), "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(b['title'])}.md"}
     _tasks.preset_follow_ups(meta)  # T-506: a fix block can be a feature
     held = a is not None and a.outcome == "hold"
+    if not held:
+        _found.classify_intent(meta, t)  # T-642: the relation decide_inheritance reads, signed modes only
     d = None if held else _tasks.decide_inheritance(meta, t, tasks)
     if held:
         _worker.add_note(meta, _found.hold_note(a), who="diagnose")

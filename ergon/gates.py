@@ -84,6 +84,9 @@ def setf(args):
             raise SystemExit("`follow_ups:` delegates approval of a task's follow-ups to its signature, so set "
                              "won't write it: a human edits the task file (it's in the brief digest, so an "
                              "approved task needs approving again)")
+        if key == _tasks.INTENT_KEY:  # T-642: the classified relation decide_inheritance reads
+            raise SystemExit("`intent:` is the classified intent relation approval by inheritance reads, so set "
+                             "won't write it: dispatch classifies it when it files a follow-up")
         if is_task and key == "pin":
             raise SystemExit("`pin:` is human-only: use `ergon pin ID first|last|clear` from a real terminal")
         if is_task and key in ("asking", "answered"):
@@ -606,6 +609,10 @@ def approve(args):
         if _tasks.delegated(t):  # T-486: the delegation is signed with the brief, so show it
             print(f"      follow_ups: {', '.join(_tasks.delegated(t))}  (its follow-ups in these categories "
                   f"inherit this approval)")
+        if _tasks.signed_mode() and _tasks.category(t) in _tasks.AUTO_CATEGORIES:  # T-642: the corrective reach
+            print(f"      mandate: its {', '.join(_tasks.AUTO_CATEGORIES)} follow-ups classified as "
+                  f"{' or '.join(_tasks.INTENT_CHAIN)} inherit this approval, down a chain of such hops within "
+                  f"follow_up_depth = {_config.FOLLOW_UP_DEPTH}; {', '.join(_tasks.INTENT_NEVER)} never do")
         if _tasks.choice_text(t):  # the choice is part of what the approval approves
             print(f"      chosen {_tasks.choice_text(t)}")
     n_epics = sum(map(_tasks.is_epic, todo))
@@ -5218,6 +5225,11 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     if fm_value(fb, _tasks.FOLLOW_UPS_KEY) != fm_value(fa, _tasks.FOLLOW_UPS_KEY):
         return ("`follow_ups:` delegates approval of a task's follow-ups (by category) to its signed approval, "
                 "so a human writes, changes or removes it by editing the task file")
+    # intent: the classified relation approval by inheritance reads (T-642): only dispatch's
+    # classifier writes it, so an agent can't state the relation that would widen what a mandate covers
+    if fm_value(fb, _tasks.INTENT_KEY) != fm_value(fa, _tasks.INTENT_KEY):
+        return ("`intent:` is the classified intent relation approval by inheritance reads; dispatch's "
+                "classifier writes it, never an edit")
     # A new task or epic file starts proposed: in local mode an open epic with no stamp counts as
     # approved (nothing verifies one), so an agent's new EPIC.md can't be open.
     if fb.get("status", "") != fa.get("status", "") and not (not before and fa.get("status") == "proposed"):

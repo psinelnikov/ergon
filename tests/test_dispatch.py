@@ -5060,3 +5060,57 @@ class TestSleptGap(unittest.TestCase):
         row = H.row("slept", start=H.iso(1000), end=H.iso(4600), seconds=3600)
         self.assertEqual(row["event"], "slept")
         self.assertEqual((row["start"], row["end"]), (H.iso(1000), H.iso(4600)))
+
+
+class TestIntentInheritanceDispatch(DispatchProject):
+    """T-642, [signing] in local mode: dispatch classifies a FOUND follow-up's intent relation to its
+    parent's mandate, and a human-signed bugfix covers its correction and containment follow-ups with
+    no `follow_ups:` (the T-637 -> T-638 case); what isn't covered, or can't be classified, waits."""
+    config = test_shared.TestDigestVersionsSignedLocal.config
+    FOUND = "Fix X — y breaks\nTOUCHES: a.py\nDONE WHEN: ok\nCATEGORY: bugfix"
+
+    def setUp(self):
+        super().setUp()
+        self.env["ERGON_ASK_STDIN"] = "1"
+        keys = Path(self.tmp.name) / "keys"
+        shutil.copytree(test_shared.throwaway_keys(), keys)
+        (self.root / ".ergon").mkdir()
+        (self.root / ".ergon" / "approvers").write_text(
+            f'a@example.com namespaces="ergon" {(keys / "a.pub").read_text().strip()}\n')
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "approvers", cwd=self.root)
+        sh("git", "config", "user.signingkey", str(keys / "a.pub"), cwd=self.root)
+        self.ergon("new", "task", "Fix the parser", "--tier", "sonnet", "--category", "bugfix")
+        self.approved = self.ergon("approve", "T-001", inp="y\n").stdout
+
+    def run_found(self, intent):
+        self.env.update(FAKE_FOUND=self.FOUND, FAKE_INTENT=intent)
+        return self.ergon("dispatch", "--ids", "T-001", check=False).stdout
+
+    def test_a_correction_of_a_signed_bugfix_inherits(self):
+        out = self.run_found("correction")
+        text = self.task_file("T-002").read_text()
+        self.assertEqual(self.status("T-002"), "ready", out + text)
+        self.assertIn("(root T-001, intent correction, a@example.com", text)
+        self.assertIn("corrective mandate of sha256:", text)
+        self.assertIn("  intent   T-002  T-002 correction (under T-001's mandate)", out)
+        self.ergon("check")
+        row = [r for r in history(self.root) if r["task"] == "T-002" and r["event"] == "approved"]
+        self.assertEqual([(r["mandate"], r["intent"]) for r in row], [("corrective", "correction")])
+        # what the human saw at signing time: the mandate's reach
+        self.assertIn("mandate: its bugfix, refactor, chore follow-ups classified as correction or containment "
+                      "inherit this approval", self.approved)
+
+    def test_a_weakening_waits_for_a_human(self):
+        out = self.run_found("weakening")
+        text = self.task_file("T-002").read_text()
+        self.assertEqual(self.status("T-002"), "proposed", out + text)
+        self.assertRegex(text, r"\nintent: weakening [0-9a-f]{12}\n")  # shown to the human who approves it
+        self.assertIn("  intent   T-002  weakening to T-001: its intent relation to T-001 is weakening", out)
+        self.assertRegex(text, r"(?m)^approved:\s*$")
+
+    def test_a_classifier_that_fails_approves_nothing(self):
+        out = self.run_found("fail")
+        text = self.task_file("T-002").read_text()
+        self.assertEqual(self.status("T-002"), "proposed", out + text)
+        self.assertNotIn("\nintent:", text)

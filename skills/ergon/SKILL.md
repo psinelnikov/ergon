@@ -96,17 +96,17 @@ The full rule, every case included, is in `approval.md`. In short:
 - **One exception: follow-ups that aren't features.** A dispatched worker's FOUND line is filed
   straight to `ready`, approved by inheritance (`approved: auto …`), only if it is a `bugfix`,
   `refactor` or `chore`, not `human`, has non-empty `touches:` outside every `[[protect]]` rule, is
-  within `follow_up_depth` (default 3), approvals are unsigned or the finder's signed `follow_ups:`
-  lists its category, its `## Done when` isn't empty, and the run that found it finished `done`.
-  `check` holds `auto` stamps to them. `follow_ups_default` in `.ergon.toml` presets that list on
-  every new feature any path files (`new task --no-follow-ups` skips it). Details: `approval.md`.
-  One function decides all of it, for FOUND lines, diagnosis fixes, fill, dispatch and `check`
-  alike: `tasks.decide_inheritance(task, parent, tasks)`, a deterministic policy over the task,
-  its parent chain, the config and verified signatures. It runs structure (malformed input:
-  `invalid`), hard exclusions, authority (delegation, depth), then intent (category), and returns
-  `inherit` or `needs_human` with reason codes and a sentence. `needs_human` only means no human
-  approval already covers the task: it waits at `proposed`, it isn't refused. Your `CATEGORY:` is
-  input to that policy, never authority, and runs last, so it can't lift an exclusion.
+  within `follow_up_depth` (default 3), approvals are unsigned or the signed mandate covers it, its
+  `## Done when` isn't empty, and the run that found it finished `done`. Signed, a haiku call
+  classifies its intent relation (`intent:`, dispatch's only): `deviation`, `expansion`,
+  `weakening` never inherit; `follow_ups:` covers `completion`, `correction`, `containment`,
+  `preservation`, `hardening`, `maintenance`; a signed bugfix, refactor or chore covers its own
+  correction and containment (approving prints this `mandate:`); past an auto hop only such a
+  chain passes on; no current relation approves nothing (T-642). `check` holds `auto` stamps to
+  this. `follow_ups_default` presets `follow_ups:` on new features. Details: `approval.md`.
+  `tasks.decide_inheritance` decides it everywhere, deterministically: structure, hard
+  exclusions, authority (mandate, depth), then intent (category, relation); `needs_human` means it
+  waits at `proposed`. Your `CATEGORY:` is input, never authority.
 - **Agents never write `approved:`, never set `status: ready` on a proposed task, and never work a
   task that isn't `ready`.** The guard hook (`ergon hook guard`) refuses agent edits of a task
   file's `status:`, `approved:`, `asking:`, `answered:`, `pin:` or `Chosen:` line or an

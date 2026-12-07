@@ -145,6 +145,14 @@ def limit_stop():
                       "api_error_status": 429, "session_id": "s-1", "total_cost_usd": 0.01,
                       "result": limit_text(stop=True)}))
     sys.exit()
+if "--agent" not in sys.argv and "--tools" in sys.argv and sys.argv[sys.argv.index("--tools") + 1] == "":
+    # a no-tools call: T-642's intent classifier answers $FAKE_INTENT (default correction; `fail` fails it)
+    _prompt = sys.stdin.read()
+    if _prompt.startswith("You classify how a follow-up task relates"):
+        _rel = os.environ.get("FAKE_INTENT", "correction")
+        print(json.dumps({"type": "result", "is_error": _rel == "fail", "result": _rel, "total_cost_usd": 0}))
+        sys.exit()
+    sys.stdin = open(os.devnull)
 if "--agent" not in sys.argv:
     n = 0
     if os.environ.get("FAKE_PROBES"):

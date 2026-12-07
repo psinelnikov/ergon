@@ -2099,6 +2099,59 @@ RULE_CLASSES = ("structure", "exclusion", "authority", "intent")  # the order it
 AUTO_STAMP = re.compile(r"^auto (\S+) follow-up of (T-\d+) \(root (T-\d+), (.*)\)$")
 FOLLOW_UPS_KEY = "follow_ups"  # T-486: the frontmatter key; written by a human only
 
+# T-642: a follow-up's intent relation to its parent's mandate, the input decide_inheritance's
+# intent rules read. A no-tools model call classifies it (found.classify_intent) from digest-covered
+# brief text only and writes `intent: <relation> <key>`; the key binds it to both briefs as they
+# stood (intent_key), so any edit of either makes it stale, and a stale, unreadable or missing
+# relation reads as none. Invariants: the classification is input, never authority (in a signed
+# mode no relation approves nothing; a stated one only narrows what a human signature covers);
+# the vocabulary is fixed; INTENT_NEVER never inherits, in any mode, at any depth; a chain passes on
+# past an auto-approved parent only while every hop is in INTENT_CHAIN; hard exclusions run before
+# any of it. The guard and `set` refuse agent writes of the field, as of `category:`.
+INTENT_KEY = "intent"
+INTENT_COVERED = ("completion", "correction", "containment", "preservation", "hardening", "maintenance")
+INTENT_NEVER = ("deviation", "expansion", "weakening")
+INTENT_RELATIONS = INTENT_COVERED + INTENT_NEVER
+INTENT_CHAIN = ("correction", "containment")  # what a corrective mandate covers, and what a chain passes on
+
+
+def intent_key(t, parent):
+    """12 hex of sha256 over both briefs' digests: what an `intent:` relation was classified over."""
+    return hashlib.sha256(f"{brief_digest(t)}:{brief_digest(parent)}".encode()).hexdigest()[:12]
+
+
+def intent_of(t, parent):
+    """t's classified intent relation to parent, or None when t states none, or one not in the
+    vocabulary, or one classified over other text than both briefs as they stand now."""
+    v = str(t.get(INTENT_KEY) or "").split()
+    if parent is None or len(v) != 2 or v[0] not in INTENT_RELATIONS or v[1] != intent_key(t, parent):
+        return None
+    return v[0]
+
+
+def mandate_reach(t, cat):
+    """The intent relations t's own (human, signed) approval covers in a follow-up of category cat
+    (T-642): every covered relation for a category its `follow_ups:` delegates (T-486); correction
+    and containment for any non-feature follow-up of a bugfix, refactor or chore (a corrective
+    mandate covers correcting and containing itself); else none. `ergon approve` shows this reach."""
+    if cat in delegated(t):
+        return INTENT_COVERED
+    if category(t) in AUTO_CATEGORIES and cat in AUTO_CATEGORIES:
+        return INTENT_CHAIN
+    return ()
+
+
+def intent_hops(t, parent, tasks):
+    """[(id, relation)] from the first follow-up under the human-approved root down to t: each
+    auto-approved ancestor's classified relation to its own parent, then t's to parent."""
+    hops, x, seen = [(t.get("id"), intent_of(t, parent))], parent, set()
+    while x is not None and is_auto(x) and x.get("id") not in seen:
+        seen.add(x.get("id"))
+        up = tasks.get(str(x.get("source") or "").strip())
+        hops.insert(0, (x.get("id"), intent_of(x, up)))
+        x = up
+    return hops
+
 
 def delegated(t):
     """The follow-up categories t's `follow_ups:` delegates approval to (T-486), sorted, no
@@ -2191,7 +2244,9 @@ class Inheritance(collections.namedtuple(
         if self.reasons:
             return "; ".join(r.text for r in self.reasons)
         return (f"a {self.category} follow-up of {self.parent} at depth {self.depth} of {self.max_depth} "
-                f"from {self.root}" + (f", delegated by {self.parent}'s `follow_ups:`" if self.mode else ""))
+                f"from {self.root}" + (f", intent {self.record['intent']}" if (self.record or {}).get("intent") else "")
+                + ((f", delegated by {self.parent}'s `follow_ups:`" if (self.record or {}).get("delegated")
+                    else f", under {self.root}'s corrective mandate") if self.mode else ""))
 
 
 def decide_inheritance(t, parent, tasks, apr=None, _seen=()):
@@ -2252,18 +2307,26 @@ def decide_inheritance(t, parent, tasks, apr=None, _seen=()):
 
     # 3. authority, delegation and depth: each rule reads what the one before it established
     pid = parent["id"]
-    if mode and cat not in delegated(parent):
+    reach = INTENT_COVERED
+    if mode and is_auto(parent):  # T-642: a chain passes on only through correction or containment
+        prel = intent_of(parent, tasks.get(str(parent.get("source") or "").strip()))
+        if prel not in INTENT_CHAIN:
+            return stop(NEEDS_HUMAN, "authority", ("inherited_parent", f"{mode}: its parent {pid} was approved by "
+                                                   f"inheritance as {prel or 'an unclassified follow-up'}, and a chain "
+                                                   f"passes approval on only through {' or '.join(INTENT_CHAIN)}"))
+        reach = INTENT_CHAIN if cat in AUTO_CATEGORIES else ()
+    elif mode:
+        reach = mandate_reach(parent, cat)
+    if mode and not reach:
         return stop(NEEDS_HUMAN, "authority", ("undelegated", f"{mode}: approvals must be signed by an approver, "
                                                f"and {pid}'s brief delegates no {cat or '(empty)'} follow-ups (`follow_ups:`)"))
-    if mode and is_auto(parent):
-        return stop(NEEDS_HUMAN, "authority", ("inherited_parent", f"{mode}: its parent {pid} was approved by "
-                                               f"inheritance, so its `follow_ups:` delegates nothing (only a signed approval does)"))
     root, depth, why = approval_of(parent, tasks, _seen + (t.get("id"),), apr)
     if why:
         return stop(NEEDS_HUMAN, "authority", ("parent_unapproved", f"its parent {pid} isn't approved ({why})"))
     known.update(root=root, depth=depth + 1)
     if mode:
         apr = apr or _gitops.approvals()
+    if mode and not is_auto(parent):  # an auto parent's chain was verified by approval_of above
         why = signed_problem(parent, apr)  # T-486: a human-approved parent, so no recursion
         if why:
             return stop(NEEDS_HUMAN, "authority", ("parent_unverified",
@@ -2275,18 +2338,37 @@ def decide_inheritance(t, parent, tasks, apr=None, _seen=()):
     # 4. intent: the category an agent labelled it with; it can only stop inheritance, never grant it
     if cat not in AUTO_CATEGORIES:
         return stop(NEEDS_HUMAN, "intent", ("feature", f"category {cat or '(empty)'} is a feature: a human approves it"))
+    # T-642: the classified intent relation; it can only narrow what the mandate above covers
+    rel = intent_of(t, parent)
+    if rel in INTENT_NEVER:
+        return stop(NEEDS_HUMAN, "intent", ("intent_never", f"its intent relation to {pid} is {rel}, which never "
+                                                            f"inherits approval: a human approves it"))
+    if mode and rel is None:
+        return stop(NEEDS_HUMAN, "intent", ("unclassified", f"{mode}: no intent relation to {pid} is classified for "
+                                                            f"its brief as it stands, so no mandate is shown to cover it"))
+    if mode and rel not in reach:
+        return stop(NEEDS_HUMAN, "intent", ("uncovered_relation", f"{mode}: its intent relation {rel} isn't one "
+                                            f"{pid}'s mandate covers ({', '.join(reach)})"))
 
-    record = {}
+    record, root_task = {}, parent if root == pid else tasks.get(root) or {}
+    hops = intent_hops(t, parent, tasks) if rel else []
+    shown_rel = (f"intent {rel}, " if len(hops) == 1 else
+                 "intent " + " > ".join(f"{i} {r or 'unclassified'}" for i, r in hops) + ", ") if rel else ""
     if mode:
-        who = apr.signers(parent)
-        key = _gitops.brief_key(parent)
+        who = apr.signers(root_task) or [("", "?", "?")]
+        key = _gitops.brief_key(root_task)
         by = f"{' and '.join(n for _, n, _ in who)} {max(d for _, _, d in who)}"
-        by += f", delegated {cat} by follow_ups: of {_gitops.shown(key)}"
-        record = {"delegated": cat, "parent_digest": key}
+        if not is_auto(parent) and cat in delegated(parent):
+            by += f", delegated {cat} by follow_ups: of {_gitops.shown(key)}"
+            record = {"delegated": cat, "parent_digest": key}
+        else:  # T-642: the corrective mandate of the signed root, directly or down a corrective chain
+            by += f", corrective mandate of {_gitops.shown(key)}"
+            record = {"mandate": "corrective", "root_digest": key}
     else:
-        root_task = parent if root == pid else tasks.get(root) or {}
         by = re.sub(r"\s*sha256(?:v2)?:\S+\s*$", "", str(root_task.get("approved") or "")).strip()
-    return Inheritance(INHERIT, (), **{**known, "stamp": f"auto {cat} follow-up of {pid} (root {root}, {by})",
+    if rel:
+        record = {**record, "intent": rel, "intent_chain": [f"{i} {r or 'unclassified'}" for i, r in hops]}
+    return Inheritance(INHERIT, (), **{**known, "stamp": f"auto {cat} follow-up of {pid} (root {root}, {shown_rel}{by})",
                                          "record": record})
 
 
@@ -3661,7 +3743,7 @@ def lint(warns=None):
                 errs.append(f"{where}: suppress_ok: {x!r} is a glob; it names files one by one (a glob exempts nothing)")
         if delegated(t) and is_auto(t) and t.get("status") not in ("done", "dropped"):  # T-486
             errs.append(f"{where}: follow_ups: on a task approved by inheritance delegates nothing: an auto stamp "
-                        f"holds no key to delegate with (delegation covers a signed task's direct follow-ups only); "
+                        f"holds no key to delegate with (only a corrective chain passes on past it, T-642); "
                         f"a human removes it")
         for x in delegated(t):
             if x not in AUTO_CATEGORIES:
