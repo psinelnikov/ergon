@@ -205,6 +205,9 @@ def park_offline(t, info, wt, branch, pubs, tier, escalated=None):
 # - in shared mode the task's newest claim commit on the state branch (claims.claim's body: "Claimed
 #   by <clone> in <checkout> (<pid>-<nonce>)"), read after the sync, must be this clone's, in this
 #   checkout, by that pid. A claim another clone or checkout made since holds the task there.
+# - in shared mode the recovered task stays this clone's (T-652): the Note names it (claims.hold_parked,
+#   under the same lock, so in the same state commit as the move to ready), and every other clone's
+#   dispatch leaves it alone (claims.offline_hold) until this clone's claim, or a human, releases it.
 STRANDED = "stranded"  # the history event recover_stranded records
 
 
@@ -265,6 +268,8 @@ def recover_stranded():
                               f"back to ready, and the next launch carries it on from its kept work through the "
                               f"gates, review and accept any launch needs. {kept}")
         _tasks.dump(cur, _tasks.TASK_KEYS)
+        if _config.SHARED:  # T-652: only this clone has the work, so only it may carry it on
+            _claims.hold_parked(t["id"])
         _history.record(STRANDED, cur, pid=pid, branch=branch, worktree=wt, dispatched=r.get("at"))
         print(f"  stranded {t['id']}  its dispatch (pid {pid}) stopped before it ended: back to ready; "
               f"{kept}, and its next launch carries it on", flush=True)
@@ -2214,7 +2219,7 @@ def run_dispatch(args):
                                 lim = _tasks.limited(t)  # the usage limit stopped it and has reset
                                 mark = t.get(_usage_limit.LIMITED) if lim else None
                                 off = None if lim else carried_row(t)  # T-552: an API outage stopped its last run
-                                off_held = bool(claims and _claims.offline_hold(t))  # T-561: the claim releases it
+                                off_held = bool(claims and _claims.offline_hold(t))  # T-561, T-652: the claim releases it
                                 if claims:  # pushed ready -> doing before anything else
                                     lost = _claims.claim(t["id"], mark)
                                     if lost:

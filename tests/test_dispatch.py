@@ -5298,3 +5298,32 @@ class TestStrandedInSharedMode(test_shared.Shared):
         r = self.ergon(self.a, "dispatch", env=self.env_a)
         self.assertIn("stranded T-001", r.stdout)
         self.assertEqual(self.status(self.a), "done", r.stdout)
+
+    def test_a_recovered_task_stays_held_until_the_clone_that_ran_it_claims_it(self):
+        # T-652: A recovers it but launches nothing (--tier), so it sits at ready before A's claim
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        code = PATCHED_DISPATCH.format(root=str(ERGON.parent), patch=CRASH_AFTER_WORKER)
+        r = subprocess.run([sys.executable, "-c", code, "dispatch"], cwd=self.a, env=self.env_a, text=True,
+                           capture_output=True, timeout=120)
+        self.assertEqual(r.returncode, 9, r.stdout + r.stderr)
+        r = self.ergon(self.a, "dispatch", "--tier", "opus", env=self.env_a)
+        self.assertIn("stranded T-001", r.stdout)
+        self.assertEqual(self.status(self.a), "ready", r.stdout)
+        ann = f"ann@{socket.gethostname().split('.')[0]}"
+        held = rf"(?m)^- \S+ dispatch: stranded: .* {re.escape(f'(held: {ann})')}$"
+        self.assertRegex(self.task(self.a, "T-001").read_text(), held)
+        self.ergon(self.a, "sync", env=self.env_a)
+        self.ergon(self.b, "sync", env=self.env_b)
+        self.assertEqual(self.status(self.b), "ready")
+        r = self.ergon(self.b, "dispatch", env=self.env_b)
+        self.assertNotIn("doing    T-001", r.stdout)
+        self.assertFalse((self.b / ".claude" / "worktrees" / "T-001").exists())
+        self.assertEqual(self.status(self.b), "ready", r.stdout)
+        self.assertIn(f"held     T-001  held on {ann}: its dispatch there died, and its branch and worktree are "
+                      "in that clone, so only that clone's dispatch carries it on", r.stdout)
+        self.assertIn("from the end of T-001's latest `dispatch: stranded:` Note", r.stdout)
+        r = self.ergon(self.a, "dispatch", env=self.env_a)
+        self.assertEqual(self.status(self.a), "done", r.stdout)
+        self.ergon(self.b, "sync", env=self.env_b)
+        self.assertNotIn(f"(held: {ann})", self.task(self.b, "T-001").read_text())  # the claim released it
