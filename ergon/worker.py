@@ -278,6 +278,73 @@ def kill_workers():
                 pass
 
 
+# ---------- the process groups run_proc started (T-651) ----------
+# A worker runs in a session of its own (start_new_session), so a dispatch killed with kill -9 leaves
+# it running, maybe still writing in its worktree. run_proc writes one record per process it starts,
+# <state>/runs/dispatch/procs/<pgid>.json with the group and its cwd, and removes it when the process
+# ends; only a dispatch that died mid-run leaves one behind. recover_stranded (dispatch.py) asks
+# live_procs(worktree) and leaves a task at `doing` while any group recorded in its worktree is alive.
+# Invariants:
+# - the record's `pgid` is the started process's pid, which start_new_session makes its group's id;
+#   the group stays alive while any process in it is (the agent's own children included), and
+#   os.killpg(pgid, 0) says so.
+# - a record is written right after Popen returns: a dispatch killed between the two leaves none (that
+#   window is not covered). A failure to write it only warns: it never stops a worker.
+# - a record whose group is gone is deleted by the next live_procs; a reused pgid (after a reboot) can
+#   only make recovery wait, never relaunch a task over a live worker.
+def procs_dir():
+    return _config.RUNS / "dispatch" / "procs"
+
+
+def _record_proc(pid, cwd):
+    if getattr(_config, "RUNS", None) is None:  # before configure(): the limits probe
+        return None
+    path = procs_dir() / f"{pid}.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pgid": pid, "cwd": str(Path(cwd).resolve()), "dispatch": os.getpid(),
+                                    "started": int(time.time())}) + "\n")
+    except OSError as err:
+        print(f"  warning: couldn't write {path} ({err})", flush=True)
+        return None
+    return path
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # it exists, as another user's
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def live_procs(wt):
+    """The process groups run_proc recorded with their cwd in worktree `wt` (or below it) that are
+    still alive, oldest first; records of groups that are gone are deleted."""
+    d = procs_dir()
+    if not d.is_dir():
+        return []
+    root = Path(wt).resolve()
+    live = []
+    for path in sorted(d.glob("*.json")):
+        try:
+            rec = json.loads(path.read_text())
+            pgid, cwd = rec["pgid"], Path(rec["cwd"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1:
+            continue
+        if not group_alive(pgid):
+            path.unlink(missing_ok=True)
+        elif cwd == root or root in cwd.parents:
+            live.append((rec.get("started") or 0, pgid))
+    return [g for _, g in sorted(live)]
+
+
 def run_proc(cmd, cwd, timeout):
     """Run a worker in its own session (a terminal Ctrl-C doesn't reach it) so the dispatcher
     decides what an interrupt means. Returns (stdout, stderr); stderr starts with KILLED if
@@ -298,6 +365,7 @@ def run_proc(cmd, cwd, timeout):
         p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, start_new_session=True, env=env)
         PROCS.add(p)
+    rec = _record_proc(p.pid, cwd)  # T-651: outlives a dispatch killed while p runs
     try:
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -317,6 +385,8 @@ def run_proc(cmd, cwd, timeout):
     finally:
         with PROCS_LOCK:
             PROCS.discard(p)
+        if rec is not None:
+            rec.unlink(missing_ok=True)
     if KILL_ALL.is_set() and p.returncode == -signal.SIGKILL and not err.startswith("timed out"):
         return out or "", KILLED
     return out or "", err or ""

@@ -5146,6 +5146,19 @@ def _crash(*a, **k):
 W.run_worker = _crash
 """
 
+# the dispatch process dies (as kill -9 would leave it) while its worker runs: the worker, in a
+# session of its own, lives on
+CRASH_DURING_WORKER = """
+import subprocess
+_comm = subprocess.Popen.communicate
+def _die(self, *a, **k):
+    if "--agent" in (self.args or []):
+        sys.stdout.flush()
+        os._exit(9)
+    return _comm(self, *a, **k)
+subprocess.Popen.communicate = _die
+"""
+
 
 class TestStrandedDoing(DispatchProject):
     """T-650: a sleep gap no longer breaks the landing line, and a `doing` task whose dispatch died is
@@ -5263,6 +5276,40 @@ class TestStrandedDoing(DispatchProject):
         self.assertIn("doing    T-001  left at doing: its launch predates T-650, so no dispatch process is on "
                       "record for it. If no dispatch is running it, `ergon set T-001 status=ready`", out)
         self.assertEqual(self.branch_log(), commits)
+
+    def test_a_worker_the_dead_dispatch_started_keeps_its_task_until_it_ends(self):
+        """T-651: kill -9 of dispatch leaves its worker running in the worktree; recovery waits for it."""
+        hold = Path(self.tmp.name) / "release"
+        self.env["FAKE_HOLD"] = str(hold)
+        procs = self.root / "tasks" / "runs" / "dispatch" / "procs"
+        try:
+            r = self.patched(CRASH_DURING_WORKER)
+            self.assertEqual(r.returncode, 9, r.stdout + r.stderr)
+            self.assertEqual(self.status("T-001"), "doing", r.stdout)
+            del self.env["FAKE_HOLD"]  # the first worker still holds; a second one wouldn't
+            out = self.ergon("dispatch").stdout
+            self.assertEqual(len(self.rows("dispatched")), 1, out)  # no second worker in that worktree
+            self.assertEqual(self.rows("stranded"), [])
+            self.assertEqual(self.status("T-001"), "doing", out)
+            (rec,) = [json.loads(p.read_text()) for p in procs.glob("*.json")]
+            pgid = rec["pgid"]
+            os.killpg(pgid, 0)  # the worker lives on, held
+            self.assertEqual(Path(rec["cwd"]), (self.root / ".claude" / "worktrees" / "T-001").resolve())
+            self.assertIn(f"doing    T-001  left at doing: its dispatch (pid {rec['dispatch']}) stopped, but a "
+                          f"worker it started still runs in its worktree (process group {pgid})", out)
+        finally:
+            hold.touch()
+        end = time.time() + 60
+        while time.time() < end:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        out = self.ergon("dispatch").stdout
+        self.assertIn("stranded T-001", out)  # once the worker ended, recovery carries it on
+        self.assertEqual(len(self.rows("dispatched")), 2, out)
+        self.assertEqual(list(procs.glob("*.json")), [])  # the dead group's record went
 
 
 class TestStrandedInSharedMode(test_shared.Shared):

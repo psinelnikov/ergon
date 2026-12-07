@@ -208,6 +208,9 @@ def park_offline(t, info, wt, branch, pubs, tier, escalated=None):
 # - in shared mode the recovered task stays this clone's (T-652): the Note names it (claims.hold_parked,
 #   under the same lock, so in the same state commit as the move to ready), and every other clone's
 #   dispatch leaves it alone (claims.offline_hold) until this clone's claim, or a human, releases it.
+# - a task whose worktree still has a live process group that the dead dispatch's run_proc started
+#   (worker.live_procs, T-651: workers run in sessions of their own, so kill -9 of dispatch doesn't end
+#   them) stays at `doing` this run, so no second worker starts in that worktree while it writes.
 STRANDED = "stranded"  # the history event recover_stranded records
 
 
@@ -253,13 +256,17 @@ def recover_stranded():
     the IDs put back. Caller holds the state lock (in shared mode, after the scan's sync)."""
     gone, unknown = stranded(_tasks.load(_config.ITEMS))
     rows = {r["task"]: r for r in _history.read() if r.get("event") == "dispatched" and r.get("task")}
-    back = []
+    back, busy = [], []
     for t, pid in gone:
+        r = rows[t["id"]]
+        wt, branch = r.get("worktree"), r.get("branch")
+        live = _worker.live_procs(_config.HOME / wt) if wt else []
+        if live:  # T-651: a worker the dead dispatch started still runs (and may write) in its worktree
+            busy.append((t, pid, live))
+            continue
         if _config.SHARED and not claim_is_ours(t, pid):
             unknown.append((t, "its newest claim on the state branch isn't this clone's dispatch that launched it"))
             continue
-        r = rows[t["id"]]
-        wt, branch = r.get("worktree"), r.get("branch")
         kept = (f"Branch {branch} and worktree {wt} kept"
                 + "".join(f" ({c} worktree {wt}/{c})" for c in r.get("companions") or []))
         cur = _tasks.load(_config.ITEMS)[t["id"]]
@@ -274,6 +281,11 @@ def recover_stranded():
         print(f"  stranded {t['id']}  its dispatch (pid {pid}) stopped before it ended: back to ready; "
               f"{kept}, and its next launch carries it on", flush=True)
         back.append(t["id"])
+    for t, pid, live in busy:
+        groups = ", ".join(str(g) for g in live)
+        print(f"  doing    {t['id']}  left at doing: its dispatch (pid {pid}) stopped, but a worker it started "
+              f"still runs in its worktree (process group {groups}). The first dispatch run after it ends puts "
+              f"the task back to ready; `kill -- -{live[0]}` ends it now", flush=True)
     for t, why in unknown:
         print(f"  doing    {t['id']}  left at doing: {why}. If no dispatch is running it, "
               f"`ergon set {t['id']} status=ready` lets one launch it again on its kept branch", flush=True)
