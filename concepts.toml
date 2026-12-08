@@ -319,9 +319,9 @@ introduced_by = "T-024"
 [[component]]
 id = "docs"
 concern = "model"
-files = ["README.md", "skills/ergon/SKILL.md", "docs/shared-state.md"]
+files = ["README.md", "skills/ergon/SKILL.md", "docs/*.md"]
 terms = ["readme", "skill.md", "shared-state.md", "document", "say how", "mention"]
-# introduced_by: README.md and skills/ergon/SKILL.md came with the initial import 1bbbb87; T-015 only added docs/shared-state.md
+# introduced_by: README.md and skills/ergon/SKILL.md came with the initial import 1bbbb87; T-015 only added docs/shared-state.md; T-656 globbed docs/*.md so every docs page is covered
 introduced_by = "none"
 
 # ---------------------------------------------------------------- package glue
