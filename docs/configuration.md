@@ -1,0 +1,72 @@
+# Configure: `.ergon.toml`
+
+This file lives in the main checkout, and every path in it is relative to that checkout. Every key is optional:
+
+```toml
+trunk = "main"                     # epics branch from and merge back into this
+state = "tasks"                    # <state>/items, <state>/epics, <state>/runs (dispatch logs)
+worktrees = ".claude/worktrees"    # <worktrees>/E-NNN per epic, <worktrees>/T-NNN per dispatched task
+map = "map"                        # cards whose "→ task T-NNN" links `check` keeps honest
+log = "TODO.md"                    # the log that `source: TODO.md:<line>` cites (audit checks the line)
+retired = ".ergon/audit-retired.txt" # `term | gate | note` rows: nouns that make a task stale
+worker_rules = ".ergon/WORKER.md"  # inlined into every dispatched prompt; `ergon rules` prints it
+verify = "make test"               # run in the task worktree before landing; non-zero exit blocks (a task's `verify:` field overrides)
+verify_rounds = 2                   # a red verify goes back to the worker this many times first; 0 blocks at once
+review = ["haiku", "sonnet"]       # worker tiers whose branches a reviewer one tier up must pass before landing
+policies = ".ergon/policies.md"     # settled review findings, human-written in the interactive review (p); inlined into worker and reviewer prompts
+review_rounds = 2                  # a review fail goes back to the worker, then review again, this many times; then the task blocks (0: at once)
+                                   #   a fail that claims a defect carries `REPRO: <shell command>` and `EXPECT: <what it shows when the task is
+                                   #   right>`; dispatch reruns the command in a scratch worktree at the branch tip (<worktrees>/<ID>-repro,
+                                   #   always removed) under the gate timeout, and only a non-zero exit sends the fail to a fix round. One that
+                                   #   exits 0, times out, can't run or is missing blocks the task for you, with the rerun's output in Notes
+                                   #   (no round used). `REPRO: none — <rule>` (out of scope, secrets, frontmatter...) goes to a fix round as is.
+                                   #   The `review` history row's `repro` field records it (cmd, exit, seconds, log, kept)
+conflict_rounds = 1                # a branch that conflicts with its base goes back to its worker this many times; then it blocks for a hand merge (0: at once)
+                                   #   the worker merges the base in its worktree, resolves only the conflicted hunks so both sides' intent
+                                   #   survives, and commits the merge; dispatch checks the tip is a merge commit with the base's tip as a
+                                   #   parent, no <<<<<<< / >>>>>>> lines are left, the worktree is clean and the merge is now clean; then
+                                   #   the done checks, verify and review run again. Above 0, an epic whose last task lands into a
+                                   #   conflicting trunk gets one resolver too (as `ergon finish E-NNN --resolve`)
+                                   #   On a conflict round the worker (and the epic resolver, and the review after) is also shown the title, What and Done when of each task that landed on the base since the fork, trimmed and capped, so the other side's intent survives the merge
+overlap = 1                         # running tasks that may share a touches: path; above 1 they run side by side, relying on the merge gates (remerge_rounds). No touches:, a shared gate file or reproduction, or different bases: held whatever it is
+remerge_rounds = 3                 # a finished branch whose base moved but merges cleanly: dispatch merges the base in itself
+                                   #   ("Merge <base> into task/<ID> (<ID>)", no worker) and reruns the done checks, the weakening check
+                                   #   and the gates on the merge, so nothing lands that no gate saw; red goes to a verify fix round
+                                   #   (out of verify_rounds). A base that moved again by the time it lands takes another pass, up to
+                                   #   this many; then it blocks, the base kept moving (0: a moved base blocks at once). A run's finished
+                                   #   tasks landing on a common branch take their passes in line, one at a time, those with more passes
+                                   #   first; waiting for another uses up no pass. `accept` does
+                                   #   the same for a task held at review, and sends it back to ready on a red
+review_resume_secs = 3300          # a fix round resumes the worker's session only if its last request is younger than this
+review_resume_tokens = 80000       # and its context smaller than this; otherwise a fresh worker on the same branch
+limit_probe = true                 # read the plan's 5-hour window around each dispatch to show each task's share of it
+budget_cap = 20                    # dispatch's spend over a rolling span, from the history (a restart doesn't reset it): USD over
+                                   #   the last 24 hours, "20%" = 20 points of the 5-hour window over the last 5 hours, "20%/7d" =
+                                   #   20 points of the weekly window over the last 7 days (a % cap is refused on an API key)
+budget_call = 2                    # USD per claude -p call under --watch when --budget isn't given
+journal = true                     # when an epic finishes, claude writes its journal entry (shown on /e/E-NNN); false: only `ergon journal` does
+prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch"]  # the steps `ergon prep` runs, in order; leave one out to turn it off, [] turns prep off
+diagnose = true                    # dispatch diagnoses each block in a --jobs slot (one opus call, within the caps); its
+                                   #   next step replaces the human task a worker's RESULT: blocked files; false turns it off
+follow_ups_default = ["bugfix", "chore"]  # written as `follow_ups:` into every new feature task (category feature or empty)
+                                   #   that `new task`, a breakdown, a FOUND line, `learn` or `import` files; only bugfix,
+                                   #   refactor, chore; unset or [] writes nothing (`new task --no-follow-ups` skips it)
+
+[[companion]]                      # repeatable
+name = "org/product"               # how tasks name it in touches:
+path = ".product/src"              # its checkout
+trunk = "main"
+touches = ["org/product", ".product/src"]  # default: [name, path]
+forbid_tracker_ids = true
+policy = "docs/public-boundary.md" # cited to workers as the reason
+
+[[accept]]                         # repeatable; matching tasks stop at `review` until a human runs `ergon accept`
+tiers = ["opus"]                   # and/or touches = ["server/**"]; a task's own `accept: yes` also opts in
+
+[[protect]]                        # repeatable; `check` fails an open task below min_tier that touches these
+touches = ["server/auth/**", "prod-db"]  # fnmatch patterns against a task's touches:
+min_tier = "opus"                  # or "human"
+note = "signing keys live here"    # optional, shown in the error
+```
+
+To override a worker agent for one project, put your own `.claude/agents/task-<tier>.md` in the main checkout. Dispatch uses it instead of the plugin's.

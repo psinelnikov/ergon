@@ -1,0 +1,43 @@
+# Install and set up a project
+
+The only requirements are Python 3.9+ (standard library only) and git. Dispatch also needs the `claude` CLI, and `import` needs the GitHub CLI `gh`.
+
+## What's in the box
+
+| Path | What |
+|---|---|
+| `ergon/` | the CLI package (`ergon -h`; `cli.py` is the entry point), plus the hook entry points |
+| `hooks/hooks.json` | PreToolUse guard and Stop-time `check`. Both do nothing in a repo without `.ergon.toml` |
+| `agents/task-{haiku,sonnet,opus}.md` | worker agents: one task, commit citing its ID, end with `RESULT: done/blocked/asking` |
+| `agents/task-diagnose.md` | read-only agent behind `ergon diagnose T-NNN`: says why a blocked task blocked, then `NEXT: fix`, `retry` or `replan` |
+| `skills/ergon/` | the workflow guide, as a skill |
+| `skills/task-audit/` | finds stale tasks and hands the human the close/drop commands |
+
+## Install
+
+```bash
+# 1. The plugin: hooks, agents, skills
+claude plugin marketplace add ~/code/ergon        # or the git URL
+claude plugin install ergon@ergon                 # user scope; hooks stay silent in repos without .ergon.toml
+
+# 2. The CLI on your PATH (humans and agents both call `ergon`)
+uv tool install -e ~/code/ergon                   # or: pipx install -e ~/code/ergon
+```
+
+Then, in a project:
+
+```bash
+ergon init            # writes .ergon.toml with [signing], tasks/items, tasks/epics, the .gitignore lines
+                      # and the git commit-msg hook (other-agents.md), then prints your key steps
+ergon init --unsigned # instead: no [signing] (hand-written approved: stamps count) and no hook
+ergon init --hooks    # optional, any time: also the git commit-msg hook (other-agents.md)
+ergon new epic "Ship the thing" --why "Users can't ship without it" --when-done "A release goes out with one command"
+```
+
+**What a new project gets.** Run `ergon init` yourself, from your own terminal: it refuses in an agent shell (`CLAUDECODE` or `AI_AGENT` set) and writes nothing there, since an agent choosing whether approvals are signed is the thing signing is for. A new `.ergon.toml` gets `[signing]` ([Signed approvals in local mode](signed-approvals.md)), so a hand-written `approved:` stamp counts for nothing in any agent harness, and the commit-msg hook (if a `commit-msg` hook that isn't ergon's or `core.hooksPath` is in the way, init says so and carries on). Init makes no key, writes no approvers file and commits nothing: it prints the steps, which are yours, committing `.ergon.toml` among them (until `[signing]` is on the trunk, an edit of the working copy can turn it off). Until you've named your SSH key (`git config user.signingkey`), listed it in `.ergon/approvers` and committed that file to the trunk, `ergon approve` refuses and nothing counts as approved. A throwaway repo where that's too much can take `ergon init --unsigned`, which writes the config without `[signing]` and installs no hook unless `--hooks` is given. An existing `.ergon.toml` is never rewritten, `[signing]` or not; for one without it, init says approvals there are unsigned (to sign them, see "Turning it on" under [Signed approvals in local mode](signed-approvals.md)).
+
+`--why` and `--when-done` are optional. Each one's text goes word for word under `## Why` and `## When it's done` in the epic's brief. `ergon new task` refuses both flags.
+
+In your own terminal, `ergon new epic "Title"` asks for each one you leave out. A question comes with up to 4 numbered suggestions, in an order that means nothing. Type a number, several to combine them (`1 3`, `2 and 4`; their texts go in together, and `2 3 - also X` adds your own words), or answer in your own words. A vague answer gets a follow-up question with suggestions built from what you said, until the why names a problem someone has today and "when it's done" names something a person could check. What you typed or picked is written word for word. Press Enter to leave a section empty, and breakdown asks for it later: while the Why or When it's done is empty, a breakdown files no tasks. Its agent asks you instead, each question with up to 4 suggestions drawn from the brief and the code (none ranked; your own words are fine). `ergon breakdown E-NNN` prints them, `ergon serve`'s epic page lists them, and the `breakdown` history row keeps them (`asked`, `questions`). `ergon board` marks such an epic `<- breakdown waiting on Why / When it's done`. Write your answers into the brief and approve it again (filling a section changes what the approval covers): `ergon dispatch` then breaks the epic down again by itself, once per answered brief (each `breakdown` row records the brief `digest` it read, so the same brief is never re-run in a loop), or run `ergon breakdown E-NNN` now. With both filled, the breakdown plans tasks that together make every "When it's done" item true. Each step is one `claude -p --model haiku` call with no tools (about 2 to 6 seconds and under a cent, stopped after 20 seconds) that sees the title and your answers. If `claude` is missing, fails or takes too long, ergon uses fixed suggestions and its own simpler check for the rest of the command. With both flags given, in an agent shell (`CLAUDECODE` or `AI_AGENT` set), or when stdin isn't a terminal, nothing is asked or read and a section with no flag stays empty.
+
+An agent in chat asks you the same two questions before it runs `ergon new epic`: why you want it, and what you expect once it's done. Each comes with at most 4 suggestions, unordered and none marked, of which you can pick several, plus room for your own words, and a vague answer gets a follow-up until the why names a problem someone has today and "when it's done" names something you could check. The agent passes your answers with `--why` and `--when-done` as you gave them; its own reading of the work goes in Goal. A dispatched agent has no one to ask, so it files the epic with both sections empty and says so in its final report. The skill (`skills/ergon/SKILL.md`, "Before `ergon new epic`") has the rules and a worked exchange.

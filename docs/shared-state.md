@@ -1,6 +1,6 @@
 # Shared task state for teams (design)
 
-Status: built (T-016 to T-021). Written as a proposal in T-015; where the build departed from it, the text says so. The README's "Shared task state for teams" is the user-facing summary.
+Status: built (T-016 to T-021). Written as a proposal in T-015; where the build departed from it, the text says so. [Shared task state for teams](teams.md) is the user-facing summary.
 
 ## The problem
 
