@@ -336,10 +336,10 @@ class TestLatestMock(MockProject):
 
 
 class TestDocs(unittest.TestCase):
-    def test_help_readme_and_map(self):
+    def test_help_docs_and_map(self):
         out = sh(sys.executable, "-m", "ergon", "--help", cwd=REPO, env=clean_env()).stdout
         self.assertIn("ergon mock [T-ID ...]", out)
-        self.assertIn("`ergon mock [T-NNN ...]", (REPO / "README.md").read_text())
+        self.assertIn("`ergon mock [T-NNN ...]", (REPO / "docs" / "commands.md").read_text())
         self.assertIn('"ergon/mock.py"', (REPO / "concepts.toml").read_text())
 
 

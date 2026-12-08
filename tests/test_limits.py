@@ -412,7 +412,7 @@ class TestBudgetCap(DispatchProject):
 
     def test_docs_and_help_name_budget_cap(self):
         flat = lambda t: " ".join(t.split())
-        for doc, raw in (("README.md", (ERGON.parent / "README.md").read_text()), ("SKILL.md", skill_docs())):
+        for doc, raw in (("docs/dispatch.md", (ERGON.parent / "docs/dispatch.md").read_text()), ("SKILL.md", skill_docs())):
             text = flat(raw)
             for word in ("budget_cap", "budget_call", '"20%/7d"', "rolling"):
                 self.assertIn(word, text, (doc, word))

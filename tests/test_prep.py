@@ -288,7 +288,7 @@ class TestPrep(PrepProject):
         out = flat(self.ergon("-h").stdout)
         self.assertIn("ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]", out)
         self.assertIn("`prep = []` turns prep off", out)
-        for doc, raw in (("README.md", (ERGON.parent / "README.md").read_text()), ("SKILL.md", skill_docs())):
+        for doc, raw in (("docs/commands.md", (ERGON.parent / "docs/commands.md").read_text()), ("SKILL.md", skill_docs())):
             text = flat(raw)
             self.assertIn("ergon prep", text, doc)
             self.assertIn('prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch"]', text, doc)
@@ -406,7 +406,7 @@ class TestDispatchPrep(PrepProject):
 
     def test_docs_say_when_dispatch_runs_prep(self):
         flat = lambda t: " ".join(t.split())
-        for doc, raw in (("README.md", (ERGON.parent / "README.md").read_text()), ("SKILL.md", skill_docs())):
+        for doc, raw in (("docs/commands.md", (ERGON.parent / "docs/commands.md").read_text()), ("SKILL.md", skill_docs())):
             text = flat(raw)
             self.assertIn("`would run prep`", text, doc)  # flattened: the line itself has two spaces
             self.assertIn("each dispatch scan", text, doc)

@@ -1207,8 +1207,8 @@ class TestBreakdown(DispatchProject):
         self.ergon("check")
 
     def test_every_prompt_states_the_smallest_thing_rule(self):
-        """T-349: the worker, breakdown, learn and reviewer prompts, the agent files, the guide, the README
-        and `new task --help` state the rule and that options come only when two or more variants meet
+        """T-349: the worker, breakdown, learn and reviewer prompts, the agent files, the guide, the docs
+        pages and `new task --help` state the rule and that options come only when two or more variants meet
         it; none still asks for options on every feature, or for a `defer` option."""
         from ergon import breakdown as B, learn as L, prompts as D, tasks as T
         self.assertEqual(D.SMALLEST_RULE, T.SMALLEST_RULE)
@@ -1217,7 +1217,8 @@ class TestBreakdown(DispatchProject):
                  "BREAKDOWN_PROMPT": B.BREAKDOWN_PROMPT.replace("{rule}", D.SMALLEST_RULE),
                  "learn PROMPT": L.PROMPT.replace("{rule}", T.SMALLEST_RULE),
                  "SKILL.md": skill_docs(),
-                 "README.md": (ERGON.parent / "README.md").read_text(),
+                 "docs/options.md": (ERGON.parent / "docs" / "options.md").read_text(),
+                 "docs/importing.md": (ERGON.parent / "docs" / "importing.md").read_text(),
                  "new --help": self.ergon("new", "--help").stdout}
         for a in ("haiku", "sonnet", "opus", "breakdown"):
             texts[a] = (ERGON.parent / "agents" / f"task-{a}.md").read_text()
@@ -1230,7 +1231,7 @@ class TestBreakdown(DispatchProject):
                             "a feature needs a `CRUX", "A feature block needs an `## Options`",
                             "needs --crux and well-formed options"):
                     self.assertNotIn(old, text)
-        for name in ("FOUND_CLAUSE", "haiku", "sonnet", "opus", "SKILL.md", "README.md"):
+        for name in ("FOUND_CLAUSE", "haiku", "sonnet", "opus", "SKILL.md", "docs/importing.md"):
             self.assertIn("SINGLE: <why no second variant meets the rule>", flat(texts[name]), name)
         for name in ("WORKER_PROMPT", "haiku", "sonnet", "opus"):  # workers building a feature state its invariants
             self.assertIn("state the invariants the change relies on, in the code", flat(texts[name]), name)
