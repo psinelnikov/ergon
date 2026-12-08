@@ -193,7 +193,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                checkout (absolute ergon path, this checkout, this PATH, restart
                                on failure but not after --stop); --write (HUMAN ONLY) also saves
                                it to ~/Library/LaunchAgents or ~/.config/systemd/user. ergon never
-                               loads or starts it: README shows the launchctl/systemctl steps.
+                               loads or starts it: docs/dispatch.md shows the launchctl/systemctl steps.
                                Once loaded, a bare `ergon dispatch` in any checkout starts the
                                service instead of running here, and a --stop holds it only until
                                the next `ergon dispatch` (T-467).
@@ -472,7 +472,7 @@ def init(args):
                   f"an edit of this working copy can turn it off.")
     elif not _config.SHARED:
         print(f"approvals here are unsigned: a hand-written `approved:` stamp counts. To sign them, "
-              f"add [signing] to {_config.CONFIG_FILE} (README, \"Signed approvals in local mode\")")
+              f"add [signing] to {_config.CONFIG_FILE} (docs/signed-approvals.md, \"Signed approvals in local mode\")")
     print("next: enable the ergon plugin for this project (README), then `ergon new epic \"...\"`")
 
 
