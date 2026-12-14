@@ -67,6 +67,31 @@ tiers = ["opus"]                   # and/or touches = ["server/**"]; a task's ow
 touches = ["server/auth/**", "prod-db"]  # fnmatch patterns against a task's touches:
 min_tier = "opus"                  # or "human"
 note = "signing keys live here"    # optional, shown in the error
+
+[style]                            # turns on the writing style line of `ergon check`
+max_words = 25                     # the longest sentence it lets pass; default 25
 ```
 
 To override a worker agent for one project, put your own `.claude/agents/task-<tier>.md` in the main checkout. Dispatch uses it instead of the plugin's.
+
+## The writing style check
+
+With a `[style]` table, `ergon check` prints one line that counts three kinds of flag:
+
+- a sentence longer than `max_words`;
+- a paragraph or list item with more than six sentences;
+- a parenthesis inside another parenthesis.
+
+The line also counts the files that have a flag. Without the table, `ergon check` prints nothing about style.
+
+`ergon check --style` prints each flag with its file, line and kind, then the counts. It needs no table, so you can try it before you turn the line on. A flag is a warning. It never makes `ergon check` fail.
+
+The check reads these files:
+
+- every Markdown file that git tracks;
+- every Python file that git tracks, except files under `tests/`;
+- every task and epic file that is not `done` or `dropped`, even when git ignores it.
+
+In Python it reads comments, docstrings and strings of four or more words. It skips raw strings. In all files it skips front matter, fenced code, tables and URLs. An inline code span counts as one word, and so does an f-string placeholder.
+
+The check does not read commit messages, and it does not look at dashes.

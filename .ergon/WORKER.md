@@ -11,3 +11,31 @@ Ergon's own worker rules (the general ones on reads, diffs, edits and commits ar
 - Its default worker count is `default_jobs()` in tests/run_parallel.py: one per core, or performance cores plus efficiency cores ÷ 2 on a Mac that has both. `-j` overrides.
 - Never run the serial `python3 -m unittest discover -s tests` for the whole suite: about 16 minutes, past the 600 s command limit, killed.
 - Don't end a turn while a background command is still running: in a headless run nothing resumes the session, so it sits idle until the dispatch timeout. Wait for it in the foreground, or pick a test selection that finishes in time.
+
+## Writing style
+
+Write text that is easy to read. Keep a natural tone. These rules come from ASD-STE100 (Simplified Technical English).
+
+They cover all text in the repo and its state:
+
+- docs, README, skill files and agent prompts;
+- task and epic files: briefs, Done when and Notes;
+- CLI messages, help text, docstrings and code comments;
+- commit messages.
+
+Follow these rules:
+
+- An instruction sentence has at most 20 words.
+- A describing sentence has at most 25 words.
+- A paragraph has one topic and at most six sentences.
+- A sentence gives one instruction, in the imperative.
+- One word has one meaning. Use ergon's own terms, such as "brief", "stamp", "trunk" and "worktree". Do not use synonyms for them.
+- Do not put parentheses or dashes inside other parentheses or dashes. Make the aside a separate sentence.
+- Use the active voice by default.
+
+Two parts of STE do not apply here:
+
+- The controlled dictionary. It has no word for `worktree`, `dispatch` or `rebase`, and its approved verbs make text stiff.
+- The ban on most "-ing" forms, and the other fine grammar rules.
+
+`ergon check --style` lists long sentences, long paragraphs and nested parentheses. It uses the 25-word limit for every sentence, because it cannot find the instructions. It does not read commit messages, and it does not look at dashes. The rules still cover both.

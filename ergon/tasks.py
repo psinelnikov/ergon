@@ -3823,5 +3823,10 @@ def check(args):
         print(err)
     for w in _policies.policy_warnings(load(_config.ITEMS)):
         print(w)
+    # Style flags are warnings (T-668): they never change the exit code. The summary line needs
+    # a [style] table, and --style runs with or without one.
+    if args.style or _config.CFG.get("style") is not None:
+        from . import style as _style  # imports this module
+        _style.report(args.style)
     print(summary)
     sys.exit(1 if errs else 0)

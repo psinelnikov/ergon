@@ -36,3 +36,8 @@ approvers = ".ergon/approvers"
 # trunk = "main"
 # forbid_tracker_ids = true     # refuse to land commits there that cite T-/E- IDs
 # policy = "docs/boundary.md"   # cited to workers as the reason
+
+# `ergon check` warns about long sentences, long paragraphs and nested parentheses.
+# `ergon check --style` lists them. The rule is in AGENTS.md.
+[style]
+max_words = 25

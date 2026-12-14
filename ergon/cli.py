@@ -127,7 +127,8 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                commits already citing open tasks, citations that don't resolve,
                                companion-repo paths a task's touches: doesn't name, retired
                                nouns. Judgment: the task-audit skill
-  ergon check                  lint; non-zero exit on any violation
+  ergon check [--style]        lint; non-zero exit on any violation. --style lists each long
+                               sentence, long paragraph and nested parenthesis. Those are warnings.
   ergon tidy                   move every task and epic file to where it belongs: an epic's tasks
                                in epics/<epic>/, the rest in items/ (idempotent). Also
                                removes clean <worktrees>/E-NNN checkouts whose epic is no longer
@@ -991,7 +992,9 @@ def main():
     pp.add_argument("--budget", type=float, help="max USD per call (--max-budget-usd)")
     pp.add_argument("--budget-total", type=float, help="max USD for the run: no new step starts once it is spent")
     pp.add_argument("--dry-run", action="store_true", help="list, per step, what is stale; ask nothing, write nothing")
-    sub.add_parser("check")
+    ck = sub.add_parser("check")
+    ck.add_argument("--style", action="store_true",
+                    help="list each writing style flag with its file and line; a flag never fails the check")
     sub.add_parser("tidy")
     sy = sub.add_parser("sync", help="HUMAN ONLY: commit, fetch, merge and push the shared state branch")
     once = sy.add_mutually_exclusive_group()
