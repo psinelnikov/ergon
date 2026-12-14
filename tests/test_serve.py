@@ -165,6 +165,20 @@ class TestServe(ServeFixture):
         blocks = [re.findall(r'class=id href="/t/(T-\d+)"', u) for u in re.findall(r"<ul class=tasks>(.*?)</ul>", sec)]
         self.assertEqual(blocks, [["T-004", "T-005"], ["T-008", "T-007"], ["T-006"]])
 
+    def test_index_epics_skip_done_and_dropped(self):
+        self.ergon("new", "epic", "Finished epic")  # E-002
+        self.ergon("new", "epic", "Dropped epic")  # E-003
+        for eid, status in (("E-002", "done"), ("E-003", "dropped")):
+            f = next((self.root / "tasks" / "epics").glob(f"{eid}-*/EPIC.md"))
+            f.write_text(re.sub(r"^status: \w+$", f"status: {status}", f.read_text(), count=1, flags=re.M))
+        page = self.req("GET", "/")[2]
+        epics = page.split("<h2>Epics</h2>")[1].split("</table>")[0]
+        self.assertIn('href="/e/E-001"', epics)  # the live epic stays
+        self.assertNotIn('href="/e/E-002"', epics)
+        self.assertNotIn('href="/e/E-003"', epics)
+        self.assertEqual(self.req("GET", "/e/E-002")[0], 200)  # each stays reachable on its own page
+        self.assertEqual(self.req("GET", "/e/E-003")[0], 200)
+
     def test_limited_and_asking_marks(self):
         f = self.task_file("T-002")
         f.write_text(re.sub(r"^status: \w+$", "status: blocked\nlimited: 2030-01-01T09:30:00Z worker",

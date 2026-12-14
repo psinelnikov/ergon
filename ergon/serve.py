@@ -790,7 +790,8 @@ def board_page(nonce):
     if epics:
         b.append('<h2>Epics</h2><div class=table><table><thead><tr><th>epic</th><th>status</th><th>progress</th>'
                  '<th class=hide-narrow>proposed</th><th>title</th></tr></thead><tbody>')
-        for e in epics.values():
+        # Done and dropped epics stay reachable on their own /e/E-NNN page; the index lists only live ones.
+        for e in (e for e in epics.values() if e.get("status") not in ("done", "dropped")):
             kids = [t for t in tasks.values() if t.get("epic") == e["id"] and t["status"] != "dropped"]
             done = sum(t["status"] == "done" for t in kids)
             pending = sum(t["status"] == "proposed" for t in kids)
