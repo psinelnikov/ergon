@@ -211,6 +211,20 @@ svg.archmap .ch-removed > text .mk { fill: var(--bad); }
 svg.archmap .ch-changed > text .mk { fill: var(--warn); }
 svg.archmap .entry { fill: var(--fg); font-family: ui-monospace, Menlo, monospace; }
 p.arch.stale { color: var(--warn); }
+/* a flowchart or state diagram (diagram_svg): .s is a node's shape or an edge's line */
+svg.diagram { display: block; font: 11px -apple-system, BlinkMacSystemFont, sans-serif; }
+svg.diagram .node .s { fill: var(--bg); stroke: var(--fg); stroke-width: 1.2; }
+svg.diagram .node text { fill: var(--fg); text-anchor: middle; }
+svg.diagram .edge .s { fill: none; stroke: var(--muted); stroke-width: 1.2; }
+svg.diagram .edge .head { fill: var(--muted); }
+svg.diagram .edge text { fill: var(--muted); }
+svg.diagram .mk { font-weight: 700; }
+svg.diagram .ch-added > .s { stroke: var(--ok); stroke-width: 2; }
+svg.diagram .ch-removed > .s { stroke: var(--bad); stroke-width: 2; stroke-dasharray: 4 3; }
+svg.diagram .ch-changed > .s { stroke: var(--warn); stroke-width: 2; }
+svg.diagram .ch-added > .head, svg.diagram .ch-added .mk { fill: var(--ok); }
+svg.diagram .ch-removed > .head, svg.diagram .ch-removed .mk { fill: var(--bad); }
+svg.diagram .ch-changed > .head, svg.diagram .ch-changed .mk { fill: var(--warn); }
 /* a task's planned result (`ergon mock`): closed on a /review card, open on /t/T-NNN */
 details.mock { margin: 8px 0; }
 details.mock > summary { cursor: pointer; overflow-wrap: anywhere; }

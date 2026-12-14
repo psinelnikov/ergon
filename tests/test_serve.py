@@ -2150,3 +2150,116 @@ class TestMockNodes(unittest.TestCase):
         self.assertIn("&lt;svg onload=alert(1)&gt;", h)
         self.assertIn('class="mh mh3"', h)  # an unknown level falls back to 3
         self.assertIn('class="mbadge tone-neutral"', h)  # an unknown tone too
+
+
+def _flow(**over):
+    """A flowchart with every shape and mark, a cycle (b -> c -> b) and a self loop on c."""
+    d = {"kind": "flowchart", "title": "the flow",
+         "nodes": [{"id": "a", "text": "start here", "shape": "start", "mark": "unchanged"},
+                   {"id": "b", "text": "a step", "shape": "step", "mark": "added"},
+                   {"id": "c", "text": "ok?", "shape": "decision", "mark": "changed"},
+                   {"id": "d", "text": "old step", "shape": "step", "mark": "removed"},
+                   {"id": "e", "text": "done", "shape": "end", "mark": "unchanged"}],
+         "edges": [{"from": "a", "to": "b", "mark": "unchanged"},
+                   {"from": "b", "to": "c", "mark": "added", "text": "next"},
+                   {"from": "c", "to": "b", "mark": "changed", "text": "no"},
+                   {"from": "c", "to": "c", "mark": "unchanged"},
+                   {"from": "c", "to": "d", "mark": "removed"},
+                   {"from": "c", "to": "e", "mark": "unchanged", "text": "yes"}]}
+    d.update(over)
+    return d
+
+
+class TestDiagramSvg(unittest.TestCase):
+    """T-674: diagram_svg draws a flowchart or state diagram as inline SVG with no markup of its own."""
+
+    def groups(self, svg):
+        return re.findall(r'<g class="(node|edge)([^"]*)">(.*?)</g>', svg)
+
+    def test_same_json_same_bytes(self):
+        d = _flow()
+        one = S.diagram_svg(d)
+        self.assertTrue(one.startswith('<svg class="diagram flowchart" viewBox="0 0 '))
+        self.assertEqual(one, S.diagram_svg(json.loads(json.dumps(d))))
+        self.assertEqual(one, S.diagram_svg(_flow()))
+
+    def test_hostile_label_escaped(self):
+        bad = '<b>&"\''
+        d = _flow(title=bad)
+        d["nodes"][1]["text"] = bad
+        d["edges"][1]["text"] = bad
+        svg = S.diagram_svg(d)
+        self.assertNotEqual(svg, "")
+        self.assertNotIn("<b>", svg)
+        self.assertEqual(svg.count("&lt;b&gt;&amp;&quot;&#x27;"), 3)
+        self.assertEqual(set(re.findall(r"<(\w+)", svg)), {"svg", "g", "rect", "polygon", "polyline", "line",
+                                                           "text", "tspan"})
+
+    def test_no_style_script_or_handlers(self):
+        for d in (_flow(), _flow(kind="state", nodes=[{k: v for k, v in n.items() if k != "shape"}
+                                                     for n in _flow()["nodes"]])):
+            svg = S.diagram_svg(d)
+            self.assertNotEqual(svg, "")
+            for bad in ("style=", "<script", "<foreignObject", "<marker", "<use", "href"):
+                self.assertNotIn(bad, svg.lower() if bad == "href" else svg)
+            self.assertIsNone(re.search(r"\son\w*\s*=", svg, re.I))
+
+    def test_marks_carry_class_and_sign(self):
+        svg = S.diagram_svg(_flow())
+        got = self.groups(svg)
+        self.assertEqual(len(got), 11)  # 5 nodes and 6 edges
+        signs = {"added": "+ ", "removed": "− ", "changed": "~ "}
+        marks = [n["mark"] for n in _flow()["edges"]] + [n["mark"] for n in _flow()["nodes"]]
+        for (_, cls, body), m in zip(got, marks):
+            if m == "unchanged":
+                self.assertNotIn("ch-", cls)
+                self.assertNotIn("class=mk", body)
+            else:
+                self.assertIn(f" ch-{m}", cls)
+                self.assertIn(f"<tspan class=mk>{signs[m]}</tspan>", body)
+        self.assertIn('<g class="node decision ch-changed"><polygon class=s', svg)
+        self.assertIn('<g class="node start"><rect class=s', svg)
+        self.assertIn(' rx=14 />', svg)
+
+    def test_cycle_keeps_every_edge(self):
+        svg = S.diagram_svg(_flow())
+        edges = [g for g in self.groups(svg) if g[0] == "edge"]
+        self.assertEqual(len(edges), 6)
+        for _, _, body in edges:  # each edge has a line and one polygon arrowhead
+            self.assertEqual(body.count("<polygon class=head"), 1)
+        # the two back edges (c -> b and the self loop) go up the side as polylines
+        self.assertEqual(svg.count("<polyline"), 2)
+        # a graph that is one cycle, with no root, draws too
+        ring = {"kind": "state", "title": "ring",
+                "nodes": [{"id": f"n{i}", "text": f"s{i}", "mark": "unchanged"} for i in range(3)],
+                "edges": [{"from": f"n{i}", "to": f"n{(i + 1) % 3}", "mark": "unchanged"} for i in range(3)]}
+        svg = S.diagram_svg(ring)
+        self.assertEqual(svg.count('<g class="edge">'), 3)
+        self.assertEqual(svg.count("<polyline"), 1)
+        self.assertEqual(svg.count(" rx=6 />"), 3)
+
+    def test_layers_by_longest_path(self):
+        layer, back = S._dg_layers(["a", "b", "c", "d"], [
+            {"from": "a", "to": "b"}, {"from": "b", "to": "c"}, {"from": "a", "to": "c"},
+            {"from": "c", "to": "a"}, {"from": "d", "to": "c"}])
+        # d is the only node with no incoming edge, so the walk starts there: d, c, a, b.
+        # Then b -> c and a -> c each lead back to c, still on the walk's stack.
+        self.assertEqual(layer, {"d": 0, "c": 1, "a": 2, "b": 3})
+        self.assertEqual(back, {1, 2})
+        # with no cycle, a node's layer is its longest path: c is below b, not beside it
+        layer, back = S._dg_layers(["a", "b", "c"], [{"from": "a", "to": "c"}, {"from": "a", "to": "b"},
+                                                      {"from": "b", "to": "c"}])
+        self.assertEqual((layer, back), ({"a": 0, "b": 1, "c": 2}, set()))
+
+    def test_failing_diagram_draws_nothing(self):
+        bad = _flow()
+        bad["edges"][0]["to"] = "nowhere"
+        for d in (bad, _flow(title="<script>x"), _flow(kind="pie"), {"kind": "flowchart"}, None, "x",
+                  {"kind": "sequence", "title": "t", "actors": [], "messages": []}):
+            self.assertEqual(S.diagram_svg(d), "")
+
+    def test_csp_unchanged(self):
+        self.assertEqual(S.csp(), "default-src 'none'; frame-ancestors 'none'; sandbox")
+        self.assertEqual(S.csp("n"), "default-src 'none'; script-src 'nonce-n'; style-src 'nonce-n'; "
+                                     "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; "
+                                     "frame-ancestors 'none'")
