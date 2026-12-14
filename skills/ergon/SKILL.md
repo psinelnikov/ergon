@@ -320,8 +320,8 @@ Crux: whether lookups must be fast now or can wait
 ```
 
 Only `ergon choose` writes the `Chosen:` line above the options. A worker builds the chosen option:
-the line is part of its brief. A line naming several lenses means build what its ` — ` text says the
-combination builds. `Size:` is expected on every lens option (prep backfills it); the other fact fields (`Complexity:`, `Checked:` …) stay optional,
+the line is part of its brief. An older line naming several lenses: build what its ` — ` text says.
+`Size:` is expected on every lens option (prep backfills it); the other fact fields (`Complexity:`, `Checked:` …) stay optional,
 `Settled by:` and what `check` fails are in `options.md`.
 
 Frontmatter is a small YAML subset: `key: value` lines, quoted scalars (`status: "ready"` reads as

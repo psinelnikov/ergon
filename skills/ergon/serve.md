@@ -37,9 +37,8 @@ in the title and the header.
 
 Options: `/review` and `/t/T-NNN` show a task's `## Options` as a numbered list with none
 recommended (a lens section shows its crux and fields in lens order; every chosen lens is marked
-with who and when), with an `ergon choose T-NNN <lens>` command per lens, one for a combination and
-one for `--own` while nothing is chosen (`ergon choose T-NNN N` per option on a numbered list), and
-none once chosen. `/review`'s approve command leaves out tasks with options and no choice (listed as
+with who and when), with an `ergon choose T-NNN <lens>` command per lens while nothing is chosen
+(`ergon choose T-NNN N` per option on a numbered list), and none once chosen. `/review`'s approve command leaves out tasks with options and no choice (listed as
 "choose first"), findings flag a proposed feature with no options or no choice, and the board counts
 and lists "awaiting choice". Serve takes no input.
 

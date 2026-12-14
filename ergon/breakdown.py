@@ -107,8 +107,7 @@ line, in this order: `Size:` (its estimated size, a count like `~120 lines`), `C
 the estimates are, how much of it already exists), `Example strength:` (a concrete situation where its strength pays off),
 `Example weakness:` (one where its weakness bites), `Touches:`, `Tier fit:`, `Leaves behind:`,
 `Undo cost:`, `Upgrade path:`, `Assumes:`, `Checked:`, `Precedent:` (a `path:line` that must exist),
-`You'll notice:`, `Done when changes:` and `Combines with:` (`<lens>[, <lens>] — <what the pair gives>`,
-naming only lenses the block has). The `Crux:` line may carry an indented `Settled by:` line under it
+`You'll notice:` and `Done when changes:`. The `Crux:` line may carry an indented `Settled by:` line under it
 (the fact whose answer picks the option). Every one is optional: leave out what you don't know, and
 never write a label with no text. Write facts you can point at, not opinions. For each `Assumes:`, run
 a check of your own (a grep, reading the code, `git log`) and write under `Checked:` what you ran and
@@ -130,7 +129,7 @@ an unknown, missing or repeated field, an empty tier_why (or one holding ` #`
 or wrapped in `[...]`), a tier below a `[[protect]]` minimum for a path it touches, an unknown category, a touches:
 entry holding `[`, `]` or `#`, a depends: entry that isn't an earlier block or an existing undropped T-NNN, a feature
 with neither `## Options` nor a `single:` line, one with both, a `single:` line that is empty, an `## Options` section that breaks the lens rules (or has a `Chosen:` line, a fact field
-or `Settled by:` with no text, a `Combines with:` naming a lens the block has no option for, or a `Precedent:`
+or `Settled by:` with no text, a `Combines with:` line, or a `Precedent:`
 `path:line` that isn't in the checkout), an unknown or
 repeated `## ` section, a single-`#` heading, an empty What or Done when, or a missing END TASK line is refused and
 never repaired. So is a block that depends on a refused one. At most

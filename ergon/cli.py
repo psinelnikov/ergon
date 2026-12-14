@@ -44,7 +44,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                --option "minimal: … | … | … | … | Assumes: one worker | Touches: ergon/x.py"
                                (labels: Example strength, Example weakness, Touches, Tier fit, Leaves
                                behind, Undo cost, Upgrade path, Assumes, Checked, Precedent, You'll
-                               notice, Done when changes, Combines with), and the crux's Settled by
+                               notice, Done when changes), and the crux's Settled by
                                as --crux "<text> | Settled by: <fact>"
                                With follow_ups_default in .ergon.toml, a new feature (category
                                feature or empty) is filed with that `follow_ups:` list, as one a
@@ -106,13 +106,12 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                The task goes back to ready, and the next dispatch resumes the
                                worker's session with the answer (a fresh one if its cache is gone).
                                Never changes approved:, tier, touches: or accept:
-  ergon choose ID LENS [LENS ...] | N | --own "<text>"
-                               HUMAN ONLY, real terminal. Pick a proposed task's ## Options (none
-                               given offers them): on lens options, one lens or several to combine
-                               them (`ergon choose T-1 operator minimal` asks what the combination
-                               builds and writes `Chosen: minimal + operator by <name> <date> —
-                               <what it builds>`; the worker builds exactly that, and no answer
-                               writes nothing); on a numbered list, one number
+  ergon choose ID LENS | N
+                               HUMAN ONLY, real terminal. Pick one of a proposed task's ## Options
+                               (none given offers them): on lens options, one lens (`ergon choose
+                               T-1 minimal` writes `Chosen: minimal by <name> <date>`); on a
+                               numbered list, one number. No option fits? Ask the agent to rewrite
+                               the options, then choose
                                (`Chosen: N by …`). Written as the section's first line, with a
                                `chosen` history row — and a confirmed choice approves the task
                                (a task with options and no choice can't be approved, and `check`
@@ -838,7 +837,7 @@ def main():
                          "<regret if>\"; give it 2 to 4 times, one per lens (minimal, durable, operator, risk, defer). "
                          "Optional fact fields follow the fourth part as \"| <Label>: <text>\" parts in any order, e.g. "
                          "\"| Assumes: one worker | Touches: ergon/serve.py\" (labels: " + ", ".join(
-                             label for _, label in _tasks.FACT_FIELDS) + "); a part after the fourth with no label "
+                             label for _, label in _tasks.FILED_FACT_FIELDS) + "); a part after the fourth with no label "
                          "continues the one before it. "
                          "Writes an ## Options section a human picks from with `ergon choose`. Give options only when "
                          "two or more variants meet the smallest-thing rule (see --single); in an agent shell a "
@@ -893,12 +892,9 @@ def main():
     ch = sub.add_parser("choose", help="HUMAN ONLY: pick one of a proposed task's options; a confirmed choice approves it")
     ch.add_argument("id")
     ch.add_argument("picks", nargs="*", metavar="LENS|N",
-                    help="lens options: one or more lens names (minimal, durable, operator, risk, defer); several "
-                         "combine them: it asks what the combination builds and writes `Chosen: <lens> + <lens> "
-                         "by <name> <date> — <what it builds>`, which the worker builds (no answer writes nothing). "
-                         "A numbered list: exactly one number. Leave it and --own "
-                         "out to pick")
-    ch.add_argument("--own", metavar="TEXT", help="your own approach instead of a listed one")
+                    help="exactly one: a lens name (minimal, durable, operator, risk, defer) on lens options, "
+                         "or a number on a numbered list. Leave it out to pick. No option fits? Ask the agent "
+                         "to rewrite the options")
     r = sub.add_parser("reject")
     r.add_argument("ids", nargs="+")
     r.add_argument("--reason", required=True,

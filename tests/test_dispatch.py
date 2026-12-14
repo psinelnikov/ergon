@@ -919,8 +919,7 @@ print("BASE", base, wt)
         "regret if we need many workers\n"
         "OPTION-FIELD: Checked: grep -n Process ergon/ found no second worker\n"
         "OPTION-FIELD: Touches: ergon/cache.py\n"
-        "  OPTION-FIELD: Assumes: one worker process\n"
-        "OPTION-FIELD: Combines with: defer \u2014 the LRU now, the disk read as the fallback\n"))
+        "  OPTION-FIELD: Assumes: one worker process\n"))
 
     def test_found_feature_fact_fields_are_filed_in_table_order(self):
         """T-321: OPTION-FIELD lines under an OPTION line land under that option, in OPTION_FIELDS order."""
@@ -930,8 +929,7 @@ print("BASE", base, wt)
         self.assertIn("Crux: how much to keep in memory\n  Settled by: how many worker processes serve reads\n"
                       "- minimal: an LRU of 1000 entries\n  Optimizes for: a small change\n  Gives up: shared state\n"
                       "  Regret if: we need many workers\n  Touches: ergon/cache.py\n  Assumes: one worker process\n"
-                      "  Checked: grep -n Process ergon/ found no second worker\n"
-                      "  Combines with: defer \u2014 the LRU now, the disk read as the fallback\n- durable:", sec)
+                      "  Checked: grep -n Process ergon/ found no second worker\n- durable:", sec)
         self.assertIn("- durable: a redis cache layer\n  Optimizes for: sharing across hosts\n  Gives up: simplicity\n"
                       "  Regret if: redis goes away\n- defer:", sec)
         self.assertNotIn("not filed", text)
@@ -945,6 +943,14 @@ print("BASE", base, wt)
         self.assertEqual(self.status("T-002"), "proposed")
         self.assertNotIn("## Options", text)
         self.assertIn("options from T-001 not filed: the minimal option uses recommendation wording (best)", text)
+
+    def test_found_combines_with_files_no_options(self):
+        """T-706: a choice takes one option, so a filing with `Combines with:` is refused."""
+        self.found_run(self.LENS_FACTS.replace("OPTION-FIELD: Assumes: one worker process",
+                                               "OPTION-FIELD: Combines with: defer \u2014 both"))
+        text = self.task_file("T-002").read_text()
+        self.assertNotIn("## Options", text)
+        self.assertIn("the minimal option has `Combines with:`, which is no longer filed", text)
 
     def test_found_fact_field_out_of_place_files_no_options(self):
         # each line goes in before the OPTION line named: defer's is the first, durable's follows minimal's

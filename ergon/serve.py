@@ -370,7 +370,7 @@ def counts(tasks):
 
 def options_html(t, page_open=False):
     """A task's `## Options`, none recommended, every chosen option marked with who and when, and
-    commands to copy (one per option or lens, a combination, `--own`) while nothing is chosen. A
+    commands to copy (one per option) while nothing is chosen. A
     numbered section is a numbered list. A lens-format one shows its crux and `Settled by:`, then
     its options side by side in LENSES order (lens_grid), each with its mock when the newest
     `ergon mock` file has one per option (option_mocks; open when page_open). '' without options.
@@ -404,13 +404,8 @@ def options_html(t, page_open=False):
                  f'<span class="tier chosen-mark">chosen by {esc(chosen["by"])} {esc(chosen["date"])}</span></p>')
     if chosen is None and t["status"] == "proposed" and TASK_ID.fullmatch(tid):
         o.append("<p class=muted>This page chooses nothing. From your own terminal:</p>")
-        if opts.crux is not None:
-            cmds = [f"ergon choose {tid} {x.lens}" for x in opts]
-            if len(opts) > 1:
-                cmds.append(f"ergon choose {tid} {opts[0].lens} {opts[1].lens}")
-        else:
-            cmds = [f"ergon choose {tid} {n}" for n in range(1, len(opts) + 1)]
-        cmds.append(f'ergon choose {tid} --own "<your words>"')
+        picks = [x.lens for x in opts] if opts.crux is not None else range(1, len(opts) + 1)
+        cmds = [f"ergon choose {tid} {p}" for p in picks]
         o += [f"<code class=cmd>{esc(c)}</code>" for c in cmds]
     return "".join(o)
 

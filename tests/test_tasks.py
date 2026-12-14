@@ -2313,6 +2313,31 @@ class TestAuditEpicCitations(Project):
         self.assertIn("T-002 cites pkg/mod.py:40: file has 3 lines", out)
 
 
+class TestWrittenChoiceLines(Project):
+    """T-706: `ergon choose` takes one option, and lines written before that still load."""
+    SECTION = ("\n## Options\nChosen: {line}\nCrux: speed or reach\n"
+               "- minimal: an in-memory map in the worker\n  Optimizes for: speed of change\n"
+               "  Gives up: sharing between runs\n  Regret if: runs grow large\n"
+               "  Combines with: durable — the map now, the file later\n"
+               "- durable: a cache file on disk in the state dir\n  Optimizes for: surviving restarts\n"
+               "  Gives up: a format to keep\n  Regret if: the data stays small\n")
+
+    def test_written_combination_own_and_combines_with_load_show_and_pass_check(self):
+        for n, (line, shown) in enumerate((
+                ("minimal + durable by P S 2026-11-20 — the map backed by the file", "combined: the map backed by the file"),
+                ("own by P S 2026-11-20 — a memo per request", "a memo per request")), 1):
+            with self.subTest(line):
+                tid = f"T-00{n}"
+                self.ergon("new", "task", f"Cache {n}", "--tier", "sonnet")
+                f = self.task_file(tid)
+                head, mark, rest = f.read_text().partition("\n## Notes")
+                f.write_text(head.rstrip("\n") + "\n" + self.SECTION.format(line=line) + mark + rest)
+                out = self.ergon("show", tid).stdout
+                self.assertIn(shown, out)
+                self.assertIn("Combines with: durable — the map now, the file later", out)
+        self.ergon("check")
+
+
 class TestImport(Project):
     def setUp(self):
         super().setUp()

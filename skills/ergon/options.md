@@ -6,12 +6,15 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
 smallest-thing rule; else it has a `single:` frontmatter line instead). It is a numbered list of 2
 to 4 ways to build the task (`1. <approach>`), which `ergon new task --option` writes unmarked (an
 old `(recommended)` is never shown). Once a human picks, `ergon choose` puts `Chosen: <N> by <name>
-<date>` (or `Chosen: own by <name> <date> — <text>`) above the list; on lens options it is `Chosen:
-<lens> by <name> <date>`, or for a combination `Chosen: <lens> + <lens> [...] by <name> <date> —
-<what the combination builds>` (the human's answer when choosing). A worker builds the chosen
-option: the line is part of its brief. A line naming several lenses means build what its ` — ` text
-says the combination builds. `ergon check` fails a combination with no such text (and one lens
-carrying it), except on a done task. Only `ergon choose` writes the `Chosen:` line (see the one rule). `ergon show` and
+<date>` above the list; on lens options it is `Chosen: <lens> by <name> <date>`. A human picks
+exactly one option. When none fits, they ask the agent to rewrite the options, then choose. A worker
+builds the chosen option: the line is part of its brief. Only `ergon choose` writes the `Chosen:`
+line (see the one rule).
+
+Older lines still read, show and pass `ergon check`: `Chosen: own by <name> <date> — <text>`, and
+`Chosen: <lens> + <lens> [...] by <name> <date> — <what the combination builds>`. A worker builds what
+the ` — ` text says. `ergon check` fails a combination with no such text, and one lens carrying it,
+except on a done task. `ergon show` and
 `review -i` print the task file with its options section rendered, none marked recommended and every
 chosen one marked.
 
@@ -52,8 +55,6 @@ counts toward the half-the-median length rule, so don't pad:
   `Precedent:` a `file:line` already doing the same.
 - `You'll notice:` the visible result (a command or a screen); `Done when changes:` how the
   acceptance criteria differ.
-- `Combines with: <lens>[, <lens>] — <what the pair gives>`: the lenses it pairs with, each one the
-  section has.
 
 The `Crux:` line may have an indented `Settled by:` line under it: the fact whose answer picks the
 option.
@@ -70,7 +71,6 @@ Crux: whether lookups must be fast now or can wait
   Example weakness: with 4 workers, each misses the same key
   Touches: app/cache.py, config.toml
   Undo cost: delete one module
-  Combines with: defer — an LRU now, a look again at a million rows
 ```
 
 A section with only the three fields reads, checks and renders exactly as before, and its brief
@@ -79,15 +79,15 @@ the crux and each fact an option has after its three fields, always in the order
 
 A section with a `Crux:` line or a `- <word>: …` bullet is read as lens format; any other is the
 numbered list, read and checked as before. The options come back in lens order whatever order they
-were written in, so an old `Chosen: <N>` counts in that order; a human now chooses by lens name
-(one, or several to combine them). `ergon check` fails a lens-format section with recommendation
+were written in, so an old `Chosen: <N>` counts in that order; a human now chooses by lens name.
+`ergon check` fails a lens-format section with recommendation
 wording (`recommend`, `recommended`, `preferred` or `best`, as whole words in any case, in the crux,
 its `Settled by:` or any option, fact fields included), an unknown or repeated lens, a missing or
 empty approach or field, a fact field or `Settled by:` written with no text, a
-`Size:`/`Complexity:`/`Uncertainty:`/`Reuse:` that doesn't start with its measure, a `Combines
+`Size:`/`Complexity:`/`Uncertainty:`/`Reuse:` that doesn't start with its measure, an old `Combines
 with:` naming a lens the section has no option for, an option under half the median option's length,
 a missing or empty `Crux:` (or more than one), fewer than 2 or more than 4 options, or numbered
 items mixed in. `ergon show`, `ergon review`, `review -i`, `/review` and `/t/T-NNN` print the crux
-and each option's fields in lens order, mark every chosen lens (a combination marks each) and none
+and each option's fields in lens order, mark every chosen lens and none
 recommended; `show` and `review -i` print the file with its `## Options` section replaced by that
 rendering.

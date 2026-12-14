@@ -165,7 +165,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     checks at that layer as `options` (objects with `lens`, `approach`, `optimizes_for`, `gives_up`,
     `regret_if`, and optional fact keys in snake case: `example_strength`, `example_weakness`,
     `touches`, `tier_fit`, `leaves_behind`, `undo_cost`, `upgrade_path`, `assumes`, `checked`,
-    `precedent`, `you_ll_notice`, `done_when_changes`, `combines_with`; one per lens, none
+    `precedent`, `you_ll_notice`, `done_when_changes`; one per lens, none
     recommended; a set that fails the lens checks is left out of the task with a Notes line), a
     title, a tier and touches. A new task writes a valid set (trimmed, capped at 4) as its
     lens-format `## Options` in lens order, so approving it waits on `ergon choose`; a class with

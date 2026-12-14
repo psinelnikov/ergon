@@ -226,21 +226,22 @@ class TestLearn(Project):
         or null ones are left out; the prompt names every key."""
         opts = [dict(o) for o in self.LENS_OPTS]
         opts[1].update(assumes="every handler is in Python", checked="the incidents' patches are all .py",
-                       you_ll_notice="ruff fails on `except:`", combines_with="durable — the rule now, the test later",
+                       you_ll_notice="ruff fails on `except:`", combines_with="durable — the rule now, the test later",  # retired: dropped
                        touches="", precedent=None)
         self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C, crux=self.CRUX, options=opts,
                                                             settled_by="whether the mistake takes another shape")))
         body = self.fields("T-004")["_body"]
         self.assertIn(f"Crux: {self.CRUX}\n  Settled by: whether the mistake takes another shape\n- minimal:", body)
         self.assertIn("  Regret if: the swallowing takes another shape\n  Assumes: every handler is in Python\n"
-                      "  Checked: the incidents' patches are all .py\n  You'll notice: ruff fails on `except:`\n"
-                      "  Combines with: durable — the rule now, the test later\n- durable:", body)
+                      "  Checked: the incidents' patches are all .py\n  You'll notice: ruff fails on `except:`\n- durable:", body)
+        self.assertNotIn("Combines with", body)
         self.assertNotIn("Touches:", body.partition("## Options")[2])
         self.assertNotIn("Precedent:", body)
         self.ergon("check")
         [prompt] = self.prompts()
         from ergon import tasks as T
-        for label in [label for _, label in T.FACT_FIELDS]:
+        self.assertNotIn("combines_with", prompt)
+        for label in [label for _, label in T.FILED_FACT_FIELDS]:
             self.assertIn('"' + re.sub(r"\W+", "_", label.lower()).strip("_") + '"', prompt)
         self.assertIn('"settled_by"', prompt)
 
@@ -457,20 +458,19 @@ class TestOptions(Project):
         self.assertNotEqual(r.returncode, 0)  # nothing left to approve
 
         # on a still-proposed task that already has a choice (a first approver's of two, or one
-        # written by hand), choosing again replaces the line; --own writes the human's own text
+        # written by hand), choosing again replaces the line
         self.new_feature("a", "b")  # T-002
         g = self.task_file("T-002")
         g.write_text(g.read_text().replace("## Options\n", f"## Options\nChosen: 1 by Tester {today()}\n"))
         before = ergon.tasks.brief_digest(ergon.tasks.parse(g))
-        r = self.choose("T-002", "--own", "a file cache, keyed by path")
+        r = self.choose("T-002", "2")
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = self.options_text("T-002").splitlines()
-        self.assertIn(lines[0], stamped("Chosen: own by Tester {day} — a file cache, keyed by path", self.since))
+        self.assertIn(lines[0], stamped("Chosen: 2 by Tester {day}", self.since))
         self.assertEqual(sum(l.startswith("Chosen:") for l in lines), 1)
         t = ergon.tasks.parse(g)
-        self.assertEqual(ergon.tasks.options(t)[1]["text"], "a file cache, keyed by path")
         self.assertNotEqual(ergon.tasks.brief_digest(t), before)  # the choice is in what approval approves
-        self.assertEqual([x["option"] for x in history(self.root) if x["event"] == "chosen"], [2, "own"])
+        self.assertEqual([x["option"] for x in history(self.root) if x["event"] == "chosen"], [2, 2])
         self.assertEqual(self.status("T-002"), "ready")
 
         # not confirmed: nothing written, nothing approved
@@ -626,6 +626,8 @@ class TestOptions(Project):
         self.assertIn("the crux's `Settled by:` uses recommendation wording (preferred)", err)
         err = self.refused(*c, "--option", a + " | Checked:", "--option", b)
         self.assertIn("`Checked:` with no text", err)
+        err = self.refused(*c, "--option", a + " | Combines with: durable — both", "--option", b)  # T-706
+        self.assertIn("the minimal option has `Combines with:`, which is no longer filed", err)
 
     def test_new_task_in_agent_shell_needs_options_for_a_feature(self):
         agent = self.agent()
@@ -991,8 +993,12 @@ class TestLensOptions(Project):
         size = lambda e: len(" ".join(e.fields().values()))
         self.assertGreater(size(minimal), 3 * size(durable))  # counting the facts would flag durable as short
         minimal = ergon.tasks.LensOption(**dict(minimal.fields(), combines_with="durable — both"))
-        self.assertEqual(ergon.tasks.lens_problems(crux, [minimal, durable], root=self.root), [])
-        self.assertEqual(ergon.tasks.lens_problems(crux, [durable, minimal], root=self.root), [])
+        for pair in ([minimal, durable], [durable, minimal]):
+            self.assertEqual(ergon.tasks.lens_problems(crux, pair, root=self.root, filing=False), [])
+            # T-706: the same field is refused when the options are filed
+            self.assertEqual(ergon.tasks.lens_problems(crux, pair, root=self.root), [
+                "the minimal option has `Combines with:`, which is no longer filed: a human chooses one option, "
+                "so leave the line out"])
 
     def test_fact_field_problems(self):
         facts = self.FACTS
@@ -1040,7 +1046,8 @@ class TestLensOptions(Project):
             with self.subTest(ok):
                 section = facts.replace("Combines with: defer — an LRU now, and a look again at a million rows",
                                         f"Combines with: {ok}")
-                self.assertEqual(ergon.tasks.lens_problems(*ergon.tasks.parse_lens(section), root=self.root), [])
+                self.assertEqual(ergon.tasks.lens_problems(*ergon.tasks.parse_lens(section), root=self.root,
+                                                           filing=False), [])
 
     def test_chosen_counts_in_lens_order(self):
         f = self.task("Chosen: 3 by Tester 2026-11-22\n" + self.LENS)
@@ -1196,7 +1203,7 @@ class TestCheckedCheck(Project):
 
 
 class TestLensChoose(Project):
-    """E-009 / T-253: `ergon choose T-NNN <lens> [<lens> ...]` records one lens option or a combination."""
+    """E-009 / T-253 / T-706: `ergon choose T-NNN <lens>` records exactly one lens option."""
     human, agent, choose, approve, options_text = (TestOptions.human, TestOptions.agent, TestOptions.choose,
                                                    TestOptions.approve, TestOptions.options_text)
     OPERATOR = textwrap.dedent("""\
@@ -1206,7 +1213,7 @@ class TestLensChoose(Project):
           Regret if: nobody ever reads the status output and the flag stays on
         """)
     NUMBERED = "1. an LRU\n2. a redis cache\n"
-    BUILDS = "the minimal LRU, behind the operator's flag and hit-rate line"
+    COMBO = "Chosen: minimal + operator by Me 2026-01-01 — the LRU behind the flag"  # a line from before T-706
 
     def lens_task(self, section=None, tid="T-001", flags=()):
         if not list((self.root / "tasks").rglob(f"{tid}-*.md")):
@@ -1220,36 +1227,27 @@ class TestLensChoose(Project):
     def rows(self):
         return [x for x in history(self.root) if x["event"] == "chosen"]
 
-    def test_choose_writes_a_combination_in_lens_order_and_a_row(self):
+    def test_choose_writes_one_lens_and_a_row(self):
         f = self.lens_task(flags=("--touches", "ergon/a.py,ergon/b.py"))
         f.write_text(f.read_text().replace("tier: sonnet\n", "tier: sonnet\naccept: yes\n"))
         fields = lambda: {k: ergon.tasks.parse(f).get(k) for k in ("tier", "touches", "accept", "approved", "status")}
         before = fields()
-        self.assertIn("`ergon choose T-001 <lens> [<lens> ...]`", self.ergon("show", "T-001").stdout)
-        r = self.choose("T-001", "operator", "minimal", inp=self.BUILDS + "\ny\n")
+        self.assertIn("`ergon choose T-001 <lens>`", self.ergon("show", "T-001").stdout)
+        r = self.choose("T-001", "Operator")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("minimal + operator: a combination. What does it build", r.stdout)
-        self.assertIn("choice: minimal + operator\n  minimal: an in-memory LRU", r.stdout)
-        self.assertIn("\n  combined: " + self.BUILDS, r.stdout)
+        self.assertIn("choice: operator\n  operator: a cache behind a flag", r.stdout)
         self.assertIn("A choice steers only", r.stdout)
         self.assertIn(self.options_text("T-001").splitlines()[0],
-                      stamped("Chosen: minimal + operator by Tester {day} — " + self.BUILDS, self.since))
+                      stamped("Chosen: operator by Tester {day}", self.since))
         t = ergon.tasks.parse(f)
         _, chosen = ergon.tasks.options(t)
-        self.assertEqual((chosen["option"], chosen["lenses"]), ("minimal + operator", ["minimal", "operator"]))
-        text = ("minimal: an in-memory LRU inside each worker process, sized by config + "
-                "operator: a cache behind a flag with a hit-rate line in the status output")
-        self.assertEqual(chosen["text"], text)
-        self.assertEqual(chosen["builds"], self.BUILDS)
-        self.assertEqual([(x["option"], x["text"], x["options"], x["builds"]) for x in self.rows()],
-                         [("minimal + operator", text, ["minimal", "operator"], self.BUILDS)])
+        self.assertEqual((chosen["option"], chosen["lenses"]), ("operator", ["operator"]))
+        text = "operator: a cache behind a flag with a hit-rate line in the status output"
+        self.assertEqual([(x["option"], x["text"], x["options"]) for x in self.rows()],
+                         [("operator", text, ["operator"])])
+        self.assertNotIn("builds", self.rows()[0])
         self.assertEqual(ergon.tasks.options_problems(t), [])
         self.assertIsNone(ergon.tasks.choice_problem(t))
-        out = self.ergon("show", "T-001").stdout
-        self.assertIn("1. minimal: an in-memory LRU inside each worker process, sized by config  (chosen)", out)
-        self.assertIn("combined: " + self.BUILDS + "  (chosen)", out)
-        self.assertIn("4. defer: build nothing now", out)
-        self.assertNotIn("4. defer: build nothing now and look again when the table passes a million rows  (chosen)", out)
 
         # choosing approved it: status and approved: change, tier, touches: and accept: do not
         after = fields()
@@ -1259,57 +1257,45 @@ class TestLensChoose(Project):
         self.assertNotEqual(self.approve("T-001").returncode, 0)  # nothing left to approve
 
         # `c` in review -i writes the choice but does not approve: T-002 stays proposed, and the
-        # CLI's choose then replaces the combination and approves it
+        # CLI's choose then replaces the choice and approves it
         self.lens_task(tid="T-002")
-        r = self.ergon("review", "-i", inp="c\nminimal operator\n" + self.BUILDS + "\ny\ns\n", env=self.human(),
-                       check=False)
+        r = self.ergon("review", "-i", inp="c\nminimal\ny\ns\n", env=self.human(), check=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.status("T-002"), "proposed")
         self.assertTrue(any(s in self.options_text("T-002")
-                            for s in stamped("Chosen: minimal + operator by Tester {day} — " + self.BUILDS, self.since)))
+                            for s in stamped("Chosen: minimal by Tester {day}", self.since)))
         r = self.choose("T-002", "Durable")
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = self.options_text("T-002").splitlines()
         self.assertIn(lines[0], stamped("Chosen: durable by Tester {day}", self.since))
         self.assertEqual(sum(l.startswith("Chosen:") for l in lines), 1)
         self.assertEqual(self.rows()[-1]["options"], ["durable"])
-        self.assertEqual(self.rows()[-1]["option"], "durable")
         self.assertEqual(self.status("T-002"), "ready")
-        # --own on a lens section: as before, no options
-        self.lens_task(tid="T-003")
-        self.assertEqual(self.choose("T-003", "--own", "a file cache").returncode, 0)
-        self.assertNotIn("options", self.rows()[-1])
-
         self.ergon("check")
 
     def test_choose_refusals(self):
-        f = self.lens_task()
+        self.lens_task()
         self.lens_task(self.NUMBERED, tid="T-002")
         text = {tid: self.task_file(tid).read_text() for tid in ("T-001", "T-002")}
+        one = "name one option (one of minimal, durable, operator, defer), or ask the agent to rewrite the options"
         cases = [
             (("T-001", "minimal"), self.agent(), "agent shell"),
             (("T-001", "fancy"), None, "the section has no fancy option (its lenses: minimal, durable, operator, defer)"),
             (("T-001", "risk"), None, "the section has no risk option"),
-            (("T-001", "minimal", "operator", "Minimal"), None, "it names the minimal lens more than once"),
+            (("T-001", "minimal", "operator"), None, one),
+            (("T-001", "minimal", "minimal"), None, one),
+            (("T-001", "minimal+operator"), None, one),
             (("T-001", "2"), None, "its options are lens options, chosen by name, not number"),
-            (("T-001", "minimal", "2"), None, "chosen by name, not number"),
-            (("T-001", "minimal", "--own", "mine"), None, "not both"),
+            (("T-001", "--own", "mine"), None, "unrecognized arguments: --own"),
             (("T-002", "minimal"), None, "its options are a numbered list, chosen by number, not lens"),
-            (("T-002", "1", "2"), None, "pick one option from 1 to 2"),
+            (("T-002", "1", "2"), None, "name one option (one number from 1 to 2)"),
+            (("T-002", "3"), None, "name one option (one number from 1 to 2)"),
         ]
         for args, env, want in cases:
             with self.subTest(args):
                 r = self.choose(*args, env=env)
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn(want, r.stderr)
-        self.assertEqual({tid: self.task_file(tid).read_text() for tid in ("T-001", "T-002")}, text)
-        self.assertEqual(self.rows(), [])
-        # T-401: a combination asks what it builds; no answer refuses it, writing nothing
-        r = self.choose("T-001", "minimal", "operator", inp="\n")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("a combination needs what it builds", r.stderr)
-        r = self.ergon("review", "-i", inp="c\nminimal operator\n\nq\n", env=self.human(), check=False)
-        self.assertIn("a combination needs what it builds", r.stdout + r.stderr)
         self.assertEqual({tid: self.task_file(tid).read_text() for tid in ("T-001", "T-002")}, text)
         self.assertEqual(self.rows(), [])
         self.assertEqual(self.status("T-001"), "proposed")
@@ -1358,10 +1344,7 @@ class TestLensChoose(Project):
         t = {"id": "T-009", "status": "done",
              "_body": "## What\nx\n\n## Options\nChosen: minimal + operator by P S 2026-11-20\n" + lens}
         self.assertEqual(ergon.tasks.options_problems(t), [])
-        # chosen_line writes lenses in lens order, a combination with what it builds
-        self.assertEqual(ergon.tasks.chosen_line(["operator", "minimal"], "A B", "2026-11-22", "the pair"),
-                         "Chosen: minimal + operator by A B 2026-11-22 — the pair")
-        self.assertEqual(ergon.tasks.chosen_line(["operator"], "A B", "2026-11-22", "x"),
+        self.assertEqual(ergon.tasks.chosen_line("operator", "A B", "2026-11-22"),
                          "Chosen: operator by A B 2026-11-22")
         self.assertEqual(ergon.tasks.chosen_line(2, "A B", "2026-11-22"), "Chosen: 2 by A B 2026-11-22")
         # check names the problem on a task file
@@ -1370,46 +1353,46 @@ class TestLensChoose(Project):
                       self.ergon("check", check=False).stdout)
 
     def test_guard_refuses_agent_edits_of_a_combination_line(self):
-        f = self.lens_task()
+        f = self.lens_task(self.COMBO + "\n" + TestLensOptions.LENS + self.OPERATOR)
         p = str(f)
-        combo = "Chosen: minimal + operator by Me 2026-01-01\n"
-        self.assertIn("ergon choose", self.guard("Edit", {"file_path": p, "old_string": "## Options\n",
-                                                          "new_string": "## Options\n" + combo}))
-        self.assertEqual(self.choose("T-001", "minimal", "operator", inp="the pair\ny\n").returncode, 0)
-        line = self.options_text("T-001").splitlines()[0]
-        self.assertIn(line, stamped("Chosen: minimal + operator by Tester {day} — the pair", self.since))
-        for new in (line.replace("the pair", "something else"), line.replace("operator", "durable"), line.replace(" + operator", ""),
-                    line.replace("minimal + operator", "minimal + durable + operator")):
+        line = self.COMBO
+        for new in (line.replace("the LRU", "something else"), line.replace("operator", "durable"),
+                    line.replace(" + operator", ""), line.replace("minimal + operator", "minimal + durable + operator")):
             self.assertIn("ergon choose", self.guard("Edit", {"file_path": p, "old_string": line, "new_string": new}), new)
         self.assertIsNone(self.guard("Edit", {"file_path": p, "old_string": "## What\n", "new_string": "## What\nmore\n"}))
-        self.assertIn("human-only", self.guard("Bash", {"command": "ergon choose T-001 operator minimal"}))
+        self.assertIn("human-only", self.guard("Bash", {"command": "ergon choose T-001 operator"}))
 
-    def test_prompt_and_review_interactive_take_lens_names(self):
-        self.lens_task()
+    def test_prompt_and_review_interactive_take_one_lens(self):
+        f = self.lens_task()
+        text = f.read_text()
         r = self.choose("T-001", inp="2\n")
         self.assertIn("chosen by name, not number", r.stderr)
-        r = self.choose("T-001", inp="operator, minimal\nthe pair\ny\n")
+        for got in ("operator, minimal", "operator minimal", "a file cache", "cache"):
+            with self.subTest(got):
+                r = self.choose("T-001", inp=got + "\ny\n")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("ask the agent to rewrite the options" if " " in got else "no cache option", r.stderr)
+        r = self.ergon("review", "-i", inp="c\nminimal operator\nq\n", env=self.human(), check=False)
+        self.assertIn("name one option", r.stdout + r.stderr)
+        self.assertEqual(f.read_text(), text)
+        self.assertEqual(self.rows(), [])
+        r = self.choose("T-001", inp="operator\ny\n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("choice (minimal, durable, operator, defer: one lens, or several to combine them", r.stdout)
-        self.assertIn(self.options_text("T-001").splitlines()[0],
-                      stamped("Chosen: minimal + operator by Tester {day} — the pair", self.since))
+        self.assertIn("choice (one of minimal, durable, operator, defer)", r.stdout)
         self.assertEqual(self.status("T-001"), "ready")  # choosing approved it
         self.lens_task(tid="T-002")
-        # T-002: a refused (no choice yet); c, two lens names, confirm; a approves
-        r = self.ergon("review", "-i", inp="a\nc\ndurable defer\nthe pair\ny\na\n", env=self.human(), check=False)
+        # T-002: a refused (no choice yet); c, one lens name, confirm; a approves
+        r = self.ergon("review", "-i", inp="a\nc\ndefer\ny\na\n", env=self.human(), check=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertTrue(any(s in self.options_text("T-002")
-                            for s in stamped("Chosen: durable + defer by Tester {day} — the pair", self.since)))
-        self.assertEqual(self.rows()[-1]["options"], ["durable", "defer"])
+        self.assertEqual(self.rows()[-1]["options"], ["defer"])
         self.assertEqual(self.status("T-002"), "ready")
 
-    def test_help_describes_combinations(self):
-        h = self.ergon("choose", "-h").stdout
-        self.assertIn("LENS|N", h)
-        self.assertIn("combine", h)
-        self.assertIn("asks what the combination builds", " ".join(h.split()))
-        self.assertNotIn("distinct part", h)
+    def test_help_describes_one_choice(self):
+        h = " ".join(self.ergon("choose", "-h").stdout.split())
         top = " ".join(self.ergon("-h").stdout.split())
-        self.assertIn("Chosen: minimal +", top)
-        self.assertIn("asks what the combination builds", top)
-        self.assertNotIn("distinct part", top)
+        self.assertIn("LENS|N", h)
+        self.assertIn("exactly one", h)
+        self.assertIn("ergon choose ID LENS | N", top)
+        for text in (h, top):
+            self.assertNotIn("--own", text)
+            self.assertNotIn("combin", text.lower())

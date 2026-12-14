@@ -151,24 +151,22 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   a feature states the invariants its change relies on, in the code or its tests. An option's
   optional fact fields (`Size`, `Complexity`, `Uncertainty`, `Reuse`, `Example strength`, `Example
   weakness`, `Touches`, `Tier fit`, `Leaves behind`, `Undo cost`, `Upgrade path`, `Assumes`,
-  `Checked`, `Precedent`, `You'll notice`, `Done when changes`, `Combines with`) go after its fourth
+  `Checked`, `Precedent`, `You'll notice`, `Done when changes`) go after its fourth
   part as `| <Label>: <text>` parts, in any order and any left out, e.g. `--option "minimal: … | … |
   … | … | Assumes: one worker | Touches: ergon/serve.py"`; the crux's `Settled by:` goes the same
   way, `--crux "<what the choice turns on> | Settled by: <fact>"`. A bugfix, refactor or chore needs
   none, and outside an agent shell plain `--option "<approach>"` text writes an unmarked numbered
-  list. A human picks lens options by name, one lens or several to combine them (`ergon choose T-NNN
-  operator minimal` asks what the combination builds and writes `Chosen: minimal + operator by
-  <name> <date> — <what it builds>`, lenses in lens order: the worker builds that text, since the
-  named options can contradict on the crux's own axis; no answer refuses the pick and writes
-  nothing), a numbered list by exactly one number (`ergon choose T-NNN <N>`), or `ergon choose T-NNN --own "<text>"` for an
-  approach of their own (`ergon choose T-NNN` alone offers the options and takes lens names, a
-  number or their own words, as `c` in `review -i` does). It refuses an unknown or repeated lens, a
+  list. A human picks exactly one option: a lens
+  option by name (`ergon choose T-NNN operator` writes `Chosen: operator by <name> <date>`), a
+  numbered one by number (`ergon choose T-NNN <N>`). `ergon choose T-NNN` alone offers the options
+  and takes one lens or number, as `c` in `review -i` does. When no option fits, the human asks the
+  agent to rewrite the options, then chooses. It refuses an unknown or repeated lens, a
   lens on a numbered list and a number on lens options. It is gated like `approve`: it refuses
   inside agent shells, prints the options and asks for confirmation, and the guard refuses it from a
   tool call. It works on a `proposed` task with an `## Options` section only. It writes (or
-  replaces) `Chosen: <lens>[ + <lens> ...] by <name> <date>`, `Chosen: <N> by <name> <date>` or
-  `Chosen: own by <name> <date> — <text>` as the section's first line and records a `chosen` history
-  row (`option`, `text`, and for a lens choice `options`, the list of lenses). A confirmed choice
+  replaces) `Chosen: <lens> by <name> <date>` or `Chosen: <N> by <name> <date>` as the section's
+  first line and records a `chosen` history
+  row (`option`, `text`, and for a lens choice `options`, a list of that one lens). A confirmed choice
   also approves the task, as `ergon approve` would (in `review -i`, `c` writes the choice and `a`
   approves). `ergon approve` and `review -i`'s approve refuse a task whose `## Options` has no
   `Chosen:` line and name `ergon choose`; a task with no `## Options` section is approved as before.
