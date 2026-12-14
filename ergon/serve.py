@@ -16,14 +16,17 @@ Standard library only: a ThreadingHTTPServer that renders HTML with its CSS and 
                Then its replay timeline: a lane per task, a bar per phase from the journal,
                human waits hatched, a cost overlay, and a replay player (inline SVG, no libraries);
                its planned architecture before and after (the newest `ergon arch` file, drawn
-               inline; the file itself is never served), as /review's per-epic sections show it too
+               inline; the file itself is never served), as /review's per-epic sections show it too,
+               and under Flow its diagrams (the newest `ergon diagram` file, drawn inline)
   /t/T-NNN     one task: its brief, frontmatter, every run and review from the history
                journal, the decisions its workers made without asking (DECIDED lines), transcript
                usage, links to the raw logs, `claude --resume` commands,
                and (with a concept map) the tasks it relates to, as `ergon related` lists them;
                for a task that changes something visible, its planned result (the newest
                `ergon mock` file, drawn escaped; /review's card folds it; the file is never served;
-               a task with lens options gets each option's mock in its option's column)
+               a task with lens options gets each option's mock in its option's column);
+               its flow diagrams (the newest `ergon diagram` file; /review's card folds them),
+               marked stale once the brief changed
   /runs/NAME   one file directly inside <state>/runs/, as plain text
   /runs/breakdown/NAME   an epic breakdown's log (listed on the epic page)
   /runs/T-NNN-evidence/NAME   a worker's evidence file (images by type, the rest plain text)
@@ -935,6 +938,9 @@ def epic_page(eid, nonce, now=None):
     b = [f'<div class=top><a href="/">← board</a><span class=crumb>{esc(_config.HOME.name)}</span></div>',
          f'<h1>{esc(eid)} {esc(e.get("title"))}</h1>', epic_file_block(e, tasks), epic_tasks(eid, tasks),
          epic_quiz(eid, tasks), epic_dep_map(eid, tasks), f'<h2>Architecture</h2>{arch_block(eid, e, tasks)}']
+    flow = diagram_block(dict(e, id=eid), tasks, page_open=True)
+    if flow:
+        b.append(f"<h2>Flow</h2>{flow}")
     scripts = ("serve.js", "epic.js")  # each does nothing on a page without its own elements
     jb = journal_block(eid, tasks) + breakdown_block(eid, e)
     if not tl["lanes"]:
@@ -1170,6 +1176,9 @@ def task_page(tid, nonce):
     b.append(f'<h2>Brief</h2><div class=brief>{markdown(no_options(t["_body"]), tasks)}</div>')
     b.append(options_html(t, page_open=True))
     b.append(mock_block(t, page_open=True))
+    flow = diagram_block(t, tasks, page_open=True)
+    if flow:
+        b.append(f"<h2>Flow</h2>{flow}")
 
     # totals
     cost = 0.0
@@ -1568,6 +1577,7 @@ def epic_maps(proposed, tasks, epics, flagged, cmap=None):
         label = "the proposed tasks with no epic" if k is None else f"the proposed tasks of {k}"
         if k in epics:
             h.append(arch_block(k, epics[k], tasks))
+            h.append(diagram_block(dict(epics[k], id=k), tasks, page_open=True))
         h.append(f"<div class=mapwrap>{dep_map(ts, tasks, flagged, label, cmap)}</div>")
     return "".join(h)
 
@@ -2037,6 +2047,38 @@ def mock_block(t, page_open):
             f'<div class=mockbody>{mock_nodes(body.get("nodes"))}</div></details>')
 
 
+def diagram_block(item, tasks, page_open):
+    """Task or epic `item`'s flow diagrams from the newest valid `ergon diagram` file
+    (diagram.latest_diagram), drawn with diagram_svg in a `<details>`: open when page_open, else
+    closed with "Flow" in its summary, as a /review card wants. A stale file is still drawn, with a
+    stale mark in the summary and a note. With no file, a muted line naming `ergon diagram <ID>` for
+    a proposed task or a proposed or open epic, and "" for any other item. The caller adds the
+    heading. Serve only reads the file; it never serves it or runs anything."""
+    from . import diagram as _diagram  # diagram imports serve, so not at module level
+    iid = esc(item["id"])
+    label = "" if page_open else "<b>Flow</b>: "
+    _, d = _diagram.latest_diagram(item["id"])
+    if not d:
+        wanted = _concepts.ARCH_OPEN if _tasks.is_epic(item) else (_diagram.OPEN,)
+        if item.get("status") not in wanted:
+            return ""
+        return f'<p class="muted diagrams">{label}no diagram yet: <code>ergon diagram {iid}</code></p>'
+    stale = _diagram.diagram_stale(item, tasks, d)
+    when = f'{esc(d.get("generated"))} by {esc(d.get("model"))}'
+    summary = (("diagrams" if page_open else "<b>Flow</b>") + f' <span class=muted>· generated {when}</span>'
+               + (' <span class=mstale>stale</span>' if stale else ""))
+    what = "the epic's brief or its tasks' briefs" if _tasks.is_epic(item) else "the brief"
+    note = (f'<p class="muted mstale-note">stale: {what} changed since this diagram was generated {when}; '
+            f'<code>ergon diagram {iid}</code> draws it again</p>' if stale else "")
+    if not d["change"]:
+        body = f'<p class=muted>the work plans no behaviour change <span class=muted>(generated {when})</span></p>'
+    else:
+        body = "".join(f'<figure><figcaption>{esc(x["title"])}</figcaption><div class=mapwrap>{diagram_svg(x)}</div>'
+                       "</figure>" for x in d["diagrams"])
+        body += '<p class=legend><b>+</b> added <b>\u2212</b> removed <b>~</b> changed</p>'
+    return f'<details class=diagrams{" open" if page_open else ""}><summary>{summary}</summary>{note}{body}</details>'
+
+
 def change_row(t, mapstate):
     """The card's `change` row: touch_map, or the muted note review_map gave, or a note for no touches."""
     cmap, note = mapstate
@@ -2087,7 +2129,7 @@ def review_card(t, tasks, found, mapstate=None, store=None):
             + change_row(t, mapstate or review_map())
             + (f'<tr><th>epic</th><td><a href="/e/{esc(t["epic"])}">{esc(t["epic"])}</a></td></tr>' if t.get("epic") else "")
             + (f'<tr><th>source</th><td class=why>{link_ids(esc(t["source"]), tasks)}</td></tr>' if t.get("source") else "")
-            + f'</tbody></table></div><div class=brief>{brief}</div>{restate_html(t, store)}{options_html(t)}{mock_block(t, page_open=False)}</section>')
+            + f'</tbody></table></div><div class=brief>{brief}</div>{restate_html(t, store)}{options_html(t)}{mock_block(t, page_open=False)}{diagram_block(t, tasks, page_open=False)}</section>')
 
 
 def quiz_html(tasks):

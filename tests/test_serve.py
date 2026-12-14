@@ -2257,6 +2257,112 @@ class TestSequenceSvg(unittest.TestCase):
         self.assertEqual(S.diagram_svg(d), "")
 
 
+class TestDiagramBlock(ServeFixture):
+    """T-676: the newest `ergon diagram` file of a task or epic on /t/T-NNN, /e/E-NNN and /review,
+    marked stale once the brief changed, with no claude call or subprocess."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = self.runs / "diagram"
+
+    def items(self):
+        from ergon import tasks as T
+        return {t["id"]: t for t in (T.parse(f) for f in (self.root / "tasks").rglob("T-*.md"))}
+
+    def epic(self):
+        from ergon import tasks as T
+        return T.parse(next((self.root / "tasks").rglob("EPIC.md")))
+
+    def write(self, iid, change=True, title="the flow", stamp_="20261127-120000", digest=None):
+        from ergon import diagram as D
+        tasks = self.items()
+        item = self.epic() if iid.startswith("E-") else tasks[iid]
+        self.dir.mkdir(parents=True, exist_ok=True)
+        path = self.dir / f"{iid}-{stamp_}.json"
+        path.write_text(json.dumps(
+            {"id": iid, "hash": digest or D.diagram_hash(item, tasks), "generated": "2026-11-27T12:00:00+00:00",
+             "model": "sonnet", "cost": 0.1, "format": D.FORMAT, "change": change,
+             "diagrams": [_flow(title=title)] if change else []}))
+        return path
+
+    def card(self, page):
+        return page.split('<section class=card id="T-004">')[1].split("</section>")[0]
+
+    def flow(self, page):
+        return page.split("<h2>Flow</h2>")[1].split("</details>")[0]
+
+    def edit_brief(self):
+        f = self.task_file("T-004")
+        f.write_text(f.read_text().replace("## What\n", "## What\nAnother line.\n", 1))
+
+    def test_current_then_stale_on_task_page_and_review_card(self):
+        self.write("T-004")
+        sec = self.flow(self.req("GET", "/t/T-004")[2])
+        self.assertTrue(sec.startswith("<details class=diagrams open><summary>diagrams "), sec[:80])
+        for want in ('<svg class="diagram flowchart"', "<figcaption>the flow</figcaption>",
+                     "<b>+</b> added <b>\u2212</b> removed <b>~</b> changed"):
+            self.assertIn(want, sec)
+        self.assertNotIn("stale", sec)
+        card = self.card(self.req("GET", "/review")[2])
+        self.assertIn("<details class=diagrams><summary><b>Flow</b>", card)
+        self.edit_brief()
+        for p in (self.flow(self.req("GET", "/t/T-004")[2]), self.card(self.req("GET", "/review")[2])):
+            d = p.split("<details class=diagrams")[1]
+            self.assertIn("<span class=mstale>stale</span></summary>", d)
+            self.assertIn("<code>ergon diagram T-004</code> draws it again", d)
+            self.assertIn('<svg class="diagram flowchart"', d)
+
+    def test_missing_names_the_command_only_for_open_items(self):
+        line = 'no diagram yet: <code>ergon diagram T-004</code>'
+        self.assertIn(line, self.flow(self.req("GET", "/t/T-004")[2]))
+        self.assertIn(line, self.card(self.req("GET", "/review")[2]))
+        self.assertIn('no diagram yet: <code>ergon diagram E-001</code>', self.flow(self.req("GET", "/e/E-001")[2]))
+        self.assertNotIn("<h2>Flow</h2>", self.req("GET", "/t/T-001")[2])  # done, no file
+
+    def test_epic_page_and_review_map(self):
+        self.write("E-001")
+        page = self.req("GET", "/e/E-001")[2]
+        self.assertLess(page.index("<h2>Architecture</h2>"), page.index("<h2>Flow</h2>"))
+        self.assertIn('<svg class="diagram flowchart"', self.flow(page))
+        review = self.req("GET", "/review")[2]
+        self.assertIn('<svg class="diagram flowchart"', review)
+        self.assertNotIn("<span class=mstale>stale</span>", self.flow(page) + review)
+        self.edit_brief()
+        for p in (self.flow(self.req("GET", "/e/E-001")[2]), self.req("GET", "/review")[2]):
+            self.assertIn("stale: the epic's brief or its tasks' briefs changed", p)
+            self.assertIn("<code>ergon diagram E-001</code> draws it again", p)
+        self.write("E-001", change=False, stamp_="20261128-120000")
+        sec = self.flow(self.req("GET", "/e/E-001")[2])
+        self.assertIn("the work plans no behaviour change", sec)
+        self.assertIn("2026-11-27T12:00:00+00:00 by sonnet", sec)
+        self.assertNotIn("<svg", sec)
+
+    def test_invalid_and_symlinked_newest_files_are_skipped(self):
+        self.write("T-004", title="the good one")
+        other = self.write("T-004", title="the linked one", stamp_="20261126-120000")
+        (self.dir / "T-004-20261129-120000.json").write_text("{not json")
+        other.rename(self.dir / "elsewhere.json")
+        os.symlink(self.dir / "elsewhere.json", self.dir / "T-004-20261128-120000.json")
+        sec = self.flow(self.req("GET", "/t/T-004")[2])
+        self.assertIn("the good one", sec)
+        self.assertNotIn("the linked one", sec)
+
+    def test_render_calls_no_claude_and_no_subprocess(self):
+        from ergon import config as C, grade as G
+        self.write("T-004")
+        self.write("E-001")
+        saved = dict(vars(C))
+        self.addCleanup(vars(C).update, saved)
+        C.configure(self.root)
+        fail = mock.Mock(side_effect=AssertionError("serve ran something"))
+        with mock.patch.object(G, "call", fail), mock.patch.object(subprocess, "Popen", fail), \
+                mock.patch.object(subprocess, "run", fail), mock.patch.object(os, "system", fail):
+            pages = [S.task_page("T-004", "n"), S.epic_page("E-001", "n"), S.review_page("n")]
+        for p in pages:
+            self.assertIn('<svg class="diagram flowchart"', p)
+        fail.assert_not_called()
+
+
 class TestDiagramSvg(unittest.TestCase):
     """T-674: diagram_svg draws a flowchart or state diagram as inline SVG with no markup of its own."""
 

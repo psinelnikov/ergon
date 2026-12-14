@@ -233,6 +233,9 @@ details.mock { margin: 8px 0; }
 details.mock > summary { cursor: pointer; overflow-wrap: anywhere; }
 .mstale { color: var(--warn); font-weight: 600; }
 p.mstale-note { color: var(--warn); }
+details.diagrams { margin: 8px 0; }
+details.diagrams > summary { cursor: pointer; overflow-wrap: anywhere; }
+details.diagrams figure { margin: 8px 0; }
 .mockbody { border: 1px dashed var(--line); border-radius: 8px; padding: 6px 12px; margin-top: 6px; overflow-x: auto; }
 .mockbody .mh { font-weight: 600; margin: 0.6em 0 0.2em; overflow-wrap: anywhere; }
 .mockbody .mh1 { font-size: 1.15em; }
