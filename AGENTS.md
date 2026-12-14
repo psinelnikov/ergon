@@ -2,7 +2,7 @@
 
 ## Workflow
 
-Every request for a change in this repo gets a task filed first (`ergon new task`), and the task must be approved (the `approved:` field) before the change is made. Do not implement first and file after.
+Every request for a change in this repo gets a task first, filed with `ergon new task`. The task must be approved before the change is made, as its `approved:` field shows. Do not implement first and file after.
 
 ## Repo notes
 
