@@ -2170,6 +2170,93 @@ def _flow(**over):
     return d
 
 
+def _seq():
+    """A sequence diagram with every mark, a reply to the left, and a self-message."""
+    return {"kind": "sequence", "title": "the talk",
+            "actors": [{"id": "z", "text": "human", "mark": "unchanged"},
+                       {"id": "a", "text": "dispatch", "mark": "added"},
+                       {"id": "m", "text": "old hook", "mark": "removed"},
+                       {"id": "b", "text": "worker", "mark": "changed"}],
+            "messages": [{"from": "z", "to": "a", "text": "approve", "mark": "unchanged"},
+                         {"from": "a", "to": "b", "text": "start the run with a long brief", "mark": "added"},
+                         {"from": "b", "to": "b", "text": "run the tests and wait for them", "mark": "changed"},
+                         {"from": "b", "to": "z", "text": "report", "mark": "removed"}]}
+
+
+class TestSequenceSvg(unittest.TestCase):
+    """T-675: diagram_svg draws a sequence diagram as actor columns and message rows."""
+
+    def groups(self, svg):
+        return re.findall(r'<g class="(node actor|edge message)([^"]*)">(.*?)</g>', svg)
+
+    def test_same_json_same_bytes(self):
+        d = _seq()
+        one = S.diagram_svg(d)
+        self.assertTrue(one.startswith('<svg class="diagram sequence" viewBox="0 0 '))
+        self.assertEqual(one, S.diagram_svg(json.loads(json.dumps(d))))
+        self.assertEqual(one, S.diagram_svg(_seq()))
+
+    def test_given_order_and_fit(self):
+        svg = S.diagram_svg(_seq())
+        got = self.groups(svg)
+        actors = [body for kind, _, body in got if kind == "node actor"]
+        msgs = [body for kind, _, body in got if kind == "edge message"]
+        self.assertEqual([re.sub(r"<[^>]*>", "", b) for b in actors],
+                         ["human", "+ dispatch", "− old hook", "~ worker"])
+        self.assertEqual([re.sub(r"<[^>]*>", "", b) for b in msgs],
+                         ["approve", "+ start the run with a long brief",
+                          "~ run the tests and wait for them", "− report"])
+        xs = [float(re.search(r"class=life x1=([\d.]+)", b)[1]) for b in actors]
+        self.assertEqual(xs, sorted(set(xs)))
+        ys = [float(re.search(r"<text x=[\d.]+ y=([\d.]+)", b)[1]) for b in msgs]
+        self.assertEqual(ys, sorted(set(ys)))
+        # an arrow runs from the sender's lifeline to the receiver's, also to the left
+        self.assertIn(f"x1={S._dg_num(xs[3])} ", svg)
+        self.assertIn(f"x1={S._dg_num(xs[3])} y1=202 x2={S._dg_num(xs[0])} y2=202 ", msgs[3])
+        # text between two lifelines fits between them, and a self label stops before the next one
+        self.assertGreaterEqual(xs[3] - xs[1], len("+ start the run with a long brief") * S.TM_CH)
+        self.assertGreaterEqual(float(re.search(r'viewBox="0 0 (\d+)', svg)[1]) - xs[3],
+                                len("~ run the tests and wait for them") * S.TM_CH)
+
+    def test_self_message_loops(self):
+        svg = S.diagram_svg(_seq())
+        self.assertEqual(svg.count('<g class="edge message self ch-changed"><polyline class=s points="'), 1)
+        for kind, _, body in self.groups(svg):
+            self.assertEqual(body.count("<polygon class=head"), 1 if kind == "edge message" else 0)
+        # one actor with only a self-message still draws
+        d = {"kind": "sequence", "title": "t", "actors": [{"id": "a", "text": "", "mark": "unchanged"}],
+             "messages": [{"from": "a", "to": "a", "text": "", "mark": "unchanged"}]}
+        self.assertIn("<polyline", S.diagram_svg(d))
+
+    def test_marks_carry_class_and_sign(self):
+        d = _seq()
+        got = self.groups(S.diagram_svg(d))
+        signs = {"added": "+ ", "removed": "− ", "changed": "~ "}
+        self.assertEqual(len(got), 8)
+        for (_, cls, body), x in zip(got, d["actors"] + d["messages"]):
+            if x["mark"] == "unchanged":
+                self.assertNotIn("ch-", cls)
+                self.assertNotIn("class=mk", body)
+            else:
+                self.assertIn(f" ch-{x['mark']}", cls)
+                self.assertIn(f"<tspan class=mk>{signs[x['mark']]}</tspan>", body)
+
+    def test_hostile_text_escaped_and_no_markup(self):
+        bad = '<b>&"\''
+        d = _seq()
+        d["title"] = d["actors"][1]["text"] = d["messages"][1]["text"] = d["messages"][2]["text"] = bad
+        svg = S.diagram_svg(d)
+        self.assertNotIn("<b>", svg)
+        self.assertEqual(svg.count("&lt;b&gt;&amp;&quot;&#x27;"), 4)
+        self.assertEqual(set(re.findall(r"<(\w+)", svg)),
+                         {"svg", "g", "rect", "polygon", "polyline", "line", "text", "tspan"})
+        for no in ("style=", "<script", "<foreignObject", "<marker"):
+            self.assertNotIn(no, svg)
+        self.assertIsNone(re.search(r"\son\w*\s*=", svg, re.I))
+        d["messages"][0]["text"] = "<script>alert(1)</script>"  # check_reply refuses it
+        self.assertEqual(S.diagram_svg(d), "")
+
+
 class TestDiagramSvg(unittest.TestCase):
     """T-674: diagram_svg draws a flowchart or state diagram as inline SVG with no markup of its own."""
 
@@ -2255,7 +2342,8 @@ class TestDiagramSvg(unittest.TestCase):
         bad = _flow()
         bad["edges"][0]["to"] = "nowhere"
         for d in (bad, _flow(title="<script>x"), _flow(kind="pie"), {"kind": "flowchart"}, None, "x",
-                  {"kind": "sequence", "title": "t", "actors": [], "messages": []}):
+                  {"kind": "sequence", "title": "t", "actors": [], "messages": [
+                      {"from": "a", "to": "a", "text": "x", "mark": "unchanged"}]}):
             self.assertEqual(S.diagram_svg(d), "")
 
     def test_csp_unchanged(self):

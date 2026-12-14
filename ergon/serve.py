@@ -1731,6 +1731,7 @@ def arch_block(eid, e, tasks):
 
 # diagram_svg: padding, box height, diamond height, gap in a layer, gap between layers, back-edge lane, arrowhead
 DG_PAD, DG_H, DG_DH, DG_GAP, DG_ROW, DG_LANE, DG_HEAD = 12, 28, 40, 24, 44, 12, 7
+DG_LOOP = 24  # how far a self-message's loop reaches right of its lifeline
 
 
 def _dg_num(x):
@@ -1778,10 +1779,82 @@ def _dg_layers(ids, edges):
     return layer, back
 
 
+def _dg_sign(x):
+    """(class, sign) of a diagram item's mark, both "" for an unmarked one."""
+    m = x["mark"]
+    return (f" ch-{m}", f"{AR_MARK[m]} ") if m in AR_MARK else ("", "")
+
+
+def _dg_text(mk, text):
+    return (f"<tspan class=mk>{esc(mk)}</tspan>" if mk else "") + esc(text)
+
+
+def _dg_head(p, q):
+    """An arrowhead polygon at p for a line coming from q."""
+    n = ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2) ** 0.5
+    ux, uy = (p[0] - q[0]) / n, (p[1] - q[1]) / n
+    bx, by = p[0] - ux * DG_HEAD, p[1] - uy * DG_HEAD
+    pts = [p, (bx - uy * 4, by + ux * 4), (bx + uy * 4, by - ux * 4)]
+    return '<polygon class=head points="' + " ".join(f"{_dg_num(a)},{_dg_num(b)}" for a, b in pts) + '" />'
+
+
+def _dg_wrap(d, width, height, body):
+    kind = d["kind"]
+    return (f'<svg class="diagram {kind}" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+            f'role=img aria-label="{kind} diagram: {esc(d["title"])}">' + body + "</svg>")
+
+
+def _dg_sequence(d):
+    """diagram_svg for a checked sequence diagram. Actors are columns in `actors` order, and messages
+    are rows in `messages` order. A column is as wide as its header and the text of each message
+    that starts or ends there. So the text between two lifelines fits between them. A self-message
+    label starts at its lifeline, so it counts twice. A label that spans more columns crosses the
+    lifelines between."""
+    actors, messages = d["actors"], d["messages"]
+    box, col = {}, {}  # id: header box width, column width
+    for x in actors:
+        box[x["id"]] = round(len(_dg_sign(x)[1] + x["text"]) * TM_CH) + 20
+        col[x["id"]] = box[x["id"]] + DG_GAP
+    for m in messages:
+        tw = round(len(_dg_sign(m)[1] + m["text"]) * TM_CH)
+        need = max(2 * tw, 2 * DG_LOOP) + 12 if m["from"] == m["to"] else tw + 12
+        for end in (m["from"], m["to"]):
+            col[end] = max(col[end], need)
+    at, left = {}, DG_PAD  # id: lifeline x
+    for x in actors:
+        at[x["id"]] = left + col[x["id"]] / 2
+        left += col[x["id"]]
+    top = DG_PAD + DG_H
+    bottom = top + DG_ROW * len(messages) + DG_PAD
+    o = []
+    for x in actors:
+        cls, mk = _dg_sign(x)
+        cx, w = at[x["id"]], box[x["id"]]
+        o.append(f'<g class="node actor{cls}">'
+                 f"<line class=life x1={_dg_num(cx)} y1={top} x2={_dg_num(cx)} y2={bottom} />"
+                 f"<rect class=s x={_dg_num(cx - w / 2)} y={DG_PAD} width={w} height={DG_H} rx=4 />"
+                 f"<text x={_dg_num(cx)} y={_dg_num(DG_PAD + DG_H / 2 + 4)}>{_dg_text(mk, x['text'])}</text></g>")
+    for n, m in enumerate(messages):
+        cls, mk = _dg_sign(m)
+        a, b, y = at[m["from"]], at[m["to"]], top + DG_ROW * n
+        if m["from"] == m["to"]:
+            cls = " self" + cls
+            pts = [(a, y + 22), (a + DG_LOOP, y + 22), (a + DG_LOOP, y + 36), (a, y + 36)]
+            line = '<polyline class=s points="' + " ".join(f"{_dg_num(p)},{_dg_num(q)}" for p, q in pts) + '" />'
+            lab = (a + 4, y + 16)
+        else:
+            pts = [(a, y + 30), (b, y + 30)]
+            line = f"<line class=s x1={_dg_num(a)} y1={y + 30} x2={_dg_num(b)} y2={y + 30} />"
+            lab = ((a + b) / 2, y + 24)
+        o.append(f'<g class="edge message{cls}">{line}{_dg_head(pts[-1], pts[-2])}'
+                 f"<text x={_dg_num(lab[0])} y={_dg_num(lab[1])}>{_dg_text(mk, m['text'])}</text></g>")
+    return _dg_wrap(d, round(left + DG_PAD), bottom + DG_PAD, "".join(o))
+
+
 def diagram_svg(d):
-    """One flowchart or state diagram (diagram.check_reply's schema) as inline SVG, or "" for a
-    diagram that fails check_reply or of another kind. Layers run top to bottom by longest path
-    from the roots. Nodes keep their `nodes` order in a layer, and a back edge goes up the right side.
+    """One diagram (diagram.check_reply's schema) as inline SVG, or "" for a diagram that fails
+    check_reply. _dg_sequence draws a sequence diagram. In the other kinds, layers run top to bottom
+    by longest path from the roots. Nodes keep their `nodes` order in a layer, and a back edge goes up the right side.
     A marked node or edge gets class ch-<mark> and its AR_MARK sign.
 
     Invariants: the output is a pure function of d, so the same JSON gives the same bytes. Every
@@ -1789,23 +1862,18 @@ def diagram_svg(d):
     since the CSP allows nonce styles only. Arrowheads are polygons, not <marker> elements, whose
     ids would clash when one page holds several SVGs."""
     from . import diagram as _diagram  # diagram imports serve, so not at module level
-    if _diagram.check_reply({"change": True, "diagrams": [d]}) or d["kind"] not in ("flowchart", "state"):
+    if _diagram.check_reply({"change": True, "diagrams": [d]}):
         return ""
+    if d["kind"] == "sequence":
+        return _dg_sequence(d)
     kind, nodes, edges = d["kind"], d["nodes"], d["edges"]
     ids = [x["id"] for x in nodes]
     layer, back = _dg_layers(ids, edges)
 
-    def sign(x):
-        m = x["mark"]
-        return (f" ch-{m}", f"{AR_MARK[m]} ") if m in AR_MARK else ("", "")
-
-    def mark_text(mk, text):
-        return (f"<tspan class=mk>{esc(mk)}</tspan>" if mk else "") + esc(text)
-
     box = {}  # id: [shape, width, height, centre x, centre y]
     for x in nodes:
         shape = x["shape"] if kind == "flowchart" else "state"
-        tw = len(sign(x)[1] + x["text"]) * TM_CH
+        tw = len(_dg_sign(x)[1] + x["text"]) * TM_CH
         box[x["id"]] = ([shape, round(tw * 1.5) + 30, DG_DH, 0, 0] if shape == "decision"
                         else [shape, round(tw) + 20, DG_H, 0, 0])
     rows = [[i for i in ids if layer[i] == k] for k in range(max(layer.values(), default=-1) + 1)]
@@ -1827,17 +1895,9 @@ def diagram_svg(d):
         shape, w, h, cx, _ = box[i]
         return cx + w / 2 * (1 - abs(dy) / (h / 2) if shape == "decision" else 1)
 
-    def head(p, q):
-        """An arrowhead polygon at p for a line coming from q."""
-        n = ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2) ** 0.5
-        ux, uy = (p[0] - q[0]) / n, (p[1] - q[1]) / n
-        bx, by = p[0] - ux * DG_HEAD, p[1] - uy * DG_HEAD
-        pts = [p, (bx - uy * 4, by + ux * 4), (bx + uy * 4, by - ux * 4)]
-        return '<polygon class=head points="' + " ".join(f"{_dg_num(a)},{_dg_num(b)}" for a, b in pts) + '" />'
-
     o, lane = [], 0
     for n, e in enumerate(edges):
-        cls, mk = sign(e)
+        cls, mk = _dg_sign(e)
         s, t = box[e["from"]], box[e["to"]]
         if n in back:
             lane += 1
@@ -1851,12 +1911,12 @@ def diagram_svg(d):
                     f"x2={_dg_num(pts[1][0])} y2={_dg_num(pts[1][1])} />")
             lab = ((pts[0][0] + pts[1][0]) / 2 + 4, (pts[0][1] + pts[1][1]) / 2 + 4)
         label = mk + e.get("text", "")
-        o.append(f'<g class="edge{cls}">{line}{head(pts[-1], pts[-2])}'
-                 + (f"<text x={_dg_num(lab[0])} y={_dg_num(lab[1])}>{mark_text(mk, e.get('text', ''))}</text>"
+        o.append(f'<g class="edge{cls}">{line}{_dg_head(pts[-1], pts[-2])}'
+                 + (f"<text x={_dg_num(lab[0])} y={_dg_num(lab[1])}>{_dg_text(mk, e.get('text', ''))}</text>"
                     if label else "") + "</g>")
         right = max(right, lab[0] + len(label) * TM_CH)
     for x in nodes:
-        cls, mk = sign(x)
+        cls, mk = _dg_sign(x)
         shape, w, h, cx, cy = box[x["id"]]
         if shape == "decision":
             pts = [(cx, cy - h / 2), (cx + w / 2, cy), (cx, cy + h / 2), (cx - w / 2, cy)]
@@ -1865,11 +1925,10 @@ def diagram_svg(d):
             rx = {"start": " rx=14", "end": " rx=14", "state": " rx=6"}.get(shape, "")
             body = (f"<rect class=s x={_dg_num(cx - w / 2)} y={_dg_num(cy - h / 2)} width={w} height={h}{rx} />")
         o.append(f'<g class="node {shape}{cls}">{body}'
-                 f"<text x={_dg_num(cx)} y={_dg_num(cy + 4)}>{mark_text(mk, x['text'])}</text></g>")
+                 f"<text x={_dg_num(cx)} y={_dg_num(cy + 4)}>{_dg_text(mk, x['text'])}</text></g>")
     width = round(right + DG_PAD)
     height = round(height)
-    return (f'<svg class="diagram {kind}" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
-            f'role=img aria-label="{kind} diagram: {esc(d["title"])}">' + "".join(o) + "</svg>")
+    return _dg_wrap(d, width, height, "".join(o))
 
 
 MOCK_TONES = ("neutral", "good", "warn", "bad")
