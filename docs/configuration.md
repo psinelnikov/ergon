@@ -45,7 +45,7 @@ budget_cap = 20                    # dispatch's spend over a rolling span, from 
                                    #   20 points of the weekly window over the last 7 days (a % cap is refused on an API key)
 budget_call = 2                    # USD per claude -p call under --watch when --budget isn't given
 journal = true                     # when an epic finishes, claude writes its journal entry (shown on /e/E-NNN); false: only `ergon journal` does
-prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch"]  # the steps `ergon prep` runs, in order; leave one out to turn it off, [] turns prep off
+prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram"]  # the steps `ergon prep` runs, in order; leave one out to turn it off, [] turns prep off
 diagnose = true                    # dispatch diagnoses each block in a --jobs slot (one opus call, within the caps); its
                                    #   next step replaces the human task a worker's RESULT: blocked files; false turns it off
 follow_ups_default = ["bugfix", "chore"]  # written as `follow_ups:` into every new feature task (category feature or empty)
