@@ -12,7 +12,8 @@ Standard library only: a ThreadingHTTPServer that renders HTML with its CSS and 
                findings computed from files (missing citations and touches, empty Done when /
                tier_why / touches, dead depends), and the quiz `ergon quiz` last wrote, minus questions whose task has changed since
   /live.json   tasks `doing`: elapsed time, round, spend so far; the board polls it
-  /e/E-NNN     one epic's replay timeline: a lane per task, a bar per phase from the journal,
+  /e/E-NNN     one epic: a table of its tasks and the quiz on its proposed ones.
+               Then its replay timeline: a lane per task, a bar per phase from the journal,
                human waits hatched, a cost overlay, and a replay player (inline SVG, no libraries);
                its planned architecture before and after (the newest `ergon arch` file, drawn
                inline; the file itself is never served), as /review's per-epic sections show it too
@@ -606,9 +607,10 @@ def asset(name):
 
 
 def page(title, body, nonce, script=False):
-    """script: False, True (serve.js, the board's live table) or the name of another asset. The
-    project's name ends every title, so tabs of several boards can be told apart."""
-    js = f'<script nonce="{nonce}">{asset("serve.js" if script is True else script)}</script>' if script else ""
+    """script: False, True (serve.js, the board's live table) or a tuple of asset names, one
+    <script> each. The project's name ends every title, so tabs of several boards can be told apart."""
+    names = ("serve.js",) if script is True else script or ()
+    js = "".join(f'<script nonce="{nonce}">{asset(n)}</script>' for n in names)
     return ("<!doctype html><html lang=en><head><meta charset=utf-8>"
             '<meta name=viewport content="width=device-width, initial-scale=1">'
             '<meta name=color-scheme content="light dark">'
@@ -880,6 +882,37 @@ def epic_file_block(e, tasks):
     return "".join(out)
 
 
+def epic_tasks(eid, tasks):
+    """Every task whose epic: is eid, in any status, by OPEN_STATUSES, then done, dropped, then ID.
+    Invariant: each row's id is its task ID and nothing else on the page uses that id."""
+    order = OPEN_STATUSES + ("done", "dropped")
+    mine = sorted((t for t in tasks.values() if t.get("epic") == eid),
+                  key=lambda t: (order.index(t["status"]) if t["status"] in order else len(order),
+                                 _tasks.id_key(t["id"])))
+    if not mine:
+        return "<h2>Tasks</h2><p class=muted>no task in this epic</p>"
+    rows = []
+    for t in mine:
+        tid, st = esc(t["id"]), esc(t["status"])
+        deps = ", ".join(link_ids(esc(d), tasks) for d in t.get("depends") or [])
+        rows.append(f'<tr id="{tid}"><td class="mono id"><a href="/t/{tid}">{tid}</a></td>'
+                    f'<td class=why>{esc(t.get("title"))}</td><td><span class="status st-{st}">{st}</span></td>'
+                    f'<td>{esc(t.get("tier"))}</td><td class=why>{deps}</td></tr>')
+    return ('<h2>Tasks</h2><div class=table><table><thead><tr><th>ID</th><th>title</th><th>status</th>'
+            f'<th>tier</th><th>depends</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+
+
+def epic_quiz(eid, tasks):
+    """The current quiz questions on eid's proposed tasks, scored by serve.js like /review's."""
+    name, data = latest_quiz()
+    if data is None:
+        return "<h2>Quiz</h2><p class=muted>No quiz yet. Run <code>ergon quiz</code>.</p>"
+    qs = [q for q in current_questions(data, tasks)[0] if tasks[q["task"]].get("epic") == eid]
+    if not qs:
+        return "<h2>Quiz</h2><p class=muted>No current question on this epic. Run <code>ergon quiz</code>.</p>"
+    return "<h2>Quiz</h2>" + quiz_block(qs, lambda tid: f"/t/{tid}")
+
+
 def epic_page(eid, nonce, now=None):
     epics = _tasks.load(_config.EPICS)
     e = epics.get(eid)
@@ -895,13 +928,14 @@ def epic_page(eid, nonce, now=None):
 
     tl = _timeline.build(rows, tasks, eid, now or time.time(), tokens)
     b = [f'<div class=top><a href="/">← board</a><span class=crumb>{esc(_config.HOME.name)}</span></div>',
-         f'<h1>{esc(eid)} {esc(e.get("title"))}</h1>', epic_file_block(e, tasks), epic_dep_map(eid, tasks),
-         f'<h2>Architecture</h2>{arch_block(eid, e, tasks)}']
+         f'<h1>{esc(eid)} {esc(e.get("title"))}</h1>', epic_file_block(e, tasks), epic_tasks(eid, tasks),
+         epic_quiz(eid, tasks), epic_dep_map(eid, tasks), f'<h2>Architecture</h2>{arch_block(eid, e, tasks)}']
+    scripts = ("serve.js", "epic.js")  # each does nothing on a page without its own elements
     jb = journal_block(eid, tasks) + breakdown_block(eid, e)
     if not tl["lanes"]:
         b.append(jb)
         b.append("<p class=muted>no task of this epic has a journal yet</p>")
-        return page(f"{eid} · {e.get('title', '')}", "".join(b), nonce)
+        return page(f"{eid} · {e.get('title', '')}", "".join(b), nonce, script=scripts)
     human, machine = _timeline.totals(tl)
     total = human + machine
     spent = tl["costs"][-1][3] if tl["costs"] else 0
@@ -920,7 +954,7 @@ def epic_page(eid, nonce, now=None):
              '<span class="sw k-review"></span>review <span class="sw o-fail"></span>failed '
              '<span class="sw o-ok"></span>passed / landed <span class="sw human"></span>waiting on a human '
              '(approval, answer, accept, blocked) <span class="sw k-queued"></span>queued</p>')
-    return page(f"{eid} · {e.get('title', '')}", "".join(b), nonce, script="epic.js")
+    return page(f"{eid} · {e.get('title', '')}", "".join(b), nonce, script=scripts)
 
 
 def run_card(label, r, where, tasks):
@@ -1853,16 +1887,22 @@ def quiz_html(tasks):
         note += " No current question on " + link_ids(esc(", ".join(missing)), tasks) + "."
     head = (f'<p class=muted>From {esc(name)}{" (" + esc(data.get("model")) + ")" if data.get("model") else ""}.'
             f'{note} Run <code>ergon quiz</code> again for the rest. Scored here in the page; nothing is sent.</p>')
-    if not qs:
-        return head
-    o = [head, f'<div id=quiz class=quiz data-total="{len(qs)}"><p class=score id=quiz-score>0 of {len(qs)} answered</p>']
+    return head + quiz_block(qs, lambda tid: f"#{tid}") if qs else head
+
+
+def quiz_block(qs, href):
+    """The questions, for serve.js to score; href(task ID) is where a question's task is read.
+    Invariant: one quiz per page, because serve.js finds it by id."""
+    o = [f'<div id=quiz class=quiz data-total="{len(qs)}"><p class=score id=quiz-score>0 of {len(qs)} answered</p>']
     for n, q in enumerate(qs, 1):
         tid = esc(q["task"])
+        to = href(tid)
+        page_link = f' · <a href="/t/{tid}">its page</a>' if to != f"/t/{tid}" else ""
         o.append(f'<div class=q data-answer="{q["answer"]}"><p class=qtext><span class=muted>{n}.</span> '
-                 f'<a href="#{tid}">{tid}</a> {esc(q["question"])}</p><div class=opts>')
+                 f'<a href="{to}">{tid}</a> {esc(q["question"])}</p><div class=opts>')
         o.extend(f'<button type=button class=opt data-i="{i}">{esc(opt)}</button>' for i, opt in enumerate(q["options"]))
         o.append(f'</div><p class=explain hidden><b class=verdict></b> {esc(q["explanation"])} '
-                 f'<a href="#{tid}">Read {tid}</a> · <a href="/t/{tid}">its page</a></p></div>')
+                 f'<a href="{to}">Read {tid}</a>{page_link}</p></div>')
     o.append("</div>")
     return "".join(o)
 

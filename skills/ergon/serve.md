@@ -14,11 +14,19 @@ tier), a dependency map per epic (then one for tasks with no epic), a card per t
 Done when, findings from files such as missing `file:line` citations or touches, empty Done when /
 `tier_why` / touches and dead depends, a multiple-choice quiz scored in the page, and the approve
 command to copy; the page approves nothing), `/metrics` (stats, review, latency, trust pyramid,
-tokens; `?epic=&since=&until=`), `/e/E-NNN` (the epic's journal entry, then its replay timeline),
+tokens; `?epic=&since=&until=`), `/e/E-NNN` (one epic; see below),
 `/t/T-NNN` (a task's brief, history, runs and `claude --resume` commands, and with a concept map the
 tasks it relates to), `/runs/NAME` (one raw file from `<state>/runs/`). It only answers GET and
 HEAD, writes nothing, runs no git and launches no claude. Task text is escaped; the Host header must
 be `localhost` or an IP literal.
+
+`/e/E-NNN` shows the epic's frontmatter and brief, then a Tasks table and a Quiz section. After them
+come the dependency map, the architecture, the journal entry and the replay timeline. The Tasks
+table lists every task of the epic, done and dropped included. Each row gives the ID, title, status,
+tier and depends. Open statuses come first, then done, then dropped, by ID inside a status.
+
+The Quiz section holds the current questions on the epic's proposed tasks, scored in the page as on
+`/review`. With no quiz file, or no current question for the epic, it says so in one line.
 
 Several projects: each `ergon serve` process serves one project, the one around PATH (default: the
 cwd's). With no `--port` it takes the first free port from 4300 up (4301, 4302, ..., up to 4399) and

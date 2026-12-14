@@ -1,10 +1,10 @@
 // Live dispatch state for the board: polls /live.json and redraws the LIVE table and the counts.
-// On /review it runs the quiz instead. Every value from the server goes in through textContent,
+// On /review and /e/E-NNN it runs the quiz instead. Every value from the server goes in through textContent,
 // never as HTML.
 (function () {
   "use strict";
 
-  // The /review quiz: one try per question, then the explanation. The score stays in the page.
+  // The quiz on /review and /e/E-NNN: one try per question, then the explanation. The score stays in the page.
   function quiz(box) {
     var total = +box.getAttribute("data-total") || 0, answered = 0, right = 0;
     var score = document.getElementById("quiz-score");

@@ -312,6 +312,53 @@ class TestServe(ServeFixture):
         self.assertNotIn("<svg class=depmap", page)
         self.assertIn("<p class=muted>no open task in this epic</p>", page)
 
+    def test_epic_page_lists_every_task_and_its_quiz(self):
+        # T-703: a Tasks row per task in status order, and the quiz on this epic's proposed tasks only
+        self.ergon("new", "epic", "Other")
+        self.ergon("new", "task", "Elsewhere", "--tier", "haiku", "--epic", "E-002")
+        self.ergon("new", "task", "Gone", "--tier", "haiku", "--epic", "E-001")
+        f = self.task_file("T-007")
+        f.write_text(re.sub(r"^status: \w+$", "status: dropped", f.read_text(), flags=re.M))
+        f = self.task_file("T-005")
+        f.write_text(re.sub(r"^depends:.*$", "depends: [T-004]", f.read_text(), flags=re.M))
+
+        page = self.req("GET", "/e/E-001")[2]
+        sec = page.split("<h2>Tasks</h2>")[1].split("<h2>")[0]
+        self.assertEqual(re.findall(r'<tr id="(T-\d+)">', sec),
+                         ["T-004", "T-005", "T-002", "T-003", "T-001", "T-007"])
+        for tid in ("T-001", "T-007"):
+            self.assertIn(f'<a href="/t/{tid}">{tid}</a>', sec)
+        row5 = sec.split('<tr id="T-005">')[1].split("</tr>")[0]
+        for cell in ("Answer the worker", ">proposed<", "<td>human</td>", '<a href="/t/T-004">T-004</a>'):
+            self.assertIn(cell, row5)
+        self.assertNotIn(HOSTILE, page)
+        self.assertIn("<h2>Quiz</h2><p class=muted>No quiz yet.", page)
+
+        def question(tid):
+            return {"task": tid, "hash": S.brief_hash(S._tasks.parse(self.task_file(tid))),
+                    "question": f"About {tid}?", "options": ["<i>a</i>", "b"], "answer": 1, "explanation": "why"}
+
+        (self.runs / "quiz").mkdir()
+        quiz = self.runs / "quiz" / "quiz-20261214-120000.json"
+        quiz.write_text(json.dumps({"questions": [question("T-006")]}))
+        page = self.req("GET", "/e/E-001")[2]
+        self.assertIn("<h2>Quiz</h2><p class=muted>No current question on this epic.", page)
+        self.assertNotIn("About T-006?", page)
+
+        quiz.write_text(json.dumps({"questions": [question("T-004"), question("T-006")]}))
+        page = self.req("GET", "/e/E-001")[2]
+        sec = page.split("<h2>Quiz</h2>")[1].split("<h2>")[0]
+        self.assertIn('<div id=quiz class=quiz data-total="1">', sec)
+        self.assertIn('<div class=q data-answer="1">', sec)
+        self.assertIn('<a href="/t/T-004">T-004</a> About T-004?', sec)
+        self.assertIn('<button type=button class=opt data-i="0">&lt;i&gt;a&lt;/i&gt;</button>', sec)
+        self.assertNotIn('href="#', sec)
+        self.assertNotIn("About T-006?", page)
+        # the script that scores an answer is on the page, with the timeline's
+        for asset in ("serve.js", "epic.js"):
+            self.assertIn(S.asset(asset), page)
+        self.assertIn("About T-006?", self.req("GET", "/e/E-002")[2])
+
     def test_epic_page_shows_epic_file(self):
         # T-430: status, Frontmatter table and the brief as markdown sit under the h1, before the map
         f = next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
@@ -1614,7 +1661,7 @@ class TestEpicTimeline(ServeFixture):
         self.assertIn('id=play', page)
         self.assertIn('<option value=16>', page)
         nonce = re.search(r"script-src 'nonce-([\w-]+)'", headers["Content-Security-Policy"])[1]
-        self.assertEqual(re.findall(r"<script[^>]*>", page), [f'<script nonce="{nonce}">'])
+        self.assertEqual(re.findall(r"<script[^>]*>", page), [f'<script nonce="{nonce}">'] * 2)  # the quiz's and the timeline's
         self.assertEqual(self.req("GET", "/e/E-009")[0], 404)
         self.assertIn('href="/e/E-001"', self.req("GET", "/")[2])
         self.assertIn('(<a href="/e/E-001">E-001</a>', self.req("GET", "/")[2])
