@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -42,12 +43,35 @@ terms = ["three"]
 
 FAKE_CLAUDE = r'''#!PYTHON
 """Stands in for `claude -p` under `ergon narrow`: appends each prompt to $NARROW_TMP/prompts and
-replies with $NARROW_REPLY as the result text."""
+replies with $NARROW_REPLY as the result text, or $NARROW_PARTS to the screen-part call (T-661)."""
 import json, os, sys
+prompt = sys.stdin.read()
 with open(os.path.join(os.environ["NARROW_TMP"], "prompts"), "a") as f:
-    f.write(sys.stdin.read() + "\0")
-print(json.dumps({"type": "result", "is_error": False, "total_cost_usd": 0.01, "result": os.environ["NARROW_REPLY"]}))
+    f.write(prompt + "\0")
+reply = os.environ["NARROW_PARTS" if "candidate parts" in prompt else "NARROW_REPLY"]
+print(json.dumps({"type": "result", "is_error": False, "total_cost_usd": 0.01, "result": reply}))
 '''
+
+
+WEB = """
+[[component]]
+id = "ui.serve"
+concern = "c"
+label = "Web page"
+files = ["x/web.py"]
+terms = ["web"]
+"""
+
+
+def part(question, node):
+    return {"question": question, "node": node}
+
+
+PARTS = [part("Show a title?", {"type": "heading", "level": 2, "text": "Totals"}),
+         part("Run a script?", {"type": "text", "text": "<script>alert(1)</script>"}),
+         part("Show a chart?", {"type": "chart", "text": "x"}),
+         part("Show a count?", {"type": "badge", "text": "42 open", "tone": "good"}),
+         part("Show a list?", {"type": "list", "items": ["T-001 first"]})]
 
 
 def q(text, *yes):
@@ -299,6 +323,79 @@ class TestCommand(Project):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("one line", r.stderr)
         self.assertEqual((self.calls(), self.state()), ([], ([], [])))
+
+    # ---------- wireframe (T-661) ----------
+
+    def visual(self, answers, parts=PARTS, *args):
+        """A run over MAP plus ui.serve that answers "is it the web page?" first."""
+        self.use_map()
+        (self.root / "concepts.toml").write_text(MAP + WEB)
+        self.reply([{"text": "Is it the web page?", "yes": ["ui.serve"], "then": "the page changes"}])
+        self.env["NARROW_PARTS"] = json.dumps({"where": "/stats", "parts": parts})
+        r = self.narrow(answers, *args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r
+
+    def mocks(self):
+        return sorted((self.root / "tasks" / "runs" / "mock").glob("*"))
+
+    def test_visible_work_asks_about_parts_and_writes_the_wireframe(self):
+        r = self.visual("y\ny\nn\n?\n")
+        self.assertNotIn(N.ONE_SESSION, r.stdout)  # always a task
+        for text in ("2. Show a title?", "3. Show a count?", "4. Show a list?"):
+            self.assertIn(text, r.stdout)
+        self.assertNotIn("script?", r.stdout)
+        self.assertNotIn("chart?", r.stdout)
+        tasks, epics = self.state()
+        self.assertEqual((len(tasks), epics), (1, []))
+        meta = T.parse(tasks[0])
+        self.assertEqual(T.sections(meta["_body"], "what").split("### Questions\n")[1].strip(),
+                         "- Is it the web page? yes\n- Show a title? yes\n- Show a count? no\n"
+                         "- Show a list? don't know")
+        (path,) = self.mocks()
+        self.assertIn(path.name, r.stdout)
+        d = json.loads(path.read_text())
+        self.assertEqual((d["task"], d["model"], d["cost"], d["format"]), (meta["id"], "narrow", 0.01, "layout/1"))
+        self.assertEqual(d["body"], {"where": "/stats", "nodes": [PARTS[0]["node"], PARTS[4]["node"]]})
+        # read it back as `ergon serve` does, in the project's own config
+        code = ("import json, sys; from ergon import config; config.configure(None); "
+                "from ergon import mock, serve, tasks; t = tasks.load(config.ITEMS)[sys.argv[1]]; "
+                "name, d = mock.latest_mock(sys.argv[1]); "
+                "print(json.dumps([name, mock.mock_valid(d, sys.argv[1]), mock.mock_stale(t, d), "
+                "serve.task_page(sys.argv[1], 'n')]))")
+        out = subprocess.run([sys.executable, "-c", code, meta["id"]], cwd=self.root, check=True, text=True,
+                             capture_output=True, env=dict(self.env, PYTHONPATH=str(REPO)))
+        name, valid, stale, page = json.loads(out.stdout)
+        self.assertEqual((name, valid, stale), (path.name, True, False))
+        shown = page.split("<h2>Planned result</h2>")[1]
+        self.assertIn("<div class=mockbody>", shown)
+        self.assertIn("Totals", shown)
+        self.assertIn("T-001 first", shown)
+        self.assertNotIn("42 open", shown)
+
+    def test_no_part_kept_still_files_the_task(self):
+        r = self.visual("y\nn\nn\nn\n")
+        self.assertIn("no wireframe was drawn", r.stdout)
+        self.assertEqual((len(self.state()[0]), self.mocks()), (1, []))
+
+    def test_unusable_parts_reply_still_files_the_task(self):
+        r = self.visual("y\n", parts=[])
+        self.assertIn("no wireframe was drawn", r.stdout)
+        self.assertEqual((len(self.state()[0]), self.mocks()), (1, []))
+
+    def test_parts_stop_at_the_question_cap(self):
+        r = self.visual("y\ny\n", PARTS, "--max-questions", "1")
+        self.assertNotIn("Show a count?", r.stdout)
+        self.assertEqual(len(json.loads(self.mocks()[0].read_text())["body"]["nodes"]), 1)
+
+    def test_nothing_visible_asks_no_parts(self):
+        self.use_map()
+        self.reply(self.QUESTIONS[:1])
+        r = self.narrow("y\ny\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c for c in self.calls() if "candidate parts" in c], [])
+        self.assertIn(N.ONE_SESSION, r.stdout)
+        self.assertEqual(self.mocks(), [])
 
 
 if __name__ == "__main__":
