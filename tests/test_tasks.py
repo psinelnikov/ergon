@@ -2400,6 +2400,50 @@ class TestNewOneLine(Project):
         self.assertTrue(next((self.root / "tasks/epics").glob("E-001-*/EPIC.md")).exists())
 
 
+class TestBareNumbers(Project):
+    """T-663: a number typed for an ID means the one task or epic with that number."""
+
+    def setUp(self):
+        super().setUp()
+        for title in ("first", "second", "third", "fourth"):  # T-001..T-004
+            self.ergon("new", "task", title, "--tier", "sonnet")
+        for title in ("one", "two", "three"):  # E-001..E-003: 1-3 clash, 4 is a task only
+            self.ergon("new", "epic", title, "--why", "w", "--when-done", "d")
+
+    def snapshot(self):
+        return {str(p): p.read_text() for p in (self.root / "tasks").rglob("*.md")}
+
+    def test_task_only_number_and_leading_zeros(self):
+        want = self.ergon("show", "T-004").stdout
+        for typed in ("4", "004", "0004"):
+            self.assertEqual(self.ergon("show", typed).stdout, want, typed)
+
+    def test_epic_only_number(self):
+        self.ergon("new", "epic", "four", "--why", "w", "--when-done", "d")
+        self.ergon("new", "epic", "five", "--why", "w", "--when-done", "d")
+        self.ergon("new", "epic", "six", "--why", "w", "--when-done", "d")
+        want = self.ergon("show", "E-006").stdout
+        self.assertEqual(self.ergon("show", "6").stdout, want)
+        self.assertEqual(self.ergon("show", "06").stdout, want)
+
+    def test_prefixed_ids_pass_through(self):
+        self.assertIn("first", self.ergon("show", "T-001").stdout)
+        self.assertIn("one", self.ergon("show", "E-001").stdout)
+
+    def test_clash_refuses_and_approves_nothing(self):
+        before = self.snapshot()
+        for ids in (("1",), ("4", "001")):  # a clash anywhere in the list stops the whole command
+            r = self.ergon("approve", *ids, check=False, env=clean_env(ERGON_ASK_STDIN="1"), inp="y\ny\n")
+            self.assertNotEqual(r.returncode, 0, ids)
+            self.assertIn(f"{ids[-1]} is both E-001 and T-001; name one", r.stderr)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_miss_refuses(self):
+        r = self.ergon("show", "99", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(r.stderr.strip(), "ergon: no task or epic 99")
+
+
 class TestCategory(Project):
     def test_new_writes_and_refuses(self):
         self.ergon("new", "task", "X", "--tier", "sonnet", "--category", "bugfix")
