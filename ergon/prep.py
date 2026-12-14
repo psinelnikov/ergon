@@ -1,18 +1,18 @@
 """`ergon prep`: run every stale prep step, in order, each one switchable off.
 
 The steps are the functions T-326 made of the prep commands, plus restate (T-394): fill, grade,
-tag, quiz, restate, mock and arch, in that order. Fill goes first because it edits briefs, which makes the later steps' work
-stale. Each step's due() says what is stale by the step's own check; a step with nothing stale
+tag, quiz, restate, mock, arch and diagram, in that order. Fill goes first because it edits briefs, which makes the later
+steps' work stale. Each step's due() says what is stale by the step's own check; a step with nothing stale
 makes no call. Each call gets the per-call budget; with a total cap, no new step starts once the
 cap is spent, and each step's calls are capped at what is left of it.
 
-`prep` in .ergon.toml lists the steps that run (default: all seven); leaving one out turns it off,
+`prep` in .ergon.toml lists the steps that run (default: all eight); leaving one out turns it off,
 and an empty list turns prep off. Each run that runs a step writes one `prepped` history row
 holding each step's cost.
 
 Nothing here touches an approved brief's digest: fill writes only proposed briefs (and a missing
-`category:`, outside the digest), grade and tag write fields outside it, and quiz, restate, mock
-and arch write files under <state>/runs.
+`category:`, outside the digest), grade and tag write fields outside it, and quiz, restate, mock,
+arch and diagram write files under <state>/runs.
 """
 import sys
 
@@ -26,6 +26,7 @@ def functions():
     """{step: (due, run)}. Imported here: quiz lives in cli, which imports this module."""
     from . import cli as _cli
     from . import concepts as _concepts
+    from . import diagram as _diagram
     from . import fill as _fill
     from . import grade as _grade
     from . import mock as _mock
@@ -37,7 +38,8 @@ def functions():
             # is the proposed tasks with no restatement for their current brief hash
             "restate": (_cli.restate_due, _cli.restate_run),
             "mock": (_mock.due, _mock.run),
-            "arch": (_concepts.arch_due, _concepts.arch_run)}
+            "arch": (_concepts.arch_due, _concepts.arch_run),
+            "diagram": (_diagram.due, _diagram.run)}
 
 
 def due():

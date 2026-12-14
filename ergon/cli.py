@@ -358,12 +358,12 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                One `claude -p` (no tools) before each question; --budget caps each.
   ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]
                                run every stale prep step, in order: fill, grade, tag, quiz,
-                               restate, mock, arch (fill first: it edits briefs, making the
-                               others stale). A step with nothing stale makes no call. --budget
+                               restate, mock, arch, diagram (fill first: it edits briefs,
+                               making the others stale). A step with nothing stale makes no call. --budget
                                caps each call; once --budget-total is spent no new step starts. Prints what each step
                                wrote and the total cost, and writes a `prepped` history row with
                                each step's cost. --dry-run lists, per step, what is stale. `prep`
-                               in .ergon.toml lists the steps that run (default all seven): leave
+                               in .ergon.toml lists the steps that run (default all eight): leave
                                one out to turn it off, `prep = []` turns prep off. Never touches
                                an approved brief's digest. Dispatch runs it too: each scan that
                                finds something stale runs one prep job in a --jobs slot, within
@@ -994,9 +994,9 @@ def main():
     nr.add_argument("--model", default="sonnet", help="default sonnet")
     nr.add_argument("--budget", type=float, help="max USD per call, one call per question (--max-budget-usd)")
     nr.add_argument("--max-questions", type=int, default=12, help="default 12")
-    pp = sub.add_parser("prep", help="run every stale prep step: fill, grade, tag, quiz, restate, mock, arch (runs claude -p)",
-                        description="Run fill, grade, tag, quiz, restate, mock and arch, in that order, each only on what is "
-                                    "stale and only if `prep` in .ergon.toml lists it (default: all seven; [] turns prep off).")
+    pp = sub.add_parser("prep", help="run every stale prep step: fill, grade, tag, quiz, restate, mock, arch, diagram (runs claude -p)",
+                        description="Run fill, grade, tag, quiz, restate, mock, arch and diagram, in that order, each only on what is "
+                                    "stale and only if `prep` in .ergon.toml lists it (default: all eight; [] turns prep off).")
     pp.add_argument("--model", default="sonnet", help="default sonnet")
     pp.add_argument("--budget", type=float, help="max USD per call (--max-budget-usd)")
     pp.add_argument("--budget-total", type=float, help="max USD for the run: no new step starts once it is spent")
