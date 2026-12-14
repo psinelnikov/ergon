@@ -345,8 +345,9 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
   ergon narrow "<idea>" [--model sonnet] [--budget USD] [--max-questions 12]
                                HUMAN ONLY, with `concepts`: yes/no questions (y, n, ? for don't
                                know) that cut the map's components down to the ones the idea is
-                               about, then their ids and labels. One `claude -p` (no tools) before
-                               each question; --budget caps each. Writes nothing
+                               about, then asks the one-session question (can one worker finish
+                               it in one session?) and files a proposed task (yes) or epic (no).
+                               One `claude -p` (no tools) before each question; --budget caps each.
   ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]
                                run every stale prep step, in order: fill, grade, tag, quiz,
                                restate, mock, arch (fill first: it edits briefs, making the
