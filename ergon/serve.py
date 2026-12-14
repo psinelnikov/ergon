@@ -886,10 +886,10 @@ def epic_file_block(e, tasks):
 
 
 def epic_tasks(eid, tasks):
-    """Every task whose epic: is eid, in any status, by OPEN_STATUSES, then done, dropped, then ID.
+    """Every task whose epic: is eid, except dropped ones, by OPEN_STATUSES, then done, then ID.
     Invariant: each row's id is its task ID and nothing else on the page uses that id."""
-    order = OPEN_STATUSES + ("done", "dropped")
-    mine = sorted((t for t in tasks.values() if t.get("epic") == eid),
+    order = OPEN_STATUSES + ("done",)
+    mine = sorted((t for t in tasks.values() if t.get("epic") == eid and t["status"] != "dropped"),
                   key=lambda t: (order.index(t["status"]) if t["status"] in order else len(order),
                                  _tasks.id_key(t["id"])))
     if not mine:
@@ -929,7 +929,9 @@ def epic_page(eid, nonce, now=None):
         s = summary(r.get("session"), worktree_of(trails.get(r.get("task"), []), r.get("task")))
         return sum(s["tokens"].get(k, 0) for k in ("input", "output", "cache_read", "cache_write")) if s else None
 
-    tl = _timeline.build(rows, tasks, eid, now or time.time(), tokens)
+    # A history row names its epic itself, so drop a dropped task's rows: filtering tasks is not enough.
+    kept = [r for r in rows if tasks.get(r.get("task"), {}).get("status") != "dropped"]
+    tl = _timeline.build(kept, tasks, eid, now or time.time(), tokens)
     b = [f'<div class=top><a href="/">← board</a><span class=crumb>{esc(_config.HOME.name)}</span></div>',
          f'<h1>{esc(eid)} {esc(e.get("title"))}</h1>', epic_file_block(e, tasks), epic_tasks(eid, tasks),
          epic_quiz(eid, tasks), epic_dep_map(eid, tasks), f'<h2>Architecture</h2>{arch_block(eid, e, tasks)}']

@@ -354,9 +354,9 @@ class TestServe(ServeFixture):
         page = self.req("GET", "/e/E-001")[2]
         sec = page.split("<h2>Tasks</h2>")[1].split("<h2>")[0]
         self.assertEqual(re.findall(r'<tr id="(T-\d+)">', sec),
-                         ["T-004", "T-005", "T-002", "T-003", "T-001", "T-007"])
-        for tid in ("T-001", "T-007"):
-            self.assertIn(f'<a href="/t/{tid}">{tid}</a>', sec)
+                         ["T-004", "T-005", "T-002", "T-003", "T-001"])  # T-007 is dropped
+        self.assertNotIn("T-007", sec)
+        self.assertIn('<a href="/t/T-001">T-001</a>', sec)
         row5 = sec.split('<tr id="T-005">')[1].split("</tr>")[0]
         for cell in ("Answer the worker", ">proposed<", "<td>human</td>", '<a href="/t/T-004">T-004</a>'):
             self.assertIn(cell, row5)
@@ -1697,6 +1697,34 @@ class TestEpicTimeline(ServeFixture):
         self.assertIn('href="/e/E-001"', self.req("GET", "/")[2])
         self.assertIn('(<a href="/e/E-001">E-001</a>', self.req("GET", "/")[2])
         self.assertEqual(self.snapshot().keys() - self.before.keys(), set())
+
+    def drop(self, *tids):
+        for tid in tids:
+            f = self.task_file(tid)
+            f.write_text(re.sub(r"(?m)^status: \w+$", "status: dropped", f.read_text()))
+
+    def test_page_leaves_out_a_dropped_task(self):
+        rows = self.journal()
+        # one row names its epic itself, which puts a task on the timeline without the task file
+        rows.append(dict(row(self.at("14:00"), "T-003", "worker_end", cost=8.0, seconds=60), epic="E-001"))
+        (self.runs / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        self.drop("T-003")
+        page = self.req("GET", "/e/E-001")[2]
+        self.assertEqual(page.count('class="lane'), 2)
+        self.assertNotIn('<a href="/t/T-003"><text', page)
+        self.assertNotIn("which db?", page)
+        # 10:00 to 12:16, and the cost of T-001 and T-002 only
+        self.assertIn("<p>2 task(s) · 2h 16m end to end · $1.75 · ", page)
+
+    def test_page_with_every_task_dropped(self):
+        self.journal()
+        kids = re.findall(r'<tr id="(T-\d+)">', self.req("GET", "/e/E-001")[2])
+        self.assertTrue({"T-001", "T-002", "T-003"} <= set(kids))
+        self.drop(*kids)
+        code, _, page = self.req("GET", "/e/E-001")
+        self.assertEqual(code, 200)
+        self.assertIn("<p class=muted>no task in this epic</p>", page)
+        self.assertEqual(page.count('class="lane'), 0)
 
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_replay_reaches_the_final_state(self):

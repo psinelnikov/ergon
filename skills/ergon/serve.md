@@ -22,8 +22,9 @@ be `localhost` or an IP literal.
 
 `/e/E-NNN` shows the epic's frontmatter and brief, then a Tasks table and a Quiz section. After them
 come the dependency map, the architecture, the journal entry and the replay timeline. The Tasks
-table lists every task of the epic, done and dropped included. Each row gives the ID, title, status,
-tier and depends. Open statuses come first, then done, then dropped, by ID inside a status.
+table lists every task of the epic, done included. Each row gives the ID, title, status,
+tier and depends. Open statuses come first, then done, by ID inside a status. A dropped task is in
+neither the table nor the timeline.
 
 The Quiz section holds the current questions on the epic's proposed tasks, scored in the page as on
 `/review`. With no quiz file, or no current question for the epic, it says so in one line.
