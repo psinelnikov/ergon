@@ -1,10 +1,20 @@
 # ergon
 
-A task tracker for repos where AI agents do much of the work. **Humans approve, agents execute.**
+Ergon helps a team agree on what to build before an AI agent builds it, and it records why each change was made. It is a task tracker for repos where agents do much of the work. **Humans approve, agents execute.**
+
+Without a plan, you prompt an agent until the feature works, then approve it with a quick "LGTM". The problem is fixed, but nobody knows why the change was made.
+
+With ergon, the plan comes first:
+
+- **Start from a goal.** You write a high-level goal as an epic, with why you want it. Once you approve it, an agent can break it into tasks.
+- **Agree before the build.** People read, question and adjust each brief, so the request is clear before the first change. Then a human approves it.
+- **Keep the reason.** Each task names its epic, if it has one, and each commit for a task cites the task ID. You can follow a change back to the goal behind it.
+
+It can save tokens too: an agent that starts with a full brief should need fewer rounds of prompts.
 
 ## The core idea
 
-- **One markdown file per task** and per epic (a goal that takes several tasks). Frontmatter is the state; the body is the brief. The files are local and gitignored by default (a team can [share them](docs/teams.md)), and the commits that cite task IDs are the permanent record.
+- **One markdown file per task** and per epic (a goal that takes several tasks). Frontmatter is the state; the body is the brief. The files are local and gitignored by default, so a team that wants one queue and one record must [share them](docs/teams.md).
 - **Every task has a tier**, the cheapest model that can do it: `haiku`, `sonnet`, `opus` or `human`.
 - **A task goes proposed → approved (`ready`) → worked (`doing`) → `done`.** In a repo with `.ergon.toml`, a request for work is filed as a task by default, and the agent waits for approval.
 - **Agents never approve.** They can propose tasks, but only a human can approve one. The one exception is a narrow rule for [follow-ups approved by inheritance](docs/approvals.md). How strictly this holds depends on [signed approvals](docs/signed-approvals.md): without them it's a speed bump, not a security boundary.
