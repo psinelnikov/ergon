@@ -65,6 +65,12 @@ it mocks the proposed tasks that change something visible (`ui.serve` or `ui.sta
 map, or `ergon/cli.py`) whose mock is missing or stale, and says which ones it skipped as current;
 name a task to mock it again.
 
+`ergon diagram [T-NNN|E-NNN ...] [--model sonnet] [--budget USD]` draws diagrams of the behaviour a
+task or epic will change into `<state>/runs/diagram/`. Each call reads the code with Read, Grep and
+Glob only, and its reply must pass a fixed schema. With no IDs it draws the proposed tasks and the
+proposed or open epics whose diagram is missing or stale. It's safe for agents to run (it writes
+only those files), but it costs one sonnet call for each.
+
 Prep steps as functions. `fill`, `grade`, `tag`, `quiz`, `restate`, `mock` and `arch` each have a
 `due()` that lists what is stale for it, using the step's own check (fill: blank parts, `fill.due`;
 grade: no current `graded:` stamp, `grade.due`; tag: no current `tagged:` stamp, `concepts.due`;
