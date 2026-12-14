@@ -7,8 +7,9 @@ written, so a mock can only say what serve knows how to draw, escaped, with its 
 it can carry no markup and no script. A reply that doesn't hold writes nothing and the command
 exits non-zero. Each mock is <state>/runs/mock/T-NNN-<time>.json:
 {task, hash, generated, model, cost, format, body}. hash is serve.brief_hash of the task as it
-was asked about, so an edited brief makes the mock stale (mock_stale). The newest valid file wins
-(latest_mock). `ergon serve` only reads these files; it never runs claude for them.
+was asked about, so an edited brief makes the mock stale (mock_stale). The wireframe `ergon narrow`
+writes (model "narrow") holds narrow_hash instead, so picking the task's tier keeps it (T-669). The
+newest valid file wins (latest_mock). `ergon serve` only reads these files; it never runs claude for them.
 
 A task with lens options (T-324) gets one mock per option from the same single call: the reply is
 {"options": {<lens>: {"where", "nodes"}, ...}} with exactly the task's lenses, and the file holds
@@ -254,9 +255,20 @@ def latest_mock(tid):
     return None, None
 
 
+def narrow_hash(t):
+    """brief_hash of t without what picking its tier writes: tier, tier_why, and the `## Notes`
+    section (where `ergon fill` records that it picked one). `ergon narrow` draws its wireframe from
+    the parts a person chose, none of which live there; redrawing it would lose those choices."""
+    body = re.sub(r"^##[ \t]+Notes[ \t]*$.*?(?=^##[ \t]|\Z)", "", t.get("_body") or "", flags=re.M | re.S | re.I)
+    return _serve.brief_hash(dict(t, tier="", tier_why="", _body=body))
+
+
 def mock_stale(t, entry):
-    """True if there's no mock, or t's brief changed since it was made."""
-    return not entry or entry.get("hash") != _serve.brief_hash(t)
+    """True if there's no mock, or t's brief changed since it was made. Only `ergon narrow` writes
+    model "narrow", and its hash is narrow_hash."""
+    if not entry:
+        return True
+    return entry.get("hash") != (narrow_hash if entry.get("model") == "narrow" else _serve.brief_hash)(t)
 
 
 def lens_options(t):

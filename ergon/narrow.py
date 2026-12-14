@@ -38,7 +38,6 @@ from . import gitops as _gitops
 from . import grade as _grade
 from . import history as _history
 from . import mock as _mock
-from . import serve as _serve
 from . import tasks as _tasks
 
 UNSHRUNK = 2  # answers in a row that shrink nothing before the run stops
@@ -260,7 +259,7 @@ def narrow_cmd(args):
         print("No part is kept: no wireframe was drawn.")
         return
     filed = _tasks.parse(item)  # hashed as serve will read it back
-    path = _mock.write({"task": filed["id"], "hash": _serve.brief_hash(filed), "generated": _history.now(),
+    path = _mock.write({"task": filed["id"], "hash": _mock.narrow_hash(filed),"generated": _history.now(),
                         "model": "narrow", "cost": cost, "format": _mock.FORMAT, "body": body}, filed["id"])
     print(f"wrote {path.relative_to(_config.HOME)}")
 

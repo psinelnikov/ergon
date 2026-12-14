@@ -7,8 +7,10 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_narrow  # noqa: E402  (the module, so its test classes aren't collected twice)
 from test_ergon import Project, clean_env, sh, stamp  # noqa: E402
 from ergon import config as _config  # noqa: E402
+from ergon import fill  # noqa: E402
 from ergon import mock as M  # noqa: E402
 from ergon import serve as _serve  # noqa: E402
 from ergon import tasks as _tasks  # noqa: E402
@@ -333,6 +335,45 @@ class TestLatestMock(MockProject):
         self.assertEqual(M.latest_mock("T-001"), (None, None))
         (self.dir / "T-001-20260108-000000.json").write_text(json.dumps(dict(good, hash="newer")))
         self.assertEqual(M.latest_mock("T-001")[1]["hash"], "newer")
+
+
+class TestNarrowWireframe(Project):
+    def test_picking_the_tier_keeps_the_wireframe(self):
+        bindir = self.root.parent / "bin"
+        bindir.mkdir()
+        (bindir / "claude").write_text(test_narrow.FAKE_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+        (bindir / "claude").chmod(0o755)
+        (self.root / "concepts.toml").write_text(test_narrow.MAP + test_narrow.WEB)
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('concepts = "concepts.toml"\n' + cfg.read_text())
+        env = clean_env(
+            PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", NARROW_TMP=str(self.root.parent), ERGON_ASK_STDIN="1",
+            NARROW_REPLY=json.dumps({"questions": [{"text": "Web?", "yes": ["ui.serve"], "then": "it changes"}]}),
+            NARROW_PARTS=json.dumps({"where": "/stats", "parts": test_narrow.PARTS}))
+        self.ergon("narrow", "make it better", env=env, inp="y\ny\ny\ny\n")
+        runs = self.root / "tasks" / "runs" / "mock"
+        [wireframe] = runs.glob("*.json")
+        entry = json.loads(wireframe.read_text())
+        tid = entry["task"]
+        f = self.task_file(tid)
+        filed = f.read_text()
+        configure(self)
+
+        def stale(text):
+            f.write_text(text)
+            return M.mock_stale(_tasks.load(_config.ITEMS)[tid], entry)
+
+        # by hand (`ergon review`'s t sets tier and tier_why), then by `ergon fill`, which adds a Notes line
+        by_hand = re.sub(r"(?m)^tier_why: .*$", "tier_why: small", filed.replace("tier: human", "tier: opus"))
+        by_fill, wrote, _ = fill.apply(filed, {"tier": "sonnet", "tier_why": "small"}, "sonnet")
+        self.assertEqual(wrote, ["tier"])
+        for text in (filed.replace("tier: human", "tier: haiku"), by_hand, by_fill):
+            self.assertNotEqual(text, filed)
+            self.assertFalse(stale(text), text)
+            self.assertNotIn(tid, M.due())  # what prep redraws
+            self.assertIn("has a current mock", self.ergon("mock", env=env).stdout)
+            self.assertEqual(list(runs.glob("*")), [wireframe])
+        self.assertTrue(stale(by_fill.replace("Idea: make it better", "Idea: make it worse")))
 
 
 class TestDocs(unittest.TestCase):
