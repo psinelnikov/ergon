@@ -150,6 +150,21 @@ class TestServe(ServeFixture):
         self.assertEqual(re.findall(r"<script[^>]*>", page), [f'<script nonce="{nonce}">'])
         self.assertIn("&lt;script&gt;", page)  # T-004's title, escaped
 
+    def test_board_groups_proposed_by_epic(self):
+        self.ergon("new", "epic", "Other <work>")
+        # filed against epic order and against prio_key order (haiku sorts before sonnet)
+        self.ergon("new", "task", "Loose", "--tier", "haiku")  # T-006
+        self.ergon("new", "task", "Second big", "--tier", "sonnet", "--epic", "E-002")  # T-007
+        self.ergon("new", "task", "Second small", "--tier", "haiku", "--epic", "E-002")  # T-008
+        page = self.req("GET", "/")[2]
+        sec = page[page.index('<h2 id="proposed">PROPOSED (5)'):]
+        sec = sec[:sec.index("<h2", 4)]
+        self.assertEqual(re.findall(r'<h3 class=mhead id="?proposed-([\w-]+)', sec), ["E-001", "E-002", "none"])
+        self.assertIn('<a href="/e/E-002">E-002</a> Other &lt;work&gt; <span class=muted>(2 tasks)</span>', sec)
+        self.assertIn("No epic <span class=muted>(1 task)</span>", sec)
+        blocks = [re.findall(r'class=id href="/t/(T-\d+)"', u) for u in re.findall(r"<ul class=tasks>(.*?)</ul>", sec)]
+        self.assertEqual(blocks, [["T-004", "T-005"], ["T-008", "T-007"], ["T-006"]])
+
     def test_limited_and_asking_marks(self):
         f = self.task_file("T-002")
         f.write_text(re.sub(r"^status: \w+$", "status: blocked\nlimited: 2030-01-01T09:30:00Z worker",

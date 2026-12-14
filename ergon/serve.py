@@ -4,7 +4,7 @@ Standard library only: a ThreadingHTTPServer that renders HTML with its CSS and 
 (serve.css, serve.js next to this file), no external assets.
 
   /            the board: the top tasks by priority (score, cod, cod_why) and when they were last
-               graded, the newest review verdicts, open work by status then priority, epics with
+               graded, the newest review verdicts, open work by status then priority (proposed tasks by epic), epics with
                progress, what waits on a human (approval, acceptance, answers), and live dispatch state
   /metrics     charts and tables: stats, review, human latency, lead time, tokens; ?epic=&since=&until=
   /review      what waits for approval, read before approving: proposed tasks by tier, their
@@ -746,13 +746,20 @@ def board_page(nonce):
     b.append(f'<h2 id=reviews>Reviews</h2>{reviews_table(rows, tasks)}')
     for status in _tasks.TASK_STATUSES:
         group = sorted((t for t in open_ if t["status"] == status), key=lambda t: prio_key(t, tasks))
-        if group:
-            more = ' <a class=more href="/review">review them →</a>' if status == "proposed" else ""
-            b.append(f'<h2 id="{status}">{esc(status.upper())} ({len(group)}){more}</h2><ul class=tasks>')
+        if not group:
+            continue
+        more = ' <a class=more href="/review">review them →</a>' if status == "proposed" else ""
+        b.append(f'<h2 id="{status}">{esc(status.upper())} ({len(group)}){more}</h2>')
+        # PROPOSED has one list per epic, under a heading, even with no epic anywhere. A person approves
+        # one epic's plan at a time. The h2 stays single: the counts bar links to #proposed.
+        for k, ts in by_epic(group) if status == "proposed" else [(None, group)]:
+            if status == "proposed":
+                b.append(epic_head("mhead", "proposed", k, len(ts), epics))
+            b.append("<ul class=tasks>")
             b.extend(task_li(t, tasks, last_review(trails.get(t["id"], [])) if status == "review" else
                              f'<span class=flags><br>{"<br>".join(blocked_parts(t, tasks, rows))}</span>'
                              if _tasks.is_blocked(t) else "")
-                     for t in group)
+                     for t in ts)
             b.append("</ul>")
     waits = retried(tasks, rows)
     if waits:
@@ -1526,29 +1533,38 @@ def dep_map(proposed, tasks, flagged, label="the proposed tasks", cmap=None, anc
     return "".join(o)
 
 
+def by_epic(ts):
+    """[(epic ID, its tasks)] in epic order, then (None, the tasks with no epic). Each group keeps
+    the order of `ts`."""
+    groups = {}
+    for t in ts:
+        groups.setdefault(str(t["epic"]) if t.get("epic") else None, []).append(t)
+    return [(k, groups[k]) for k in sorted(k for k in groups if k)] + ([(None, groups[None])] if None in groups else [])
+
+
+def epic_head(cls, prefix, k, n, epics):
+    """The h3 over epic k's n tasks: a link to the epic, its title and the count. Its id is
+    `<prefix>-<epic ID>`, or `<prefix>-none` for k None."""
+    count = f' <span class=muted>({n} task{"s" if n != 1 else ""})</span>'
+    if k is None:
+        return f"<h3 class={cls} id={prefix}-none>No epic{count}</h3>"
+    title = (epics.get(k) or {}).get("title")
+    return (f'<h3 class={cls} id="{prefix}-{esc(k)}"><a href="/e/{esc(k)}">{esc(k)}</a>'
+            + (f" {esc(title)}" if title else "") + f"{count}</h3>")
+
+
 def epic_maps(proposed, tasks, epics, flagged, cmap=None):
     """One dependency map per epic of the proposed tasks, in epic order, then the tasks with no epic.
     A dependency outside the epic still shows as a box in that epic's map."""
-    groups = {}
-    for t in proposed:
-        groups.setdefault(str(t["epic"]) if t.get("epic") else None, []).append(t)
-    keys = sorted(k for k in groups if k) + ([None] if None in groups else [])
-    if keys == [None]:
+    groups = by_epic(proposed)
+    if [k for k, _ in groups] == [None]:
         return f"<div class=mapwrap>{dep_map(proposed, tasks, flagged, cmap=cmap)}</div>"
     h = []
-    for k in keys:
-        ts, n = groups[k], len(groups[k])
-        count = f' <span class=muted>({n} task{"s" if n != 1 else ""})</span>'
-        if k is None:
-            h.append(f"<h3 class=mhead id=map-none>No epic{count}</h3>")
-            label = "the proposed tasks with no epic"
-        else:
-            title = (epics.get(k) or {}).get("title")
-            h.append(f'<h3 class=mhead id="map-{esc(k)}"><a href="/e/{esc(k)}">{esc(k)}</a>'
-                     + (f" {esc(title)}" if title else "") + f"{count}</h3>")
-            label = f"the proposed tasks of {k}"
-            if k in epics:
-                h.append(arch_block(k, epics[k], tasks))
+    for k, ts in groups:
+        h.append(epic_head("mhead", "map", k, len(ts), epics))
+        label = "the proposed tasks with no epic" if k is None else f"the proposed tasks of {k}"
+        if k in epics:
+            h.append(arch_block(k, epics[k], tasks))
         h.append(f"<div class=mapwrap>{dep_map(ts, tasks, flagged, label, cmap)}</div>")
     return "".join(h)
 
@@ -1999,22 +2015,11 @@ def epic_task_cards(proposed, tasks, epics, found, mapstate=None):
     """The /review task cards, one section per epic (in epic order, then the tasks with no epic), like
     epic_maps. Inside a section the depends-chain groups come first, then the independent tasks.
     With no epic anywhere there is one flat section, no epic headings."""
-    by_epic = {}
-    for t in proposed:
-        by_epic.setdefault(str(t["epic"]) if t.get("epic") else None, []).append(t)
-    keys = sorted(k for k in by_epic if k) + ([None] if None in by_epic else [])
+    groups_by_epic = by_epic(proposed)
     h, mapstate, store = [], mapstate or review_map(), load_restatements()
-    for k in keys:
-        ts = by_epic[k]
-        if keys != [None]:
-            n = len(ts)
-            count = f' <span class=muted>({n} task{"s" if n != 1 else ""})</span>'
-            if k is None:
-                h.append(f"<h3 class=ehead id=e-none>No epic{count}</h3>")
-            else:
-                title = (epics.get(k) or {}).get("title")
-                h.append(f'<h3 class=ehead id="e-{esc(k)}"><a href="/e/{esc(k)}">{esc(k)}</a>'
-                         + (f" {esc(title)}" if title else "") + f"{count}</h3>")
+    for k, ts in groups_by_epic:
+        if [k for k, _ in groups_by_epic] != [None]:
+            h.append(epic_head("ehead", "e", k, len(ts), epics))
         groups, alone = review_groups(ts, tasks)
         for g in groups:
             h.append(group_header(g, tasks))
