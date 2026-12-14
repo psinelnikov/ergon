@@ -70,7 +70,7 @@ secrets, permissions, audit logging, safety settings) behind `bugfix`, and say w
 The indented `<Label>: <text>` lines under an option are its optional fact fields (Size, Complexity, \
 Uncertainty, Reuse, Example strength, \
 Example weakness, Touches, Tier fit, Leaves behind, Undo cost, Upgrade path, Assumes, Checked, Precedent, \
-You'll notice, Done when changes, Combines with), filed with it for the human who chooses. Each is \
+You'll notice, Done when changes), filed with it for the human who chooses. Each is \
 meant as a fact, not an opinion, and `Checked:` as a check the worker ran on that option's `Assumes:`; \
 a follow-up feature isn't this branch's work, so don't fail the branch over them, but say so if one \
 contradicts what you see in the code. A `single:` line under a feature is the worker's reason why no second \

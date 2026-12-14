@@ -598,8 +598,9 @@ class TestServe(ServeFixture):
             self.assertNotIn("recommended", sec)
             self.assertIn("ergon choose T-004 minimal</code>", page)
             self.assertIn("ergon choose T-004 risk</code>", page)
-            self.assertIn("ergon choose T-004 minimal risk</code>", page)
-            self.assertIn("ergon choose T-004 --own", page)
+            self.assertEqual(page.count("<code class=cmd>ergon choose T-004"), sec.count("<span class=fl>Gives up:"))
+            self.assertNotIn("ergon choose T-004 minimal risk", page)
+            self.assertNotIn("--own", page)
         # a combination marks both lenses, its text escaped
         f = self.task_file("T-004")
         f.write_text(f.read_text().replace("\n## Options\n", "\n## Options\nChosen: minimal + risk by Tester 2026-11-22\n"))
@@ -653,8 +654,8 @@ class TestServe(ServeFixture):
             cmd = "ergon " + "choose T-004 "
             self.assertIn("This page chooses nothing. From your own terminal:</p>"
                           f"<code class=cmd>{cmd}minimal</code><code class=cmd>{cmd}operator</code>"
-                          f"<code class=cmd>{cmd}defer</code><code class=cmd>{cmd}minimal operator</code>"
-                          f"<code class=cmd>{cmd}--own &quot;&lt;your words&gt;&quot;</code>", page)
+                          f"<code class=cmd>{cmd}defer</code>", page)
+            self.assertEqual(page.count("<code class=cmd>" + cmd), 3)
         f.write_text(f.read_text().replace("\n## Options\n", "\n## Options\nChosen: operator by A <i>B</i> 2026-11-27\n"))
         _, _, page = self.req("GET", "/t/T-004")
         sec = page.split('<ol class="options lensgrid">')[1].split("</ol>")[0]
@@ -730,7 +731,7 @@ class TestServe(ServeFixture):
 
     def test_options_shown_with_choose_commands(self):
         """T-194: /review and /t/T-NNN list a task's options, the recommended one marked, one `ergon choose`
-        command each plus --own; after a choice, the chosen mark shows and the commands are gone."""
+        command each; after a choice, the chosen mark shows and the commands are gone."""
         self.add_options("T-004", "plain <script>alert(1)</script> approach", "second approach")
         for path in ("/review", "/t/T-004"):
             _, _, page = self.req("GET", path)
@@ -741,7 +742,8 @@ class TestServe(ServeFixture):
             self.assertNotIn("recommended", page)
             self.assertIn("ergon choose T-004 1</code>", page)
             self.assertIn("ergon choose T-004 2</code>", page)
-            self.assertIn("ergon choose T-004 --own", page)
+            self.assertEqual(page.count("<code class=cmd>ergon choose T-004"), 2)
+            self.assertNotIn("--own", page)
         _, _, review = self.req("GET", "/review")
         appr = review.split("<h2>Approve</h2>")[1]
         self.assertNotIn("ergon approve T-004", appr)

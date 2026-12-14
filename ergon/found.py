@@ -80,7 +80,7 @@ def found_field(cur, val):
     bad = cur.setdefault("field_problems", [])
     if not m:
         bad.append(f"an `OPTION-FIELD: {val[:60]}` line whose label isn't a field (the fields: "
-                   f"{', '.join(label for _, label in _tasks.FACT_FIELDS)})")
+                   f"{', '.join(label for _, label in _tasks.FILED_FACT_FIELDS)})")
         return
     label = _tasks._label_key(m[1])
     if label == _tasks._label_key(_tasks.SETTLED_LABEL):
@@ -461,7 +461,7 @@ def file_found(t, found, epics, vouch=True):
         if feature and problems:
             meta["_body"] = meta["_body"].rstrip("\n") + (
                 f"\noptions from {t['id']} not filed: " + "; ".join(problems)
-                + ". Choose an approach before approving, or add one with ergon choose --own\n")
+                + ". Ask the agent to rewrite the options, then choose one before approving\n")
         elif feature and single_bad:
             meta["_body"] = meta["_body"].rstrip("\n") + (
                 f"\nSINGLE line from {t['id']} not filed: " + "; ".join(single_bad)

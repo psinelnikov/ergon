@@ -96,7 +96,7 @@ different lens ({lenses}; most real choices are minimal vs durable): "approach" 
 "gives_up" what it costs, "regret_if" what would make you wish you had chosen another. Give each \
 option the same care, and do not rank the options or say one is preferred, in the crux or anywhere; "check" \
 stays the summary.
-- Optional fact keys, so the options read side by side: on an option, any of {fact_keys} ("example_strength" a concrete situation where its strength pays off, "example_weakness" one where its weakness bites, "touches" the files it changes, "precedent" a path:line already doing the same, "combines_with" "<lens>[, <lens>] — <what the pair gives>" naming only lenses the class has); on the class, "settled_by": the fact whose answer picks the option. Every one is optional: leave out a key you have no fact for rather than sending it empty. Write facts you can point at, not opinions, and none of them may favour one option. For each "assumes", say under "checked" what in the incidents or the prose above shows it.
+- Optional fact keys, so the options read side by side: on an option, any of {fact_keys} ("example_strength" a concrete situation where its strength pays off, "example_weakness" one where its weakness bites, "touches" the files it changes, "precedent" a path:line already doing the same); on the class, "settled_by": the fact whose answer picks the option. Every one is optional: leave out a key you have no fact for rather than sending it empty. Write facts you can point at, not opinions, and none of them may favour one option. For each "assumes", say under "checked" what in the incidents or the prose above shows it.
 - "task": the ID of an open harden task listed below that this class is, or null for a new one.
 - "tier": haiku, sonnet or opus for the worker who writes the check (sonnet unless it is \
 mechanical or cross-cutting), with "tier_why" one line on why.
@@ -124,7 +124,7 @@ OPTION_FIELDS = (("lens", "lens"), ("approach", "approach"), ("optimizes", "opti
 
 
 def fact_fields():
-    return tuple((k, re.sub(r"\W+", "_", label.lower()).strip("_")) for k, label in _tasks.FACT_FIELDS)
+    return tuple((k, re.sub(r"\W+", "_", label.lower()).strip("_")) for k, label in _tasks.FILED_FACT_FIELDS)
 
 
 def incident_time(iid):

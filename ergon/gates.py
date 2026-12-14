@@ -1294,15 +1294,12 @@ CHOICE_STEERS = ("A choice steers only: it never changes tier, touches: or accep
 
 
 def choose(args):
-    """HUMAN ONLY: pick a proposed task's option: one or more lenses on a lens section
-    (`ergon choose ID minimal operator`, several combine them), one number on a numbered one
-    (`ergon choose ID N`), or say how it is built in your own words (`--own "<text>"`). With none,
+    """HUMAN ONLY: pick one of a proposed task's options: a lens on a lens section
+    (`ergon choose ID minimal`), a number on a numbered one (`ergon choose ID N`). With none,
     offers the options to pick from. A confirmed choice approves the task: `approve`'s checks run
     before asking, and its stamp lands with the choice."""
     if in_agent_shell():
         raise SystemExit("refused: running inside an agent shell. A human chooses from their own terminal.")
-    if args.picks and args.own is not None:
-        raise SystemExit("give the option's lens(es) or number, or --own \"<text>\", not both")
     t = _tasks.load(_config.ITEMS).get(args.id)
     if not t:
         raise SystemExit(f"no such task: {args.id}")
@@ -1315,19 +1312,18 @@ def choose(args):
     t = _tasks.load(_config.ITEMS).get(args.id)
     if not t:
         raise SystemExit(f"no such task: {args.id}")
-    choose_task(t, args.picks, args.own, approves=True)
+    choose_task(t, args.picks, approves=True)
     if count:  # publish, so the other approvers see this approval
         sync_for_count([args.id], after=True)
 
 
-def choose_task(t, picks=None, own=None, approves=False):
+def choose_task(t, picks=None, approves=False):
     """HUMAN ONLY, the one path for `ergon choose` and `c` in the interactive review: check that t
-    is proposed and has a well-formed `## Options` section, take the choice (one or more lens names
-    on a lens section, exactly one number on a numbered one, or the human's own text; with none,
-    ask), print it and confirm; then write or replace the section's `Chosen:` line (lenses in LENSES
-    order, joined by ` + `) and record a `chosen` row (`option` and `text`, plus `options`, the
-    lenses, for a lens choice). Several lenses also ask what the combination builds, written on the
-    line after ` — ` and recorded as `builds` (T-401): no answer refuses the pick, writing nothing.
+    is proposed and has a well-formed `## Options` section, take the choice (exactly one lens name
+    on a lens section, or one number on a numbered one; with none, ask), print it and confirm; then
+    write or replace the section's `Chosen:` line and record a `chosen` row (`option` and `text`,
+    plus `options`, the one lens, for a lens choice). There is no other way to say what to build
+    (T-706): when no option fits, the human asks the agent to rewrite them.
     With `approves` (`ergon choose`) the confirmation covers the approval too, and once the choice
     is written the task is stamped as `approve` would stamp it;
     returns stamp_approved's waiting list, and a stamping failure leaves the choice written.
@@ -1348,47 +1344,30 @@ def choose_task(t, picks=None, own=None, approves=False):
     _tasks.print_options(t)
     if chosen:
         print(f"\n(replaces the current choice: {chosen['line']})")
-    if not picks and own is None:
-        got = ask(f"\nchoice ({', '.join(by_lens)}: one lens, or several to combine them; or your own words): "
-                  if by_lens else f"\nchoice (1-{len(opts)}, or your own words): ").strip()
+    how = f"one of {', '.join(by_lens)}" if by_lens else f"one number from 1 to {len(opts)}"
+    refusal = f"name one option ({how}), or ask the agent to rewrite the options"
+    if not picks:
+        got = ask(f"\nchoice ({how}): ").strip()
         if not got:
             raise SystemExit("no choice given; nothing written")
-        words = [w for w in re.split(r"[\s,+]+", got) if w]
-        if got.isdigit() or (by_lens and all(w.lower() in _tasks.LENSES for w in words)):
-            picks = words  # a number or lens names, checked below like the command line's
-        else:
-            own = got
-    lenses, builds = None, ""
-    if own is not None:
-        text = _questions.note_line(_worker.md_trim(own))
-        if not text:
-            raise SystemExit("--own needs the text of your choice")
-        option, what = "own", f"your own: {text}"
-    elif by_lens:
-        if any(p.isdigit() for p in picks):
-            raise SystemExit(f"{tid}: its options are lens options, chosen by name, not number: name one or "
-                             f"more of {', '.join(by_lens)} (several combine them), or --own \"<text>\"")
-        named = [p.lower() for p in picks]
-        why = _tasks.lens_choice_problems(opts, named)
+        picks = got.split()
+    lens = None
+    if len(picks) != 1:
+        raise SystemExit(f"{tid}: {refusal}; nothing written")
+    if by_lens:
+        lens = picks[0].lower()
+        if lens.isdigit():
+            raise SystemExit(f"{tid}: its options are lens options, chosen by name, not number: {refusal}")
+        why = _tasks.lens_choice_problems(opts, [lens])
         if why:
-            raise SystemExit(f"{tid}: {'; '.join(why)}. Name one or more of {', '.join(by_lens)}, "
-                             f"or --own \"<text>\"")
-        lenses = _tasks.lens_order(named)
-        option, text = " + ".join(lenses), " + ".join(by_lens[x] for x in lenses)
-        what = option + "".join(f"\n  {by_lens[x]}" for x in lenses)
-        if len(lenses) > 1:  # the options may contradict on the crux's axis: the human says what the pair builds
-            builds = _questions.note_line(_worker.md_trim(ask(
-                f"\n{option}: a combination. What does it build (the worker builds exactly this)? ")))
-            if not builds:
-                raise SystemExit(f"{tid}: a combination needs what it builds (the worker would otherwise guess "
-                                 f"what the pair means); nothing written")
-            what += f"\n  combined: {builds}"
+            raise SystemExit(f"{tid}: {'; '.join(why)}: {refusal}")
+        option, text = lens, by_lens[lens]
+        what = f"{option}\n  {text}"
     else:
-        if any(not p.isdigit() for p in picks):
-            raise SystemExit(f"{tid}: its options are a numbered list, chosen by number, not lens: pick one "
-                             f"from 1 to {len(opts)}, or --own \"<text>\"")
-        if len(picks) != 1 or not 1 <= int(picks[0]) <= len(opts):
-            raise SystemExit(f"{tid}: pick one option from 1 to {len(opts)}, or --own \"<text>\"")
+        if not picks[0].isdigit():
+            raise SystemExit(f"{tid}: its options are a numbered list, chosen by number, not lens: {refusal}")
+        if not 1 <= int(picks[0]) <= len(opts):
+            raise SystemExit(f"{tid}: {refusal}")
         option, text = int(picks[0]), opts[int(picks[0]) - 1]
         what = f"{option}. {text}"
     print(f"\nchoice: {what}\n\n{CHOICE_STEERS}")
@@ -1398,15 +1377,14 @@ def choose_task(t, picks=None, own=None, approves=False):
         t = _tasks.load(_config.ITEMS).get(tid)
         if not t or t["status"] != "proposed" or not _tasks.has_options(t):
             raise SystemExit(f"{tid} is now {t['status'] if t else 'gone'}; nothing written")
-        if lenses and _tasks.lens_choice_problems(_tasks.options(t)[0], lenses, builds):
+        if lens and _tasks.lens_choice_problems(_tasks.options(t)[0], [lens]):
             raise SystemExit(f"{tid}'s options changed meanwhile; nothing written")
-        t["_body"] = _tasks.set_chosen(t["_body"], _tasks.chosen_line(lenses or option, approver(),
-                                                                      _tasks.today(), builds or text))
+        t["_body"] = _tasks.set_chosen(t["_body"], _tasks.chosen_line(option, approver(), _tasks.today()))
         _tasks.dump(t, _tasks.TASK_KEYS)
         _history.record("chosen", t, by=approver(), option=option, text=text,
-                        **({"options": lenses} if lenses else {}), **({"builds": builds} if builds else {}))
+                        **({"options": [lens]} if lens else {}))
     if not approves:
-        print(f"{tid}: chose {option if lenses else what} — approve it with `ergon approve {tid}` "
+        print(f"{tid}: chose {option if lens else what} — approve it with `ergon approve {tid}` "
               "or [a] in `review -i`")
         return None
     try:
@@ -1414,7 +1392,7 @@ def choose_task(t, picks=None, own=None, approves=False):
     except SystemExit as err:
         raise SystemExit(f"{err}\n{tid}: the choice is written; approve it from your own terminal: "
                          f"ergon approve {tid}")
-    print(f"{tid}: chose {option if lenses else what}"
+    print(f"{tid}: chose {option if lens else what}"
           + ("; your approval is in — it waits for another approver" if waiting else ", approved"))
     return waiting
 

@@ -1013,23 +1013,22 @@ def _digest_fields(t):
 # Under an option it may also carry optional fact fields (E-014), so options read side by side:
 # `Example strength:` and `Example weakness:` (a concrete situation where its strength pays off, and
 # one where its weakness bites), `Touches:`, `Tier fit:`, `Leaves behind:`, `Undo cost:`, `Upgrade path:`, `Assumes:`, `Checked:`,
-# `Precedent:`, `You'll notice:`, `Done when changes:` and `Combines with:` (`<lens>[, <lens>] — <what
-# the pair gives>`), and the `Crux:` line an indented `Settled by:` line under it (the fact whose
+# `Precedent:`, `You'll notice:` and `Done when changes:`, and the `Crux:` line an indented
+# `Settled by:` line under it (the fact whose
 # answer picks the option). OPTION_FIELDS is the one table every reader, check and printer takes
 # them from; a section without them reads, checks and renders as it did before they existed.
+# `Combines with:` is retired (T-706, RETIRED_KEYS): it is read and shown, never filed.
 #
 # A section with a `Crux:` line or a `- <word>: …` bullet is lens format; any other is the old
 # numbered list, read and checked as before. `options(t)` gives a lens section's options in LENSES
 # order whatever order they were written in, so an old `Chosen: <N>` counts in that order.
 #
-# A lens section is chosen by lens name (T-253): `Chosen: <lens>[ + <lens> ...] by <name> <date>`,
-# one option or a combination of several, written in LENSES order. A combination carries what it
-# builds (T-401): `Chosen: <lens> + <lens> by <name> <date> — <what the combination builds>`, the
-# human's own words asked at choose time, because the options can contradict each other on the
-# crux's own axis (two options on it), so no rule that merges what they share with each option's own
-# remainder defines the pair. The invariant: a combination's `Chosen:` line without that text fails check (but on
-# a done task, built already) and approve refuses it (choice_problem); it still renders its lenses
-# as chosen. One lens or a number never carries the text.
+# A lens section is chosen by lens name (T-253): `Chosen: <lens> by <name> <date>`. A human chooses
+# exactly one option (T-706): when none fits, they ask the agent in chat to rewrite the options.
+# Older lines still read. `Chosen: <lens> + <lens> by <name> <date> — <what the combination builds>`
+# (T-401) and `Chosen: own by <name> <date> — <text>` parse, render and pass check as written. The
+# invariant for them: a combination's line without that text fails check (but on a done task, built
+# already) and approve refuses it (choice_problem). One lens or a number never carries the text.
 
 # The smallest-thing rule (T-349) is the default test for every feature an agent proposes (`new
 # task`, a breakdown block, a worker's FOUND line, `ergon learn`). If one approach meets it, the
@@ -1100,6 +1099,9 @@ OPTION_FIELDS = (
 )
 LENS_FIELDS = tuple((f.key, f.label) for f in OPTION_FIELDS if f.required)  # the three every option has
 FACT_FIELDS = tuple((f.key, f.label) for f in OPTION_FIELDS if not f.required)  # the optional facts
+# fields no filing takes any more (T-706); lines that already have them still read and check
+RETIRED_KEYS = ("combines_with",)
+FILED_FACT_FIELDS = tuple((k, label) for k, label in FACT_FIELDS if k not in RETIRED_KEYS)
 SETTLED_LABEL = "Settled by"  # the optional line under `Crux:`
 CRUX = re.compile(r"^crux:\s*(.*?)\s*$", re.I)
 LENS_ITEM = re.compile(r"^[-*]\s+([A-Za-z][\w-]*)\s*:\s*(.*?)\s*$")  # unindented: `- <lens>: <approach>`
@@ -1326,7 +1328,7 @@ def _worded_parts(e):
         f"`{labels[k]}:`" for k in tuple(k for k, _ in LENS_FIELDS) + e.given if RECOMMEND_WORDS.search(getattr(e, k))]
 
 
-def lens_problems(crux, entries, root=_FILING_TREE):
+def lens_problems(crux, entries, root=_FILING_TREE, filing=True):
     """Everything wrong with a lens-format set of options, one line each, or []. crux is a Crux or
     plain text; entries are LensOptions or mappings of their fields(). Checked: recommendation
     wording (recommend, recommended, preferred, best, as whole words in any case; the line names the
@@ -1334,7 +1336,8 @@ def lens_problems(crux, entries, root=_FILING_TREE):
     `Settled by:` or any option's text and fields; an unknown or repeated lens; a missing or empty
     approach or required field; an optional field or `Settled by:` written with no text; a measured
     field (OPTION_FIELDS' .measure) whose text doesn't start with its measure; a
-    `Combines with:` naming a lens the section has no option for (or none); an option under half the
+    retired field (`Combines with:`, RETIRED_KEYS) when filing; when not (filing=False, `ergon
+    check` on a written section), one naming a lens the section has no option for (or none); an option under half the
     median option's length, counting only the COUNTED_KEYS; a missing or empty crux; fewer than 2
     or more than 4 options; and (T-320) a `Precedent:` whose
     `path:line` isn't in the checkout at root (precedent_problems). Every filing (new, FOUND,
@@ -1372,7 +1375,11 @@ def lens_problems(crux, entries, root=_FILING_TREE):
                     else f"a count, like `{f.label}: ~120 lines`"
                 out.append(f"the {e.lens or '(no lens)'} option's `{f.label}:` doesn't start with a "
                            f"measure ({hint}), so it can't be compared")
-        if e.combines_with:
+        retired = [f"`{label}:`" for key, label in FACT_FIELDS if filing and key in RETIRED_KEYS and key in e.given]
+        if retired:
+            out.append(f"the {e.lens or '(no lens)'} option has {', '.join(retired)}, which is no longer filed: "
+                       f"a human chooses one option, so leave the line out")
+        elif e.combines_with:
             named = combined_lenses(e.combines_with)
             if not named:
                 out.append(f"the {e.lens} option's `Combines with:` names no lens: start it with the lenses "
@@ -1580,7 +1587,7 @@ def options_problems(t):
     out = []
     if opts.crux is not None:
         text = sections(t.get("_body") or "", "options").split("\n")
-        out += [f"## Options: {why}" for why in lens_problems(opts.crux, opts, root=None)]
+        out += [f"## Options: {why}" for why in lens_problems(opts.crux, opts, root=None, filing=False)]
         if sum(bool(CRUX.match(l)) for l in text) > 1:
             out.append("## Options has more than one `Crux:` line")
         if any(OPTION_ITEM.match(l) and not l[:1].isspace() for l in text):
@@ -1638,8 +1645,8 @@ def lens_choice_problems(opts, lenses, builds=None):
     """Why naming these lenses doesn't choose from opts (an Options list), one line each, or []: a
     numbered section (it is chosen by number), no lens, a lens the section has no option for, or
     one named twice. With builds given (the `— <text>` of a written line, '' for none): a
-    combination without it, or one lens with it. builds=None checks the names only (choose asks
-    for the text after the names pass)."""
+    combination without it, or one lens with it. builds=None checks the names only (choose, which
+    takes one)."""
     if opts.crux is None:
         return ["the section is a numbered list, chosen by its number, not by lens"]
     if not lenses:
@@ -1650,7 +1657,7 @@ def lens_choice_problems(opts, lenses, builds=None):
     out += [f"it names the {x} lens more than once" for x in dict.fromkeys(lenses) if lenses.count(x) > 1]
     if builds is not None and len(set(lenses)) > 1 and not builds.strip():
         out.append("it combines lenses without what the combination builds (`… — <what the combination "
-                   "builds>`): a human chooses again with `ergon choose`, which asks for it")
+                   "builds>`): a human chooses one option with `ergon choose`")
     elif builds is not None and len(set(lenses)) == 1 and builds.strip():
         out.append("it names one lens and carries a combination's text (`— …`); only a combination has one")
     return out
@@ -1660,7 +1667,7 @@ def choose_hint(t, opts=None):
     """The `ergon choose` command a human runs to choose for t: by lens on a lens section, by
     number on a numbered one."""
     opts = options(t)[0] if opts is None else opts
-    what = "<lens> [<lens> ...]" if opts.crux is not None else "<N>"
+    what = "<lens>" if opts.crux is not None else "<N>"
     return f"ergon choose {t['id']} {what}"
 
 
@@ -1674,7 +1681,7 @@ def choice_problem(t):
     opts, chosen = options(t)
     if chosen is None:
         return (f"{t['id']} has options and no choice: a human picks one first with "
-                f"`{choose_hint(t, opts)}` (or `--own \"<text>\"`), in their own terminal")
+                f"`{choose_hint(t, opts)}`, in their own terminal")
     if chosen["option"] is None or not chosen["text"]:
         return (f"{t['id']}'s `Chosen:` line doesn't name one of its options (`ergon check` says why): a human "
                 f"chooses again with `{choose_hint(t, opts)}`, in their own terminal")
@@ -1690,14 +1697,9 @@ def lens_order(lenses):
     return sorted(lenses, key=lambda x: LENSES.index(x) if x in LENSES else len(LENSES))
 
 
-def chosen_line(option, by, date, text=""):
-    """The `Chosen:` line `ergon choose` writes: option is a number, "own" (with its text), or a
-    list of lenses, written in LENSES order joined by ` + `; several lenses carry text, what the
-    combination builds (T-401), the way own carries its approach."""
-    combo = isinstance(option, (list, tuple)) and len(option) > 1
-    if isinstance(option, (list, tuple)):
-        option = " + ".join(lens_order(option))
-    return f"Chosen: {option} by {by} {date}" + (f" — {text}" if option == "own" or (combo and text) else "")
+def chosen_line(option, by, date):
+    """The `Chosen:` line `ergon choose` writes: option is a number or one lens."""
+    return f"Chosen: {option} by {by} {date}"
 
 
 def set_chosen(body, line):
@@ -2634,8 +2636,8 @@ def review(args):
         for t in choosing:
             print(line(t, tasks))
             print_options(t, indent="         ")
-        print('\nfrom your own terminal:  ergon choose <ID> <lens> [<lens> ...] (lens options; several combine them)'
-              '\n                     or  ergon choose <ID> <N> (a numbered list)   or   ergon choose <ID> --own "<text>"')
+        print('\nfrom your own terminal:  ergon choose <ID> <lens> (lens options)'
+              '\n                     or  ergon choose <ID> <N> (a numbered list)')
     asking = sorted((t for t in tasks.values() if is_asking(t)), key=lambda t: id_key(t["id"]))
     if asking:
         print(f"\nAWAITING ANSWER ({len(asking)}): a worker asked, its branch is kept")

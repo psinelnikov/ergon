@@ -1137,7 +1137,8 @@ class TestBreakdown(DispatchProject):
             # the optional fact fields (T-319), which a breakdown is asked for (T-321)
             "the crux's `{}:` line has no text": "`Settled by:` label is never written with no text",
             "the {} option has {} with no text": "a fact field or `Settled by:` label is never written with no text",
-            "the {} option's `Combines with:`": "a `Combines with:` names only lenses the block has an option for",
+            "the {} option's `Combines with:`": "no `Combines with:` line",
+            "the {} option has {}, which is no longer filed": "no `Combines with:` line",
             "the {} option's `Precedent:`": "a `Precedent:` `path:line` is a file and line in the checkout",
             "the {} option's `{}:` doesn't start with a measure": "a `Size:` starts with a count",
         }
@@ -1243,7 +1244,7 @@ class TestBreakdown(DispatchProject):
         """T-321: the worker, breakdown and reviewer prompts name every fact field, say they are
         optional and ask for `Checked:` to record a check the agent ran."""
         from ergon import breakdown as B, prompts as D, review as R, tasks as T
-        labels = [label for _, label in T.FACT_FIELDS]
+        labels = [label for _, label in T.FILED_FACT_FIELDS]
         self.assertIn(", ".join(f"`{l}`" for l in labels), D.FOUND_CLAUSE)  # written out, in table order
         self.assertIn(", ".join(labels), R.REVIEW_FOUND)
         texts = {"FOUND_CLAUSE": D.FOUND_CLAUSE, "BREAKDOWN_PROMPT": B.BREAKDOWN_PROMPT, "REVIEW_FOUND": R.REVIEW_FOUND}
@@ -1253,6 +1254,7 @@ class TestBreakdown(DispatchProject):
             with self.subTest(name):
                 for l in labels + ["Settled by"] * (name != "REVIEW_FOUND"):
                     self.assertIn(l, text)
+                self.assertNotIn("Combines with", text.replace("`Combines with:` line", ""))  # T-706: only refused
                 self.assertIn("optional", text)
                 self.assertRegex(text, r"`Checked:` (?:what you ran|as a check the worker ran)")
                 self.assertNotIn("recommend", text.lower())
