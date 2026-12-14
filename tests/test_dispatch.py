@@ -5311,6 +5311,8 @@ class TestStrandedDoing(DispatchProject):
                 os.killpg(pgid, 0)
             except ProcessLookupError:
                 break
+            except PermissionError:  # EPERM: the group still exists, so keep waiting for it to go
+                pass
             time.sleep(0.05)
         out = self.ergon("dispatch").stdout
         self.assertIn("stranded T-001", out)  # once the worker ended, recovery carries it on
