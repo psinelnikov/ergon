@@ -1,5 +1,5 @@
 """`ergon narrow "<idea>"` (T-659): yes/no questions that cut the concept map's components down to
-the ones a vague idea is about.
+the ones a vague idea is about, then files what is left as a proposed task or epic (T-660).
 
 The engine (narrow) works over any (id, label) candidates and takes the model and the person as two
 functions. It relies on three things, which whatever replaces either of them has to keep:
@@ -10,17 +10,29 @@ functions. It relies on three things, which whatever replaces either of them has
 - Questions are drawn again before every answer, from what is left and what was answered; ergon,
   not the model, picks which one to ask (pick).
 
-Each draw is one `claude -p` with no tools (grade.call). Nothing is written.
+Each draw is one `claude -p` with no tools (grade.call).
+
+The filed brief (file_brief) relies on two things:
+- A task's `touches:` come from the map's `files` of the kept components and from nowhere else:
+  nothing the model names becomes a path.
+- What the model or the person wrote sits after a `- ` or a label on one line, so none of it can
+  start a heading in the brief.
+It is filed `proposed` and unapproved, a task with tier `human`.
 """
 import secrets
 
 from . import concepts as _concepts
+from . import config as _config
 from . import gates as _gates
+from . import gitops as _gitops
 from . import grade as _grade
+from . import history as _history
+from . import tasks as _tasks
 
 UNSHRUNK = 2  # answers in a row that shrink nothing before the run stops
 # Unreadable answers in a row before giving up: ask() returns "" for ever on a closed input.
 MAX_RETRIES = 20
+ONE_SESSION = "Can one worker finish this in one session?"  # yes files a task, no an epic
 ANSWERS = {"y": "yes", "yes": "yes", "n": "no", "no": "no", "?": "don't know", "don't know": "don't know"}
 
 PROMPT = """A person has a vague idea for a change to a software project. You are helping them find \
@@ -118,13 +130,13 @@ def model_draw(idea, known, model, budget):
     return draw
 
 
-def terminal_answer(n, q):
-    """Ask the person one question until the answer is y/yes, n/no or ?/don't know."""
+def terminal_answer(n, q, unsure=True):
+    """Ask the person one question until the answer is y/yes, n/no or, when `unsure`, ?/don't know."""
     for _ in range(MAX_RETRIES):
-        a = ANSWERS.get(_gates.ask(f"{n}. {q['text']} [y/n/?] ").lower())
-        if a:
+        a = ANSWERS.get(_gates.ask(f"{n}. {q['text']} [{'y/n/?' if unsure else 'y/n'}] ").lower())
+        if a and (unsure or a != "don't know"):
             return a
-        print("answer y (yes), n (no) or ? (don't know)")
+        print("answer y (yes), n (no) or ? (don't know)" if unsure else "answer y (yes) or n (no)")
     raise SystemExit(f"ergon narrow: no answer after {MAX_RETRIES} tries")
 
 
@@ -138,11 +150,57 @@ def narrow_cmd(args):
     if not _gates.can_ask():
         raise SystemExit("refused: ergon narrow asks a person yes/no questions. Run it from your own terminal, "
                          "not an agent shell or with stdin redirected.")
-    cands = components(_concepts.load("ergon narrow"))
-    draw = model_draw(args.idea, {i for i, _ in cands}, args.model, args.budget)
-    kept, _, why = narrow(cands, draw, terminal_answer, args.max_questions)
+    idea = args.idea.strip()
+    if not idea:
+        raise SystemExit("ergon narrow: the idea is empty")
+    _tasks._refuse_breaks("title", idea)  # it becomes the title: refused before any question is paid for
+    cmap = _concepts.load("ergon narrow")
+    cands = components(cmap)
+    draw = model_draw(idea, {i for i, _ in cands}, args.model, args.budget)
+    kept, answered, why = narrow(cands, draw, terminal_answer, args.max_questions)
     print(f"\nStopped: {why}.")
     show(kept)
+    if not kept:
+        print("Nothing filed.")
+        return
+    size = {"text": ONE_SESSION, "then": ""}
+    one = terminal_answer(len(answered) + 1, size, unsure=False)
+    file_brief(idea, cmap, kept, answered + [(size, one)], one == "yes")
+
+
+def file_brief(idea, cmap, kept, answered, is_task):
+    """File the idea as a proposed task or epic and print its path. `answered` is every
+    (question, answer) asked, and the `then` of each one answered yes is what done means."""
+    files = list(dict.fromkeys(f for i, _ in kept for f in cmap["components"][i]["files"]))
+    done = "\n".join(f"- {q['then']}" for q, a in answered if a == "yes" and q["then"])
+    listed = "\n".join(f"- {i}: {label}" for i, label in kept)
+    questions = "### Questions\n" + "\n".join(f"- {q['text']} {a}" for q, a in answered)
+    what = f"Idea: {idea}\n\nComponents:\n{listed}"
+    why = when_done = None
+    if not is_task:
+        why, when_done = _tasks.ask_epic(idea, None, done)  # before the lock: a person takes their time
+    with _gitops.state_lock():  # read, then write state: one at a time
+        if is_task:
+            tid = _tasks.next_id(_config.ITEMS, "T")
+            meta = {"id": tid, "title": idea, "tier": "human", "category": "", "status": "proposed", "epic": "",
+                    "depends": [], "touches": files, "source": "narrow", "created": _tasks.today(), "approved": "",
+                    "tier_why": "narrowed, not sized: pick the tier before approving",
+                    "_path": _config.ITEMS / f"{tid}-{_tasks.slug(idea)}.md",
+                    "_body": f"\n## What\n{what}\n\n{questions}\n\n## Done when\n{done}\n\n## Notes\n"}
+            _tasks.preset_follow_ups(meta)
+            _tasks.dump(meta, _tasks.TASK_KEYS)
+            _history.record("created", meta, tier=meta["tier"], title=idea, source="narrow", by="narrow")
+        else:
+            eid = _tasks.next_id(_config.EPICS, "E")
+            home = _config.EPICS / f"{eid}-{_tasks.slug(idea)}"
+            home.mkdir()
+            goal = f"{what}\n\nFiles:\n" + "\n".join(f"- {f}" for f in files) + f"\n\n{questions}"
+            body = _tasks.epic_body(why, when_done).replace("\n## Goal\n", f"\n## Goal\n{goal}\n", 1)
+            meta = {"id": eid, "title": idea, "status": "proposed", "created": _tasks.today(), "approved": "",
+                    "_path": home / _config.EPIC_FILE, "_body": body}
+            _tasks.dump(meta, _tasks.EPIC_KEYS)
+            _history.record("created", meta, title=idea, by="narrow")
+    print(meta["_path"].relative_to(_config.HOME))
 
 
 def show(kept):
