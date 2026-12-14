@@ -1,15 +1,23 @@
-"""ergon/diagram.py (T-671): the diagram reply schema, stored files, hash and staleness."""
+"""ergon/diagram.py (T-671, T-672): the reply schema, stored files, hash, staleness and command."""
+import argparse
+import contextlib
 import copy
+import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from test_ergon import Project, clean_env, sh, stamp  # noqa: E402
 from ergon import config as _config  # noqa: E402
 from ergon import diagram as D  # noqa: E402
+from ergon import fill as _fill  # noqa: E402
+from ergon import grade as _grade  # noqa: E402
 from ergon import tasks as _tasks  # noqa: E402
 
 FLOW = {"kind": "flowchart", "title": "Dispatch",
@@ -195,6 +203,142 @@ class TestStale(unittest.TestCase):
             self.assertIsNotNone(D.latest_diagram("T-001")[0])
             self.assertEqual(task, self.task)
             self.assertEqual(_tasks.brief_digest(self.task), before)
+
+
+REPO = Path(__file__).resolve().parent.parent
+NO_CHANGE = {"change": False}
+
+
+class TestCommand(Project):
+    def setUp(self):
+        super().setUp()
+        self.ergon("new", "epic", "Big thing")
+        self.ergon("new", "task", "Alpha brief", "--tier", "sonnet", "--touches", "a.py", "--epic", "E-001")
+        self.ergon("new", "task", "Gone brief", "--tier", "sonnet", "--touches", "gone.py", "--epic", "E-001")
+        self.ergon("new", "task", "Ready one", "--tier", "sonnet", "--touches", "b.py")
+        gone = self.task_file("T-002")
+        gone.write_text(gone.read_text().replace("status: proposed", "status: dropped"))
+        stamp(self.task_file("T-003"))
+        saved = dict(vars(_config))  # as test_mock.configure: put the module's globals back afterwards
+
+        def restore():
+            for k in set(vars(_config)) - set(saved):
+                delattr(_config, k)
+            vars(_config).update(saved)
+        self.addCleanup(restore)
+        _config.configure(self.root)
+        self.calls = []
+        self.answer = reply(FLOW)
+
+    def fake(self, text, model, budget, who="grade", read_only_in=None, timeout=None):
+        self.calls.append({"text": text, "who": who, "read_only_in": read_only_in, "timeout": timeout})
+        answer = self.answer(text) if callable(self.answer) else self.answer
+        return {"result": answer if isinstance(answer, str) else json.dumps(answer), "total_cost_usd": 0.02}
+
+    def draw(self, *ids):
+        """(exit code, stdout, stderr) of `ergon diagram ids` with grade.call patched."""
+        out, err, code = io.StringIO(), io.StringIO(), 0
+        with mock.patch.object(_grade, "call", self.fake), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            try:
+                D.diagram(argparse.Namespace(ids=list(ids), model="sonnet", budget=None))
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    def files(self):
+        return sorted(D.diagram_dir().glob("*.json"))
+
+    def snapshot(self):
+        return {p: p.read_bytes() for p in sorted((self.root / "tasks").rglob("*.md"))}
+
+    def items(self):
+        tasks = _tasks.load(_config.ITEMS)
+        return tasks, {**tasks, **_tasks.load(_config.EPICS)}
+
+    def test_writes_one_file_for_a_task_and_for_an_epic(self):
+        before = self.snapshot()
+        for id in ("T-001", "E-001"):
+            self.assertEqual(self.draw(id)[0], 0)
+            name, d = D.latest_diagram(id)
+            tasks, items = self.items()
+            self.assertEqual((d["id"], d["change"], d["diagrams"], d["cost"]), (id, True, [FLOW], 0.02))
+            self.assertEqual(d["hash"], D.diagram_hash(items[id], tasks))
+        self.assertEqual(len(self.files()), 2)
+        self.assertEqual(self.snapshot(), before)
+        for call in self.calls:
+            self.assertEqual((call["who"], call["read_only_in"], call["timeout"]),
+                             ("diagram", str(_config.HOME), _fill.TIMEOUT))
+
+    def test_epic_prompt_holds_each_task_but_the_dropped_ones(self):
+        self.draw("E-001")
+        text = self.calls[0]["text"]
+        fence = text.split("<<<brief E-001 ")[1].split(">>>")[0]
+        self.assertIn(f"<<<brief T-001 {fence}>>>", text)
+        for want in ("Big thing", "Alpha brief", "touches: a.py"):
+            self.assertIn(want, text)
+        for not_want in ("Gone brief", "gone.py", "T-002", "Ready one"):
+            self.assertNotIn(not_want, text)
+
+    def test_claude_gets_read_grep_and_glob_only(self):
+        real, seen = subprocess.run, []
+
+        def fake_run(cmd, *args, **kw):
+            if cmd[0] != "claude":
+                return real(cmd, *args, **kw)
+            seen.append((cmd, kw["cwd"]))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": json.dumps(NO_CHANGE)}), "")
+
+        tasks, items = self.items()
+        with mock.patch.object(_grade.shutil, "which", return_value="/bin/claude"), \
+                mock.patch.object(_grade.subprocess, "run", fake_run):
+            D.diagram_item(items["T-001"], tasks)
+        [(cmd, cwd)] = seen
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Grep,Glob")
+        self.assertNotIn("Bash", " ".join(cmd))
+        self.assertEqual(cwd, str(_config.HOME))
+
+    def test_a_reply_that_does_not_hold_writes_nothing(self):
+        for bad in ("no JSON here", {"change": True, "diagrams": []}, reply(dict(FLOW, kind="pie"))):
+            self.answer = bad
+            code, _, err = self.draw("T-001")
+            self.assertEqual(code, 1, bad)
+            self.assertIn("nothing written", err)
+            self.assertEqual(self.files(), [])
+        self.answer = lambda text: "nope" if "<<<brief T-001 " in text else NO_CHANGE
+        self.assertEqual(self.draw("T-001", "T-003")[0], 1)  # the other item is still drawn
+        self.assertEqual([p.name[:5] for p in self.files()], ["T-003"])
+
+    def test_no_change(self):
+        self.answer = NO_CHANGE
+        self.draw("T-001")
+        d = D.latest_diagram("T-001")[1]
+        self.assertEqual((d["change"], d["diagrams"]), (False, []))
+
+    def test_no_ids_draws_what_is_due(self):
+        self.assertEqual(D.due(), ["T-001", "E-001"])
+        self.draw("T-001")
+        self.calls.clear()
+        code, out, _ = self.draw()
+        self.assertEqual((code, len(self.calls)), (0, 1))
+        self.assertIn("skip T-001: diagram current", out)
+        self.assertEqual(D.due(), [])
+        self.calls.clear()
+        self.assertIn("skip T-001 E-001: diagram current", self.draw()[1])
+        self.assertEqual(self.calls, [])
+
+    def test_unknown_id(self):
+        code, _, _ = self.draw("T-001", "T-999")
+        self.assertIn("no such task or epic: T-999", code)
+        self.assertEqual(self.calls, [])
+
+
+class TestDocs(unittest.TestCase):
+    def test_help_docs_and_map(self):
+        out = sh(sys.executable, "-m", "ergon", "--help", cwd=REPO, env=clean_env()).stdout
+        self.assertIn("ergon diagram [T-ID|E-ID ...]", out)
+        self.assertIn("`ergon diagram [T-NNN|E-NNN ...]", (REPO / "docs" / "commands.md").read_text())
+        self.assertIn('"ergon/diagram.py"', (REPO / "concepts.toml").read_text())
 
 
 if __name__ == "__main__":

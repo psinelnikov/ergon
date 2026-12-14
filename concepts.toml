@@ -226,7 +226,7 @@ introduced_by = "T-013"
 [[component]]
 id = "plan.prep"
 concern = "planning"
-files = ["ergon/prep.py"]
+files = ["ergon/prep.py", "ergon/diagram.py"]
 terms = ["ergon prep", "prep", "stale step"]
 # introduced_by: b9544e0 added ergon prep (T-327)
 introduced_by = "T-327"

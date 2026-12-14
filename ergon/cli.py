@@ -342,6 +342,14 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                proposed task touching ui.serve or ui.stats (concept map) or
                                ergon/cli.py whose mock is missing or stale (it says which it
                                skips as current; name a task to mock it again). Never run by serve
+  ergon diagram [T-ID|E-ID ...] [--model sonnet] [--budget USD]
+                               one `claude -p` per task or epic draws flowchart, state or sequence
+                               diagrams of the behaviour it changes. claude reads the code with
+                               Read, Grep and Glob only. A reply that doesn't pass the fixed schema
+                               writes nothing and it exits non-zero. Writes <state>/runs/diagram/
+                               <ID>-<time>.json with a hash of the brief, so an edit makes it stale.
+                               No IDs: every proposed task and every proposed or open epic whose
+                               diagram is missing or stale
   ergon narrow "<idea>" [--model sonnet] [--budget USD] [--max-questions 12]
                                HUMAN ONLY, with `concepts`: yes/no questions (y, n, ? for don't
                                know) that cut the map's components down to the ones the idea is
@@ -408,6 +416,7 @@ from . import grade as _grade
 from . import history as _history
 from . import learn as _learn
 from . import mock as _mock
+from . import diagram as _diagram
 from . import narrow as _narrow
 from . import obsidian as _obsidian
 from . import prep as _prep
@@ -976,6 +985,10 @@ def main():
     mk.add_argument("ids", nargs="*", metavar="T-ID", help="tasks to mock (default: proposed tasks that change something visible and have no current mock)")
     mk.add_argument("--model", default="sonnet", help="default sonnet")
     mk.add_argument("--budget", type=float, help="max USD per task (--max-budget-usd)")
+    dg = sub.add_parser("diagram", help="write diagrams of what a task or epic will change (runs claude -p)")
+    dg.add_argument("ids", nargs="*", metavar="ID", help="tasks or epics to draw (default: proposed tasks and proposed or open epics with no current diagram)")
+    dg.add_argument("--model", default="sonnet", help="default sonnet")
+    dg.add_argument("--budget", type=float, help="max USD per task or epic (--max-budget-usd)")
     nr = sub.add_parser("narrow", help="ask yes/no questions until the components an idea is about are left (runs claude -p)")
     nr.add_argument("idea", help="the vague request, in your own words")
     nr.add_argument("--model", default="sonnet", help="default sonnet")
@@ -1150,7 +1163,7 @@ def run(args):
         # write, not the questions it asks a person
         {"new": _tasks.new, "next": _tasks.nxt, "review": _tasks.review, "show": _tasks.show, "approve": _gates.approve, "reject": _gates.reject, "close": _gates.close, "accept": _gates.accept, "answer": _gates.answer, "choose": _gates.choose, "pin": _gates.pin,
          "audit": _tasks.audit, "stats": _report.stats, "report": _report.report, "check": _tasks.check, "dispatch": _dispatch.dispatch, "breakdown": _breakdown.breakdown, "diagnose": _diagnose.diagnose, "rules": rules,
-         "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "restate": restate, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "arch": _concepts.arch, "mock": _mock.mock, "narrow": _narrow.narrow_cmd, "prep": _prep.prep, "sync": _shared.sync}[args.cmd](args)
+         "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "restate": restate, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "arch": _concepts.arch, "mock": _mock.mock, "diagram": _diagram.diagram, "narrow": _narrow.narrow_cmd, "prep": _prep.prep, "sync": _shared.sync}[args.cmd](args)
 
 
 if __name__ == "__main__":
