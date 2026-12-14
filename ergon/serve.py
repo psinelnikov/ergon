@@ -1729,6 +1729,149 @@ def arch_block(eid, e, tasks):
     return "".join(out)
 
 
+# diagram_svg: padding, box height, diamond height, gap in a layer, gap between layers, back-edge lane, arrowhead
+DG_PAD, DG_H, DG_DH, DG_GAP, DG_ROW, DG_LANE, DG_HEAD = 12, 28, 40, 24, 44, 12, 7
+
+
+def _dg_num(x):
+    """A coordinate as short, fixed text: one decimal, no trailing ".0"."""
+    s = f"{round(x, 1):.1f}"
+    return s[:-2] if s.endswith(".0") else s
+
+
+def _dg_layers(ids, edges):
+    """(layer of each node id, set of back-edge indexes) for diagram_svg. A depth-first walk from
+    the nodes with no incoming edge, then from every other node, each in `ids` order, follows the
+    edges in list order. An edge into a node still on the walk's stack is a back edge. Without the
+    back edges the graph has no cycle, so each node's layer is its longest path from a root."""
+    out = {i: [] for i in ids}
+    has_in = {e["to"] for e in edges if e["to"] != e["from"]}
+    for n, e in enumerate(edges):
+        out[e["from"]].append((n, e["to"]))
+    state, back = {}, set()
+
+    def walk(v):  # recursion depth is at most diagram.MAX_NODES (40)
+        state[v] = "open"
+        for n, w in out[v]:
+            if state.get(w) == "open":
+                back.add(n)
+            elif w not in state:
+                walk(w)
+        state[v] = "done"
+
+    for v in [i for i in ids if i not in has_in] + list(ids):
+        if v not in state:
+            walk(v)
+    preds = {i: [] for i in ids}
+    for n, e in enumerate(edges):
+        if n not in back:
+            preds[e["to"]].append(e["from"])
+    layer = {}
+
+    def depth(v):
+        if v not in layer:
+            layer[v] = max((depth(u) + 1 for u in preds[v]), default=0)
+        return layer[v]
+
+    for v in ids:
+        depth(v)
+    return layer, back
+
+
+def diagram_svg(d):
+    """One flowchart or state diagram (diagram.check_reply's schema) as inline SVG, or "" for a
+    diagram that fails check_reply or of another kind. Layers run top to bottom by longest path
+    from the roots. Nodes keep their `nodes` order in a layer, and a back edge goes up the right side.
+    A marked node or edge gets class ch-<mark> and its AR_MARK sign.
+
+    Invariants: the output is a pure function of d, so the same JSON gives the same bytes. Every
+    string goes through esc(). Styling is by class only (serve.css), never a style= attribute,
+    since the CSP allows nonce styles only. Arrowheads are polygons, not <marker> elements, whose
+    ids would clash when one page holds several SVGs."""
+    from . import diagram as _diagram  # diagram imports serve, so not at module level
+    if _diagram.check_reply({"change": True, "diagrams": [d]}) or d["kind"] not in ("flowchart", "state"):
+        return ""
+    kind, nodes, edges = d["kind"], d["nodes"], d["edges"]
+    ids = [x["id"] for x in nodes]
+    layer, back = _dg_layers(ids, edges)
+
+    def sign(x):
+        m = x["mark"]
+        return (f" ch-{m}", f"{AR_MARK[m]} ") if m in AR_MARK else ("", "")
+
+    def mark_text(mk, text):
+        return (f"<tspan class=mk>{esc(mk)}</tspan>" if mk else "") + esc(text)
+
+    box = {}  # id: [shape, width, height, centre x, centre y]
+    for x in nodes:
+        shape = x["shape"] if kind == "flowchart" else "state"
+        tw = len(sign(x)[1] + x["text"]) * TM_CH
+        box[x["id"]] = ([shape, round(tw * 1.5) + 30, DG_DH, 0, 0] if shape == "decision"
+                        else [shape, round(tw) + 20, DG_H, 0, 0])
+    rows = [[i for i in ids if layer[i] == k] for k in range(max(layer.values(), default=-1) + 1)]
+    row_w = [sum(box[i][1] for i in r) + DG_GAP * (len(r) - 1) for r in rows]
+    inner = max(row_w, default=0)
+    y = DG_PAD
+    for r, w in zip(rows, row_w):
+        h = max(box[i][2] for i in r)
+        x = DG_PAD + (inner - w) / 2
+        for i in r:
+            box[i][3], box[i][4] = x + box[i][1] / 2, y + h / 2
+            x += box[i][1] + DG_GAP
+        y += h + DG_ROW
+    height = (y - DG_ROW if rows else y) + DG_PAD
+    right = DG_PAD + inner + DG_LANE * len(back)
+
+    def side(i, dy):
+        """The x where a horizontal line dy below node i's centre meets its right side."""
+        shape, w, h, cx, _ = box[i]
+        return cx + w / 2 * (1 - abs(dy) / (h / 2) if shape == "decision" else 1)
+
+    def head(p, q):
+        """An arrowhead polygon at p for a line coming from q."""
+        n = ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2) ** 0.5
+        ux, uy = (p[0] - q[0]) / n, (p[1] - q[1]) / n
+        bx, by = p[0] - ux * DG_HEAD, p[1] - uy * DG_HEAD
+        pts = [p, (bx - uy * 4, by + ux * 4), (bx + uy * 4, by - ux * 4)]
+        return '<polygon class=head points="' + " ".join(f"{_dg_num(a)},{_dg_num(b)}" for a, b in pts) + '" />'
+
+    o, lane = [], 0
+    for n, e in enumerate(edges):
+        cls, mk = sign(e)
+        s, t = box[e["from"]], box[e["to"]]
+        if n in back:
+            lane += 1
+            lx = DG_PAD + inner + DG_LANE * lane
+            pts = [(side(e["from"], 5), s[4] + 5), (lx, s[4] + 5), (lx, t[4] - 5), (side(e["to"], -5), t[4] - 5)]
+            line = '<polyline class=s points="' + " ".join(f"{_dg_num(a)},{_dg_num(b)}" for a, b in pts) + '" />'
+            lab = (lx + 3, (s[4] + t[4]) / 2 + 4)
+        else:
+            pts = [(s[3], s[4] + s[2] / 2), (t[3], t[4] - t[2] / 2)]
+            line = (f"<line class=s x1={_dg_num(pts[0][0])} y1={_dg_num(pts[0][1])} "
+                    f"x2={_dg_num(pts[1][0])} y2={_dg_num(pts[1][1])} />")
+            lab = ((pts[0][0] + pts[1][0]) / 2 + 4, (pts[0][1] + pts[1][1]) / 2 + 4)
+        label = mk + e.get("text", "")
+        o.append(f'<g class="edge{cls}">{line}{head(pts[-1], pts[-2])}'
+                 + (f"<text x={_dg_num(lab[0])} y={_dg_num(lab[1])}>{mark_text(mk, e.get('text', ''))}</text>"
+                    if label else "") + "</g>")
+        right = max(right, lab[0] + len(label) * TM_CH)
+    for x in nodes:
+        cls, mk = sign(x)
+        shape, w, h, cx, cy = box[x["id"]]
+        if shape == "decision":
+            pts = [(cx, cy - h / 2), (cx + w / 2, cy), (cx, cy + h / 2), (cx - w / 2, cy)]
+            body = '<polygon class=s points="' + " ".join(f"{_dg_num(a)},{_dg_num(b)}" for a, b in pts) + '" />'
+        else:
+            rx = {"start": " rx=14", "end": " rx=14", "state": " rx=6"}.get(shape, "")
+            body = (f"<rect class=s x={_dg_num(cx - w / 2)} y={_dg_num(cy - h / 2)} width={w} height={h}{rx} />")
+        o.append(f'<g class="node {shape}{cls}">{body}'
+                 f"<text x={_dg_num(cx)} y={_dg_num(cy + 4)}>{mark_text(mk, x['text'])}</text></g>")
+    width = round(right + DG_PAD)
+    height = round(height)
+    return (f'<svg class="diagram {kind}" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+            f'role=img aria-label="{kind} diagram: {esc(d["title"])}">' + "".join(o) + "</svg>")
+
+
 MOCK_TONES = ("neutral", "good", "warn", "bad")
 
 
