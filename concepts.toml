@@ -209,7 +209,7 @@ introduced_by = "T-075"
 [[component]]
 id = "plan.concepts"
 concern = "planning"
-files = ["ergon/concepts.py", "concepts.toml"]
+files = ["ergon/concepts.py", "ergon/narrow.py", "concepts.toml"]
 fns = ["links", "missing_depends", "tag", "related"]
 terms = ["concept map", "component", "concern", "related", "tag"]
 introduced_by = "T-141"
