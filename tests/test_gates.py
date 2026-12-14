@@ -3138,6 +3138,11 @@ class TestWorkerFileToolsStayInWorktree(Project):
         self.assertTrue(re.fullmatch(self.g.WORKER_GUARD_TOOLS, "mcp__github__push_files"))
         self.assertTrue(re.fullmatch(self.g.WORKER_GUARD_TOOLS, "Monitor"))
 
+    def test_task_stop_is_allowed_for_a_worker_but_not_read_only(self):
+        inp = {"task_id": "bkt5eql97"}
+        self.assertIsNone(self.event("TaskStop", inp))
+        self.assertIn("isn't a read-only tool", self.event("TaskStop", inp, read_only=True))
+
     def test_monitor_command_is_judged_as_bash(self):
         cmd = "ergon approve T-1"
         bash = self.g.guard_reason("Bash", {"command": cmd}, worker=True, cwd=str(self.wt))

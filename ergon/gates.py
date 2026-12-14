@@ -5409,8 +5409,12 @@ def _claude_parse(text):
 
 def _claude_map(tool, inp):
     """Claude Code's names are the rule's own, so a known one maps to itself. Any other (WebFetch,
-    Task, an MCP tool) is refused: the plugin's matcher (GUARD_TOOLS) never sends one to the plain
-    guard, and the read-only guard (matcher `*`) refused each before edges existed."""
+    Task, an MCP tool) is refused, as the read-only guard (matcher `*`) refused each before edges
+    existed. Claude Code can send a tool the matcher doesn't name (it sent TaskStop, T-665)."""
+    # Invariant: TaskStop only ends a background task that the calling session started itself (a
+    # command, a monitor, a subagent): it writes no file and runs no program, so it is READ (T-665).
+    if tool == "TaskStop":
+        return READ
     if tool == "Monitor":  # a shell command run in the background: the Bash rule judges it (T-634)
         cmd = inp.get("command")
         return [("Bash", {"command": cmd})] if isinstance(cmd, str) and cmd else None
@@ -5708,8 +5712,8 @@ def guard_event(harness, ev, worker=False, read_only=False):
     Code's, the edge's name as `harness`: a row without `harness` is Claude Code's, as every row from
     before edges existed is.
     """
-    if read_only and harness == "claude" and ev.tool == "Monitor":  # as before T-634: not a read-only tool
-        return READ_ONLY_MSG.format(what="Monitor isn't a read-only tool")
+    if read_only and harness == "claude" and ev.tool in ("Monitor", "TaskStop"):  # not read-only tools
+        return READ_ONLY_MSG.format(what=f"{ev.tool} isn't a read-only tool")
     try:
         calls = EDGES[harness].map(ev.tool, ev.inp)
     except Exception:  # noqa: BLE001 - an edge that can't map a tool refuses it
