@@ -758,6 +758,37 @@ def rules(args):
     print(text or f"(no worker_rules in {_config.CONFIG_FILE}: follow the project's CLAUDE.md / AGENTS.md)")
 
 
+def bare_numbers(args):
+    """T-663: turn an all-digit positional `id` / `ids` value into the one task or epic ID with that number.
+    Relies on: every positional that names an item is stored as args.id or args.ids (a command that
+    names one otherwise gets no numbers), and IDs are T-<digits> / E-<digits>. Only a list is read as
+    positional `ids`: dispatch's --ids option is a string, and options are left as typed. All values are
+    resolved before the command runs, so a clash or a miss refuses the whole command."""
+    one, many = getattr(args, "id", None), getattr(args, "ids", None)
+    values = ([one] if one else []) + (many if isinstance(many, list) else [])
+    if not any(re.fullmatch(r"[0-9]+", v) for v in values):
+        return  # the store is read only when a number was typed
+    found = {}
+    for i in (*_tasks.load(_config.EPICS), *_tasks.load(_config.ITEMS)):
+        if m := re.fullmatch(r"[TE]-([0-9]+)", i):
+            found.setdefault(int(m.group(1)), []).append(i)
+
+    def resolve(v):
+        if not re.fullmatch(r"[0-9]+", v):
+            return v
+        hits = found.get(int(v), [])
+        if not hits:
+            raise SystemExit(f"ergon: no task or epic {v}")
+        if len(hits) > 1:
+            raise SystemExit(f"ergon: {v} is both {' and '.join(hits)}; name one")
+        return hits[0]
+
+    if one:
+        args.id = resolve(one)
+    if isinstance(many, list):
+        args.ids = [resolve(v) for v in many]
+
+
 def main():
     ap = argparse.ArgumentParser(prog="ergon", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1065,6 +1096,7 @@ def main():
         return init(args)
     _config.ITEMS.mkdir(parents=True, exist_ok=True)
     _config.EPICS.mkdir(parents=True, exist_ok=True)
+    bare_numbers(args)  # needs the configured store, so it can't run right after parse_args
     _shared.COMMAND = args.cmd
     interrupted = False
     try:
