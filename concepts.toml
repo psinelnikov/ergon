@@ -36,7 +36,7 @@ label = "The task file itself"
 [[component]]
 id = "approval.guard"
 concern = "approval"
-files = ["ergon/gates.py", "hooks/hooks.json"]
+files = ["ergon/gates.py", "hooks/*.json"]
 fns = ["guard_reason", "hook", "shell_commands", "git_commands", "human_cmd", "names_outside_data", "state_git_reason", "git_config_reason", "config_edit_reason", "config_write_reason", "config_source_reason", "config_file_reason", "git_config_entries", "git_config_sets", "git_url_args"]
 terms = ["guard", "heredoc", "alias", "human-only verb", "refuses", "read-only mode", "agent edits"]
 # introduced_by: guard_reason and hooks/hooks.json came with the initial import 1bbbb87; T-023 67d5131 only moved them
@@ -319,7 +319,7 @@ introduced_by = "T-024"
 [[component]]
 id = "docs"
 concern = "model"
-files = ["README.md", "skills/ergon/SKILL.md", "docs/*.md"]
+files = ["README.md", "skills/ergon/SKILL.md", "skills/ergon/*.md", "docs/*.md"]
 terms = ["readme", "skill.md", "shared-state.md", "document", "say how", "mention"]
 # introduced_by: README.md and skills/ergon/SKILL.md came with the initial import 1bbbb87; T-015 only added docs/shared-state.md; T-656 globbed docs/*.md so every docs page is covered
 introduced_by = "none"
