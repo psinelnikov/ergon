@@ -31,7 +31,7 @@ EPIC_FILE = "EPIC.md"
 TASK_BRANCH = "task/"
 WORKER_TIERS = ["haiku", "sonnet", "opus"]
 TRACKER_ID = re.compile(r"\b[TE]-\d{3,}\b")
-PREP_STEPS = ("fill", "grade", "tag", "quiz", "restate", "mock", "arch")  # `ergon prep` runs them in this order
+PREP_STEPS = ("fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram")  # `ergon prep` runs them in this order
 
 CONFIG_TEMPLATE = """\
 # ergon: https://github.com/<you>/ergon. Paths are relative to this file (the main checkout).
@@ -74,7 +74,7 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 #                               # within the caps) on each block without a diagnosis yet, this run's or an
 #                               # earlier one's (not a usage-limit park, a question or a second Ctrl-C), and its
 #                               # next step replaces the human task a worker's RESULT: blocked files; false: neither
-# prep = ["fill", "grade", "tag", "quiz", "mock", "arch"]  # the steps `ergon prep` runs, in this order,
+# prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram"]  # the steps `ergon prep` runs, in this order,
 #                               # each only when something is stale; leave one out to turn it off, [] turns prep off
 # limit_probe = true            # read the plan's 5-hour window before and after each dispatch (two
 #                               # tiny haiku calls) to show each task's cost as a % of the limit

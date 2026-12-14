@@ -20,11 +20,14 @@ tasks it relates to), `/runs/NAME` (one raw file from `<state>/runs/`). It only 
 HEAD, writes nothing, runs no git and launches no claude. Task text is escaped; the Host header must
 be `localhost` or an IP literal.
 
+`/t/T-NNN`, `/e/E-NNN` and `/review` draw the newest `ergon diagram` file, marked stale after
+the brief changes. With no file, a proposed task or a proposed or open epic names the command.
+
 `/e/E-NNN` shows the epic's frontmatter and brief, then a Tasks table and a Quiz section. After them
-come the dependency map, the architecture, the journal entry and the replay timeline. The Tasks
-table lists every task of the epic, done included. Each row gives the ID, title, status,
-tier and depends. Open statuses come first, then done, by ID inside a status. A dropped task is in
-neither the table nor the timeline.
+come the dependency map, the architecture, the flow diagrams, the journal entry and the replay
+timeline. The Tasks table lists every task of the epic, done included. Each row gives the ID, title,
+status, tier and depends. Open statuses come first, then done, by ID inside a status. A dropped task
+is in neither the table nor the timeline.
 
 The Quiz section holds the current questions on the epic's proposed tasks, scored in the page as on
 `/review`. With no quiz file, or no current question for the epic, it says so in one line.
@@ -65,26 +68,34 @@ it mocks the proposed tasks that change something visible (`ui.serve` or `ui.sta
 map, or `ergon/cli.py`) whose mock is missing or stale, and says which ones it skipped as current;
 name a task to mock it again.
 
-Prep steps as functions. `fill`, `grade`, `tag`, `quiz`, `restate`, `mock` and `arch` each have a
-`due()` that lists what is stale for it, using the step's own check (fill: blank parts, `fill.due`;
+`ergon diagram [T-NNN|E-NNN ...] [--model sonnet] [--budget USD]` draws diagrams of the behaviour a
+task or epic will change into `<state>/runs/diagram/`. Each call reads the code with Read, Grep and
+Glob only, and its reply must pass a fixed schema. With no IDs it draws the proposed tasks and the
+proposed or open epics whose diagram is missing or stale. It's safe for agents to run (it writes
+only those files), but it costs one sonnet call for each.
+
+Prep steps as functions. `fill`, `grade`, `tag`, `quiz`, `restate`, `mock`, `arch` and `diagram`
+each have a `due()` that lists what is stale for it, using the step's own check (fill: blank parts, `fill.due`;
 grade: no current `graded:` stamp, `grade.due`; tag: no current `tagged:` stamp, `concepts.due`;
 quiz: no current question in the newest quiz, `cli.quiz_due`; restate: a proposed task with no
 restatement for its current brief, `cli.restate_due`; mock: a visible proposed task with a missing
 or stale mock, `mock.due`; arch: a proposed or open epic with a missing or stale planned map, only
-with `concepts`, `concepts.arch_due`), and a run function (`fill.run`, `grade.run`, `concepts.run`,
-`cli.quiz_run`, `cli.restate_run`, `mock.run`, `concepts.arch_run`) shaped like `learn.run`: it
+with `concepts`, `concepts.arch_due`; diagram: a proposed task or a proposed or open epic with a
+missing or stale diagram, `diagram.due`), and a run function (`fill.run`, `grade.run`,
+`concepts.run`, `cli.quiz_run`, `cli.restate_run`, `mock.run`, `concepts.arch_run`, `diagram.run`)
+shaped like `learn.run`: it
 takes a model and a per-call budget, asks claude only about what is due, and returns `{ran, wrote,
 cost, warning}`. A failed claude call or an unreadable reply is the warning, not an exit. The
 commands wrap these functions; their output and exit codes are as before.
 
 `ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]` runs those steps in
-order (fill, grade, tag, quiz, restate, mock, arch; fill first, since it edits briefs and makes the
-rest stale), each only on what its `due()` calls stale; a step with nothing stale makes no call.
+order (fill, grade, tag, quiz, restate, mock, arch, diagram; fill first, since it edits briefs and
+makes the rest stale), each only on what its `due()` calls stale; a step with nothing stale makes no call.
 `--budget` caps each call, and no new step starts once `--budget-total` is spent. It prints what
 each step wrote and the total cost, and writes one `prepped` history row with each step's cost; a
 step that warns makes it exit non-zero after the rest run. `--dry-run` lists each step's stale items
 (or says nothing is stale) and asks nothing. `prep = ["fill", "grade", "tag", "quiz", "restate",
-"mock", "arch"]` in `.ergon.toml` is the default; leave a step out to turn it off (`--dry-run` says
+"mock", "arch", "diagram"]` in `.ergon.toml` is the default; leave a step out to turn it off (`--dry-run` says
 it is off), `prep = []` turns prep off. It never changes an approved brief's digest. Dispatch runs
 prep too: each dispatch scan, plain runs and `--watch` alike, that finds something stale submits one
 prep job in a `--jobs` slot (one at a time). Each of its calls is capped at `--budget` and at what's

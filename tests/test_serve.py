@@ -2150,3 +2150,310 @@ class TestMockNodes(unittest.TestCase):
         self.assertIn("&lt;svg onload=alert(1)&gt;", h)
         self.assertIn('class="mh mh3"', h)  # an unknown level falls back to 3
         self.assertIn('class="mbadge tone-neutral"', h)  # an unknown tone too
+
+
+def _flow(**over):
+    """A flowchart with every shape and mark, a cycle (b -> c -> b) and a self loop on c."""
+    d = {"kind": "flowchart", "title": "the flow",
+         "nodes": [{"id": "a", "text": "start here", "shape": "start", "mark": "unchanged"},
+                   {"id": "b", "text": "a step", "shape": "step", "mark": "added"},
+                   {"id": "c", "text": "ok?", "shape": "decision", "mark": "changed"},
+                   {"id": "d", "text": "old step", "shape": "step", "mark": "removed"},
+                   {"id": "e", "text": "done", "shape": "end", "mark": "unchanged"}],
+         "edges": [{"from": "a", "to": "b", "mark": "unchanged"},
+                   {"from": "b", "to": "c", "mark": "added", "text": "next"},
+                   {"from": "c", "to": "b", "mark": "changed", "text": "no"},
+                   {"from": "c", "to": "c", "mark": "unchanged"},
+                   {"from": "c", "to": "d", "mark": "removed"},
+                   {"from": "c", "to": "e", "mark": "unchanged", "text": "yes"}]}
+    d.update(over)
+    return d
+
+
+def _seq():
+    """A sequence diagram with every mark, a reply to the left, and a self-message."""
+    return {"kind": "sequence", "title": "the talk",
+            "actors": [{"id": "z", "text": "human", "mark": "unchanged"},
+                       {"id": "a", "text": "dispatch", "mark": "added"},
+                       {"id": "m", "text": "old hook", "mark": "removed"},
+                       {"id": "b", "text": "worker", "mark": "changed"}],
+            "messages": [{"from": "z", "to": "a", "text": "approve", "mark": "unchanged"},
+                         {"from": "a", "to": "b", "text": "start the run with a long brief", "mark": "added"},
+                         {"from": "b", "to": "b", "text": "run the tests and wait for them", "mark": "changed"},
+                         {"from": "b", "to": "z", "text": "report", "mark": "removed"}]}
+
+
+class TestSequenceSvg(unittest.TestCase):
+    """T-675: diagram_svg draws a sequence diagram as actor columns and message rows."""
+
+    def groups(self, svg):
+        return re.findall(r'<g class="(node actor|edge message)([^"]*)">(.*?)</g>', svg)
+
+    def test_same_json_same_bytes(self):
+        d = _seq()
+        one = S.diagram_svg(d)
+        self.assertTrue(one.startswith('<svg class="diagram sequence" viewBox="0 0 '))
+        self.assertEqual(one, S.diagram_svg(json.loads(json.dumps(d))))
+        self.assertEqual(one, S.diagram_svg(_seq()))
+
+    def test_given_order_and_fit(self):
+        svg = S.diagram_svg(_seq())
+        got = self.groups(svg)
+        actors = [body for kind, _, body in got if kind == "node actor"]
+        msgs = [body for kind, _, body in got if kind == "edge message"]
+        self.assertEqual([re.sub(r"<[^>]*>", "", b) for b in actors],
+                         ["human", "+ dispatch", "− old hook", "~ worker"])
+        self.assertEqual([re.sub(r"<[^>]*>", "", b) for b in msgs],
+                         ["approve", "+ start the run with a long brief",
+                          "~ run the tests and wait for them", "− report"])
+        xs = [float(re.search(r"class=life x1=([\d.]+)", b)[1]) for b in actors]
+        self.assertEqual(xs, sorted(set(xs)))
+        ys = [float(re.search(r"<text x=[\d.]+ y=([\d.]+)", b)[1]) for b in msgs]
+        self.assertEqual(ys, sorted(set(ys)))
+        # an arrow runs from the sender's lifeline to the receiver's, also to the left
+        self.assertIn(f"x1={S._dg_num(xs[3])} ", svg)
+        self.assertIn(f"x1={S._dg_num(xs[3])} y1=202 x2={S._dg_num(xs[0])} y2=202 ", msgs[3])
+        # text between two lifelines fits between them, and a self label stops before the next one
+        self.assertGreaterEqual(xs[3] - xs[1], len("+ start the run with a long brief") * S.TM_CH)
+        self.assertGreaterEqual(float(re.search(r'viewBox="0 0 (\d+)', svg)[1]) - xs[3],
+                                len("~ run the tests and wait for them") * S.TM_CH)
+
+    def test_self_message_loops(self):
+        svg = S.diagram_svg(_seq())
+        self.assertEqual(svg.count('<g class="edge message self ch-changed"><polyline class=s points="'), 1)
+        for kind, _, body in self.groups(svg):
+            self.assertEqual(body.count("<polygon class=head"), 1 if kind == "edge message" else 0)
+        # one actor with only a self-message still draws
+        d = {"kind": "sequence", "title": "t", "actors": [{"id": "a", "text": "", "mark": "unchanged"}],
+             "messages": [{"from": "a", "to": "a", "text": "", "mark": "unchanged"}]}
+        self.assertIn("<polyline", S.diagram_svg(d))
+
+    def test_marks_carry_class_and_sign(self):
+        d = _seq()
+        got = self.groups(S.diagram_svg(d))
+        signs = {"added": "+ ", "removed": "− ", "changed": "~ "}
+        self.assertEqual(len(got), 8)
+        for (_, cls, body), x in zip(got, d["actors"] + d["messages"]):
+            if x["mark"] == "unchanged":
+                self.assertNotIn("ch-", cls)
+                self.assertNotIn("class=mk", body)
+            else:
+                self.assertIn(f" ch-{x['mark']}", cls)
+                self.assertIn(f"<tspan class=mk>{signs[x['mark']]}</tspan>", body)
+
+    def test_hostile_text_escaped_and_no_markup(self):
+        bad = '<b>&"\''
+        d = _seq()
+        d["title"] = d["actors"][1]["text"] = d["messages"][1]["text"] = d["messages"][2]["text"] = bad
+        svg = S.diagram_svg(d)
+        self.assertNotIn("<b>", svg)
+        self.assertEqual(svg.count("&lt;b&gt;&amp;&quot;&#x27;"), 4)
+        self.assertEqual(set(re.findall(r"<(\w+)", svg)),
+                         {"svg", "g", "rect", "polygon", "polyline", "line", "text", "tspan"})
+        for no in ("style=", "<script", "<foreignObject", "<marker"):
+            self.assertNotIn(no, svg)
+        self.assertIsNone(re.search(r"\son\w*\s*=", svg, re.I))
+        d["messages"][0]["text"] = "<script>alert(1)</script>"  # check_reply refuses it
+        self.assertEqual(S.diagram_svg(d), "")
+
+
+class TestDiagramBlock(ServeFixture):
+    """T-676: the newest `ergon diagram` file of a task or epic on /t/T-NNN, /e/E-NNN and /review,
+    marked stale once the brief changed, with no claude call or subprocess."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = self.runs / "diagram"
+
+    def items(self):
+        from ergon import tasks as T
+        return {t["id"]: t for t in (T.parse(f) for f in (self.root / "tasks").rglob("T-*.md"))}
+
+    def epic(self):
+        from ergon import tasks as T
+        return T.parse(next((self.root / "tasks").rglob("EPIC.md")))
+
+    def write(self, iid, change=True, title="the flow", stamp_="20261127-120000", digest=None):
+        from ergon import diagram as D
+        tasks = self.items()
+        item = self.epic() if iid.startswith("E-") else tasks[iid]
+        self.dir.mkdir(parents=True, exist_ok=True)
+        path = self.dir / f"{iid}-{stamp_}.json"
+        path.write_text(json.dumps(
+            {"id": iid, "hash": digest or D.diagram_hash(item, tasks), "generated": "2026-11-27T12:00:00+00:00",
+             "model": "sonnet", "cost": 0.1, "format": D.FORMAT, "change": change,
+             "diagrams": [_flow(title=title)] if change else []}))
+        return path
+
+    def card(self, page):
+        return page.split('<section class=card id="T-004">')[1].split("</section>")[0]
+
+    def flow(self, page):
+        return page.split("<h2>Flow</h2>")[1].split("</details>")[0]
+
+    def edit_brief(self):
+        f = self.task_file("T-004")
+        f.write_text(f.read_text().replace("## What\n", "## What\nAnother line.\n", 1))
+
+    def test_current_then_stale_on_task_page_and_review_card(self):
+        self.write("T-004")
+        sec = self.flow(self.req("GET", "/t/T-004")[2])
+        self.assertTrue(sec.startswith("<details class=diagrams open><summary>diagrams "), sec[:80])
+        for want in ('<svg class="diagram flowchart"', "<figcaption>the flow</figcaption>",
+                     "<b>+</b> added <b>\u2212</b> removed <b>~</b> changed"):
+            self.assertIn(want, sec)
+        self.assertNotIn("stale", sec)
+        card = self.card(self.req("GET", "/review")[2])
+        self.assertIn("<details class=diagrams><summary><b>Flow</b>", card)
+        self.edit_brief()
+        for p in (self.flow(self.req("GET", "/t/T-004")[2]), self.card(self.req("GET", "/review")[2])):
+            d = p.split("<details class=diagrams")[1]
+            self.assertIn("<span class=mstale>stale</span></summary>", d)
+            self.assertIn("<code>ergon diagram T-004</code> draws it again", d)
+            self.assertIn('<svg class="diagram flowchart"', d)
+
+    def test_missing_names_the_command_only_for_open_items(self):
+        line = 'no diagram yet: <code>ergon diagram T-004</code>'
+        self.assertIn(line, self.flow(self.req("GET", "/t/T-004")[2]))
+        self.assertIn(line, self.card(self.req("GET", "/review")[2]))
+        self.assertIn('no diagram yet: <code>ergon diagram E-001</code>', self.flow(self.req("GET", "/e/E-001")[2]))
+        self.assertNotIn("<h2>Flow</h2>", self.req("GET", "/t/T-001")[2])  # done, no file
+
+    def test_epic_page_and_review_map(self):
+        self.write("E-001")
+        page = self.req("GET", "/e/E-001")[2]
+        self.assertLess(page.index("<h2>Architecture</h2>"), page.index("<h2>Flow</h2>"))
+        self.assertIn('<svg class="diagram flowchart"', self.flow(page))
+        review = self.req("GET", "/review")[2]
+        self.assertIn('<svg class="diagram flowchart"', review)
+        self.assertNotIn("<span class=mstale>stale</span>", self.flow(page) + review)
+        self.edit_brief()
+        for p in (self.flow(self.req("GET", "/e/E-001")[2]), self.req("GET", "/review")[2]):
+            self.assertIn("stale: the epic's brief or its tasks' briefs changed", p)
+            self.assertIn("<code>ergon diagram E-001</code> draws it again", p)
+        self.write("E-001", change=False, stamp_="20261128-120000")
+        sec = self.flow(self.req("GET", "/e/E-001")[2])
+        self.assertIn("the work plans no behaviour change", sec)
+        self.assertIn("2026-11-27T12:00:00+00:00 by sonnet", sec)
+        self.assertNotIn("<svg", sec)
+
+    def test_invalid_and_symlinked_newest_files_are_skipped(self):
+        self.write("T-004", title="the good one")
+        other = self.write("T-004", title="the linked one", stamp_="20261126-120000")
+        (self.dir / "T-004-20261129-120000.json").write_text("{not json")
+        other.rename(self.dir / "elsewhere.json")
+        os.symlink(self.dir / "elsewhere.json", self.dir / "T-004-20261128-120000.json")
+        sec = self.flow(self.req("GET", "/t/T-004")[2])
+        self.assertIn("the good one", sec)
+        self.assertNotIn("the linked one", sec)
+
+    def test_render_calls_no_claude_and_no_subprocess(self):
+        from ergon import config as C, grade as G
+        self.write("T-004")
+        self.write("E-001")
+        saved = dict(vars(C))
+        self.addCleanup(vars(C).update, saved)
+        C.configure(self.root)
+        fail = mock.Mock(side_effect=AssertionError("serve ran something"))
+        with mock.patch.object(G, "call", fail), mock.patch.object(subprocess, "Popen", fail), \
+                mock.patch.object(subprocess, "run", fail), mock.patch.object(os, "system", fail):
+            pages = [S.task_page("T-004", "n"), S.epic_page("E-001", "n"), S.review_page("n")]
+        for p in pages:
+            self.assertIn('<svg class="diagram flowchart"', p)
+        fail.assert_not_called()
+
+
+class TestDiagramSvg(unittest.TestCase):
+    """T-674: diagram_svg draws a flowchart or state diagram as inline SVG with no markup of its own."""
+
+    def groups(self, svg):
+        return re.findall(r'<g class="(node|edge)([^"]*)">(.*?)</g>', svg)
+
+    def test_same_json_same_bytes(self):
+        d = _flow()
+        one = S.diagram_svg(d)
+        self.assertTrue(one.startswith('<svg class="diagram flowchart" viewBox="0 0 '))
+        self.assertEqual(one, S.diagram_svg(json.loads(json.dumps(d))))
+        self.assertEqual(one, S.diagram_svg(_flow()))
+
+    def test_hostile_label_escaped(self):
+        bad = '<b>&"\''
+        d = _flow(title=bad)
+        d["nodes"][1]["text"] = bad
+        d["edges"][1]["text"] = bad
+        svg = S.diagram_svg(d)
+        self.assertNotEqual(svg, "")
+        self.assertNotIn("<b>", svg)
+        self.assertEqual(svg.count("&lt;b&gt;&amp;&quot;&#x27;"), 3)
+        self.assertEqual(set(re.findall(r"<(\w+)", svg)), {"svg", "g", "rect", "polygon", "polyline", "line",
+                                                           "text", "tspan"})
+
+    def test_no_style_script_or_handlers(self):
+        for d in (_flow(), _flow(kind="state", nodes=[{k: v for k, v in n.items() if k != "shape"}
+                                                     for n in _flow()["nodes"]])):
+            svg = S.diagram_svg(d)
+            self.assertNotEqual(svg, "")
+            for bad in ("style=", "<script", "<foreignObject", "<marker", "<use", "href"):
+                self.assertNotIn(bad, svg.lower() if bad == "href" else svg)
+            self.assertIsNone(re.search(r"\son\w*\s*=", svg, re.I))
+
+    def test_marks_carry_class_and_sign(self):
+        svg = S.diagram_svg(_flow())
+        got = self.groups(svg)
+        self.assertEqual(len(got), 11)  # 5 nodes and 6 edges
+        signs = {"added": "+ ", "removed": "− ", "changed": "~ "}
+        marks = [n["mark"] for n in _flow()["edges"]] + [n["mark"] for n in _flow()["nodes"]]
+        for (_, cls, body), m in zip(got, marks):
+            if m == "unchanged":
+                self.assertNotIn("ch-", cls)
+                self.assertNotIn("class=mk", body)
+            else:
+                self.assertIn(f" ch-{m}", cls)
+                self.assertIn(f"<tspan class=mk>{signs[m]}</tspan>", body)
+        self.assertIn('<g class="node decision ch-changed"><polygon class=s', svg)
+        self.assertIn('<g class="node start"><rect class=s', svg)
+        self.assertIn(' rx=14 />', svg)
+
+    def test_cycle_keeps_every_edge(self):
+        svg = S.diagram_svg(_flow())
+        edges = [g for g in self.groups(svg) if g[0] == "edge"]
+        self.assertEqual(len(edges), 6)
+        for _, _, body in edges:  # each edge has a line and one polygon arrowhead
+            self.assertEqual(body.count("<polygon class=head"), 1)
+        # the two back edges (c -> b and the self loop) go up the side as polylines
+        self.assertEqual(svg.count("<polyline"), 2)
+        # a graph that is one cycle, with no root, draws too
+        ring = {"kind": "state", "title": "ring",
+                "nodes": [{"id": f"n{i}", "text": f"s{i}", "mark": "unchanged"} for i in range(3)],
+                "edges": [{"from": f"n{i}", "to": f"n{(i + 1) % 3}", "mark": "unchanged"} for i in range(3)]}
+        svg = S.diagram_svg(ring)
+        self.assertEqual(svg.count('<g class="edge">'), 3)
+        self.assertEqual(svg.count("<polyline"), 1)
+        self.assertEqual(svg.count(" rx=6 />"), 3)
+
+    def test_layers_by_longest_path(self):
+        layer, back = S._dg_layers(["a", "b", "c", "d"], [
+            {"from": "a", "to": "b"}, {"from": "b", "to": "c"}, {"from": "a", "to": "c"},
+            {"from": "c", "to": "a"}, {"from": "d", "to": "c"}])
+        # d is the only node with no incoming edge, so the walk starts there: d, c, a, b.
+        # Then b -> c and a -> c each lead back to c, still on the walk's stack.
+        self.assertEqual(layer, {"d": 0, "c": 1, "a": 2, "b": 3})
+        self.assertEqual(back, {1, 2})
+        # with no cycle, a node's layer is its longest path: c is below b, not beside it
+        layer, back = S._dg_layers(["a", "b", "c"], [{"from": "a", "to": "c"}, {"from": "a", "to": "b"},
+                                                      {"from": "b", "to": "c"}])
+        self.assertEqual((layer, back), ({"a": 0, "b": 1, "c": 2}, set()))
+
+    def test_failing_diagram_draws_nothing(self):
+        bad = _flow()
+        bad["edges"][0]["to"] = "nowhere"
+        for d in (bad, _flow(title="<script>x"), _flow(kind="pie"), {"kind": "flowchart"}, None, "x",
+                  {"kind": "sequence", "title": "t", "actors": [], "messages": [
+                      {"from": "a", "to": "a", "text": "x", "mark": "unchanged"}]}):
+            self.assertEqual(S.diagram_svg(d), "")
+
+    def test_csp_unchanged(self):
+        self.assertEqual(S.csp(), "default-src 'none'; frame-ancestors 'none'; sandbox")
+        self.assertEqual(S.csp("n"), "default-src 'none'; script-src 'nonce-n'; style-src 'nonce-n'; "
+                                     "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; "
+                                     "frame-ancestors 'none'")

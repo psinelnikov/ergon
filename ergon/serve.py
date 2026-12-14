@@ -16,14 +16,17 @@ Standard library only: a ThreadingHTTPServer that renders HTML with its CSS and 
                Then its replay timeline: a lane per task, a bar per phase from the journal,
                human waits hatched, a cost overlay, and a replay player (inline SVG, no libraries);
                its planned architecture before and after (the newest `ergon arch` file, drawn
-               inline; the file itself is never served), as /review's per-epic sections show it too
+               inline; the file itself is never served), as /review's per-epic sections show it too,
+               and under Flow its diagrams (the newest `ergon diagram` file, drawn inline)
   /t/T-NNN     one task: its brief, frontmatter, every run and review from the history
                journal, the decisions its workers made without asking (DECIDED lines), transcript
                usage, links to the raw logs, `claude --resume` commands,
                and (with a concept map) the tasks it relates to, as `ergon related` lists them;
                for a task that changes something visible, its planned result (the newest
                `ergon mock` file, drawn escaped; /review's card folds it; the file is never served;
-               a task with lens options gets each option's mock in its option's column)
+               a task with lens options gets each option's mock in its option's column);
+               its flow diagrams (the newest `ergon diagram` file; /review's card folds them),
+               marked stale once the brief changed
   /runs/NAME   one file directly inside <state>/runs/, as plain text
   /runs/breakdown/NAME   an epic breakdown's log (listed on the epic page)
   /runs/T-NNN-evidence/NAME   a worker's evidence file (images by type, the rest plain text)
@@ -935,6 +938,9 @@ def epic_page(eid, nonce, now=None):
     b = [f'<div class=top><a href="/">← board</a><span class=crumb>{esc(_config.HOME.name)}</span></div>',
          f'<h1>{esc(eid)} {esc(e.get("title"))}</h1>', epic_file_block(e, tasks), epic_tasks(eid, tasks),
          epic_quiz(eid, tasks), epic_dep_map(eid, tasks), f'<h2>Architecture</h2>{arch_block(eid, e, tasks)}']
+    flow = diagram_block(dict(e, id=eid), tasks, page_open=True)
+    if flow:
+        b.append(f"<h2>Flow</h2>{flow}")
     scripts = ("serve.js", "epic.js")  # each does nothing on a page without its own elements
     jb = journal_block(eid, tasks) + breakdown_block(eid, e)
     if not tl["lanes"]:
@@ -1170,6 +1176,9 @@ def task_page(tid, nonce):
     b.append(f'<h2>Brief</h2><div class=brief>{markdown(no_options(t["_body"]), tasks)}</div>')
     b.append(options_html(t, page_open=True))
     b.append(mock_block(t, page_open=True))
+    flow = diagram_block(t, tasks, page_open=True)
+    if flow:
+        b.append(f"<h2>Flow</h2>{flow}")
 
     # totals
     cost = 0.0
@@ -1568,6 +1577,7 @@ def epic_maps(proposed, tasks, epics, flagged, cmap=None):
         label = "the proposed tasks with no epic" if k is None else f"the proposed tasks of {k}"
         if k in epics:
             h.append(arch_block(k, epics[k], tasks))
+            h.append(diagram_block(dict(epics[k], id=k), tasks, page_open=True))
         h.append(f"<div class=mapwrap>{dep_map(ts, tasks, flagged, label, cmap)}</div>")
     return "".join(h)
 
@@ -1729,6 +1739,208 @@ def arch_block(eid, e, tasks):
     return "".join(out)
 
 
+# diagram_svg: padding, box height, diamond height, gap in a layer, gap between layers, back-edge lane, arrowhead
+DG_PAD, DG_H, DG_DH, DG_GAP, DG_ROW, DG_LANE, DG_HEAD = 12, 28, 40, 24, 44, 12, 7
+DG_LOOP = 24  # how far a self-message's loop reaches right of its lifeline
+
+
+def _dg_num(x):
+    """A coordinate as short, fixed text: one decimal, no trailing ".0"."""
+    s = f"{round(x, 1):.1f}"
+    return s[:-2] if s.endswith(".0") else s
+
+
+def _dg_layers(ids, edges):
+    """(layer of each node id, set of back-edge indexes) for diagram_svg. A depth-first walk from
+    the nodes with no incoming edge, then from every other node, each in `ids` order, follows the
+    edges in list order. An edge into a node still on the walk's stack is a back edge. Without the
+    back edges the graph has no cycle, so each node's layer is its longest path from a root."""
+    out = {i: [] for i in ids}
+    has_in = {e["to"] for e in edges if e["to"] != e["from"]}
+    for n, e in enumerate(edges):
+        out[e["from"]].append((n, e["to"]))
+    state, back = {}, set()
+
+    def walk(v):  # recursion depth is at most diagram.MAX_NODES (40)
+        state[v] = "open"
+        for n, w in out[v]:
+            if state.get(w) == "open":
+                back.add(n)
+            elif w not in state:
+                walk(w)
+        state[v] = "done"
+
+    for v in [i for i in ids if i not in has_in] + list(ids):
+        if v not in state:
+            walk(v)
+    preds = {i: [] for i in ids}
+    for n, e in enumerate(edges):
+        if n not in back:
+            preds[e["to"]].append(e["from"])
+    layer = {}
+
+    def depth(v):
+        if v not in layer:
+            layer[v] = max((depth(u) + 1 for u in preds[v]), default=0)
+        return layer[v]
+
+    for v in ids:
+        depth(v)
+    return layer, back
+
+
+def _dg_sign(x):
+    """(class, sign) of a diagram item's mark, both "" for an unmarked one."""
+    m = x["mark"]
+    return (f" ch-{m}", f"{AR_MARK[m]} ") if m in AR_MARK else ("", "")
+
+
+def _dg_text(mk, text):
+    return (f"<tspan class=mk>{esc(mk)}</tspan>" if mk else "") + esc(text)
+
+
+def _dg_head(p, q):
+    """An arrowhead polygon at p for a line coming from q."""
+    n = ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2) ** 0.5
+    ux, uy = (p[0] - q[0]) / n, (p[1] - q[1]) / n
+    bx, by = p[0] - ux * DG_HEAD, p[1] - uy * DG_HEAD
+    pts = [p, (bx - uy * 4, by + ux * 4), (bx + uy * 4, by - ux * 4)]
+    return '<polygon class=head points="' + " ".join(f"{_dg_num(a)},{_dg_num(b)}" for a, b in pts) + '" />'
+
+
+def _dg_wrap(d, width, height, body):
+    kind = d["kind"]
+    return (f'<svg class="diagram {kind}" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+            f'role=img aria-label="{kind} diagram: {esc(d["title"])}">' + body + "</svg>")
+
+
+def _dg_sequence(d):
+    """diagram_svg for a checked sequence diagram. Actors are columns in `actors` order, and messages
+    are rows in `messages` order. A column is as wide as its header and the text of each message
+    that starts or ends there. So the text between two lifelines fits between them. A self-message
+    label starts at its lifeline, so it counts twice. A label that spans more columns crosses the
+    lifelines between."""
+    actors, messages = d["actors"], d["messages"]
+    box, col = {}, {}  # id: header box width, column width
+    for x in actors:
+        box[x["id"]] = round(len(_dg_sign(x)[1] + x["text"]) * TM_CH) + 20
+        col[x["id"]] = box[x["id"]] + DG_GAP
+    for m in messages:
+        tw = round(len(_dg_sign(m)[1] + m["text"]) * TM_CH)
+        need = max(2 * tw, 2 * DG_LOOP) + 12 if m["from"] == m["to"] else tw + 12
+        for end in (m["from"], m["to"]):
+            col[end] = max(col[end], need)
+    at, left = {}, DG_PAD  # id: lifeline x
+    for x in actors:
+        at[x["id"]] = left + col[x["id"]] / 2
+        left += col[x["id"]]
+    top = DG_PAD + DG_H
+    bottom = top + DG_ROW * len(messages) + DG_PAD
+    o = []
+    for x in actors:
+        cls, mk = _dg_sign(x)
+        cx, w = at[x["id"]], box[x["id"]]
+        o.append(f'<g class="node actor{cls}">'
+                 f"<line class=life x1={_dg_num(cx)} y1={top} x2={_dg_num(cx)} y2={bottom} />"
+                 f"<rect class=s x={_dg_num(cx - w / 2)} y={DG_PAD} width={w} height={DG_H} rx=4 />"
+                 f"<text x={_dg_num(cx)} y={_dg_num(DG_PAD + DG_H / 2 + 4)}>{_dg_text(mk, x['text'])}</text></g>")
+    for n, m in enumerate(messages):
+        cls, mk = _dg_sign(m)
+        a, b, y = at[m["from"]], at[m["to"]], top + DG_ROW * n
+        if m["from"] == m["to"]:
+            cls = " self" + cls
+            pts = [(a, y + 22), (a + DG_LOOP, y + 22), (a + DG_LOOP, y + 36), (a, y + 36)]
+            line = '<polyline class=s points="' + " ".join(f"{_dg_num(p)},{_dg_num(q)}" for p, q in pts) + '" />'
+            lab = (a + 4, y + 16)
+        else:
+            pts = [(a, y + 30), (b, y + 30)]
+            line = f"<line class=s x1={_dg_num(a)} y1={y + 30} x2={_dg_num(b)} y2={y + 30} />"
+            lab = ((a + b) / 2, y + 24)
+        o.append(f'<g class="edge message{cls}">{line}{_dg_head(pts[-1], pts[-2])}'
+                 f"<text x={_dg_num(lab[0])} y={_dg_num(lab[1])}>{_dg_text(mk, m['text'])}</text></g>")
+    return _dg_wrap(d, round(left + DG_PAD), bottom + DG_PAD, "".join(o))
+
+
+def diagram_svg(d):
+    """One diagram (diagram.check_reply's schema) as inline SVG, or "" for a diagram that fails
+    check_reply. _dg_sequence draws a sequence diagram. In the other kinds, layers run top to bottom
+    by longest path from the roots. Nodes keep their `nodes` order in a layer, and a back edge goes up the right side.
+    A marked node or edge gets class ch-<mark> and its AR_MARK sign.
+
+    Invariants: the output is a pure function of d, so the same JSON gives the same bytes. Every
+    string goes through esc(). Styling is by class only (serve.css), never a style= attribute,
+    since the CSP allows nonce styles only. Arrowheads are polygons, not <marker> elements, whose
+    ids would clash when one page holds several SVGs."""
+    from . import diagram as _diagram  # diagram imports serve, so not at module level
+    if _diagram.check_reply({"change": True, "diagrams": [d]}):
+        return ""
+    if d["kind"] == "sequence":
+        return _dg_sequence(d)
+    kind, nodes, edges = d["kind"], d["nodes"], d["edges"]
+    ids = [x["id"] for x in nodes]
+    layer, back = _dg_layers(ids, edges)
+
+    box = {}  # id: [shape, width, height, centre x, centre y]
+    for x in nodes:
+        shape = x["shape"] if kind == "flowchart" else "state"
+        tw = len(_dg_sign(x)[1] + x["text"]) * TM_CH
+        box[x["id"]] = ([shape, round(tw * 1.5) + 30, DG_DH, 0, 0] if shape == "decision"
+                        else [shape, round(tw) + 20, DG_H, 0, 0])
+    rows = [[i for i in ids if layer[i] == k] for k in range(max(layer.values(), default=-1) + 1)]
+    row_w = [sum(box[i][1] for i in r) + DG_GAP * (len(r) - 1) for r in rows]
+    inner = max(row_w, default=0)
+    y = DG_PAD
+    for r, w in zip(rows, row_w):
+        h = max(box[i][2] for i in r)
+        x = DG_PAD + (inner - w) / 2
+        for i in r:
+            box[i][3], box[i][4] = x + box[i][1] / 2, y + h / 2
+            x += box[i][1] + DG_GAP
+        y += h + DG_ROW
+    height = (y - DG_ROW if rows else y) + DG_PAD
+    right = DG_PAD + inner + DG_LANE * len(back)
+
+    def side(i, dy):
+        """The x where a horizontal line dy below node i's centre meets its right side."""
+        shape, w, h, cx, _ = box[i]
+        return cx + w / 2 * (1 - abs(dy) / (h / 2) if shape == "decision" else 1)
+
+    o, lane = [], 0
+    for n, e in enumerate(edges):
+        cls, mk = _dg_sign(e)
+        s, t = box[e["from"]], box[e["to"]]
+        if n in back:
+            lane += 1
+            lx = DG_PAD + inner + DG_LANE * lane
+            pts = [(side(e["from"], 5), s[4] + 5), (lx, s[4] + 5), (lx, t[4] - 5), (side(e["to"], -5), t[4] - 5)]
+            line = '<polyline class=s points="' + " ".join(f"{_dg_num(a)},{_dg_num(b)}" for a, b in pts) + '" />'
+            lab = (lx + 3, (s[4] + t[4]) / 2 + 4)
+        else:
+            pts = [(s[3], s[4] + s[2] / 2), (t[3], t[4] - t[2] / 2)]
+            line = (f"<line class=s x1={_dg_num(pts[0][0])} y1={_dg_num(pts[0][1])} "
+                    f"x2={_dg_num(pts[1][0])} y2={_dg_num(pts[1][1])} />")
+            lab = ((pts[0][0] + pts[1][0]) / 2 + 4, (pts[0][1] + pts[1][1]) / 2 + 4)
+        label = mk + e.get("text", "")
+        o.append(f'<g class="edge{cls}">{line}{_dg_head(pts[-1], pts[-2])}'
+                 + (f"<text x={_dg_num(lab[0])} y={_dg_num(lab[1])}>{_dg_text(mk, e.get('text', ''))}</text>"
+                    if label else "") + "</g>")
+        right = max(right, lab[0] + len(label) * TM_CH)
+    for x in nodes:
+        cls, mk = _dg_sign(x)
+        shape, w, h, cx, cy = box[x["id"]]
+        if shape == "decision":
+            pts = [(cx, cy - h / 2), (cx + w / 2, cy), (cx, cy + h / 2), (cx - w / 2, cy)]
+            body = '<polygon class=s points="' + " ".join(f"{_dg_num(a)},{_dg_num(b)}" for a, b in pts) + '" />'
+        else:
+            rx = {"start": " rx=14", "end": " rx=14", "state": " rx=6"}.get(shape, "")
+            body = (f"<rect class=s x={_dg_num(cx - w / 2)} y={_dg_num(cy - h / 2)} width={w} height={h}{rx} />")
+        o.append(f'<g class="node {shape}{cls}">{body}'
+                 f"<text x={_dg_num(cx)} y={_dg_num(cy + 4)}>{_dg_text(mk, x['text'])}</text></g>")
+    width = round(right + DG_PAD)
+    height = round(height)
+    return _dg_wrap(d, width, height, "".join(o))
+
+
 MOCK_TONES = ("neutral", "good", "warn", "bad")
 
 
@@ -1835,6 +2047,38 @@ def mock_block(t, page_open):
             f'<div class=mockbody>{mock_nodes(body.get("nodes"))}</div></details>')
 
 
+def diagram_block(item, tasks, page_open):
+    """Task or epic `item`'s flow diagrams from the newest valid `ergon diagram` file
+    (diagram.latest_diagram), drawn with diagram_svg in a `<details>`: open when page_open, else
+    closed with "Flow" in its summary, as a /review card wants. A stale file is still drawn, with a
+    stale mark in the summary and a note. With no file, a muted line naming `ergon diagram <ID>` for
+    a proposed task or a proposed or open epic, and "" for any other item. The caller adds the
+    heading. Serve only reads the file; it never serves it or runs anything."""
+    from . import diagram as _diagram  # diagram imports serve, so not at module level
+    iid = esc(item["id"])
+    label = "" if page_open else "<b>Flow</b>: "
+    _, d = _diagram.latest_diagram(item["id"])
+    if not d:
+        wanted = _concepts.ARCH_OPEN if _tasks.is_epic(item) else (_diagram.OPEN,)
+        if item.get("status") not in wanted:
+            return ""
+        return f'<p class="muted diagrams">{label}no diagram yet: <code>ergon diagram {iid}</code></p>'
+    stale = _diagram.diagram_stale(item, tasks, d)
+    when = f'{esc(d.get("generated"))} by {esc(d.get("model"))}'
+    summary = (("diagrams" if page_open else "<b>Flow</b>") + f' <span class=muted>· generated {when}</span>'
+               + (' <span class=mstale>stale</span>' if stale else ""))
+    what = "the epic's brief or its tasks' briefs" if _tasks.is_epic(item) else "the brief"
+    note = (f'<p class="muted mstale-note">stale: {what} changed since this diagram was generated {when}; '
+            f'<code>ergon diagram {iid}</code> draws it again</p>' if stale else "")
+    if not d["change"]:
+        body = f'<p class=muted>the work plans no behaviour change <span class=muted>(generated {when})</span></p>'
+    else:
+        body = "".join(f'<figure><figcaption>{esc(x["title"])}</figcaption><div class=mapwrap>{diagram_svg(x)}</div>'
+                       "</figure>" for x in d["diagrams"])
+        body += '<p class=legend><b>+</b> added <b>\u2212</b> removed <b>~</b> changed</p>'
+    return f'<details class=diagrams{" open" if page_open else ""}><summary>{summary}</summary>{note}{body}</details>'
+
+
 def change_row(t, mapstate):
     """The card's `change` row: touch_map, or the muted note review_map gave, or a note for no touches."""
     cmap, note = mapstate
@@ -1885,7 +2129,7 @@ def review_card(t, tasks, found, mapstate=None, store=None):
             + change_row(t, mapstate or review_map())
             + (f'<tr><th>epic</th><td><a href="/e/{esc(t["epic"])}">{esc(t["epic"])}</a></td></tr>' if t.get("epic") else "")
             + (f'<tr><th>source</th><td class=why>{link_ids(esc(t["source"]), tasks)}</td></tr>' if t.get("source") else "")
-            + f'</tbody></table></div><div class=brief>{brief}</div>{restate_html(t, store)}{options_html(t)}{mock_block(t, page_open=False)}</section>')
+            + f'</tbody></table></div><div class=brief>{brief}</div>{restate_html(t, store)}{options_html(t)}{mock_block(t, page_open=False)}{diagram_block(t, tasks, page_open=False)}</section>')
 
 
 def quiz_html(tasks):

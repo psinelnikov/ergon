@@ -550,7 +550,7 @@ What a dispatched worker must know:
 - **Overlap.** A task whose `touches:` share a path with a running one is held until that one lands
   or blocks; an empty `touches:` overlaps everything.
 - Dispatch also breaks down approved epics with no tasks, runs prep (`fill`, `grade`, `tag`, `quiz`,
-  `restate`, `mock`, `arch`) in a free slot, and honours `budget_cap` and the plan's usage limit
+  `restate`, `mock`, `arch`, `diagram`) in a free slot, and honours `budget_cap` and the plan's usage limit
   (`dispatch.md`). In an API outage it pauses every launch and probes until the API answers
   (Lifecycle, above).
 
