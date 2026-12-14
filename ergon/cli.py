@@ -342,6 +342,12 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                proposed task touching ui.serve or ui.stats (concept map) or
                                ergon/cli.py whose mock is missing or stale (it says which it
                                skips as current; name a task to mock it again). Never run by serve
+  ergon narrow "<idea>" [--model sonnet] [--budget USD] [--max-questions 12]
+                               HUMAN ONLY, with `concepts`: yes/no questions (y, n, ? for don't
+                               know) that cut the map's components down to the ones the idea is
+                               about, then asks the one-session question (can one worker finish
+                               it in one session?) and files a proposed task (yes) or epic (no).
+                               One `claude -p` (no tools) before each question; --budget caps each.
   ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]
                                run every stale prep step, in order: fill, grade, tag, quiz,
                                restate, mock, arch (fill first: it edits briefs, making the
@@ -402,6 +408,7 @@ from . import grade as _grade
 from . import history as _history
 from . import learn as _learn
 from . import mock as _mock
+from . import narrow as _narrow
 from . import obsidian as _obsidian
 from . import prep as _prep
 from . import report as _report
@@ -972,6 +979,11 @@ def main():
     mk.add_argument("ids", nargs="*", metavar="T-ID", help="tasks to mock (default: proposed tasks that change something visible and have no current mock)")
     mk.add_argument("--model", default="sonnet", help="default sonnet")
     mk.add_argument("--budget", type=float, help="max USD per task (--max-budget-usd)")
+    nr = sub.add_parser("narrow", help="ask yes/no questions until the components an idea is about are left (runs claude -p)")
+    nr.add_argument("idea", help="the vague request, in your own words")
+    nr.add_argument("--model", default="sonnet", help="default sonnet")
+    nr.add_argument("--budget", type=float, help="max USD per call, one call per question (--max-budget-usd)")
+    nr.add_argument("--max-questions", type=int, default=12, help="default 12")
     pp = sub.add_parser("prep", help="run every stale prep step: fill, grade, tag, quiz, restate, mock, arch (runs claude -p)",
                         description="Run fill, grade, tag, quiz, restate, mock and arch, in that order, each only on what is "
                                     "stale and only if `prep` in .ergon.toml lists it (default: all seven; [] turns prep off).")
@@ -1139,7 +1151,7 @@ def run(args):
         # write, not the questions it asks a person
         {"new": _tasks.new, "next": _tasks.nxt, "review": _tasks.review, "show": _tasks.show, "approve": _gates.approve, "reject": _gates.reject, "close": _gates.close, "accept": _gates.accept, "answer": _gates.answer, "choose": _gates.choose, "pin": _gates.pin,
          "audit": _tasks.audit, "stats": _report.stats, "report": _report.report, "check": _tasks.check, "dispatch": _dispatch.dispatch, "breakdown": _breakdown.breakdown, "diagnose": _diagnose.diagnose, "rules": rules,
-         "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "restate": restate, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "arch": _concepts.arch, "mock": _mock.mock, "prep": _prep.prep, "sync": _shared.sync}[args.cmd](args)
+         "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "restate": restate, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "arch": _concepts.arch, "mock": _mock.mock, "narrow": _narrow.narrow_cmd, "prep": _prep.prep, "sync": _shared.sync}[args.cmd](args)
 
 
 if __name__ == "__main__":
