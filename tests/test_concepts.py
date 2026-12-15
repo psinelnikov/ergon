@@ -125,6 +125,18 @@ class TestMapFile(unittest.TestCase):
         self.assertEqual(len(cmap["concerns"]), 7)
         self.assertGreaterEqual(len(cmap["components"]), 27)
 
+    def test_concern_list_keeps_the_first_as_home_and_names_a_bad_entry(self):
+        listed = MAP.replace('concern = "ui"', 'concern = ["ui", "approval"]')
+        cmap, errs = C.check_map(_config.mini_toml(listed))
+        self.assertEqual(errs, [])
+        comp = cmap["components"]["ui.board"]
+        self.assertEqual((comp["concern"], comp["concerns"]), ("ui", ["ui", "approval"]))
+        self.assertEqual(cmap["components"]["approval.guard"]["concerns"], ["approval"])
+        _, errs = C.check_map(_config.mini_toml(MAP.replace('concern = "ui"', 'concern = ["ui", "nope"]')))
+        self.assertIn("(ui.board): concern 'nope' isn't a [[concern]] id", "\n".join(errs))
+        _, errs = C.check_map(_config.mini_toml(MAP.replace('concern = "ui"', 'concern = []')))
+        self.assertEqual(len(errs), 1)
+
     def test_bad_maps(self):
         bad = MAP.replace('concern = "ui"', 'concern = "nope"') + textwrap.dedent("""
             [[component]]
@@ -203,6 +215,13 @@ class ConceptProject(Project):
 
 
 class TestRelated(ConceptProject):
+    def test_related_counts_every_concern_of_a_component(self):
+        (self.root / "concepts.toml").write_text(MAP.replace('concern = "ui"', 'concern = ["ui", "approval"]'))
+        set_field(self.task_file("T-003"), "concepts", "[ui.board]")
+        out = self.ergon("related", "T-001").stdout
+        concern = out.split("OPEN, SHARING ONLY A CONCERN")[1].split("BUILDS ON")[0]
+        self.assertIn("T-003  proposed  Stamp format  [approval]", concern)
+
     def test_related_lists_sharing_builds_on_and_a_missing_depend(self):
         out = self.ergon("related", "T-001").stdout
         sharing = out.split("OPEN, SHARING A COMPONENT")[1].split("OPEN, SHARING ONLY A CONCERN")[0]
@@ -787,6 +806,79 @@ class TestNoMap(Project):
         from ergon import serve as S
         configure(self)
         self.assertNotIn("<h2>Related</h2>", S.task_page("T-001", "n"))
+
+
+FACETS = """
+[[facet]]
+id = "risk"
+values = ["history", "security"]
+"""
+
+
+class TestLabels(ConceptProject):
+    def label_map(self, labels):
+        m = self.root / "concepts.toml"
+        text = MAP + FACETS
+        text = text.replace('terms = ["guard", "heredoc"]', f'terms = ["guard", "heredoc"]\nlabels = {labels}', 1)
+        m.write_text(text)
+
+    def test_unknown_value_fails_check_naming_component(self):
+        self.label_map('["risk:histroy"]')
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("(approval.guard): label 'risk:histroy': the risk facet doesn't list 'histroy'", r.stdout)
+
+    def test_unknown_facet_and_bad_shape_fail(self):
+        self.label_map('["speed:fast", "plain"]')
+        _, errs = C.check_map(_config.mini_toml((self.root / "concepts.toml").read_text()))
+        self.assertTrue(any("'speed' isn't a [[facet]] id" in e for e in errs))
+        self.assertTrue(any("'plain' isn't facet:value" in e for e in errs))
+
+    def test_labels_of_unions_tagged_components_and_show_prints_them(self):
+        self.label_map('["risk:security"]')
+        text = (self.root / "concepts.toml").read_text().replace(
+            'id = "approval.stamp"\nconcern = "approval"', 'id = "approval.stamp"\nconcern = "approval"\nlabels = ["risk:history"]')
+        (self.root / "concepts.toml").write_text(text)
+        cmap, errs = C.check_map(_config.mini_toml(text))
+        self.assertEqual(errs, [])
+        self.assertEqual(C.labels_of({"concepts": "[approval.guard, approval.stamp]"}, cmap),
+                         {"risk": ["history", "security"]})
+        self.assertEqual(C.labels_of({"concepts": "[ui.board]"}, cmap), {})
+        r = self.ergon("show", "T-004")  # tagged approval.guard, approval.stamp
+        self.assertIn("LABELS  risk: history, security", r.stdout)
+        self.assertNotIn("LABELS", self.ergon("show", "T-006").stdout)
+
+    def test_map_without_facets_parses_as_before(self):
+        cmap, errs = C.check_map(_config.mini_toml(MAP))
+        self.assertEqual(errs, [])
+        self.assertEqual(cmap["facets"], {})
+        self.assertEqual(C.labels_of({"concepts": "[approval.guard]"}, cmap), {})
+
+
+class TestRankByLabels(unittest.TestCase):
+    """links() orders open tasks by shared components, concerns and labels. The score only orders."""
+    CMAP = {"facets": {}, "components": {
+        "me": {"concerns": ["x"], "labels": ["f:1", "f:2"], "introduced_by": None},
+        "plain": {"concerns": ["x"], "labels": [], "introduced_by": None},
+        "rich": {"concerns": ["x"], "labels": ["f:1", "f:2"], "introduced_by": None},
+        "other": {"concerns": ["y"], "labels": ["g:1"], "introduced_by": None}}}
+
+    def task(self, tid, comp):
+        return {"id": tid, "status": "proposed", "concepts": f"[{comp}]"}
+
+    def test_two_shared_labels_outrank_a_lone_concern(self):
+        tasks = {t["id"]: t for t in (self.task("T-1", "me"), self.task("T-2", "plain"),
+                                      self.task("T-3", "rich"), self.task("T-4", "other"))}
+        ls = C.links(tasks["T-1"], tasks, self.CMAP)
+        self.assertEqual([o["id"] for o, _ in ls["concern"]], ["T-3", "T-2"])
+        # a task with no shared concern or label stays out, as before
+        self.assertNotIn("T-4", [o["id"] for o, _ in ls["concern"] + ls["sharing"]])
+
+    def test_ties_keep_id_order(self):
+        tasks = {t["id"]: t for t in (self.task("T-1", "me"), self.task("T-2", "plain"),
+                                      self.task("T-3", "plain"))}
+        ls = C.links(tasks["T-1"], tasks, self.CMAP)
+        self.assertEqual([o["id"] for o, _ in ls["concern"]], ["T-2", "T-3"])
 
 
 class TestTaskPage(ConceptProject):

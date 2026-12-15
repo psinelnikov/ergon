@@ -6,7 +6,8 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
 
 `ergon serve [PATH] [--port N] [--bind 127.0.0.1]` starts a read-only web view of the tracker
 (standard library only, no assets fetched). Pages: `/` the board (open work by status and tier,
-epics with progress, what waits on a human, live `doing` state), `/review` (what to read before
+epics with progress, what waits on a human, live `doing` state; `?label=facet:value` shows only the
+tasks with that concept-map label, with facet values as links), `/review` (what to read before
 approving: proposed epics with their Why, When it's done, Goal, Out of scope and Constraints and the
 command to approve them, then proposed tasks grouped by `depends:` (linked chains together in
 dependency order, each group with its own approve command; unlinked tasks under "Independent" by

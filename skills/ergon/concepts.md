@@ -16,7 +16,7 @@ label = "Humans approve, agents execute"
 
 [[component]]
 id = "approval.guard"             # letters, digits, '.', '_' or '-'
-concern = "approval"              # a [[concern]] id
+concern = "approval"              # a [[concern]] id, or a list: ["approval", "shared"]
 files = ["ergon/gates.py", "hooks/*.json"]   # fnmatch patterns, like [[protect]]
 terms = ["guard", "heredoc"]      # words a brief about it tends to use
 fns = ["guard_reason"]            # optional: the functions that implement it
@@ -28,6 +28,24 @@ id = "packaging"                  # same id rules as a component
 files = ["ergon/__init__.py", "ergon/__main__.py"]   # fnmatch patterns no component needs to cover
 label = "Package glue"            # optional
 ```
+
+A map may also declare facets, and a component may carry labels from them:
+
+```toml
+[[facet]]
+id = "risk"                       # same id rules as a component
+values = ["history", "security"]  # the values a label may take
+label = "What a change puts at risk"   # optional
+
+[[component]]
+id = "approval.guard"
+# ... the keys above, and:
+labels = ["risk:security"]        # optional: facet:value strings
+```
+
+`check` fails a label whose facet isn't declared or whose value the facet doesn't list, and names
+the component. A map with no `[[facet]]` and no `labels` works as before. `ergon show T-NNN` prints
+a `LABELS` line for a task: the union of the labels of its tagged components, by facet.
 
 Don't write `[component."approval.guard"]`: the fallback parser has no quoted or dotted table names,
 and `check` refuses that shape on every Python. ergon's own map is `concepts.toml` in its repo.
@@ -51,7 +69,8 @@ the map; named IDs are always retagged. Neither field is in the brief digest, so
 un-approves a task. Agents may run it. The record goes to `<state>/runs/tag/`.
 
 `ergon related T-NNN` (read-only) prints, for a tagged task:
-- open tasks that share a component with it, then open tasks that share only a concern;
+- open tasks that share a component with it, then open tasks that share only a concern.
+  A component with a list of concerns counts under each. The first one is its home.
 - components that use what it changes, directly or through a chain of `uses`, each with its path.
   What it changes is the components its `touches:` fall in, plus its tags. A map without `uses`
   has no such list. An untagged task gets it too. Direct users get one row each. Indirect users

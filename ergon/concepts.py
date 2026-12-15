@@ -106,7 +106,8 @@ OPEN = ("proposed", "ready", "doing", "review", "blocked")
 ID = re.compile(r"[A-Za-z0-9][\w.-]*")  # fits a one-line frontmatter list: no commas, brackets or spaces
 TASK_ID = re.compile(r"T-\d{3,}")
 CONCERN_KEYS = {"id", "label"}
-COMPONENT_KEYS = {"id", "label", "concern", "files", "terms", "fns", "introduced_by", "uses"}
+COMPONENT_KEYS = {"id", "label", "concern", "files", "terms", "fns", "introduced_by", "uses", "labels"}
+FACET_KEYS = {"id", "label", "values"}
 IGNORE_KEYS = {"id", "label", "files"}
 GLOB = set("*?[")
 NO_ORIGIN = "none"  # introduced_by = "none": a human rejected the suggested origin (T-280)
@@ -156,12 +157,12 @@ def check_map(raw):
     "ignore": {id: {...}}} with every well-formed entry; errors says what isn't. Task IDs in
     introduced_by are not looked up here (lint does, with the tasks)."""
     errs = []
-    concerns, comps, ignore = {}, {}, {}
+    concerns, comps, ignore, facets = {}, {}, {}, {}
     if not isinstance(raw, dict):
-        return {"concerns": concerns, "components": comps, "ignore": ignore}, ["not a TOML table"]
+        return {"concerns": concerns, "components": comps, "ignore": ignore, "facets": facets}, ["not a TOML table"]
     for k in raw:
-        if k not in ("concern", "component", "ignore"):
-            errs.append(f"unknown key {k!r}: the map holds [[concern]], [[component]] and [[ignore]] tables only")
+        if k not in ("concern", "component", "ignore", "facet"):
+            errs.append(f"unknown key {k!r}: the map holds [[concern]], [[component]], [[ignore]] and [[facet]] tables only")
 
     def entries(kind):
         v = raw.get(kind) or []
@@ -188,6 +189,24 @@ def check_map(raw):
         concerns[cid] = {"id": cid, "label": str(c.get("label") or "")}
     if not concerns:
         errs.append("no [[concern]]: list the concerns first, then the components")
+    # Invariant: a returned facet has a non-empty list of distinct values, so a label check is a lookup.
+    for n, c in enumerate(entries("facet"), 1):
+        fid = c.get("id") if isinstance(c, dict) else None
+        where = f"[[facet]] #{n}" + (f" ({fid})" if isinstance(fid, str) else "")
+        if not isinstance(fid, str) or not ID.fullmatch(fid):
+            errs.append(f"{where}: needs an id: letters, digits, '.', '_' or '-'")
+            continue
+        if fid in facets:
+            errs.append(f"{where}: duplicate facet id {fid}")
+            continue
+        bad = sorted(set(c) - FACET_KEYS)
+        if bad:
+            errs.append(f"{where}: unknown key(s) {', '.join(bad)}")
+        vals = c.get("values")
+        if not strs(vals) or not vals or not all(ID.fullmatch(v) for v in vals):
+            errs.append(f"{where}: values must be a non-empty list of strings: letters, digits, '.', '_' or '-'")
+            continue
+        facets[fid] = {"id": fid, "label": str(c.get("label") or ""), "values": list(dict.fromkeys(vals))}
     for n, c in enumerate(entries("component"), 1):
         cid = c.get("id") if isinstance(c, dict) else None
         where = f"[[component]] #{n}" + (f" ({cid})" if isinstance(cid, str) else "")
@@ -201,9 +220,17 @@ def check_map(raw):
         bad = sorted(set(c) - COMPONENT_KEYS)
         if bad:
             errs.append(f"{where}: unknown key(s) {', '.join(bad)}")
-        if c.get("concern") not in concerns:
-            errs.append(f"{where}: concern {c.get('concern')!r} isn't a [[concern]] id")
+        raw_cn = c.get("concern")
+        # A concern is one id or a non-empty list of ids. The first one is the component's home.
+        cns = [raw_cn] if isinstance(raw_cn, str) else raw_cn if isinstance(raw_cn, list) and raw_cn else None
+        if cns is None:
+            errs.append(f"{where}: concern {raw_cn!r} must be a [[concern]] id or a list of them")
             ok = False
+        else:
+            for x in cns:
+                if not isinstance(x, str) or x not in concerns:
+                    errs.append(f"{where}: concern {x!r} isn't a [[concern]] id")
+                    ok = False
         for key in ("files", "terms"):
             if key not in c or not strs(c[key]):
                 errs.append(f"{where}: {key} must be a list of strings")
@@ -212,16 +239,33 @@ def check_map(raw):
             if key in c and not strs(c[key]):
                 errs.append(f"{where}: {key} must be a list of strings")
                 ok = False
+        labels = c.get("labels") or []
+        if "labels" in c and not strs(c["labels"]):
+            errs.append(f"{where}: labels must be a list of strings")
+            ok = False
+            labels = []
+        for lab in labels:
+            facet, sep, val = lab.partition(":")
+            if not sep:
+                errs.append(f"{where}: label {lab!r} isn't facet:value")
+                ok = False
+            elif facet not in facets:
+                errs.append(f"{where}: label {lab!r}: {facet!r} isn't a [[facet]] id")
+                ok = False
+            elif val not in facets[facet]["values"]:
+                errs.append(f"{where}: label {lab!r}: the {facet} facet doesn't list {val!r}")
+                ok = False
         intro = c.get("introduced_by")
         silenced = intro == NO_ORIGIN
         if intro is not None and not silenced and (not isinstance(intro, str) or not TASK_ID.fullmatch(intro)):
             errs.append(f"{where}: introduced_by {intro!r} isn't a task ID (T-NNN) or \"{NO_ORIGIN}\"")
             ok = False
         if ok:
-            comps[cid] = {"id": cid, "concern": c["concern"], "label": str(c.get("label") or ""),
+            comps[cid] = {"id": cid, "concern": cns[0], "concerns": list(dict.fromkeys(cns)), "label": str(c.get("label") or ""),
                           "files": [x.strip("/") for x in c["files"]], "terms": list(c["terms"]),
                           "fns": list(c.get("fns") or []), "introduced_by": None if silenced else intro or None,
-                          "no_origin": silenced, "uses": list(c.get("uses") or [])}
+                          "no_origin": silenced, "uses": list(c.get("uses") or []),
+                          "labels": list(dict.fromkeys(labels))}
     # `uses` may name a component listed further down, so check it once every id is read.
     # Invariant: a returned component's `uses` names only other components in the returned map.
     # `links` has the same ids as keys. Its value is the named functions, or None for the whole
@@ -259,7 +303,7 @@ def check_map(raw):
             errs.append(f"{where}: files must be a list of strings")
             continue
         ignore[iid] = {"id": iid, "label": str(c.get("label") or ""), "files": [x.strip("/") for x in c["files"]]}
-    return {"concerns": concerns, "components": comps, "ignore": ignore}, errs
+    return {"concerns": concerns, "components": comps, "ignore": ignore, "facets": facets}, errs
 
 
 def read_map(path=None):
@@ -424,6 +468,18 @@ def tags(t, cmap=None):
     return [c for c in out if c in cmap["components"]] if cmap else out
 
 
+def labels_of(t, cmap):
+    """{facet: [values]} for t: the union of the labels of its tagged components. Facets in the
+    order of the map, values in the order the facet lists them. Empty when nothing is labelled."""
+    got = {}
+    for c in tags(t, cmap):
+        for lab in cmap["components"][c].get("labels", ()):
+            facet, _, val = lab.partition(":")
+            got.setdefault(facet, set()).add(val)
+    return {f: [v for v in cmap["facets"][f]["values"] if v in got[f]]
+            for f in cmap.get("facets", {}) if f in got}
+
+
 def current(t, cmap):
     """True when t's `tagged:` stamp carries its brief's hash as it is now and every tag is
     still a component of the map."""
@@ -460,7 +516,7 @@ def map_lines(cmap):
         bits = [f"terms: {', '.join(c['terms'])}" if c["terms"] else "",
                 f"files: {', '.join(c['files'])}" if c["files"] else "",
                 f"functions: {', '.join(c['fns'])}" if c["fns"] else ""]
-        out.append(f"- {c['id']} ({c['concern']})" + (f" {c['label']}" if c["label"] else "") + ": "
+        out.append(f"- {c['id']} ({', '.join(c['concerns'])})" + (f" {c['label']}" if c["label"] else "") + ": "
                    + "; ".join(b for b in bits if b))
     return "\n".join(out)
 
@@ -1418,8 +1474,10 @@ def links(t, tasks, cmap):
      "missing": [(component id, task ID)]}. Lists are best first, then by ID."""
     mine = set(tags(t, cmap))
     comps = cmap["components"]
-    my_concerns = {comps[c]["concern"] for c in mine}
+    my_concerns = {k for c in mine for k in comps[c]["concerns"]}
+    my_labels = {lab for c in mine for lab in comps[c].get("labels", ())}
     sharing, concern, builds = [], [], []
+    score = {}  # task ID -> shared concerns + shared labels; it only orders, never shown
     for i, o in sorted(tasks.items()):
         if i == t["id"] or not mine:
             continue
@@ -1428,15 +1486,20 @@ def links(t, tasks, cmap):
             continue
         both = mine & theirs
         if o.get("status") in OPEN:
+            their_concerns = {k for c in theirs for k in comps[c]["concerns"]}
+            score[i] = (len(both) + len(my_concerns & their_concerns)
+                        + len(my_labels & {lab for c in theirs for lab in comps[c].get("labels", ())}))
             if both:
                 sharing.append((o, sorted(both)))
             else:
-                shared = sorted(my_concerns & {comps[c]["concern"] for c in theirs})
+                shared = sorted(my_concerns & {k for c in theirs for k in comps[c]["concerns"]})
                 if shared:
                     concern.append((o, shared))
         elif o.get("status") == "done" and both:
             builds.append((o, len(both) / len(mine | theirs), sorted(both)))
-    sharing.sort(key=lambda x: -len(x[1]))  # stable: ties stay in ID order
+    # Higher score first; the sort is stable, so ties stay in ID order. Nothing else reads the score.
+    sharing.sort(key=lambda x: -score[x[0]["id"]])
+    concern.sort(key=lambda x: -score[x[0]["id"]])
     builds.sort(key=lambda x: -x[1])
     return {"components": sorted(mine), "sharing": sharing, "concern": concern,
             "builds_on": builds[:BUILDS_ON], "missing": missing_depends(t, tasks, cmap)}
@@ -1502,7 +1565,7 @@ def related(args):
     print("\nMISSING DEPENDS")
     for c, intro in ls["missing"]:
         print(f"  {intro} ({tasks[intro].get('status')}) introduces {c}, which {t['id']} uses, "
-              f"but isn't in its depends: (concern {comps[c]['concern']})")
+              f"but isn't in its depends: (concern {', '.join(comps[c]['concerns'])})")
     if not ls["missing"]:
         print("  none")
 
