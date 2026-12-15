@@ -10,6 +10,8 @@ from . import tasks as _tasks
 from . import usage_limit as _usage_limit
 from . import worker as _worker
 
+print = _worker.print  # one write per line (T-717)
+
 
 # ---------- claims (shared mode) ----------
 # docs/shared-state.md, "Dispatch claims". With [shared], other clones dispatch from the same

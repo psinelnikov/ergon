@@ -45,6 +45,8 @@ from . import policies as _policies
 from . import tasks as _tasks
 from . import worker as _worker
 
+print = _worker.print  # one write per line (T-717)
+
 SOURCE = "learn"
 LAYERS = ("constraint", "static", "runtime", "review", "human")
 LONE_OK = ("review", "human")  # a class of one incident is filed only at these layers
