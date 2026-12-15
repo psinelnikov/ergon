@@ -179,7 +179,7 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   option needs a different tier or touches, the human edits those before the choice is confirmed —
   confirming approves.
 - Reviewing a long queue: `ergon review -i [--epic E-00N] [--tier T]` walks it one item at a time,
-  in three groups. Proposed work, each epic brief due for approval just before its tasks (a proposed
+  in four groups. Proposed work, each epic brief due for approval just before its tasks (a proposed
   epic, or in shared mode an open one whose stamp doesn't verify): for a brief it prints the Why,
   When it's done, Goal, Out of scope and Constraints and offers approve / reject (a proposed brief
   only: drops it as `ergon reject E-NNN` does, its tasks stay proposed) / open in `$EDITOR` / skip,
@@ -192,7 +192,8 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   briefs out (they have none); `--epic` keeps that epic's brief. Tasks awaiting an answer
   (`asking`): it prints the worker's questions and offers `a` to answer, which does what `ergon
   answer` does (same confirmation, same Notes line, the task goes `ready`; it lands at once), or
-  skip. Tasks held on a review veto: `p` to save the finding as a policy, or skip. Human only, like
-  `approve`.
+  skip. Tasks held on a review veto: `p` to save the finding as a policy, or skip. Blocked tasks with
+  a close suggestion: it offers close as done (`d`), close as dropped (`x`), retry (`r`) or skip. Human
+  only, like `approve`.
 - Pick work with `ergon next --tier <your tier>`. Take only tasks at your tier or below. To run many
   at once, see Dispatch below.
