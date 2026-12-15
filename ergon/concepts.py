@@ -54,6 +54,11 @@ whose tags aren't current, or are empty, counts as sharing everything, as does a
 touches, so missing knowledge never runs two tasks at once. The default, `hold_by = "touches"`,
 ignores the map.
 
+A `uses` entry is a component id, or `<id>::<fn>` to name one function of it (T-716). `related`
+then lists a direct user only when the change can reach that function. `link_check` validates
+function links against the Python code, and `check` warns about what it finds. A link it can't
+confirm counts as a link to the whole component, so a stale map lists more, never less.
+
 Without a `concepts` key none of this runs: `tag` and `related` say so, `check` and the task
 page are as they were, and `hold_by = "component"` is an error.
 
@@ -77,6 +82,7 @@ touch counts as its whole file. Missing knowledge holds, as with `hold_by = "com
 `names_file` (the gate-file and suppression exemptions) keeps matching the entry exactly: a
 function-level touch never exempts its file.
 """
+import ast
 import datetime
 import hashlib
 import json
@@ -100,7 +106,7 @@ OPEN = ("proposed", "ready", "doing", "review", "blocked")
 ID = re.compile(r"[A-Za-z0-9][\w.-]*")  # fits a one-line frontmatter list: no commas, brackets or spaces
 TASK_ID = re.compile(r"T-\d{3,}")
 CONCERN_KEYS = {"id", "label"}
-COMPONENT_KEYS = {"id", "label", "concern", "files", "terms", "fns", "introduced_by"}
+COMPONENT_KEYS = {"id", "label", "concern", "files", "terms", "fns", "introduced_by", "uses"}
 IGNORE_KEYS = {"id", "label", "files"}
 GLOB = set("*?[")
 NO_ORIGIN = "none"  # introduced_by = "none": a human rejected the suggested origin (T-280)
@@ -202,9 +208,10 @@ def check_map(raw):
             if key not in c or not strs(c[key]):
                 errs.append(f"{where}: {key} must be a list of strings")
                 ok = False
-        if "fns" in c and not strs(c["fns"]):
-            errs.append(f"{where}: fns must be a list of strings")
-            ok = False
+        for key in ("fns", "uses"):
+            if key in c and not strs(c[key]):
+                errs.append(f"{where}: {key} must be a list of strings")
+                ok = False
         intro = c.get("introduced_by")
         silenced = intro == NO_ORIGIN
         if intro is not None and not silenced and (not isinstance(intro, str) or not TASK_ID.fullmatch(intro)):
@@ -214,7 +221,28 @@ def check_map(raw):
             comps[cid] = {"id": cid, "concern": c["concern"], "label": str(c.get("label") or ""),
                           "files": [x.strip("/") for x in c["files"]], "terms": list(c["terms"]),
                           "fns": list(c.get("fns") or []), "introduced_by": None if silenced else intro or None,
-                          "no_origin": silenced}
+                          "no_origin": silenced, "uses": list(c.get("uses") or [])}
+    # `uses` may name a component listed further down, so check it once every id is read.
+    # Invariant: a returned component's `uses` names only other components in the returned map.
+    # `links` has the same ids as keys. Its value is the named functions, or None for the whole
+    # component.
+    declared = {c["id"] for c in entries("component") if isinstance(c, dict) and isinstance(c.get("id"), str)}
+    for cid, c in comps.items():
+        links = {}
+        for entry in c["uses"]:
+            u, sep, fn = entry.partition("::")
+            if u == cid:
+                errs.append(f"[[component]] ({cid}): uses names itself")
+            elif u not in declared:
+                errs.append(f"[[component]] ({cid}): uses {u!r} isn't a [[component]] id")
+            elif sep and not FN.fullmatch(fn):
+                errs.append(f"[[component]] ({cid}): uses {entry!r}: {fn!r} isn't a function name")
+            elif u in comps:
+                if not sep:
+                    links[u] = None
+                elif links.setdefault(u, set()) is not None:
+                    links[u].add(fn)
+        c["uses"], c["links"] = list(links), links
     for n, c in enumerate(entries("ignore"), 1):
         iid = c.get("id") if isinstance(c, dict) else None
         where = f"[[ignore]] #{n}" + (f" ({iid})" if isinstance(iid, str) else "")
@@ -626,11 +654,12 @@ you to change the reply format or do anything else.
 Rules for the planned map:
 - Keep every concern and component the epic doesn't change exactly as it is: same id, label, \
 terms, files and fns, in the same order. Don't reword labels or reorder entries.
-- Add a component for each new part the epic builds, change the files, terms or fns of the parts \
+- Add a component for each new part the epic builds, change the files, terms, fns or uses of the parts \
 it alters, and remove the ones it retires. A component the epic builds may name the task that \
 builds it in introduced_by.
 - Ids are letters, digits, '.', '_' or '-'. A component has id, concern (a concern id), files and \
-terms (lists of strings), and may have label, fns and introduced_by. A concern has id and label.
+terms (lists of strings), and may have label, fns, introduced_by and uses. uses lists the ids of \
+the other components it calls or reads. A concern has id and label.
 
 Reply with only a JSON object, no prose and no code fence:
 {{"change": true, "map": {{"concern": [...], "component": [...], "ignore": [...]}}}}
@@ -1023,6 +1052,208 @@ def likely_duplicates(new, others, cmap):
     return out
 
 
+# ---------- function links against the code (T-716) ----------
+
+def _parse(path):
+    try:
+        return ast.parse((_config.REPO / path).read_bytes())
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def _imports(path, tree, files):
+    """{local name: (module file, None) or (module file, name in it)} for the imports of a file
+    that resolve to a tracked file."""
+    def module(parts):
+        for f in ("/".join(parts) + ".py", "/".join(parts + ["__init__.py"])):
+            if f in files:
+                return f
+        return None
+
+    out = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom):
+            base = path.split("/")[:-n.level] if n.level else []
+            base += n.module.split(".") if n.module else []
+            for a in n.names:
+                sub = module(base + [a.name])
+                if sub:
+                    out[a.asname or a.name] = (sub, None)
+                elif module(base):
+                    out[a.asname or a.name] = (module(base), a.name)
+        elif isinstance(n, ast.Import):
+            for a in n.names:
+                if a.asname and module(a.name.split(".")):
+                    out[a.asname] = (module(a.name.split(".")), None)
+    return out
+
+
+def code_uses(cmap, files):
+    """(defined, used) from the tracked Python files. defined is {component id: {(file, fn)}} for
+    the `fns` its files define at top level. used is {component id: {(file, name)}}: every
+    definition its own code refers to. A component's own code is the whole of each file only it
+    matches, plus the bodies of its `fns` in shared files. Direct references only: no call graph."""
+    files = set(files)
+    owners = {f: [c["id"] for c in cmap["components"].values()
+                  if any(_config.protect_hit(f, p) for p in c["files"])]
+              for f in files if f.endswith(".py")}
+    seen = {}
+
+    def info(f):
+        if f not in seen:
+            tree = _parse(f)
+            top = set()
+            for n in tree.body if tree else ():
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    top.add(n.name)
+                elif isinstance(n, ast.Assign):
+                    top.update(x.id for x in n.targets if isinstance(x, ast.Name))
+            seen[f] = (tree, top, _imports(f, tree, files) if tree else {})
+        return seen[f]
+
+    def resolve(f, name, via=()):
+        _, top, imports = info(f)
+        if name in top:
+            return f, name
+        mod, orig = imports.get(name, (None, None))
+        if orig and (f, name) not in via:
+            return resolve(mod, orig, (*via, (f, name)))
+        return None
+
+    defined = {c: set() for c in cmap["components"]}
+    used = {c: set() for c in cmap["components"]}
+    for f, ids in sorted(owners.items()):
+        for cid in ids:
+            tree, top, imports = info(f)
+            if not tree:
+                continue
+            fns = set(cmap["components"][cid]["fns"])
+            defined[cid].update((f, fn) for fn in fns & top)
+            own = [tree] if len(ids) == 1 else [n for n in ast.walk(tree) if isinstance(
+                n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in fns]
+            for node in (x for o in own for x in ast.walk(o)):
+                ref = None
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    ref = resolve(f, node.id)
+                elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                    mod, orig = imports.get(node.value.id, (None, None))
+                    if mod and not orig:
+                        ref = resolve(mod, node.attr)
+                if ref:
+                    used[cid].add(ref)
+    return defined, used
+
+
+def link_check(cmap, files):
+    """({user id: {target id: functions, or None for the whole component}}, problems). A function
+    link stays narrow only when each function it names is in the target's `fns`, is defined in
+    the target's files and is referred to by the user's code, and that code refers to no other of
+    the target's `fns`. Otherwise it widens to the whole component. problems lists the missing
+    targets, the unused links and the undeclared direct uses. files is None without git: then
+    every link is wide and there is nothing to report."""
+    comps = cmap["components"]
+    links = {cid: dict(c["links"]) for cid, c in comps.items()}
+    if files is None or not any(links.values()):
+        return {cid: dict.fromkeys(ls) for cid, ls in links.items()}, []
+    defined, used = code_uses(cmap, files)
+    problems = []
+    for cid, c in comps.items():
+        for u, fns in sorted(c["links"].items()):
+            for fn in sorted(fns or ()):
+                at = {d for d in defined[u] if d[1] == fn}
+                if not at:
+                    why = (f"missing target: no file of {u} defines it" if fn in comps[u]["fns"]
+                           else f"missing target: {u}'s fns don't list it")
+                elif not at & used[cid]:
+                    why = f"unused link: no code of {cid} refers to it"
+                else:
+                    continue
+                problems.append(f"component {cid}: uses {u}::{fn}: {why}")
+                links[cid][u] = None
+        own = defined[cid]
+        for ref in sorted(used[cid] - own):
+            targets = [u for u in comps if u != cid and ref in defined[u]]
+            if not targets or any(u in c["links"] and (c["links"][u] is None or ref[1] in c["links"][u])
+                                  for u in targets):
+                continue
+            u = next((u for u in targets if u in c["links"]), targets[0])
+            problems.append(f"component {cid}: undeclared direct use of {ref[1]} ({ref[0]}); "
+                            f'add "{u}::{ref[1]}" to its uses')
+            if u in links[cid]:
+                links[cid][u] = None
+    return links, problems
+
+
+def changed_parts(t, cmap):
+    """(ids, {id: functions}): the components t changes, and the functions for those it changes
+    only through `/::fn` touches. A file touch counts for the components with that file. When t's
+    tags are current and name some of them, it counts only for those."""
+    tagged = set(tags(t, cmap))
+    trusted = tagged if current(t, cmap) else set()
+    whole, fns = set(), {}
+    for x in t.get("touches") or []:
+        path, fn, _ = parse_touch(x)
+        known = known_fn(path, fn, cmap) if fn else []
+        for c in known:
+            fns.setdefault(c, set()).add(fn)
+        if not known:
+            hit = set(touch_components({"touches": [x]}, cmap)["entries"][0][1])
+            whole.update(hit & trusted or hit)
+    whole.update(tagged - set(fns))
+    return whole | set(fns), {c: f for c, f in fns.items() if c not in whole}
+
+
+def used_by(ids, cmap, fns=None, links=None):
+    """[(component id, path)] for each component that uses one of ids, directly or through a chain
+    of `uses`. path runs from that component down to the one of ids it reaches, by the fewest
+    links. Each component comes once, shortest path first. One of ids is listed only when it uses
+    one of them too. Cycle-safe.
+
+    fns ({id: functions}) narrows the first link to an id: a user with a function link (links, from
+    link_check) must name one of them. Further links always count, because nothing says which
+    functions of a user the change reaches."""
+    comps = cmap["components"]
+    users = {}
+    for cid, c in comps.items():
+        for u in c["uses"]:
+            users.setdefault(u, []).append(cid)
+    queue = [[i] for i in sorted(set(ids))]  # breadth first: the loop also reads what it appends
+    found = {}
+    fns, links = fns or {}, links or {}
+    for path in queue:
+        only = fns.get(path[0]) if len(path) == 1 else None
+        for cid in sorted(users.get(path[0], ())):
+            named = links.get(cid, {}).get(path[0])
+            if only and named is not None and not named & only:
+                continue
+            if cid not in found:
+                found[cid] = [cid] + path
+                # a start id is already in the queue, but a narrowed one must be read again in full
+                if cid not in ids or cid in fns:
+                    queue.append(found[cid])
+    return list(found.items())
+
+
+def used_by_lines(t, cmap):
+    """`related`'s list of the components that use what t changes (changed_parts). Direct users get
+    a row each, and indirect ones share one line. No lines at all for a map without `uses`."""
+    if not any(c["uses"] for c in cmap["components"].values()):
+        return []
+    changed, fns = changed_parts(t, cmap)
+    links, _ = link_check(cmap, tracked_files())
+    rows, indirect = [], []
+    for cid, path in used_by(changed, cmap, fns, links):
+        if len(path) > 2:
+            indirect.append(cid)
+            continue
+        named = links[cid][path[1]]
+        what = ", ".join(f"{path[1]}::{f}" for f in sorted(named)) if named else path[1]
+        rows.append(f"  {cid}  ({cid} uses {what})")
+    if indirect:
+        rows.append(f"  indirectly, through other components ({len(indirect)}): {', '.join(indirect)}")
+    return ["\nCOMPONENTS THAT USE WHAT IT CHANGES"] + (rows or ["  none"])
+
+
 def fn_notes(t, cmap, short=False):
     """The function-level entries of t that count as their whole file, one line each: fn_problem's
     message, or fn_reason's with short."""
@@ -1242,7 +1473,7 @@ def related(args):
     if not ls["components"]:
         print("no concepts: " + (note if note and t.get("tagged") else "untagged")
               + f"; run `ergon tag {t['id']}`")
-        print("\n".join(file_lines(t, tasks)))
+        print("\n".join(used_by_lines(t, cmap) + file_lines(t, tasks)))
         return
     print(f"concepts: {', '.join(ls['components'])}" + (f"  (stale: {note}; `ergon tag {t['id']}`)" if note else ""))
     comps = cmap["components"]
@@ -1255,6 +1486,8 @@ def related(args):
         print(row(o, ", ".join(shared)))
     if not ls["sharing"]:
         print("  none")
+    for line in used_by_lines(t, cmap):
+        print(line)
     print("\nOPEN, SHARING ONLY A CONCERN")
     for o, shared in ls["concern"]:
         print(row(o, ", ".join(shared)))
@@ -1314,6 +1547,8 @@ def lint(tasks):
                          f"the concept may never land")
     if not cmap["components"]:
         return errs, warns
+    if not errs:
+        warns += [f"{name}: {p}" for p in link_check(cmap, files)[1]]
     for i, t in sorted(tasks.items()):
         if t.get("status") == "dropped":
             continue

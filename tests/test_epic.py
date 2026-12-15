@@ -925,8 +925,12 @@ class TestBreakdown(DispatchProject):
         fake = Path(self.tmp.name) / "bin" / "claude"
         fake.write_text(f"#!{sys.executable}\nimport os, time\n"
                         f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+        # T-718: a suite started in the background (`cmd &` in a non-interactive shell) has SIGINT
+        # ignored, and Python keeps an inherited ignore. ergon then never sees the Ctrl-C, the fake
+        # claude sleeps its 60 s, and ergon exits 1 with an empty stderr. Reset SIGINT in the child.
         p = subprocess.Popen([sys.executable, str(ERGON), "breakdown", "E-001"], cwd=self.root, env=self.env,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         # T-431: generous bounds, as the suite can run beside another busy one; the waits end as soon as
         # the fake claude has started or ergon has exited, so a fast machine pays nothing for them
         deadline = time.monotonic() + 60
@@ -949,6 +953,27 @@ class TestBreakdown(DispatchProject):
         self.assertFalse([r for r in history.read(state / "history.jsonl") if r["event"] == "breakdown"])
         self.assertFalse(list((state / "breakdown").glob("*")))
         self.assertFalse(list((self.root / "tasks" / "items").rglob("T-*.md")))
+
+    def test_breakdown_prompt_lists_the_uses_links_only_when_the_map_has_them(self):
+        """T-697: with `uses` in the map, the prompt says to give a user's task a `depends:` on the used one."""
+        parts = ('[[concern]]\nid = "model"\n'
+                 '[[component]]\nid = "model.tasks"\nconcern = "model"\nfiles = ["a.py"]\nterms = ["task"]\n'
+                 '[[component]]\nid = "ui.board"\nconcern = "model"\nfiles = ["b.py"]\nterms = ["board"]\n')
+        toml = self.root / ".ergon.toml"
+        toml.write_text('concepts = "concepts.toml"\n' + toml.read_text())
+        self.new_epic()
+        approve_epic(self)
+        heading = "Some components use others."
+        for uses, linked in (('uses = ["model.tasks"]\n', True), ("", False)):
+            (self.root / "concepts.toml").write_text(parts + uses)
+            sh("git", "add", "-A", cwd=self.root)
+            sh("git", "commit", "-qm", "map", cwd=self.root)
+            before = {f: f.read_text() for f in (self.root / "tasks" / "items").rglob("T-*.md")}
+            self.ergon("breakdown", "E-001")
+            self.assertEqual({f: f.read_text() for f in before}, before)  # it never edits an existing task
+            prompt = self.calls()[-1]["prompt"]
+            self.assertEqual(heading in prompt, linked, prompt)
+            self.assertEqual("- ui.board uses model.tasks\n" in prompt, linked, prompt)
 
     def test_approved_empty_epic_gets_proposed_tasks_once(self):
         self.new_epic()
@@ -1091,7 +1116,7 @@ class TestBreakdown(DispatchProject):
         self.assertIn(f"At most {D.BREAKDOWN_MAX} blocks", md)
         self.assertIn(f"title over {D.BLOCK_TITLE_MAX} characters", D.BREAKDOWN_PROMPT.format_map(
             {k: "" for k in ("eid", "home", "again", "path", "brief", "rules", "policies", "protect", "companions",
-                             "existing", "max", "rule")} | {"title_max": D.BLOCK_TITLE_MAX, "block": D.BLOCK_FORMAT}))
+                             "uses", "existing", "max", "rule")} | {"title_max": D.BLOCK_TITLE_MAX, "block": D.BLOCK_FORMAT}))
         # leading text of a refusal reason -> words in the instructions that state the rule
         rules = {
             "no END TASK line": "`END TASK` line",

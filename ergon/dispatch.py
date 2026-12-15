@@ -1,5 +1,6 @@
 """Headless workers: prepare, run, verify, review, land."""
 import argparse
+import builtins
 import json
 import os
 import re
@@ -54,6 +55,15 @@ from . import worker as _worker
 # A task whose touches: names a companion repo also gets its own worktree of that repo's
 # checkout, on a task/<ID> branch there too, which lands on the companion's local trunk first.
 # No code is ever pushed. In shared mode the state branch is, to claim tasks (see "claims").
+
+
+def print(*args, sep=" ", end="\n", file=None, flush=False):
+    """builtins.print, with the text and `end` in one write.
+
+    Worker threads and the main thread write progress lines at the same time. builtins.print writes
+    `end` on its own, so another line can get in before it. A reader then sees two lines as one, and
+    the second line has no `doing` or `done` at its start. Invariant: one call, one write."""
+    builtins.print(sep.join(map(str, args)) + end, end="", file=file, flush=flush)
 
 
 SLEEP_FACTOR = 2  # a loop iteration that took over this many --intervals of wall clock slept or stalled

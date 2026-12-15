@@ -18,6 +18,9 @@ import sys
 
 from . import config as _config
 from . import history as _history
+from . import worker as _worker
+
+print = _worker.print  # one write per line (T-717)
 
 STEPS = _config.PREP_STEPS
 

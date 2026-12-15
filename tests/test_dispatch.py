@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
 import forkcli  # noqa: E402
+from ergon import dispatch as _dispatch  # noqa: E402
 import test_shared  # noqa: E402  (a module, not its classes: their tests stay test_shared's)
 from test_ergon import DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_CLAUDE, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, has_pty, has_repro_sandbox, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
 
@@ -211,6 +213,25 @@ class TestFoundArbitration(DispatchProject):
         distinct = ("Name the epic in the board header", "the board header shows no epic", ["ergon/tasks.py"],
                     "the header names the epic")
         self.assertEqual(self.file(src, distinct), [("T-003", distinct[0], "ready")])
+
+
+class TestDispatchLines(unittest.TestCase):
+    def test_a_progress_line_goes_out_in_one_write(self):
+        """T-715: a second write for the newline let another thread's line join this one."""
+        writes = []
+        out = types.SimpleNamespace(write=writes.append, flush=lambda: None)
+        _dispatch.print("  doing   ", "T-003", file=out, flush=True)
+        self.assertEqual([w for w in writes if w], ["  doing    T-003\n"])
+
+
+    def test_the_other_worker_thread_modules_write_a_line_in_one_write(self):
+        """T-717: worker, claims, prep and learn print a line with its newline in one write."""
+        from ergon import claims, learn, prep, worker
+        for mod in (worker, claims, prep, learn):
+            writes = []
+            out = types.SimpleNamespace(write=writes.append, flush=lambda: None)
+            mod.print("a", "b", file=out, flush=True)
+            self.assertEqual([w for w in writes if w], ["a b\n"], mod.__name__)
 
 
 class TestDispatch(DispatchProject):
