@@ -999,6 +999,27 @@ class TestBasics(Project):
                     "cat <<'EOF' | sh\nergon approve T-1\nEOF", "cat <<'EOF' |\nergon close T-1\nEOF\nbash"]:
             self.assertTrue(human_cmd(cmd), cmd)
 
+    def test_guard_human_cmd_path_given_to_a_python_script(self):
+        """T-719: a path ending in `ergon` that a Python script takes as an argument isn't an ergon call,
+        so an expansion after it isn't a hidden verb. A real call, or a verb in plain text, still counts."""
+        from ergon.gates import human_cmd
+        reported = "python3 -I $TMPDIR/T702sim/sim.py /Users/pavel/code/ergon $PWD"
+        for cmd in [reported, f"cd /tmp/x; {reported}", 'python3 sim.py /code/ergon/ "$PWD"',
+                    "X=1 /usr/bin/python3.14 -I -B sim.py --root /code/ergon $(pwd)",
+                    "P=/code/ergon; python3 sim.py $P $PWD"]:
+            self.assertFalse(human_cmd(cmd), cmd)
+        for cmd in ["python3 /code/ergon $X", "python3 -I /code/ergon $X", "python3 -m ergon $X", "python3 ergon.py $X",
+                    "python3 ./ergon.py /code/ergon $X", "python3 /code/ergon/__main__.py $X", "/code/ergon $X",
+                    "python3 -W x.py /code/ergon $X", "python3 -Wx.py /code/ergon $X", "python3 -m x.py /code/ergon $X",
+                    "python3 $S /code/ergon $X", "python3 sim.py ergon $X", "sudo /code/ergon $X",
+                    "python3 sim.py; /code/ergon $X", "python3 sim.py $(/code/ergon $X)",
+                    "python3 sim.py /code/ergon approve T-1", "V=approve; python3 sim.py /code/ergon $V T-1",
+                    "python3 sim.py /code/ergon init", "python3 sim.py /code/ergon review -i"]:
+            self.assertTrue(human_cmd(cmd), cmd)
+        # end to end through the hook
+        self.assertIsNone(self.guard("Bash", {"command": reported}))
+        self.assertIn("human-only", self.guard("Bash", {"command": "python3 /code/ergon $X"}))
+
     def test_guard_human_cmd_git_runs_its_arguments(self):
         """T-054: git runs rebase's --exec value and a `!` alias as shell commands, and a plain alias
         as a git call; the verb in them is a real call. An alias is refused where it's defined."""

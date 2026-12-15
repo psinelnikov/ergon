@@ -2630,7 +2630,8 @@ def human_cmd(cmd):
     earlier in the same text is read as its value (expand_vars: `V=approve; ergon $V`), once with
     every assignment and once with only those the shell keeps (`(E=echo); $E approve`, T-270); an ergon
     call whose verb is still an expansion (`ergon $X`, `ergon $(cat f)`), or a command whose program
-    is one ahead of a human-only verb (`$E approve`), runs a verb the guard can't see and counts."""
+    is one ahead of a human-only verb (`$E approve`), runs a verb the guard can't see and counts. A path
+    ending in `ergon` that a Python script takes as an argument is no such call (_python_script_arg)."""
     top, levels = [], []
     try:
         cmds = shell_commands(cmd, top=top, levels=levels)[0]
@@ -2650,6 +2651,27 @@ def human_cmd(cmd):
                 return True
             seen.append(view)
     return False
+
+
+def _python_script_arg(words, head, k):
+    """Whether words[k] is a path that a Python script takes as an argument, as in
+    `python3 -I sim.py /code/ergon $PWD` (T-719). There the path is data, so the expansion after it
+    isn't an ergon verb. The script may still run its arguments, so _runs_human asks this only about
+    a verb it can't see: a human-only verb in plain text still counts.
+    These invariants keep a real ergon call refused:
+    - Python is the command's own program, and only options that take no value come before the script.
+      So `python3 -m ergon $X` and `python3 -W x.py ergon $X` never match.
+    - The text shows the script's name. It ends in `.py` and isn't `ergon.py`.
+    - words[k] comes after the script and holds a `/`. A bare `ergon` may be a command's name."""
+    if head >= len(words) or not re.fullmatch(r"python[0-9.]*", _program(words[head])):
+        return False
+    at = head + 1
+    while at < len(words) and re.fullmatch(r"-[bBdEiIOPqRsSuvx]+", words[at]):
+        at += 1
+    if at >= k or "/" not in words[k] or words[at].startswith("-"):
+        return False
+    script = _program(words[at])
+    return script != "ergon.py" and re.fullmatch(r"[\w.-]+\.py", script) is not None
 
 
 def _runs_human(cmd, cmds):
@@ -2673,7 +2695,9 @@ def _runs_human(cmd, cmds):
             at = next((m for m, a in enumerate(rest) if not a.startswith("-")), None)
             if at is None:
                 continue
-            if rest[at] in HUMAN_VERBS or (ergon and (rest[at] in ERGON_ONLY_VERBS or _unseen(rest[at]))):
+            if rest[at] in HUMAN_VERBS or (ergon and rest[at] in ERGON_ONLY_VERBS):
+                return True
+            if ergon and _unseen(rest[at]) and not _python_script_arg(words, head, k):
                 return True
             if rest[at] == "review" and any(a == "-i" or (a.startswith("--i") and "--interactive".startswith(a))
                                             for a in rest[at + 1:]):
