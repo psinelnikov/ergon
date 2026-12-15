@@ -717,13 +717,40 @@ def dispatch_block(v):
             f'<tbody id=dispatch-kinds>{kinds}</tbody></table></div>')
 
 
-def board_page(nonce):
+def label_filter(tasks, query):
+    """(want, keep, parts) for the board's `?label=facet:value` filter (T-692). `keep(t)` is true for
+    every task when no label is asked. Invariant: a label that no task carries keeps nothing. `parts`
+    is the board's label links and the filter note, every value escaped."""
+    want = (urllib.parse.parse_qs(query).get("label") or [""])[0]
+    cmap = _concepts.read_map()[0] if _config.CONCEPTS else {}
+    facets = cmap.get("facets") or {}
+    if not want:
+        keep = lambda t: True  # noqa: E731
+    else:
+        facet, _, val = want.partition(":")
+        keep = lambda t: val in _concepts.labels_of(t, cmap).get(facet, ()) if cmap else False  # noqa: E731
+    parts = []
+    if facets:
+        links = " · ".join(
+            f'{esc(f)}: ' + " ".join(
+                f'<a href="/?label={urllib.parse.quote(f"{f}:{v}")}">{esc(v)}</a>' for v in d["values"])
+            for f, d in facets.items())
+        parts.append(f'<p class=labels>labels: {links}</p>')
+    if want:
+        note = "" if any(keep(t) for t in tasks.values()) else " No task has this label."
+        parts.append(f'<p class=labels>label filter: <code>{esc(want)}</code> '
+                     f'<a href="/">clear</a>{note}</p>')
+    return keep, parts
+
+
+def board_page(nonce, query=""):
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
+    keep, label_parts = label_filter(tasks, query)
     rows = _history.read()
     trails = by_task(rows)
     c = counts(tasks)
     now = time.time()
-    lv = live(tasks, rows)
+    lv = [x for x in live(tasks, rows) if keep(tasks[x["id"]])]  # T-727: the label limits Live too
     b = [f'<div class=top><h1>{esc(_config.HOME.name)}</h1><span class=crumb>ergon board · read-only · <a href="/metrics">metrics</a></span></div>']
     b.append("<div class=counts>")
     for key, label, anchor in (("approval", "awaiting approval", "#proposed"),
@@ -732,6 +759,7 @@ def board_page(nonce):
                                ("answer", "awaiting answer", "#answer")):
         b.append(f'<a class="count{" hot" if c[key] else ""}" href="{anchor}"><b id="count-{key}">{c[key]}</b>{label}</a>')
     b.append("</div>")
+    b.extend(label_parts)
     b.append('<h2>Live <span id=live-at class=muted></span></h2>'
              f'<p id=live-empty{" hidden" if lv else ""}>no task is doing</p>'
              f'<div class=table><table id=live-table{"" if lv else " hidden"}><thead><tr><th>task</th><th>tier</th>'
@@ -739,14 +767,14 @@ def board_page(nonce):
              '<th class=hide-narrow>last</th><th>title</th></tr></thead>'
              f'<tbody id=live-body>{live_rows(lv, now)}</tbody></table></div>')
     b.append(dispatch_block(_tasks.dispatch_view(now, rows)))
-    open_ = [t for t in tasks.values() if t["status"] not in ("done", "dropped")]
+    open_ = [t for t in tasks.values() if t["status"] not in ("done", "dropped") and keep(t)]
     waiting = sorted((t for t in open_ if t["status"] in ("proposed", "ready", "blocked")
                       and prio_score(t, tasks) is not None), key=lambda t: prio_key(t, tasks))
     if waiting:
         top = waiting[:PRIORITY_TOP]
         b.append(f'<h2 id=priority>Priority (top {len(top)} of {len(waiting)} not started)</h2>'
                  + priority_table(top, tasks) + grade_line())
-    b.append(f'<h2 id=reviews>Reviews</h2>{reviews_table(rows, tasks)}')
+    b.append(f'<h2 id=reviews>Reviews</h2>{reviews_table([r for r in rows if r.get("event") != "review" or keep(tasks.get(r.get("task")) or {})], tasks)}')
     for status in _tasks.TASK_STATUSES:
         group = sorted((t for t in open_ if t["status"] == status), key=lambda t: prio_key(t, tasks))
         if not group:
@@ -764,25 +792,25 @@ def board_page(nonce):
                              if _tasks.is_blocked(t) else "")
                      for t in ts)
             b.append("</ul>")
-    waits = retried(tasks, rows)
+    waits = [w for w in retried(tasks, rows) if keep(w[0])]
     if waits:
         b.append(f'<h2 id=retried>Retried, waiting on its question ({len(waits)})</h2><ul class=tasks>')
         b.extend(task_li(t, tasks, f'<span class=flags><br>{"<br>".join(retry_parts(t, hid, tasks))}</span>')
                  for t, hid in waits)
         b.append("</ul>")
     parents = [(t, _tasks.follow_ups(t, tasks)) for t in sorted(tasks.values(), key=lambda t: _tasks.id_key(t["id"]))
-               if t["status"] == "done"]
+               if t["status"] == "done" and keep(t)]
     parents = [(t, f) for t, f in parents if f]
     if parents:
         b.append(f'<h2 id=followups>Done, follow-ups open ({len(parents)})</h2><ul class=tasks>')
         b.extend(task_li(t, tasks, f' <span class=flags>{esc(_tasks.status_text(t, tasks))}</span>') for t, _ in parents)
         b.append("</ul>")
-    chose = choices(tasks)
+    chose = [t for t in choices(tasks) if keep(t)]
     if chose:
         b.append(f'<h2 id=choice>Awaiting choice ({len(chose)})</h2><ul class=tasks>')
         b.extend(task_li(t, tasks, ' <span class=flags>options, no choice yet</span>') for t in chose)
         b.append("</ul>")
-    asked = asks(tasks)
+    asked = [t for t in asks(tasks) if keep(t)]
     if asked:
         b.append(f'<h2 id=answer>Awaiting answer ({len(asked)})</h2><ul class=tasks>')
         for t in asked:
@@ -2470,14 +2498,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             path = urllib.parse.unquote(raw)
             nonce = secrets.token_urlsafe(16)
             if path == "/":
-                return self._send(200, board_page(nonce).encode(), "text/html; charset=utf-8", head, nonce)
+                return self._send(200, board_page(nonce, query).encode(), "text/html; charset=utf-8", head, nonce)
             if path == "/review":
                 return self._send(200, review_page(nonce).encode(), "text/html; charset=utf-8", head, nonce)
             if path == "/metrics":
                 return self._send(200, metrics_page(query, nonce).encode(), "text/html; charset=utf-8", head, nonce)
             if path == "/live.json":
                 tasks, rows = _tasks.load(_config.ITEMS), _history.read()
-                data = {"now_ts": time.time(), "counts": counts(tasks), "doing": live(tasks, rows),
+                keep = label_filter(tasks, query)[0]  # T-730: the same ?label= limit as the board's Live table
+                data = {"now_ts": time.time(), "counts": counts(tasks),
+                        "doing": [x for x in live(tasks, rows) if keep(tasks[x["id"]])],
                         "dispatch": _tasks.dispatch_view(rows=rows)}
                 return self._send(200, json.dumps(data).encode(), "application/json", head)
             m = re.fullmatch(r"/e/(E-\d{3,})", path)

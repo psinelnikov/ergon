@@ -206,6 +206,13 @@ class TestServe(ServeFixture):
         self.assertIn("Which &lt;b&gt;store&lt;/b&gt;?", sec)
         self.assertEqual(json.loads(self.req("GET", "/live.json")[2])["counts"]["answer"], 1)
 
+    def test_live_json_keeps_the_label_filter(self):
+        # T-730: the polled rows keep the board's ?label=. Invariant: a label no task carries keeps nothing.
+        self.assertEqual([x["id"] for x in json.loads(self.req("GET", "/live.json")[2])["doing"]], ["T-002"])
+        self.assertEqual(json.loads(self.req("GET", "/live.json?label=risk:none")[2])["doing"], [])
+        js = (Path(S.__file__).parent / "serve.js").read_text()
+        self.assertIn('"/live.json" + location.search', js)  # the script sends the page's query
+
     def test_live_json(self):
         code, headers, body = self.req("GET", "/live.json")
         self.assertEqual(code, 200)
@@ -1786,6 +1793,72 @@ class TestEpicTimeline(ServeFixture):
             out = subprocess.run(["node", "-e", prog, str(Path(d) / "epic.js"), json.dumps(segs), str(span)],
                                  capture_output=True, text=True, cwd=d)
         self.assertEqual(out.stdout.strip(), "final", out.stderr)
+
+
+class TestBoardLabelFilter(Project):
+    """T-692: `/?label=facet:value` on the board, in-process against a map with one facet."""
+    config = 'concepts = "concepts.toml"\n'
+
+    def setUp(self):
+        super().setUp()
+        from ergon import config as C
+        saved = dict(vars(C))
+
+        def restore():
+            for k in set(vars(C)) - set(saved):
+                delattr(C, k)
+            vars(C).update(saved)
+        self.addCleanup(restore)
+        (self.root / "concepts.toml").write_text(
+            '[[concern]]\nid = "ui"\nlabel = "UI"\n\n[[facet]]\nid = "risk"\nvalues = ["history", "security"]\n\n'
+            '[[component]]\nid = "ui.a"\nconcern = "ui"\nfiles = ["a.py"]\nterms = ["a"]\nlabels = ["risk:history"]\n\n'
+            '[[component]]\nid = "ui.b"\nconcern = "ui"\nfiles = ["b.py"]\nterms = ["b"]\n')
+        for title in ("Tagged thing", "Plain thing"):
+            self.ergon("new", "task", title, "--tier", "sonnet")
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("tier: sonnet\n", "tier: sonnet\nconcepts: [ui.a]\n", 1))
+        f = self.task_file("T-002")
+        f.write_text(f.read_text().replace("tier: sonnet\n", "tier: sonnet\nconcepts: [ui.b]\n", 1))
+        C.configure(self.root)
+
+    def test_label_filters_the_board(self):
+        page = S.board_page("n", "label=risk:history")
+        self.assertIn("Tagged thing", page)
+        self.assertNotIn("Plain thing", page)
+        self.assertIn('<a href="/">clear</a>', page)
+
+    def test_no_label_is_unfiltered_and_lists_facet_values(self):
+        page = S.board_page("n")
+        self.assertIn("Tagged thing", page)
+        self.assertIn("Plain thing", page)
+        self.assertIn('<a href="/?label=risk%3Ahistory">history</a>', page)
+        self.assertNotIn("label filter", page)
+
+    def test_label_filters_live_and_reviews(self):
+        from ergon import history
+        for tid in ("T-001", "T-002"):
+            f = self.task_file(tid)
+            f.write_text(f.read_text().replace("status: proposed", "status: doing", 1))
+        history.path().parent.mkdir(parents=True, exist_ok=True)
+        rows = [{"at": "2026-12-15T10:00:00-05:00", "event": "review", "task": t, "verdict": "pass",
+                 "round": 1, "reason": "reason " + w} for t, w in (("T-001", "alpha"), ("T-002", "beta"))]
+        history.path().write_text("".join(json.dumps(r) + "\n" for r in rows))
+        both = S.board_page("n")
+        self.assertIn("reason alpha", both)
+        self.assertIn("reason beta", both)
+        page = S.board_page("n", "label=risk:history")
+        live = page[page.index("id=live-body"):page.index("id=reviews")]
+        self.assertIn("T-001", live)
+        self.assertNotIn("T-002", live)
+        self.assertIn("reason alpha", page)
+        self.assertNotIn("reason beta", page)
+
+    def test_unknown_label_is_an_empty_board_with_a_note_and_is_escaped(self):
+        page = S.board_page("n", "label=%3Cscript%3Ealert(1)%3C/script%3E")
+        self.assertNotIn("<script>alert", page)
+        self.assertIn("&lt;script&gt;alert(1)", page)
+        self.assertIn("No task has this label.", page)
+        self.assertNotIn("Tagged thing", page)
 
 
 if __name__ == "__main__":

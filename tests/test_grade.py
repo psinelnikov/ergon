@@ -101,6 +101,24 @@ class TestGrade(Project):
         p = self.runs / "history.jsonl"
         return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
 
+    def test_labels_line_appears_only_for_a_labelled_task(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + 'concepts = "concepts.toml"\n')
+        (self.root / "concepts.toml").write_text(
+            '[[concern]]\nid = "c"\n[[facet]]\nid = "priority"\nvalues = ["core"]\n'
+            '[[component]]\nid = "c.a"\nconcern = "c"\nfiles = []\nterms = ["a"]\nlabels = ["priority:core"]\n')
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("\ntitle:", "\nconcepts: [c.a]\ntitle:", 1))
+        self.ergon("grade", "--per", "4", env=dict(self.env, GRADE_RANK="T-001,T-002,T-003,T-004,T-005"))
+        prompt = (Path(self.tmp.name) / "grade-prompt.txt").read_text()
+        one = prompt.split("<<<brief T-001 ")[1].split("<<<end ")[0]
+        two = prompt.split("<<<brief T-002 ")[1].split("<<<end ")[0]
+        self.assertIn("\nlabels: priority: core\n", one)
+        self.assertNotIn("labels:", two)
+        # grading writes only cod, cod_why and graded: the labelled task still has its tag and no label
+        self.assertIn("concepts: [c.a]", self.task_file("T-001").read_text())
+        self.assertNotIn("labels", self.task_file("T-001").read_text())
+
     def test_dry_run_lists_pairs_and_asks_nothing(self):
         before = self.snapshot()
         out = self.ergon("grade", "--dry-run", "--per", "2").stdout

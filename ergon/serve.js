@@ -114,7 +114,7 @@
 
   function poll() {
     var x = new XMLHttpRequest();
-    x.open("GET", "/live.json");
+    x.open("GET", "/live.json" + location.search);  // T-730: keep the board's ?label= filter
     x.timeout = 10000;
     x.onload = function () {
       if (x.status !== 200) return;
