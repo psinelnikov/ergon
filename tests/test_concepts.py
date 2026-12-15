@@ -125,6 +125,18 @@ class TestMapFile(unittest.TestCase):
         self.assertEqual(len(cmap["concerns"]), 7)
         self.assertGreaterEqual(len(cmap["components"]), 27)
 
+    def test_concern_list_keeps_the_first_as_home_and_names_a_bad_entry(self):
+        listed = MAP.replace('concern = "ui"', 'concern = ["ui", "approval"]')
+        cmap, errs = C.check_map(_config.mini_toml(listed))
+        self.assertEqual(errs, [])
+        comp = cmap["components"]["ui.board"]
+        self.assertEqual((comp["concern"], comp["concerns"]), ("ui", ["ui", "approval"]))
+        self.assertEqual(cmap["components"]["approval.guard"]["concerns"], ["approval"])
+        _, errs = C.check_map(_config.mini_toml(MAP.replace('concern = "ui"', 'concern = ["ui", "nope"]')))
+        self.assertIn("(ui.board): concern 'nope' isn't a [[concern]] id", "\n".join(errs))
+        _, errs = C.check_map(_config.mini_toml(MAP.replace('concern = "ui"', 'concern = []')))
+        self.assertEqual(len(errs), 1)
+
     def test_bad_maps(self):
         bad = MAP.replace('concern = "ui"', 'concern = "nope"') + textwrap.dedent("""
             [[component]]
@@ -203,6 +215,13 @@ class ConceptProject(Project):
 
 
 class TestRelated(ConceptProject):
+    def test_related_counts_every_concern_of_a_component(self):
+        (self.root / "concepts.toml").write_text(MAP.replace('concern = "ui"', 'concern = ["ui", "approval"]'))
+        set_field(self.task_file("T-003"), "concepts", "[ui.board]")
+        out = self.ergon("related", "T-001").stdout
+        concern = out.split("OPEN, SHARING ONLY A CONCERN")[1].split("BUILDS ON")[0]
+        self.assertIn("T-003  proposed  Stamp format  [approval]", concern)
+
     def test_related_lists_sharing_builds_on_and_a_missing_depend(self):
         out = self.ergon("related", "T-001").stdout
         sharing = out.split("OPEN, SHARING A COMPONENT")[1].split("OPEN, SHARING ONLY A CONCERN")[0]

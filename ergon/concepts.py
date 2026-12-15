@@ -220,9 +220,17 @@ def check_map(raw):
         bad = sorted(set(c) - COMPONENT_KEYS)
         if bad:
             errs.append(f"{where}: unknown key(s) {', '.join(bad)}")
-        if c.get("concern") not in concerns:
-            errs.append(f"{where}: concern {c.get('concern')!r} isn't a [[concern]] id")
+        raw_cn = c.get("concern")
+        # A concern is one id or a non-empty list of ids. The first one is the component's home.
+        cns = [raw_cn] if isinstance(raw_cn, str) else raw_cn if isinstance(raw_cn, list) and raw_cn else None
+        if cns is None:
+            errs.append(f"{where}: concern {raw_cn!r} must be a [[concern]] id or a list of them")
             ok = False
+        else:
+            for x in cns:
+                if not isinstance(x, str) or x not in concerns:
+                    errs.append(f"{where}: concern {x!r} isn't a [[concern]] id")
+                    ok = False
         for key in ("files", "terms"):
             if key not in c or not strs(c[key]):
                 errs.append(f"{where}: {key} must be a list of strings")
@@ -253,7 +261,7 @@ def check_map(raw):
             errs.append(f"{where}: introduced_by {intro!r} isn't a task ID (T-NNN) or \"{NO_ORIGIN}\"")
             ok = False
         if ok:
-            comps[cid] = {"id": cid, "concern": c["concern"], "label": str(c.get("label") or ""),
+            comps[cid] = {"id": cid, "concern": cns[0], "concerns": list(dict.fromkeys(cns)), "label": str(c.get("label") or ""),
                           "files": [x.strip("/") for x in c["files"]], "terms": list(c["terms"]),
                           "fns": list(c.get("fns") or []), "introduced_by": None if silenced else intro or None,
                           "no_origin": silenced, "uses": list(c.get("uses") or []),
@@ -508,7 +516,7 @@ def map_lines(cmap):
         bits = [f"terms: {', '.join(c['terms'])}" if c["terms"] else "",
                 f"files: {', '.join(c['files'])}" if c["files"] else "",
                 f"functions: {', '.join(c['fns'])}" if c["fns"] else ""]
-        out.append(f"- {c['id']} ({c['concern']})" + (f" {c['label']}" if c["label"] else "") + ": "
+        out.append(f"- {c['id']} ({', '.join(c['concerns'])})" + (f" {c['label']}" if c["label"] else "") + ": "
                    + "; ".join(b for b in bits if b))
     return "\n".join(out)
 
@@ -1466,7 +1474,7 @@ def links(t, tasks, cmap):
      "missing": [(component id, task ID)]}. Lists are best first, then by ID."""
     mine = set(tags(t, cmap))
     comps = cmap["components"]
-    my_concerns = {comps[c]["concern"] for c in mine}
+    my_concerns = {k for c in mine for k in comps[c]["concerns"]}
     sharing, concern, builds = [], [], []
     for i, o in sorted(tasks.items()):
         if i == t["id"] or not mine:
@@ -1479,7 +1487,7 @@ def links(t, tasks, cmap):
             if both:
                 sharing.append((o, sorted(both)))
             else:
-                shared = sorted(my_concerns & {comps[c]["concern"] for c in theirs})
+                shared = sorted(my_concerns & {k for c in theirs for k in comps[c]["concerns"]})
                 if shared:
                     concern.append((o, shared))
         elif o.get("status") == "done" and both:
@@ -1550,7 +1558,7 @@ def related(args):
     print("\nMISSING DEPENDS")
     for c, intro in ls["missing"]:
         print(f"  {intro} ({tasks[intro].get('status')}) introduces {c}, which {t['id']} uses, "
-              f"but isn't in its depends: (concern {comps[c]['concern']})")
+              f"but isn't in its depends: (concern {', '.join(comps[c]['concerns'])})")
     if not ls["missing"]:
         print("  none")
 
