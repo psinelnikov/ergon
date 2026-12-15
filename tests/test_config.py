@@ -2,6 +2,7 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import argparse
 import os
 import re
 import subprocess
@@ -16,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
+from ergon import cli  # noqa: E402
 from test_ergon import ERGON, Project, clean_env, end, git_init, sh  # noqa: E402
 
 
@@ -34,6 +36,40 @@ class TestConfig(unittest.TestCase):
         except ModuleNotFoundError:
             return
         self.assertEqual(mini, tomllib.loads(text))
+
+
+class TestNothingUndocumented(unittest.TestCase):
+    """The config template and the docs cover what the code offers (T-714). This repo only."""
+    ROOT = Path(__file__).resolve().parent.parent
+
+    def test_template_has_every_config_key(self):
+        # Relies on: a top-level key is read as `CFG.get("<key>")`. A read in another form is not seen.
+        keys = {k for p in (self.ROOT / "ergon").glob("*.py")
+                for k in re.findall(r"""\bCFG\.get\(\s*["'](\w+)["']""", p.read_text())}
+        self.assertIn("trunk", keys)
+        # A key counts as `key =`, `[key]` or `[[key]]` at the start of a line, commented or not.
+        missing = [k for k in sorted(keys) if not re.search(
+            rf"^(?:# *)?(?:{k} *=|\[{k}\]|\[\[{k}\]\])", ergon.CONFIG_TEMPLATE, re.M)]
+        self.assertEqual(missing, [], "add these keys to CONFIG_TEMPLATE")
+
+    def test_docs_name_every_command(self):
+        # Ask argparse, not the source text, so that a command registered in a loop counts too.
+        class Built(Exception):
+            pass
+
+        def grab(parser, *args, **kwargs):
+            raise Built(parser)
+
+        with mock.patch.object(argparse.ArgumentParser, "parse_args", grab), \
+                self.assertRaises(Built) as built:
+            cli.main()
+        names = [n for a in built.exception.args[0]._actions
+                 if isinstance(a, argparse._SubParsersAction) for n in a.choices]
+        self.assertIn("init", names)
+        files = [self.ROOT / "README.md", *self.ROOT.glob("docs/*.md"), *self.ROOT.glob("skills/**/*.md")]
+        text = "\n".join(p.read_text() for p in files)
+        missing = [n for n in names if not re.search(rf"\bergon {re.escape(n)}(?![\w-])", text)]
+        self.assertEqual(missing, [], "add an `ergon <name>` entry to the docs for these commands")
 
 
 class TestRunParallelTimeout(unittest.TestCase):

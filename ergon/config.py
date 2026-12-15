@@ -128,6 +128,18 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 #                               # runtime goes red, or the worker gets a fix round (a task's `prove: no` opts out)
 # prove_tiers = ["sonnet", "opus"]   # worker tiers whose branches get that proof (default: every worker tier)
 
+# What `ergon dispatch --standing` runs with, in place of command-line options. It also needs budget_cap.
+# [standing]
+# jobs = 3                      # tasks worked at once
+# interval = 30                 # seconds between scans
+# budget = 2                    # USD per claude -p call (default: budget_call)
+# restarts = 5                  # crashes in a row after which it stays stopped (0: never restart)
+# backoff = 10                  # seconds before the first restart, doubling each time
+
+# With this table, `ergon check` prints one line that counts writing style flags; `--style` lists them.
+# [style]
+# max_words = 25                # the longest sentence that passes
+
 # Tasks whose finished branch waits at status `review` for a human `ergon accept` instead of landing.
 # A task matches a rule if its tier is in tiers (when given) and a touches: entry matches (when
 # given). A task's own `accept: yes` opts it in too. Nothing opts a task out.
