@@ -1020,6 +1020,38 @@ def touch_components(t, cmap):
             "untouched": [c for c in tags(t, cmap) if c not in reached]}
 
 
+def components_of(t, cmap):
+    """t's components: its tags that are in the map, then those its touches: fall in. No duplicates."""
+    reached = (c for _, comps in touch_components(t, cmap)["entries"] for c in comps)
+    return list(dict.fromkeys([*tags(t, cmap), *reached]))
+
+
+# The least share of two titles' words (Jaccard) that makes them likely duplicates. Chosen from
+# ergon's own tasks: reworded duplicates scored 0.38 and up, and unrelated titles sharing a
+# component 0.33 at most. One pair worded very differently (T-592/T-593, 0.15) is out of reach.
+DUPLICATE_SIMILARITY = 0.35
+
+
+def likely_duplicates(new, others, cmap):
+    """The open tasks in `others` that share a component with `new` and have a similar title
+    (T-702). Both must hold: a component alone covers unrelated work. No model call."""
+    from .found import _STOP, CLOSED  # found imports tasks, which this module imports first
+
+    def words(t):
+        return {w for w in re.findall(r"[a-z][a-z0-9_]{2,}", str(t.get("title") or "").lower()) if w not in _STOP}
+
+    comps, mine = set(components_of(new, cmap)), words(new)
+    out = []
+    for t in others:
+        if t.get("id") == new.get("id") or t.get("status") in CLOSED:
+            continue
+        theirs = words(t)
+        if (mine & theirs and len(mine & theirs) / len(mine | theirs) >= DUPLICATE_SIMILARITY
+                and comps & set(components_of(t, cmap))):
+            out.append(t)
+    return out
+
+
 # ---------- function links against the code (T-716) ----------
 
 def _parse(path):
@@ -1273,6 +1305,32 @@ def task_files(tasks=None):
         for i in commit_cites(commit, tasks):
             out.setdefault(i, set()).update(files)
     return out
+
+
+def co_change(index, cmap):
+    """({component id: [task IDs]}, {(id, id): [task IDs]}) from task_files' index: the tasks whose
+    files fall in each component, and in both of a pair. A file counts for a component only when
+    exactly one component lists it. A file under an [[ignore]] pattern counts for none. A pair is in
+    map order. ID lists are sorted."""
+    hit = lambda f, e: any(_config.protect_hit(f, p) for p in e["files"])
+    memo = {}
+
+    def owners(f):
+        if f not in memo:
+            hits = [] if any(hit(f, e) for e in cmap["ignore"].values()) else \
+                [i for i, c in cmap["components"].items() if hit(f, c)]
+            memo[f] = hits if len(hits) == 1 else []
+        return memo[f]
+
+    order = list(cmap["components"])
+    single, pairs = {}, {}
+    for tid, files in sorted(index.items()):
+        comps = sorted({c for f in files for c in owners(f)}, key=order.index)
+        for n, a in enumerate(comps):
+            single.setdefault(a, []).append(tid)
+            for b in comps[n + 1:]:
+                pairs.setdefault((a, b), []).append(tid)
+    return single, pairs
 
 
 def rarity(index):

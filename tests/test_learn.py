@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
+from test_concepts import set_field  # noqa: E402
 from test_ergon import ERGON, FAKE_LEARN_CLAUDE, Project, clean_env, hist_row, history, sh, stamp, stamped, today  # noqa: E402
 
 
@@ -32,8 +33,8 @@ class TestTitlesKeepHashAndBracket(Project):
         self.assertEqual(O.title_of("- [ ] [docs] Fix #3 #agent", "agent"), "[docs] Fix #3")
 
 
-class TestLearn(Project):
-    """`ergon learn` with a stub claude: incidents become proposed harden tasks (T-107)."""
+class LearnProject(Project):
+    """A project with three tasks, three incidents and a stub claude."""
     config = """
         trunk = "main"
         limit_probe = false
@@ -85,6 +86,10 @@ class TestLearn(Project):
                      "check": "a lint rule that flags `except:` with no exception type",
                      "why": "Workers swallow parse errors with a bare except.", "task": None,
                      "tier": "sonnet", "tier_why": "one lint rule", "touches": ["ruff.toml"], "prose": None}, **extra)
+
+
+class TestLearn(LearnProject):
+    """`ergon learn` with a stub claude: incidents become proposed harden tasks (T-107)."""
 
     def test_three_similar_incidents_become_one_task_and_a_second_run_files_nothing(self):
         out = self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C))).stdout
@@ -359,6 +364,49 @@ class TestLearn(Project):
         out = self.ergon("dispatch", env=self.reply(self.bare_except(self.D, task="T-004"))).stdout
         self.assertIn("joined   T-004", out)
         self.assertEqual(len(self.prompts()), 2)
+
+
+class TestLearnByComponent(LearnProject):
+    """`ergon learn` groups its incidents by the concept map's components (T-701)."""
+    E = "T-099-20261101-090000"  # its task doesn't exist
+
+    def setUp(self):
+        super().setUp()
+        set_field(self.task_file("T-001"), "concepts", "[gate.proof]")
+        set_field(self.task_file("T-002"), "concepts", "[gate.proof, ui.board]")
+        for iid in (self.D, self.E):
+            self.incident(iid, "runtime", "again")
+
+    def concept_map(self):
+        (self.root / "concepts.toml").write_text(
+            '[[concern]]\nid = "gate"\n[[concern]]\nid = "ui"\n'
+            '[[component]]\nid = "gate.proof"\nconcern = "gate"\nterms = []\nfiles = []\n'
+            '[[component]]\nid = "ui.board"\nconcern = "ui"\nterms = []\nfiles = []\n')
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + 'concepts = "concepts.toml"\n')
+
+    def head(self, prompt, iid):
+        """The lines of an incident's block that come before its patch."""
+        return re.search(rf"<<<incident {iid} \w+>>>\n(.*?)\npatch:", prompt, re.S)[1].splitlines()
+
+    def test_learn_and_dry_run_count_incidents_per_component_and_the_prompt_names_them(self):
+        self.concept_map()
+        # A and D are on T-001, B on T-002 (two components), C on an untagged T-003, E on no task
+        counts = ("incidents by component:\n    3  gate.proof\n"
+                  "    2  not in the map\n    1  ui.board\n")
+        self.assertIn(counts, self.ergon("learn", "--dry-run").stdout)
+        self.assertIn(counts, self.ergon("learn", env=self.reply()).stdout)
+        [prompt] = self.prompts()
+        for iid, line in ((self.A, "gate.proof"), (self.B, "gate.proof, ui.board"), (self.C, "not in the map"),
+                          (self.E, "not in the map")):
+            self.assertIn(f"components: {line}", self.head(prompt, iid))
+        self.assertIn(counts, self.ergon("learn").stdout)  # nothing new to ask: still counted
+
+    def test_without_a_concept_map_learn_prints_and_sends_no_components(self):
+        for out in (self.ergon("learn", "--dry-run").stdout, self.ergon("learn", env=self.reply()).stdout):
+            self.assertNotIn("component", out)
+        [prompt] = self.prompts()
+        self.assertEqual([l.split(":")[0] for l in self.head(prompt, self.A)], ["task", "caught by", "reason"])
 
 
 class TestOptions(Project):

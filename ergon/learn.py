@@ -30,12 +30,14 @@ reply, what was filed, the cost) and a `learned` history row. A run asks only wh
 no earlier successful run asked about is waiting, so rerunning, or dispatch's `learn = true`
 running it after every scan, costs nothing until something new is caught.
 """
+import collections
 import datetime
 import json
 import re
 import secrets
 import sys
 
+from . import concepts as _concepts
 from . import config as _config
 from . import gitops as _gitops
 from . import grade as _grade
@@ -55,6 +57,7 @@ REASON_MAX = 600
 PATCH_MAX = 3000  # characters of each incident's patch shown
 TEXT_MAX = 2000  # of a field written into a task body
 TITLE_MAX = 120
+NOT_IN_MAP = "not in the map"  # an incident with no task, or whose task is in no component
 
 PROMPT = """You are helping a software project stop repeating its mistakes. Below are mistakes its \
 AI workers made that a late layer caught (a failing test, a reviewer, a human reject): the \
@@ -208,12 +211,49 @@ def fenced(kind, name, body, fence):
     return f"<<<{kind} {name} {fence}>>>\n{body.rstrip()}\n<<<end {fence}>>>\n"
 
 
-def incident_text(iid, meta, tasks, fence):
-    tid = str(meta.get("task") or _policies.incident_task(iid))
+def concept_map():
+    """The concept map, as much of it as holds, or None when it has no component to group by.
+    A map that doesn't hold never stops learn: `ergon check` reports it."""
+    cmap = _concepts.fn_map()
+    return cmap if cmap and cmap["components"] else None
+
+
+def incident_task_id(iid, meta):
+    return str(meta.get("task") or _policies.incident_task(iid))
+
+
+def components(iid, meta, tasks, cmap):
+    """The map's components in the `concepts:` of the incident's task; [] when there is no such
+    task or none of its tags is in the map. A stale tag still counts: this is history."""
+    t = tasks.get(incident_task_id(iid, meta))
+    return _concepts.tags(t, cmap) if t else []
+
+
+def component_counts(inc, tasks, cmap):
+    """[(component id or NOT_IN_MAP, incidents)], most first, then by name. An incident counts
+    once under each component of its task, so the counts can add up to more than len(inc)."""
+    counts = collections.Counter(c for iid, meta in inc
+                                 for c in components(iid, meta, tasks, cmap) or [NOT_IN_MAP])
+    return sorted(counts.items(), key=lambda x: (-x[1], x[0]))
+
+
+def print_component_counts(inc, tasks):
+    cmap = concept_map()
+    if not cmap:
+        return
+    print("incidents by component:")
+    for name, n in component_counts(inc, tasks, cmap):
+        print(f"  {n:>3}  {name}")
+
+
+def incident_text(iid, meta, tasks, fence, cmap=None):
+    tid = incident_task_id(iid, meta)
     t = tasks.get(tid)
     head = [f"task: {tid}" + (f" ({t.get('title')})" if t else ""),
             f"caught by: {meta.get('layer') or '?'}",
             f"reason: {clip(' '.join(str(meta.get('reason') or '').split()), REASON_MAX)}"]
+    if cmap:
+        head.insert(1, f"components: {', '.join(components(iid, meta, tasks, cmap)) or NOT_IN_MAP}")
     try:
         patch = (_config.RUNS / "incidents" / f"{iid}.patch").read_text(errors="replace")
     except OSError:
@@ -240,11 +280,12 @@ def prompt(inc, tasks, offered, fence):
     listed = ""
     if offered:
         listed = "\nOpen harden tasks:\n" + "\n".join(task_text(t, fence) for t in offered.values())
+    cmap = concept_map()
     return PROMPT.format(fence=fence, n=len(inc), title_max=TITLE_MAX, lenses=", ".join(_tasks.LENSES),
                          rule=_tasks.SMALLEST_RULE,
                          fact_keys=", ".join(f'"{r}"' for _, r in fact_fields()),
                          tasks_intro=TASKS_INTRO if offered else "",
-                         incidents="\n".join(incident_text(i, m, tasks, fence) for i, m in inc),
+                         incidents="\n".join(incident_text(i, m, tasks, fence, cmap) for i, m in inc),
                          tasks=listed, prose=prose)
 
 
@@ -546,10 +587,12 @@ def learn(args):
         for iid, meta in inc:
             print(f"  {iid}{'  new' if iid in new else '     '}  {meta.get('layer') or '?':<8} "
                   f"{_grade.one_line(meta.get('reason') or '')[:100]}")
+        print_component_counts(inc, tasks)
         return
     if not inc:
         print("no uncited incident: nothing to learn from")
         return
+    print_component_counts(inc, tasks)
     if not new:
         print(f"no new incident: the {len(inc)} uncited one(s) were asked about already "
               f"(each joins the next run, once a new incident is caught)")

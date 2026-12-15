@@ -999,6 +999,54 @@ class TestBasics(Project):
                     "cat <<'EOF' | sh\nergon approve T-1\nEOF", "cat <<'EOF' |\nergon close T-1\nEOF\nbash"]:
             self.assertTrue(human_cmd(cmd), cmd)
 
+    def test_guard_human_cmd_path_given_to_a_python_script(self):
+        """T-719: a path ending in `ergon` that a Python script takes as an argument isn't an ergon call,
+        so an expansion after it isn't a hidden verb. A real call, or a verb in plain text, still counts."""
+        from ergon.gates import human_cmd
+        reported = "python3 -I $TMPDIR/T702sim/sim.py /Users/pavel/code/ergon $PWD"
+        for cmd in [reported, f"cd /tmp/x; {reported}", 'python3 sim.py /code/ergon/ "$PWD"',
+                    "X=1 /usr/bin/python3.14 -I -B sim.py --root /code/ergon $(pwd)",
+                    "P=/code/ergon; python3 sim.py $P $PWD"]:
+            self.assertFalse(human_cmd(cmd), cmd)
+        for cmd in ["python3 /code/ergon $X", "python3 -I /code/ergon $X", "python3 -m ergon $X", "python3 ergon.py $X",
+                    "python3 ./ergon.py /code/ergon $X", "python3 /code/ergon/__main__.py $X", "/code/ergon $X",
+                    "python3 -W x.py /code/ergon $X", "python3 -Wx.py /code/ergon $X", "python3 -m x.py /code/ergon $X",
+                    "python3 $S /code/ergon $X", "python3 sim.py ergon $X", "sudo /code/ergon $X",
+                    "python3 sim.py; /code/ergon $X", "python3 sim.py $(/code/ergon $X)",
+                    "python3 sim.py /code/ergon approve T-1", "V=approve; python3 sim.py /code/ergon $V T-1",
+                    "python3 sim.py /code/ergon init", "python3 sim.py /code/ergon review -i"]:
+            self.assertTrue(human_cmd(cmd), cmd)
+        # end to end through the hook
+        self.assertIsNone(self.guard("Bash", {"command": reported}))
+        self.assertIn("human-only", self.guard("Bash", {"command": "python3 /code/ergon $X"}))
+
+    def test_guard_human_cmd_path_given_to_a_read_only_program(self):
+        """T-720: a word ending in `ergon` that a read-only program takes as an argument isn't an ergon call,
+        so an expansion after it isn't a hidden verb. A program that may run its arguments still counts."""
+        from ergon.gates import human_cmd
+        for cmd in ["ls /code/ergon $PWD", "diff -r /code/ergon $PWD", 'cd /tmp/x && ls -la /code/ergon/ "$PWD"',
+                    "LC_ALL=C ls /code/ergon $(pwd)", "P=/code/ergon; ls $P $PWD", "grep -rn ergon $PWD",
+                    "find /code/ergon $PWD -name '*.py'", "rg foo /code/ergon $PWD | head",
+                    "git diff --no-index /code/ergon $PWD"]:
+            self.assertFalse(human_cmd(cmd), cmd)
+        for cmd in ["sudo /code/ergon $X", "xargs /code/ergon $X", "/code/ergon $X", "time /code/ergon $X",
+                    "sudo ls /code/ergon $X", "./ls /code/ergon $X", "$L /code/ergon $X",
+                    "ls; /code/ergon $X", "ls\n/code/ergon $X", "ls | xargs /code/ergon $X",
+                    "ls $(/code/ergon $X)", "diff <(/code/ergon $X) $PWD",
+                    # options that run a program, in the text or perhaps in an expansion
+                    "find . -exec /code/ergon $X \\;", "find . $E /code/ergon $X \\;",
+                    "rg --pre /code/ergon $X", "git -c core.pager=x log /code/ergon $X", "git $G /code/ergon $X",
+                    # what echo and printf print may be run
+                    "echo /code/ergon $X | sh", "$(echo /code/ergon $X)", "printf '%s ' /code/ergon $X | sh",
+                    # the name runs something else here
+                    'ls() { "$@"; }; ls /code/ergon $X', "alias ls='sudo '\nls /code/ergon $X",
+                    # a verb the text shows
+                    "ls /code/ergon approve T-1", "V=approve; ls /code/ergon $V T-1"]:
+            self.assertTrue(human_cmd(cmd), cmd)
+        # end to end through the hook
+        self.assertIsNone(self.guard("Bash", {"command": "ls /code/ergon $PWD"}))
+        self.assertIn("human-only", self.guard("Bash", {"command": "xargs /code/ergon $X"}))
+
     def test_guard_human_cmd_git_runs_its_arguments(self):
         """T-054: git runs rebase's --exec value and a `!` alias as shell commands, and a plain alias
         as a git call; the verb in them is a real call. An alias is refused where it's defined."""
@@ -3948,3 +3996,69 @@ class TestInheritanceCallers(Project):
             self.assertIn("its `approved: auto …` stamp doesn't hold: the seam says no", errs[0])
             self.assertIn("T-002: its auto approval doesn't hold: the seam says no",
                           self.gates.commit_msg_reason(msg, tasks))
+
+
+class TestDuplicateWarning(Project):
+    """T-702: `ergon new task` names open tasks with a shared component and a similar title."""
+    config = 'concepts = "concepts.toml"\n'
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "concepts.toml").write_text(textwrap.dedent("""\
+            [[concern]]
+            id = "ui"
+            label = "UI"
+
+            [[component]]
+            id = "ui.board"
+            concern = "ui"
+            files = ["board.py"]
+            terms = []
+
+            [[component]]
+            id = "ui.cli"
+            concern = "ui"
+            files = ["cli.py"]
+            terms = []
+            """))
+
+    def new(self, title, touches="board.py"):
+        """The new task's ID and what `new` printed after the filed path."""
+        out = self.ergon("new", "task", title, "--tier", "sonnet", "--touches", touches).stdout.splitlines()
+        return re.search(r"T-\d+", out[0]).group(), out[1:]
+
+    def set_status(self, tid, status):
+        path = self.task_file(tid)
+        path.write_text(path.read_text().replace("status: proposed", f"status: {status}"))
+
+    def test_a_similar_title_in_the_same_component_warns(self):
+        first, said = self.new("Filter the board by tier")
+        self.assertEqual(said, [])
+        second, said = self.new("Filter the board by task tier")
+        self.assertEqual(said, [f"possible duplicate: {first} Filter the board by tier"])
+        self.assertTrue(self.task_file(second).exists())  # filed either way
+
+    def test_each_check_alone_says_nothing(self):
+        self.new("Filter the board by tier")
+        self.assertEqual(self.new("Show run costs on each card")[1], [])  # same component, other title
+        self.assertEqual(self.new("Filter the board by tier", "cli.py")[1], [])  # other component
+        self.assertEqual(self.new("Filter the board by tier", "other.py")[1], [])  # in no component
+
+    def test_a_tag_counts_as_a_component(self):
+        first, _ = self.new("Filter the board by tier", "other.py")
+        path = self.task_file(first)
+        path.write_text(path.read_text().replace("status: proposed", "status: proposed\nconcepts: [ui.board]"))
+        self.assertIn(first, "".join(self.new("Filter the board by tier")[1]))
+
+    def test_done_and_dropped_tasks_never_warn(self):
+        for status in ("done", "dropped"):
+            tid, _ = self.new(f"Filter the board by {status} tier", "board.py")
+            self.set_status(tid, status)
+        self.assertEqual(self.new("Filter the board by tier")[1], [])
+
+    def test_a_broken_map_or_task_file_never_stops_filing(self):
+        first, _ = self.new("Filter the board by tier")
+        (self.root / "tasks" / "items" / "T-099-broken.md").write_text("no frontmatter\n")
+        self.assertIn(first, "".join(self.new("Filter the board by tier")[1]))
+        (self.root / "concepts.toml").write_text("[[component]]\n")
+        self.assertEqual(self.new("Filter the board by tier")[1], [])

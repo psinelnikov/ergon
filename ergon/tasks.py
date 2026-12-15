@@ -3170,6 +3170,28 @@ def _file_new(args, why, when_done):
         dump(meta, EPIC_KEYS)
         _history.record("created", meta, title=args.title, by="new")
     print(meta["_path"].relative_to(_config.HOME))
+    if args.kind == "task":
+        _warn_duplicates(meta)
+
+
+def _warn_duplicates(new):
+    """One `possible duplicate:` line for each open task that concepts.likely_duplicates names.
+    The task is already filed, so this must never fail: with no usable concept map it says
+    nothing, and it skips a task file it can't read. `ergon check` reports both problems."""
+    if not _config.CONCEPTS:
+        return
+    from . import concepts as _concepts  # imports this module
+    cmap, errs = _concepts.read_map()
+    if errs:
+        return
+    others = []
+    for p in files(_config.ITEMS):
+        try:
+            others.append(parse(p))
+        except (SystemExit, OSError, UnicodeDecodeError):
+            pass
+    for t in _concepts.likely_duplicates(new, others, cmap):
+        print(f"possible duplicate: {t.get('id')} {t.get('title', '')}")
 
 
 # ---------- issue import ----------

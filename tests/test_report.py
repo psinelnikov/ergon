@@ -11,7 +11,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import Project, history, stamp  # noqa: E402
+from test_concepts import set_field  # noqa: E402
+from test_ergon import Project, end, history, sh, stamp  # noqa: E402
 
 
 class TestStats(Project):
@@ -95,6 +96,112 @@ class TestStats(Project):
         row = [l.split() for l in out.splitlines() if l.split()[:1] == ["sonnet"]][0]
         self.assertEqual(row[:5], ["sonnet", "1", "1", "0", "0%"])
         self.assertNotIn("T-001 x", out)
+
+
+class TestStatsByComponent(Project):
+    config = 'concepts = "concepts.toml"\n'
+    MAP = """[[concern]]
+id = "c"
+label = "C"
+
+[[component]]
+id = "c.web"
+concern = "c"
+label = "Web"
+files = ["web/*"]
+terms = ["web"]
+
+[[component]]
+id = "c.db"
+concern = "c"
+label = "DB"
+files = ["db/*"]
+terms = ["db"]
+"""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "concepts.toml").write_text(self.MAP)
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "map", cwd=self.root)
+
+    def log(self, name, result, cost):
+        runs = self.root / "tasks" / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        (runs / name).write_text(json.dumps({"result": result, "total_cost_usd": cost}))
+
+    def rows(self, *args):
+        out = self.ergon("stats", "--by", "component", *args).stdout
+        return {l.split("  ")[0]: l[len(l.split("  ")[0]):].split()
+                for l in out.splitlines() if l.startswith(("c.", "not in the map"))}, out
+
+    def test_rows_per_component(self):
+        self.ergon("new", "task", "Fix", "--tier", "sonnet", "--category", "bugfix")  # by tag and touches
+        self.ergon("new", "task", "Add", "--tier", "haiku", "--category", "feature", "--touches", "web/a.py,db/a.py")
+        self.ergon("new", "task", "Elsewhere", "--tier", "opus")
+        set_field(self.task_file("T-001"), "concepts", "[c.web]")
+        set_field(self.task_file("T-001"), "touches", "[web/b.py]")  # tag and touch: counted once
+        stamp(self.task_file("T-001"), record=True)
+        end(self.task_file("T-001"), "done")
+        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
+            for row in ({"event": "escalated", "task": "T-001", "from": "sonnet", "to": "opus"},
+                        {"event": "approved", "task": "T-001", "tier": "opus"}):  # no second raise
+                f.write(json.dumps({"at": "2026-11-02T10:00:00+00:00", **row}) + "\n")
+        self.log("T-001-20261101-100000.json", "RESULT: blocked — x", 1.0)
+        self.log("T-001-20261102-100000.json", "RESULT: done", 2.0)
+        self.log("T-001-20261102-110000-fix1.json", "RESULT: done", 0.5)
+        self.log("T-003-20261001-100000.json", "RESULT: done", 4.0)
+        rows, out = self.rows()
+        # tasks, bugfix%, runs, blocked%, fixes, cost, mean, tier, raises
+        self.assertEqual(rows["c.web"], ["2", "50%", "2", "50%", "1", "$3.50", "$1.75", "sonnet", "1"])
+        self.assertEqual(rows["c.db"], ["1", "0%", "0", "-", "0", "$0.00", "-", "-", "0"])
+        self.assertEqual(rows["not in the map"], ["1", "0%", "1", "0%", "0", "$4.00", "$4.00", "-", "0"])
+        self.assertIn("A task counts under each of its components.", out)
+        rows = self.rows("--since", "2026-11-03")[0]
+        self.assertEqual(rows["c.web"], ["2", "50%", "0", "-", "0", "$0.00", "-", "sonnet", "0"])
+
+    def work(self, subject, *files):
+        for f in files:
+            (self.root / f).parent.mkdir(exist_ok=True)
+            with open(self.root / f, "a") as out:
+                out.write(subject + "\n")
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", subject, cwd=self.root)
+
+    def test_co_change(self):
+        (self.root / "concepts.toml").write_text(
+            self.MAP + '\n[[component]]\nid = "c.doc"\nconcern = "c"\nlabel = "Doc"\nfiles = ["doc/*"]\n'
+            'terms = ["doc"]\n\n[[component]]\nid = "c.x"\nconcern = "c"\nlabel = "X"\n'
+            'files = ["web/shared.py"]\nterms = ["x"]\n\n[[ignore]]\nid = "skip"\nlabel = "Skip"\nfiles = ["doc/skip.md"]\n')
+        for n in range(1, 8):
+            self.ergon("new", "task", f"T{n}", "--tier", "sonnet")
+        for n in (1, 2):
+            # an ignored file and a file in no component form no pair
+            self.work(f"both (T-00{n})", "web/a.py", "db/a.py", "doc/skip.md", "other.txt")
+        # web/shared.py is listed by c.web and c.x: it forms no pair, or c.x+c.db would reach 3
+        self.work("shared (T-001)", "web/shared.py")
+        self.work("shared (T-002)", "web/shared.py")
+        self.work("shared (T-003)", "web/shared.py", "db/b.py")
+        self.work("web half (T-003)", "web/a.py")  # a pair counts across a task's commits
+        self.work("db half (T-003)", "db/a.py")
+        for n in (4, 5):
+            self.work(f"web doc (T-00{n})", "web/a.py", "doc/a.md")
+        for n in (6, 7):
+            self.work(f"db doc (T-00{n})", "db/a.py", "doc/a.md")
+        out = self.ergon("stats", "--co-change").stdout
+        rows = [l.split() for l in out.splitlines() if l.startswith("c.")]
+        # pair, tasks with both, each component's own tasks, examples. web+doc and db+doc: seen twice
+        self.assertEqual(rows, [["c.web", "c.db", "3", "5", "5", "T-001", "T-002", "T-003"]])
+        r = self.ergon("stats", "--co-change", "--epic", "E-001", check=False)
+        self.assertIn("doesn't go with", r.stderr)
+
+    def test_epic_and_approver_flags(self):
+        self.ergon("new", "epic", "Big")
+        self.ergon("new", "task", "In", "--tier", "sonnet", "--epic", "E-001", "--touches", "web/a.py")
+        self.ergon("new", "task", "Out", "--tier", "sonnet", "--touches", "web/a.py")
+        self.assertEqual(self.rows("--epic", "E-001")[0]["c.web"][0], "1")
+        r = self.ergon("stats", "--by", "component", "--approvers", check=False)
+        self.assertIn("doesn't go with", r.stderr)
 
 
 class TestTrustPyramid(Project):

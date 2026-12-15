@@ -253,7 +253,12 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                (not a limit park, a question or a second Ctrl-C), once per block;
                                a worker's RESULT: blocked then files no human task (replan does).
                                `diagnose = false` turns it off. --dry-run: `would run  diagnose T-ID`
+  ergon stats --co-change      read-only: pairs of concept map components that the same task's
+                               commits changed, seen in 3 tasks or more
   ergon stats [--since DATE] [--epic E] [--approver NAME | --approvers]
+  ergon stats --by component [--since DATE] [--epic E]
+                               read-only: per concept map component, tasks, runs, blocks, fix
+                               rounds, cost and tiers
                                read-only: per tier, runs / done / blocked / block rate / cost /
                                timeouts from <state>/runs/*.json, epic breakdown runs and cost from
                                <state>/runs/breakdown/, and tasks that blocked twice+
@@ -917,6 +922,9 @@ def main():
     ss = sub.add_parser("stats")
     ss.add_argument("--since", metavar="DATE", help="YYYY-MM-DD: runs started that day or later")
     ss.add_argument("--epic")
+    ss.add_argument("--by", choices=["component"], help="one row per concept map component instead of per tier")
+    ss.add_argument("--co-change", action="store_true",
+                    help="component pairs that the same tasks changed, instead of the per-tier figures")
     ss.add_argument("--approver", metavar="NAME", help="show this approver's record, not yours")
     ss.add_argument("--approvers", action="store_true",
                     help="show every approver on one table (by default each person sees only their own record: "
