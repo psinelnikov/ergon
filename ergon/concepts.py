@@ -1076,6 +1076,32 @@ def task_files(tasks=None):
     return out
 
 
+def co_change(index, cmap):
+    """({component id: [task IDs]}, {(id, id): [task IDs]}) from task_files' index: the tasks whose
+    files fall in each component, and in both of a pair. A file counts for a component only when
+    exactly one component lists it. A file under an [[ignore]] pattern counts for none. A pair is in
+    map order. ID lists are sorted."""
+    hit = lambda f, e: any(_config.protect_hit(f, p) for p in e["files"])
+    memo = {}
+
+    def owners(f):
+        if f not in memo:
+            hits = [] if any(hit(f, e) for e in cmap["ignore"].values()) else \
+                [i for i, c in cmap["components"].items() if hit(f, c)]
+            memo[f] = hits if len(hits) == 1 else []
+        return memo[f]
+
+    order = list(cmap["components"])
+    single, pairs = {}, {}
+    for tid, files in sorted(index.items()):
+        comps = sorted({c for f in files for c in owners(f)}, key=order.index)
+        for n, a in enumerate(comps):
+            single.setdefault(a, []).append(tid)
+            for b in comps[n + 1:]:
+                pairs.setdefault((a, b), []).append(tid)
+    return single, pairs
+
+
 def rarity(index):
     """{path: weight}: log(tasks in index / tasks whose commits changed the path). A file every
     task changes weighs 0, one only a single task changed weighs the most."""

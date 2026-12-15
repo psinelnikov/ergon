@@ -197,8 +197,34 @@ def component_stats(args, tasks):
         print(f"\nskipped {r['skipped']} unreadable or unmatched log(s)")
 
 
+CO_CHANGE_MIN = 3  # a pair seen in fewer tasks is left out
+CO_CHANGE_EXAMPLES = 3
+
+
+def co_change_stats(args, tasks):
+    """`ergon stats --co-change`: the component pairs that tasks' citing commits changed together."""
+    cmap = _concepts.load("ergon stats")
+    index = _concepts.task_files(tasks)
+    if index is None:
+        raise SystemExit(f"ergon stats: git log on {_config.MAIN} could not be read")
+    single, pairs = _concepts.co_change(index, cmap)
+    rows = sorted((kv for kv in pairs.items() if len(kv[1]) >= CO_CHANGE_MIN), key=lambda kv: (-len(kv[1]), kv[0]))
+    if not rows:
+        print(f"(no component pair changed together in {CO_CHANGE_MIN} or more tasks)")
+        return
+    w = max(len(k) for k in [*cmap["components"], "component"]) + 2
+    print(f"{'component':<{w}}{'component':<{w}}{'both':>6}{'first':>7}{'second':>8}  examples")
+    for (a, b), ids in rows:
+        print(f"{a:<{w}}{b:<{w}}{len(ids):>6}{len(single[a]):>7}{len(single[b]):>8}  {' '.join(ids[:CO_CHANGE_EXAMPLES])}")
+    print("\nboth: tasks that changed both. first, second: all tasks that changed that component.")
+
+
 def stats(args):
     tasks = _tasks.load(_config.ITEMS)
+    if args.co_change:
+        if args.by or args.since or args.epic or args.approver or args.approvers:
+            raise SystemExit("ergon stats: --co-change doesn't go with other flags")
+        return co_change_stats(args, tasks)
     if args.by:
         if args.approver or args.approvers:
             raise SystemExit("ergon stats: --by doesn't go with --approver or --approvers")
