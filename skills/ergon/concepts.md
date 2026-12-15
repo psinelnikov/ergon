@@ -36,6 +36,11 @@ and `check` refuses that shape on every Python. ergon's own map is `concepts.tom
 `check` fails an unknown id and a component that names itself. A cycle is allowed. `ergon related`
 reads it to find the components that a change can affect.
 
+A `uses` entry may name one function: `"model.digest::sections"`. Then `related` lists the user only
+when the change can reach that function. `check` compares each function link with the Python code
+and warns about a missing target, an unused link and a direct use that the links leave out. A link
+that `check` can't confirm counts as a link to the whole component, so a stale map lists more users.
+
 A task's `concepts:` lists component ids. `ergon tag [ID|E-ID ...] [--all] [--model sonnet]
 [--budget USD] [--dry-run]` writes it: one `claude -p` with no tools per batch of up to 10 tasks
 picks from the map's ids, and any other id in the reply is dropped. A `tagged:` stamp (day and
@@ -49,7 +54,8 @@ un-approves a task. Agents may run it. The record goes to `<state>/runs/tag/`.
 - open tasks that share a component with it, then open tasks that share only a concern;
 - components that use what it changes, directly or through a chain of `uses`, each with its path.
   What it changes is the components its `touches:` fall in, plus its tags. A map without `uses`
-  has no such list. An untagged task gets it too;
+  has no such list. An untagged task gets it too. Direct users get one row each. Indirect users
+  share one line with a count;
 - done tasks it builds on, ranked by component overlap (Jaccard), the top 5;
 - the files changed by the commits on main that cite it, from one `git log --no-merges --name-only`
   per run. A `Merge T-/E-` landing subject cites nothing, and paths under the state dir are dropped

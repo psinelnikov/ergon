@@ -42,7 +42,7 @@ concern = "approval"
 files = ["ergon/gates.py", "hooks/*.json"]
 fns = ["guard_reason", "hook", "shell_commands", "git_commands", "human_cmd", "names_outside_data", "state_git_reason", "git_config_reason", "config_edit_reason", "config_write_reason", "config_source_reason", "config_file_reason", "git_config_entries", "git_config_sets", "git_url_args"]
 terms = ["guard", "heredoc", "alias", "human-only verb", "refuses", "read-only mode", "agent edits"]
-uses = ["approval.commit-hook", "gates.policies", "model.config", "plan.category"]
+uses = ["approval.commit-hook", "approval.review::close", "gates.policies", "model.config", "plan.category"]
 # introduced_by: guard_reason and hooks/hooks.json came with the initial import 1bbbb87; T-023 67d5131 only moved them
 introduced_by = "none"
 
@@ -91,7 +91,7 @@ concern = "dispatch"
 files = ["ergon/dispatch.py", "ergon/worker.py", "ergon/prompts.py", "ergon/standing.py", "ergon/unit.py", "ergon/status.py", "ergon/awake.py", "ergon/diagnose.py", "agents"]
 fns = ["prepare", "run_worker", "worker_prompt", "worker_rules", "worker_agents", "worker_settings"]
 terms = ["worker", "prompt"]
-uses = ["approval.stamp", "dispatch.found", "dispatch.ask", "dispatch.conflict", "dispatch.budget", "dispatch.claim", "gates.verify", "gates.reviewer", "gates.weakening", "gates.harden", "gates.policies", "epic.lifecycle", "plan.concepts", "plan.priority", "plan.prep", "model.digest", "model.touches", "obs.history"]
+uses = ["approval.stamp", "dispatch.found", "dispatch.ask", "dispatch.conflict", "dispatch.budget", "dispatch.claim", "gates.verify", "gates.reviewer", "gates.weakening", "gates.harden", "gates.policies", "epic.lifecycle", "plan.concepts", "plan.priority", "plan.prep", "model.digest", "model.touches", "obs.history", "obs.transcripts::read"]
 # introduced_by: run_worker and the task-* agents came with the initial import 1bbbb87; T-005 only added the reviewer agent
 introduced_by = "none"
 
@@ -189,7 +189,7 @@ concern = "gates"
 files = ["ergon/gates.py", "ergon/dispatch.py", "ergon/policies.py", "ergon/shared.py", "ergon/learn.py"]
 fns = ["write_policy", "policies_text", "is_policies"]
 terms = ["policies", "policy", "learn"]
-uses = ["approval.stamp", "dispatch.worker", "gates.harden", "plan.priority", "obs.history"]
+uses = ["approval.stamp", "dispatch.worker", "gates.harden", "model.digest::sections", "plan.priority", "obs.history"]
 # introduced_by: 0f56c2e added write_policy; the suggested T-023 67d5131 only moved code
 introduced_by = "T-029"
 
