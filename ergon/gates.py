@@ -2631,7 +2631,8 @@ def human_cmd(cmd):
     every assignment and once with only those the shell keeps (`(E=echo); $E approve`, T-270); an ergon
     call whose verb is still an expansion (`ergon $X`, `ergon $(cat f)`), or a command whose program
     is one ahead of a human-only verb (`$E approve`), runs a verb the guard can't see and counts. A path
-    ending in `ergon` that a Python script takes as an argument is no such call (_python_script_arg)."""
+    ending in `ergon` that a Python script takes as an argument is no such call (_python_script_arg), nor is
+    one that a read-only program takes (_read_only_arg)."""
     top, levels = [], []
     try:
         cmds = shell_commands(cmd, top=top, levels=levels)[0]
@@ -2674,6 +2675,23 @@ def _python_script_arg(words, head, k):
     return script != "ergon.py" and re.fullmatch(r"[\w.-]+\.py", script) is not None
 
 
+def _read_only_arg(cmd, words, head, k):
+    """Whether words[k] is an argument of a program that only reads, as in `ls /code/ergon $PWD` (T-720).
+    There it is data, so the expansion after it isn't an ergon verb. As with _python_script_arg,
+    _runs_human asks this only about a verb it can't see.
+    These invariants keep a real ergon call refused:
+    - The command's own program is a bare name that _read_only_words passes with these options.
+      So `sudo`, `xargs`, `./ls`, `find -exec` and `rg --pre` never match.
+    - The program isn't ergon. It isn't echo or printf either: `echo /code/ergon $X | sh` runs what they print.
+    - For find, no word ahead of words[k] is an expansion, which may hold `-exec`.
+    - Nothing in cmd can make the program's name run something else (SHELL_REDEFINES)."""
+    if k <= head or words[head] in ("ergon", "echo", "printf") or _read_only_words(words[head:]) is not None:
+        return False
+    if words[head] == "find" and any(_unseen(w) for w in words[head + 1:k]):
+        return False
+    return not SHELL_REDEFINES.search(re.sub(r"[\\'\"]", "", cmd))  # as in git_config_reason
+
+
 def _runs_human(cmd, cmds):
     """human_cmd for cmd lexed (and its variables resolved) as cmds."""
     if any(human_cmd(t) for t in env_commands(cmds)):
@@ -2697,7 +2715,8 @@ def _runs_human(cmd, cmds):
                 continue
             if rest[at] in HUMAN_VERBS or (ergon and rest[at] in ERGON_ONLY_VERBS):
                 return True
-            if ergon and _unseen(rest[at]) and not _python_script_arg(words, head, k):
+            if ergon and _unseen(rest[at]) and not (_python_script_arg(words, head, k)
+                                                    or _read_only_arg(cmd, words, head, k)):
                 return True
             if rest[at] == "review" and any(a == "-i" or (a.startswith("--i") and "--interactive".startswith(a))
                                             for a in rest[at + 1:]):

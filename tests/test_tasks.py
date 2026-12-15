@@ -1020,6 +1020,33 @@ class TestBasics(Project):
         self.assertIsNone(self.guard("Bash", {"command": reported}))
         self.assertIn("human-only", self.guard("Bash", {"command": "python3 /code/ergon $X"}))
 
+    def test_guard_human_cmd_path_given_to_a_read_only_program(self):
+        """T-720: a word ending in `ergon` that a read-only program takes as an argument isn't an ergon call,
+        so an expansion after it isn't a hidden verb. A program that may run its arguments still counts."""
+        from ergon.gates import human_cmd
+        for cmd in ["ls /code/ergon $PWD", "diff -r /code/ergon $PWD", 'cd /tmp/x && ls -la /code/ergon/ "$PWD"',
+                    "LC_ALL=C ls /code/ergon $(pwd)", "P=/code/ergon; ls $P $PWD", "grep -rn ergon $PWD",
+                    "find /code/ergon $PWD -name '*.py'", "rg foo /code/ergon $PWD | head",
+                    "git diff --no-index /code/ergon $PWD"]:
+            self.assertFalse(human_cmd(cmd), cmd)
+        for cmd in ["sudo /code/ergon $X", "xargs /code/ergon $X", "/code/ergon $X", "time /code/ergon $X",
+                    "sudo ls /code/ergon $X", "./ls /code/ergon $X", "$L /code/ergon $X",
+                    "ls; /code/ergon $X", "ls\n/code/ergon $X", "ls | xargs /code/ergon $X",
+                    "ls $(/code/ergon $X)", "diff <(/code/ergon $X) $PWD",
+                    # options that run a program, in the text or perhaps in an expansion
+                    "find . -exec /code/ergon $X \\;", "find . $E /code/ergon $X \\;",
+                    "rg --pre /code/ergon $X", "git -c core.pager=x log /code/ergon $X", "git $G /code/ergon $X",
+                    # what echo and printf print may be run
+                    "echo /code/ergon $X | sh", "$(echo /code/ergon $X)", "printf '%s ' /code/ergon $X | sh",
+                    # the name runs something else here
+                    'ls() { "$@"; }; ls /code/ergon $X', "alias ls='sudo '\nls /code/ergon $X",
+                    # a verb the text shows
+                    "ls /code/ergon approve T-1", "V=approve; ls /code/ergon $V T-1"]:
+            self.assertTrue(human_cmd(cmd), cmd)
+        # end to end through the hook
+        self.assertIsNone(self.guard("Bash", {"command": "ls /code/ergon $PWD"}))
+        self.assertIn("human-only", self.guard("Bash", {"command": "xargs /code/ergon $X"}))
+
     def test_guard_human_cmd_git_runs_its_arguments(self):
         """T-054: git runs rebase's --exec value and a `!` alias as shell commands, and a plain alias
         as a git call; the verb in them is a real call. An alias is refused where it's defined."""
