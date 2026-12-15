@@ -237,6 +237,73 @@ class TestRelated(ConceptProject):
         self.assertIn("no such task: T-999", r.stderr)
 
 
+USES_MAP = MAP.replace('id = "approval.stamp"\n', 'id = "approval.stamp"\nuses = ["model.digest"]\n') + """\
+
+[[component]]
+id = "model.digest"
+concern = "approval"
+files = ["ergon/model.py"]
+terms = ["digest"]
+"""
+
+USED_HEAD = "COMPONENTS THAT USE WHAT IT CHANGES"
+
+
+class TestUses(unittest.TestCase):
+    def check(self, text):
+        return C.check_map(_config.mini_toml(text))
+
+    def test_an_unknown_id_and_a_self_link_fail(self):
+        cmap, errs = self.check(USES_MAP.replace('["model.digest"]', '["approval.stamp", "made.up", "ui.board"]'))
+        self.assertEqual(errs, ["[[component]] (approval.stamp): uses names itself",
+                                "[[component]] (approval.stamp): uses 'made.up' isn't a [[component]] id"])
+        self.assertEqual(cmap["components"]["approval.stamp"]["uses"], ["ui.board"])
+        _, errs = self.check(USES_MAP.replace('["model.digest"]', '"model.digest"'))
+        self.assertIn("[[component]] #2 (approval.stamp): uses must be a list of strings", errs)
+
+    def test_used_by_follows_a_chain_once_each(self):
+        cmap, errs = self.check(USES_MAP.replace('id = "ui.board"\n',
+                                                 'id = "ui.board"\nuses = ["approval.stamp", "model.digest"]\n')
+                                .replace('id = "approval.guard"\n', 'id = "approval.guard"\nuses = ["ui.board"]\n'))
+        self.assertEqual(errs, [])
+        self.assertEqual(C.used_by(["model.digest"], cmap),
+                         [("approval.stamp", ["approval.stamp", "model.digest"]),
+                          ("ui.board", ["ui.board", "model.digest"]),
+                          ("approval.guard", ["approval.guard", "ui.board", "model.digest"])])
+
+    def test_a_cycle_lists_each_once_and_ends(self):
+        cmap, errs = self.check(USES_MAP.replace('id = "model.digest"\n',
+                                                 'id = "model.digest"\nuses = ["approval.stamp"]\n'))
+        self.assertEqual(errs, [])
+        self.assertEqual(C.used_by(["model.digest"], cmap),
+                         [("approval.stamp", ["approval.stamp", "model.digest"]),
+                          ("model.digest", ["model.digest", "approval.stamp", "model.digest"])])
+
+
+class TestRelatedUses(ConceptProject):
+    def test_a_touched_file_lists_the_components_that_use_it(self):
+        (self.root / "concepts.toml").write_text(USES_MAP)
+        set_field(self.task_file("T-006"), "touches", "[ergon/model.py]")
+        out = self.ergon("related", "T-006").stdout
+        self.assertIn(f"{USED_HEAD}\n  approval.stamp  (approval.stamp uses model.digest)\n", out)
+        # an untagged task still has its touches
+        set_field(self.task_file("T-006"), "concepts", "[]")
+        out = self.ergon("related", "T-006").stdout
+        self.assertIn("no concepts:", out)
+        self.assertIn(f"{USED_HEAD}\n  approval.stamp  (approval.stamp uses model.digest)\n", out)
+
+    def test_tags_count_and_nothing_using_them_says_none(self):
+        (self.root / "concepts.toml").write_text(USES_MAP)
+        set_field(self.task_file("T-006"), "concepts", "[model.digest]")
+        self.assertIn("approval.stamp uses model.digest", self.ergon("related", "T-006").stdout)
+        set_field(self.task_file("T-006"), "concepts", "[ui.board]")
+        self.assertIn(f"{USED_HEAD}\n  none\n", self.ergon("related", "T-006").stdout)
+
+    def test_a_map_without_uses_has_no_list(self):
+        set_field(self.task_file("T-001"), "touches", "[ergon/gates.py]")
+        self.assertNotIn(USED_HEAD, self.ergon("related", "T-001").stdout)
+
+
 class TestRelatedFiles(ConceptProject):
     """T-282: the files a task's commits on main changed, and done tasks ranked by file overlap
     weighted by each file's rarity. T-001 and T-004 (done) share a rare file, T-006 (done) shares

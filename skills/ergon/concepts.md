@@ -20,6 +20,7 @@ concern = "approval"              # a [[concern]] id
 files = ["ergon/gates.py", "hooks/*.json"]   # fnmatch patterns, like [[protect]]
 terms = ["guard", "heredoc"]      # words a brief about it tends to use
 fns = ["guard_reason"]            # optional: the functions that implement it
+uses = ["approval.stamp"]         # optional: the components it uses
 introduced_by = "T-136"           # optional: the task that creates it, or "none" (see Origins below)
 
 [[ignore]]
@@ -30,6 +31,10 @@ label = "Package glue"            # optional
 
 Don't write `[component."approval.guard"]`: the fallback parser has no quoted or dotted table names,
 and `check` refuses that shape on every Python. ergon's own map is `concepts.toml` in its repo.
+
+`uses` lists the ids of the components that one component calls or depends on. Write it by hand.
+`check` fails an unknown id and a component that names itself. A cycle is allowed. `ergon related`
+reads it to find the components that a change can affect.
 
 A task's `concepts:` lists component ids. `ergon tag [ID|E-ID ...] [--all] [--model sonnet]
 [--budget USD] [--dry-run]` writes it: one `claude -p` with no tools per batch of up to 10 tasks
@@ -42,6 +47,9 @@ un-approves a task. Agents may run it. The record goes to `<state>/runs/tag/`.
 
 `ergon related T-NNN` (read-only) prints, for a tagged task:
 - open tasks that share a component with it, then open tasks that share only a concern;
+- components that use what it changes, directly or through a chain of `uses`, each with its path.
+  What it changes is the components its `touches:` fall in, plus its tags. A map without `uses`
+  has no such list. An untagged task gets it too;
 - done tasks it builds on, ranked by component overlap (Jaccard), the top 5;
 - the files changed by the commits on main that cite it, from one `git log --no-merges --name-only`
   per run. A `Merge T-/E-` landing subject cites nothing, and paths under the state dir are dropped
@@ -53,11 +61,11 @@ un-approves a task. Agents may run it. The record goes to `<state>/runs/tag/`.
 - missing depends: a component it uses whose `introduced_by` task is still open (not done or
   dropped) and isn't in its `depends:` closure.
 
-An untagged task gets the "run `ergon tag`" hint and the two file lists. Nothing is stored or
-cached: each run reads git again.
+An untagged task gets the "run `ergon tag`" hint, the list of components that use what it changes,
+and the two file lists. Nothing is stored or cached: each run reads git again.
 
-`/t/T-NNN` in `ergon serve` shows the same lists, except the two file lists (the page doesn't run
-git). `ergon check` fails a map that doesn't hold (a missing file, an unknown concern, a duplicate
+`/t/T-NNN` in `ergon serve` shows the same lists, with two exceptions. It has no list of components
+that use what it changes. It has no file lists, because the page doesn't run git. `ergon check` fails a map that doesn't hold (a missing file, an unknown concern, a duplicate
 id, an `introduced_by` naming a missing task) and only warns on a missing depend, on tags the map
 lacks, on a dropped `introduced_by`, on uncovered files and on suggested origins. Coverage: the
 leading directory of every component `files` pattern that names one (`ergon/gates.py` gives

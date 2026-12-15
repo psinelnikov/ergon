@@ -100,7 +100,7 @@ OPEN = ("proposed", "ready", "doing", "review", "blocked")
 ID = re.compile(r"[A-Za-z0-9][\w.-]*")  # fits a one-line frontmatter list: no commas, brackets or spaces
 TASK_ID = re.compile(r"T-\d{3,}")
 CONCERN_KEYS = {"id", "label"}
-COMPONENT_KEYS = {"id", "label", "concern", "files", "terms", "fns", "introduced_by"}
+COMPONENT_KEYS = {"id", "label", "concern", "files", "terms", "fns", "introduced_by", "uses"}
 IGNORE_KEYS = {"id", "label", "files"}
 GLOB = set("*?[")
 NO_ORIGIN = "none"  # introduced_by = "none": a human rejected the suggested origin (T-280)
@@ -202,9 +202,10 @@ def check_map(raw):
             if key not in c or not strs(c[key]):
                 errs.append(f"{where}: {key} must be a list of strings")
                 ok = False
-        if "fns" in c and not strs(c["fns"]):
-            errs.append(f"{where}: fns must be a list of strings")
-            ok = False
+        for key in ("fns", "uses"):
+            if key in c and not strs(c[key]):
+                errs.append(f"{where}: {key} must be a list of strings")
+                ok = False
         intro = c.get("introduced_by")
         silenced = intro == NO_ORIGIN
         if intro is not None and not silenced and (not isinstance(intro, str) or not TASK_ID.fullmatch(intro)):
@@ -214,7 +215,17 @@ def check_map(raw):
             comps[cid] = {"id": cid, "concern": c["concern"], "label": str(c.get("label") or ""),
                           "files": [x.strip("/") for x in c["files"]], "terms": list(c["terms"]),
                           "fns": list(c.get("fns") or []), "introduced_by": None if silenced else intro or None,
-                          "no_origin": silenced}
+                          "no_origin": silenced, "uses": list(c.get("uses") or [])}
+    # `uses` may name a component listed further down, so check it once every id is read.
+    # Invariant: a returned component's `uses` names only other components in the returned map.
+    declared = {c["id"] for c in entries("component") if isinstance(c, dict) and isinstance(c.get("id"), str)}
+    for cid, c in comps.items():
+        for u in c["uses"]:
+            if u == cid:
+                errs.append(f"[[component]] ({cid}): uses names itself")
+            elif u not in declared:
+                errs.append(f"[[component]] ({cid}): uses {u!r} isn't a [[component]] id")
+        c["uses"] = [u for u in c["uses"] if u != cid and u in comps]
     for n, c in enumerate(entries("ignore"), 1):
         iid = c.get("id") if isinstance(c, dict) else None
         where = f"[[ignore]] #{n}" + (f" ({iid})" if isinstance(iid, str) else "")
@@ -991,6 +1002,39 @@ def touch_components(t, cmap):
             "untouched": [c for c in tags(t, cmap) if c not in reached]}
 
 
+def used_by(ids, cmap):
+    """[(component id, path)] for each component that uses one of ids, directly or through a chain
+    of `uses`. path runs from that component down to the one of ids it reaches, by the fewest
+    links. Each component comes once, shortest path first. One of ids is listed only when it uses
+    one of them too. Cycle-safe."""
+    comps = cmap["components"]
+    users = {}
+    for cid, c in comps.items():
+        for u in c["uses"]:
+            users.setdefault(u, []).append(cid)
+    queue = [[i] for i in sorted(set(ids))]  # breadth first: the loop also reads what it appends
+    found = {}
+    for path in queue:
+        for cid in sorted(users.get(path[0], ())):
+            if cid not in found:
+                found[cid] = [cid] + path
+                if cid not in ids:  # a start id is already in the queue
+                    queue.append(found[cid])
+    return list(found.items())
+
+
+def used_by_lines(t, cmap):
+    """`related`'s list of the components that use what t changes: those its touches fall in, plus
+    its tags. No lines at all for a map without `uses`."""
+    if not any(c["uses"] for c in cmap["components"].values()):
+        return []
+    changed = set(tags(t, cmap))
+    for _, comps in touch_components(t, cmap)["entries"]:
+        changed.update(comps)
+    rows = [f"  {cid}  ({' uses '.join(path)})" for cid, path in used_by(changed, cmap)]
+    return ["\nCOMPONENTS THAT USE WHAT IT CHANGES"] + (rows or ["  none"])
+
+
 def fn_notes(t, cmap, short=False):
     """The function-level entries of t that count as their whole file, one line each: fn_problem's
     message, or fn_reason's with short."""
@@ -1184,7 +1228,7 @@ def related(args):
     if not ls["components"]:
         print("no concepts: " + (note if note and t.get("tagged") else "untagged")
               + f"; run `ergon tag {t['id']}`")
-        print("\n".join(file_lines(t, tasks)))
+        print("\n".join(used_by_lines(t, cmap) + file_lines(t, tasks)))
         return
     print(f"concepts: {', '.join(ls['components'])}" + (f"  (stale: {note}; `ergon tag {t['id']}`)" if note else ""))
     comps = cmap["components"]
@@ -1197,6 +1241,8 @@ def related(args):
         print(row(o, ", ".join(shared)))
     if not ls["sharing"]:
         print("  none")
+    for line in used_by_lines(t, cmap):
+        print(line)
     print("\nOPEN, SHARING ONLY A CONCERN")
     for o, shared in ls["concern"]:
         print(row(o, ", ".join(shared)))
