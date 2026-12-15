@@ -687,6 +687,21 @@ exec "{shutil.which("git")}" "$@"
         self.assertIn("next: re-plan T-003 (proposed)", blocked)
         self.assertIn("act: ergon approve T-003", blocked)
 
+    def test_a_replan_with_commands_files_them_whole_on_their_own_lines(self):
+        self.block()
+        cmds = ["ergon set T-001 tier opus", "ergon show T-001 --long-flag-that-stays-uncut"]
+        self.env["FAKE_DIAGNOSE"] = ("DIAGNOSIS: the tier is wrong\nNEXT: replan — size it opus\n"
+                                     + "".join(f"COMMAND: `{c}`\n" for c in cmds))
+        self.ergon("diagnose", "T-001")
+        text = self.task_file("T-003").read_text()
+        self.assertIn("## What\nsize it opus\n\nSuggested commands:\n" + "\n".join(cmds) + "\n", text)
+
+    def test_a_replan_without_commands_adds_no_command_list(self):
+        self.block()
+        self.env["FAKE_DIAGNOSE"] = "DIAGNOSIS: x\nNEXT: replan — size it opus"
+        self.ergon("diagnose", "T-001")
+        self.assertNotIn("Suggested commands", self.task_file("T-003").read_text())
+
 
 class TestBaseRedVictims(DispatchProject):
     """T-614: tasks blocked on a gate that is red on a clean base too wait on the one gate-fix task,
