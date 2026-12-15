@@ -35,10 +35,31 @@ label = "Seeing what happened"
 id = "model"
 label = "The task file itself"
 
+[[facet]]
+id = "layer"
+values = ["cli", "state", "git", "model-call", "web", "worker"]
+label = "Where the code runs"
+
+[[facet]]
+id = "audience"
+values = ["human", "worker", "collaborator"]
+label = "Who the component serves"
+
+[[facet]]
+id = "risk"
+values = ["security", "data-loss", "history"]
+label = "What a change puts at risk"
+
+[[facet]]
+id = "priority"
+values = ["shared", "signing", "history"]
+label = "The core priorities it serves"
+
 # ---------------------------------------------------------------- approval
 [[component]]
 id = "approval.guard"
 concern = "approval"
+labels = ["layer:cli", "audience:worker", "risk:security", "priority:signing"]
 files = ["ergon/gates.py", "hooks/*.json"]
 fns = ["guard_reason", "hook", "shell_commands", "git_commands", "human_cmd", "names_outside_data", "state_git_reason", "git_config_reason", "config_edit_reason", "config_write_reason", "config_source_reason", "config_file_reason", "git_config_entries", "git_config_sets", "git_url_args"]
 terms = ["guard", "heredoc", "alias", "human-only verb", "refuses", "read-only mode", "agent edits"]
@@ -48,7 +69,8 @@ introduced_by = "none"
 
 [[component]]
 id = "approval.stamp"
-concern = "approval"
+concern = ["approval", "shared"]
+labels = ["layer:state", "audience:collaborator", "risk:security", "priority:signing", "priority:shared"]
 files = ["ergon/gates.py", "ergon/gitops.py", "ergon/shared.py"]
 fns = ["approve", "stamp_approved", "approve_ready", "approver", "signing", "approvals", "sign_state", "approve_problem"]
 terms = ["approve", "approval", "approver", "signed", "sign ", "two-person", "keys", "stamp"]
@@ -59,6 +81,7 @@ introduced_by = "none"
 [[component]]
 id = "approval.commit-hook"
 concern = "approval"
+labels = ["layer:git", "audience:worker", "risk:history", "priority:history", "priority:signing"]
 files = ["ergon/gates.py"]
 fns = ["commit_msg_reason", "commit_msg_hook", "install_commit_hook", "cited_tasks"]
 terms = ["commit-msg"]
@@ -69,6 +92,7 @@ introduced_by = "T-014"
 [[component]]
 id = "approval.review"
 concern = "approval"
+labels = ["layer:cli", "audience:human"]
 files = ["ergon/gates.py", "ergon/cli.py"]
 fns = ["review_interactive", "accept", "reject", "held_branch", "close"]
 terms = ["review -i", "interactive review", "reject", "accept", "review task"]
@@ -79,6 +103,7 @@ introduced_by = "none"
 [[component]]
 id = "approval.auto"
 concern = "approval"
+labels = ["layer:state", "audience:human", "risk:security", "priority:signing"]
 files = ["ergon/dispatch.py", "ergon/found.py", "ergon/gates.py", "ergon/tasks.py"]
 terms = ["automatically", "auto-approved", "auto-approve"]
 uses = ["approval.stamp", "model.digest", "model.config", "plan.category", "obs.history"]
@@ -88,6 +113,7 @@ introduced_by = "T-136"
 [[component]]
 id = "dispatch.worker"
 concern = "dispatch"
+labels = ["layer:worker", "audience:worker", "risk:data-loss"]
 files = ["ergon/dispatch.py", "ergon/worker.py", "ergon/prompts.py", "ergon/standing.py", "ergon/unit.py", "ergon/status.py", "ergon/awake.py", "ergon/diagnose.py", "agents"]
 fns = ["prepare", "run_worker", "worker_prompt", "worker_rules", "worker_agents", "worker_settings"]
 terms = ["worker", "prompt"]
@@ -98,6 +124,7 @@ introduced_by = "none"
 [[component]]
 id = "dispatch.found"
 concern = "dispatch"
+labels = ["layer:worker", "audience:worker"]
 files = ["ergon/dispatch.py", "ergon/found.py", "ergon/prompts.py", "agents"]
 fns = ["parse_found", "file_found", "file_human"]
 terms = ["found", "follow-up", "file a "]
@@ -108,6 +135,7 @@ introduced_by = "T-001"
 [[component]]
 id = "dispatch.ask"
 concern = "dispatch"
+labels = ["layer:worker", "audience:human"]
 files = ["ergon/dispatch.py", "ergon/questions.py", "ergon/gates.py"]
 fns = ["parse_questions", "asked", "park", "answer_lines", "answer", "answer_task"]
 terms = ["asks a question", "asking", "answer"]
@@ -118,6 +146,7 @@ introduced_by = "T-028"
 [[component]]
 id = "dispatch.conflict"
 concern = "dispatch"
+labels = ["layer:git", "audience:worker", "risk:data-loss"]
 files = ["ergon/dispatch.py", "ergon/conflicts.py", "ergon/landing.py", "ergon/epic_conflict.py", "ergon/gitops.py", "ergon/gates.py"]
 fns = ["find_conflicts", "conflict_body", "conflict_checks", "conflict_note", "resolved_note", "merge_tree", "merge_check"]
 terms = ["conflict"]
@@ -128,6 +157,7 @@ introduced_by = "none"
 [[component]]
 id = "dispatch.budget"
 concern = "dispatch"
+labels = ["layer:model-call", "audience:human"]
 files = ["ergon/dispatch.py", "ergon/budget.py", "ergon/usage_limit.py", "ergon/breakdown.py", "ergon/fix_rounds.py", "ergon/limits.py", "ergon/cli.py"]
 fns = ["print_limit", "rounds_note"]
 terms = ["budget", "dry-run", "estimate", "--help"]
@@ -138,6 +168,7 @@ introduced_by = "none"
 [[component]]
 id = "dispatch.claim"
 concern = "shared"
+labels = ["layer:state", "audience:collaborator", "priority:shared"]
 files = ["ergon/dispatch.py", "ergon/claims.py", "ergon/tasks.py", "ergon/shared.py", "ergon/serve.py"]
 fns = ["claim", "unclaim", "held_by", "held_elsewhere", "clone_id"]
 terms = ["claim", "held on", "holds it", "other clones"]
@@ -149,6 +180,7 @@ introduced_by = "T-019"
 [[component]]
 id = "gates.verify"
 concern = "gates"
+labels = ["layer:worker", "audience:worker"]
 files = ["ergon/dispatch.py", "ergon/fix_rounds.py", "ergon/weakening.py"]
 fns = ["run_verify", "verify_detail", "verify_lines", "fix_round"]
 terms = ["verify", "fix round"]
@@ -159,6 +191,7 @@ introduced_by = "T-004"
 [[component]]
 id = "gates.reviewer"
 concern = "gates"
+labels = ["layer:model-call", "audience:human"]
 files = ["ergon/dispatch.py", "ergon/review.py", "ergon/repro.py", "agents"]
 fns = ["reviewer_tier", "review_agent", "review_diff", "run_review", "review_retry"]
 terms = ["reviewer"]
@@ -168,6 +201,7 @@ introduced_by = "T-005"
 [[component]]
 id = "gates.weakening"
 concern = "gates"
+labels = ["layer:git", "audience:worker", "risk:security"]
 files = ["ergon/dispatch.py", "ergon/weakening.py", "ergon/prove.py", "ergon/fix_rounds.py", "ergon/repro.py", "ergon/config.py", "ergon/gates.py"]
 fns = ["gate", "veto_lines"]
 terms = ["weaken", "weakening", "suppression", "red-on-base", "prove:", "gate file", "gates (`verify:`"]
@@ -178,6 +212,7 @@ introduced_by = "none"
 [[component]]
 id = "gates.harden"
 concern = "gates"
+labels = ["layer:worker", "audience:human"]
 files = ["ergon/dispatch.py", "ergon/harden.py", "ergon/history.py", "ergon/tasks.py", "skills/ergon/SKILL.md"]
 terms = ["harden", "incident", "reproduction"]
 uses = ["dispatch.worker", "obs.history"]
@@ -186,6 +221,7 @@ introduced_by = "T-106"
 [[component]]
 id = "gates.policies"
 concern = "gates"
+labels = ["layer:state", "audience:human"]
 files = ["ergon/gates.py", "ergon/dispatch.py", "ergon/policies.py", "ergon/shared.py", "ergon/learn.py"]
 fns = ["write_policy", "policies_text", "is_policies"]
 terms = ["policies", "policy", "learn"]
@@ -197,6 +233,7 @@ introduced_by = "T-029"
 [[component]]
 id = "epic.lifecycle"
 concern = "planning"
+labels = ["layer:git", "audience:human", "risk:history", "priority:history"]
 files = ["ergon/gitops.py", "ergon/gates.py", "ergon/tasks.py", "ergon/cli.py", "ergon/serve.py"]
 fns = ["open_epic", "enter_epic", "finish_epic", "epic_complete", "epic_branch"]
 terms = ["epic"]
@@ -207,6 +244,7 @@ introduced_by = "none"
 [[component]]
 id = "epic.breakdown"
 concern = "planning"
+labels = ["layer:model-call", "audience:human"]
 files = ["ergon/dispatch.py", "ergon/breakdown.py", "ergon/gates.py", "ergon/shared.py", "ergon/serve.py", "ergon/report.py"]
 terms = ["breakdown", "break down"]
 uses = ["approval.stamp", "dispatch.worker", "dispatch.ask", "dispatch.budget", "gates.policies", "plan.intake", "model.digest", "model.touches", "obs.history"]
@@ -215,6 +253,7 @@ introduced_by = "T-099"
 [[component]]
 id = "plan.category"
 concern = "planning"
+labels = ["layer:state", "audience:human"]
 files = ["ergon/tasks.py", "ergon/dispatch.py", "ergon/found.py", "ergon/breakdown.py", "ergon/review.py"]
 terms = ["category", "bugfix", "refactor", "chore"]
 introduced_by = "T-135"
@@ -222,6 +261,7 @@ introduced_by = "T-135"
 [[component]]
 id = "plan.priority"
 concern = "planning"
+labels = ["layer:state", "audience:human"]
 files = ["ergon/priority.py", "ergon/tasks.py", "ergon/serve.py", "ergon/grade.py"]
 terms = ["priority", "pin", "grade"]
 uses = ["model.digest", "obs.history"]
@@ -231,6 +271,7 @@ introduced_by = "T-075"
 [[component]]
 id = "plan.concepts"
 concern = "planning"
+labels = ["layer:model-call", "audience:human"]
 files = ["ergon/concepts.py", "ergon/narrow.py", "concepts.toml"]
 fns = ["links", "missing_depends", "tag", "related"]
 terms = ["concept map", "component", "concern", "related", "tag"]
@@ -240,6 +281,7 @@ introduced_by = "T-141"
 [[component]]
 id = "plan.intake"
 concern = "planning"
+labels = ["layer:state", "audience:human"]
 files = ["ergon/obsidian.py", "ergon/tasks.py"]
 fns = ["obsidian", "tick", "add_ids", "import_issue"]
 terms = ["import", "obsidian", "vault", "gh#", "write_back", "intake"]
@@ -250,6 +292,7 @@ introduced_by = "T-013"
 [[component]]
 id = "plan.prep"
 concern = "planning"
+labels = ["layer:model-call", "audience:human"]
 files = ["ergon/prep.py", "ergon/diagram.py"]
 terms = ["ergon prep", "prep", "stale step"]
 uses = ["plan.priority", "plan.concepts", "plan.fill", "ui.serve", "obs.history"]
@@ -259,6 +302,7 @@ introduced_by = "T-327"
 [[component]]
 id = "plan.fill"
 concern = "planning"
+labels = ["layer:model-call", "audience:human"]
 files = ["ergon/fill.py"]
 fns = ["fill", "gaps", "run_batch", "apply"]
 terms = ["ergon fill", "fill in", "blank", "gaps", "tier_why"]
@@ -268,6 +312,7 @@ introduced_by = "T-133"
 [[component]]
 id = "plan.audit"
 concern = "planning"
+labels = ["layer:model-call", "audience:human"]
 files = ["skills/task-audit/SKILL.md", "ergon/tasks.py"]
 fns = ["audit"]
 terms = ["audit", "stale", "retired", "moot", "backlog"]
@@ -279,6 +324,7 @@ introduced_by = "none"
 [[component]]
 id = "model.digest"
 concern = "model"
+labels = ["layer:state", "audience:collaborator", "risk:security", "risk:history", "priority:signing", "priority:history"]
 files = ["ergon/tasks.py", "ergon/gitops.py"]
 fns = ["brief_digest", "sections", "normalised"]
 terms = ["digest"]
@@ -288,6 +334,7 @@ introduced_by = "T-020"
 [[component]]
 id = "model.touches"
 concern = "model"
+labels = ["layer:state", "audience:worker", "risk:data-loss"]
 files = ["ergon/dispatch.py", "ergon/nested.py", "ergon/weakening.py", "ergon/gates.py", "ergon/shared.py"]
 fns = ["nested_touch", "companion_touch"]
 terms = ["touches", "tasks/` exclusion", "exclusion"]
@@ -296,7 +343,8 @@ introduced_by = "none"
 
 [[component]]
 id = "model.config"
-concern = "model"
+concern = ["model", "shared"]
+labels = ["layer:state", "audience:human", "risk:security", "priority:shared"]
 files = ["ergon/config.py", "ergon/shared.py", "ergon/gates.py"]
 fns = ["read_config", "mini_toml", "configure"]
 terms = [".ergon.toml", "[shared]", "two_person", "remote's url"]
@@ -307,6 +355,7 @@ introduced_by = "none"
 [[component]]
 id = "ui.serve"
 concern = "visibility"
+labels = ["layer:web", "audience:human"]
 files = ["ergon/serve.py", "ergon/serve.css", "ergon/serve.js", "ergon/mock.py"]
 terms = ["board", "/review", "review page", "web", "serve", "chart", "colours"]
 uses = ["dispatch.ask", "dispatch.claim", "plan.concepts", "plan.priority", "plan.prep", "plan.category", "ui.stats", "ui.timeline", "obs.transcripts", "obs.history"]
@@ -315,6 +364,7 @@ introduced_by = "T-030"
 [[component]]
 id = "ui.stats"
 concern = "visibility"
+labels = ["layer:web", "audience:human"]
 files = ["ergon/report.py", "ergon/metrics.py", "ergon/history.py", "ergon/serve.css"]
 terms = ["stats", "report", "metrics", "chart"]
 uses = ["approval.stamp", "dispatch.ask", "dispatch.budget", "plan.category", "obs.transcripts", "obs.history"]
@@ -324,6 +374,7 @@ introduced_by = "T-007"
 [[component]]
 id = "ui.timeline"
 concern = "visibility"
+labels = ["layer:web", "audience:human", "risk:history", "priority:history"]
 files = ["ergon/timeline.py", "ergon/epic.js"]
 fns = ["build", "phases", "svg", "totals"]
 terms = ["timeline", "replay", "lane", "/e/", "phase"]
@@ -332,6 +383,7 @@ introduced_by = "T-031"
 [[component]]
 id = "obs.transcripts"
 concern = "visibility"
+labels = ["layer:worker", "audience:human"]
 files = ["ergon/transcripts.py"]
 fns = ["session_summary", "last_request", "read", "describe"]
 terms = ["transcript", "session", "spent", "tokens", "cache-read"]
@@ -340,6 +392,7 @@ introduced_by = "T-025"
 [[component]]
 id = "obs.history"
 concern = "visibility"
+labels = ["layer:state", "audience:collaborator", "risk:history", "priority:history", "priority:shared"]
 files = ["ergon/history.py", "ergon/gates.py"]
 terms = ["history.jsonl", "history table", "log "]
 # introduced_by: 24f7ece added history.py and runs/history.jsonl; the suggested T-023 67d5131 only moved gates.py
@@ -348,6 +401,7 @@ introduced_by = "T-024"
 [[component]]
 id = "docs"
 concern = "model"
+labels = ["layer:cli", "audience:human"]
 files = ["README.md", "skills/ergon/SKILL.md", "skills/ergon/*.md", "docs/*.md", "ergon/style.py"]
 terms = ["readme", "skill.md", "shared-state.md", "document", "say how", "mention"]
 # introduced_by: README.md and skills/ergon/SKILL.md came with the initial import 1bbbb87; T-015 only added docs/shared-state.md; T-656 globbed docs/*.md so every docs page is covered
