@@ -855,6 +855,32 @@ class TestLabels(ConceptProject):
         self.assertEqual(C.labels_of({"concepts": "[approval.guard]"}, cmap), {})
 
 
+class TestRankByLabels(unittest.TestCase):
+    """links() orders open tasks by shared components, concerns and labels. The score only orders."""
+    CMAP = {"facets": {}, "components": {
+        "me": {"concerns": ["x"], "labels": ["f:1", "f:2"], "introduced_by": None},
+        "plain": {"concerns": ["x"], "labels": [], "introduced_by": None},
+        "rich": {"concerns": ["x"], "labels": ["f:1", "f:2"], "introduced_by": None},
+        "other": {"concerns": ["y"], "labels": ["g:1"], "introduced_by": None}}}
+
+    def task(self, tid, comp):
+        return {"id": tid, "status": "proposed", "concepts": f"[{comp}]"}
+
+    def test_two_shared_labels_outrank_a_lone_concern(self):
+        tasks = {t["id"]: t for t in (self.task("T-1", "me"), self.task("T-2", "plain"),
+                                      self.task("T-3", "rich"), self.task("T-4", "other"))}
+        ls = C.links(tasks["T-1"], tasks, self.CMAP)
+        self.assertEqual([o["id"] for o, _ in ls["concern"]], ["T-3", "T-2"])
+        # a task with no shared concern or label stays out, as before
+        self.assertNotIn("T-4", [o["id"] for o, _ in ls["concern"] + ls["sharing"]])
+
+    def test_ties_keep_id_order(self):
+        tasks = {t["id"]: t for t in (self.task("T-1", "me"), self.task("T-2", "plain"),
+                                      self.task("T-3", "plain"))}
+        ls = C.links(tasks["T-1"], tasks, self.CMAP)
+        self.assertEqual([o["id"] for o, _ in ls["concern"]], ["T-2", "T-3"])
+
+
 class TestTaskPage(ConceptProject):
     def test_task_page_shows_the_same_lists(self):
         from ergon import serve as S
