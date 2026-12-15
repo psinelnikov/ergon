@@ -1475,7 +1475,9 @@ def links(t, tasks, cmap):
     mine = set(tags(t, cmap))
     comps = cmap["components"]
     my_concerns = {k for c in mine for k in comps[c]["concerns"]}
+    my_labels = {lab for c in mine for lab in comps[c].get("labels", ())}
     sharing, concern, builds = [], [], []
+    score = {}  # task ID -> shared concerns + shared labels; it only orders, never shown
     for i, o in sorted(tasks.items()):
         if i == t["id"] or not mine:
             continue
@@ -1484,6 +1486,9 @@ def links(t, tasks, cmap):
             continue
         both = mine & theirs
         if o.get("status") in OPEN:
+            their_concerns = {k for c in theirs for k in comps[c]["concerns"]}
+            score[i] = (len(both) + len(my_concerns & their_concerns)
+                        + len(my_labels & {lab for c in theirs for lab in comps[c].get("labels", ())}))
             if both:
                 sharing.append((o, sorted(both)))
             else:
@@ -1492,7 +1497,9 @@ def links(t, tasks, cmap):
                     concern.append((o, shared))
         elif o.get("status") == "done" and both:
             builds.append((o, len(both) / len(mine | theirs), sorted(both)))
-    sharing.sort(key=lambda x: -len(x[1]))  # stable: ties stay in ID order
+    # Higher score first; the sort is stable, so ties stay in ID order. Nothing else reads the score.
+    sharing.sort(key=lambda x: -score[x[0]["id"]])
+    concern.sort(key=lambda x: -score[x[0]["id"]])
     builds.sort(key=lambda x: -x[1])
     return {"components": sorted(mine), "sharing": sharing, "concern": concern,
             "builds_on": builds[:BUILDS_ON], "missing": missing_depends(t, tasks, cmap)}
