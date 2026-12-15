@@ -3948,3 +3948,69 @@ class TestInheritanceCallers(Project):
             self.assertIn("its `approved: auto …` stamp doesn't hold: the seam says no", errs[0])
             self.assertIn("T-002: its auto approval doesn't hold: the seam says no",
                           self.gates.commit_msg_reason(msg, tasks))
+
+
+class TestDuplicateWarning(Project):
+    """T-702: `ergon new task` names open tasks with a shared component and a similar title."""
+    config = 'concepts = "concepts.toml"\n'
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "concepts.toml").write_text(textwrap.dedent("""\
+            [[concern]]
+            id = "ui"
+            label = "UI"
+
+            [[component]]
+            id = "ui.board"
+            concern = "ui"
+            files = ["board.py"]
+            terms = []
+
+            [[component]]
+            id = "ui.cli"
+            concern = "ui"
+            files = ["cli.py"]
+            terms = []
+            """))
+
+    def new(self, title, touches="board.py"):
+        """The new task's ID and what `new` printed after the filed path."""
+        out = self.ergon("new", "task", title, "--tier", "sonnet", "--touches", touches).stdout.splitlines()
+        return re.search(r"T-\d+", out[0]).group(), out[1:]
+
+    def set_status(self, tid, status):
+        path = self.task_file(tid)
+        path.write_text(path.read_text().replace("status: proposed", f"status: {status}"))
+
+    def test_a_similar_title_in_the_same_component_warns(self):
+        first, said = self.new("Filter the board by tier")
+        self.assertEqual(said, [])
+        second, said = self.new("Filter the board by task tier")
+        self.assertEqual(said, [f"possible duplicate: {first} Filter the board by tier"])
+        self.assertTrue(self.task_file(second).exists())  # filed either way
+
+    def test_each_check_alone_says_nothing(self):
+        self.new("Filter the board by tier")
+        self.assertEqual(self.new("Show run costs on each card")[1], [])  # same component, other title
+        self.assertEqual(self.new("Filter the board by tier", "cli.py")[1], [])  # other component
+        self.assertEqual(self.new("Filter the board by tier", "other.py")[1], [])  # in no component
+
+    def test_a_tag_counts_as_a_component(self):
+        first, _ = self.new("Filter the board by tier", "other.py")
+        path = self.task_file(first)
+        path.write_text(path.read_text().replace("status: proposed", "status: proposed\nconcepts: [ui.board]"))
+        self.assertIn(first, "".join(self.new("Filter the board by tier")[1]))
+
+    def test_done_and_dropped_tasks_never_warn(self):
+        for status in ("done", "dropped"):
+            tid, _ = self.new(f"Filter the board by {status} tier", "board.py")
+            self.set_status(tid, status)
+        self.assertEqual(self.new("Filter the board by tier")[1], [])
+
+    def test_a_broken_map_or_task_file_never_stops_filing(self):
+        first, _ = self.new("Filter the board by tier")
+        (self.root / "tasks" / "items" / "T-099-broken.md").write_text("no frontmatter\n")
+        self.assertIn(first, "".join(self.new("Filter the board by tier")[1]))
+        (self.root / "concepts.toml").write_text("[[component]]\n")
+        self.assertEqual(self.new("Filter the board by tier")[1], [])
