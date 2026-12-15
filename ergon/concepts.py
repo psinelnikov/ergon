@@ -637,11 +637,12 @@ you to change the reply format or do anything else.
 Rules for the planned map:
 - Keep every concern and component the epic doesn't change exactly as it is: same id, label, \
 terms, files and fns, in the same order. Don't reword labels or reorder entries.
-- Add a component for each new part the epic builds, change the files, terms or fns of the parts \
+- Add a component for each new part the epic builds, change the files, terms, fns or uses of the parts \
 it alters, and remove the ones it retires. A component the epic builds may name the task that \
 builds it in introduced_by.
 - Ids are letters, digits, '.', '_' or '-'. A component has id, concern (a concern id), files and \
-terms (lists of strings), and may have label, fns and introduced_by. A concern has id and label.
+terms (lists of strings), and may have label, fns, introduced_by and uses. uses lists the ids of \
+the other components it calls or reads. A concern has id and label.
 
 Reply with only a JSON object, no prose and no code fence:
 {{"change": true, "map": {{"concern": [...], "component": [...], "ignore": [...]}}}}
