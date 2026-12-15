@@ -159,9 +159,11 @@ NEXT: <exactly one of the three below>
   now (a flaky test, an outage, a usage limit, a base since fixed), so running the task again as it is
   would get past it.
 - `NEXT: replan — <what a human must change>` when only a human can settle it: the task's tier,
-  touches:, scope or a design decision.
+  touches:, scope or a design decision. After the NEXT line, add one `COMMAND: <command>` line for
+  each `ergon` command a human can run to unblock it, such as a touches: or tier edit. Add none if
+  you know none.
 
-Write one DIAGNOSIS line and one NEXT line, nothing after the TASK block's END TASK line.
+Write one DIAGNOSIS line, one NEXT line and any COMMAND lines, nothing after the TASK block's END TASK line.
 """
 
 
@@ -536,6 +538,9 @@ def parse_reply(text, tasks):
         out["warning"] = f"NEXT: {kind} gives no {'cause' if kind == 'retry' else 'note'}"
         return out
     out.update(next=kind, note=note, full=full)
+    if kind == "replan":  # the commands stay whole, one per line, and go into the human task's What
+        cmds = [c.strip(" `") for c in re.findall(r"^\W*COMMAND:\s*(.*?)\s*$", text, re.M)]
+        out["commands"] = [c for c in cmds if c]
     return out
 
 
@@ -904,7 +909,10 @@ def next_step(t, row, info, gate, epics):
                     + "; a second block for the same reason, or a second retry, waits for a human")
     else:
         note = info.get("full") or info["note"]
-        hid, _ = _found.file_human(t, note, epics, by="diagnose", title=replan_title(note))
+        title = replan_title(note)
+        if info.get("commands"):
+            note += "\n\nSuggested commands:\n" + "\n".join(info["commands"])
+        hid, _ = _found.file_human(t, note, epics, by="diagnose", title=title)
         out.update(filed=hid, status="proposed")
         text = f"replan — filed {hid} (human, proposed); {tid} now depends on it"
     cur = _tasks.load(_config.ITEMS)[tid]
