@@ -997,6 +997,32 @@ def components_of(t, cmap):
     return list(dict.fromkeys([*tags(t, cmap), *reached]))
 
 
+# The least share of two titles' words (Jaccard) that makes them likely duplicates. Chosen from
+# ergon's own tasks: reworded duplicates scored 0.38 and up, and unrelated titles sharing a
+# component 0.33 at most. One pair worded very differently (T-592/T-593, 0.15) is out of reach.
+DUPLICATE_SIMILARITY = 0.35
+
+
+def likely_duplicates(new, others, cmap):
+    """The open tasks in `others` that share a component with `new` and have a similar title
+    (T-702). Both must hold: a component alone covers unrelated work. No model call."""
+    from .found import _STOP, CLOSED  # found imports tasks, which this module imports first
+
+    def words(t):
+        return {w for w in re.findall(r"[a-z][a-z0-9_]{2,}", str(t.get("title") or "").lower()) if w not in _STOP}
+
+    comps, mine = set(components_of(new, cmap)), words(new)
+    out = []
+    for t in others:
+        if t.get("id") == new.get("id") or t.get("status") in CLOSED:
+            continue
+        theirs = words(t)
+        if (mine & theirs and len(mine & theirs) / len(mine | theirs) >= DUPLICATE_SIMILARITY
+                and comps & set(components_of(t, cmap))):
+            out.append(t)
+    return out
+
+
 def fn_notes(t, cmap, short=False):
     """The function-level entries of t that count as their whole file, one line each: fn_problem's
     message, or fn_reason's with short."""

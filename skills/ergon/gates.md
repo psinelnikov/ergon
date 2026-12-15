@@ -195,6 +195,15 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     `--jobs` slot, one at a time). Its cost counts toward `--budget-total`, the call is capped at
     what's left of that (and at `--budget`), a failure only warns, and `--dry-run` lists it as
     `would run  learn`.
+
+    With a concept map (`concepts` in `.ergon.toml`), learn also groups incidents by component. An
+    incident's components are the ones in its task's `concepts:`. `ergon learn` and `--dry-run`
+    print the count of incidents per component, most first. An incident whose task has two
+    components counts under both. An incident with no task, or whose task is in no component,
+    counts under "not in the map".
+
+    Each incident in the prompt has a `components:` line. Without a map, or with a map that has no
+    component, learn prints and sends neither.
   - **Verify rounds.** A red verify goes back to the worker, inside the same dispatch, up to
     `verify_rounds` times (`.ergon.toml`, default 2; 0 blocks on the first red, as before). The
     worker's session is resumed (or a fresh worker started, by the same rules as review fix rounds)
