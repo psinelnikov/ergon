@@ -3,6 +3,9 @@
 # Concerns first, then components, as arrays of tables with an id so that config.mini_toml reads
 # it on Pythons without tomllib. `files` are fnmatch patterns (like [[protect]]); `fns` name the
 # functions that implement a component; `introduced_by` is the task that creates it.
+# `uses` names the components whose code this one calls. `related` follows these links, so they
+# come from calls between the files, not from shared words. A call into a small shared helper in
+# another component's file is no link. Examples are add_note, put_status, md_trim and run_proc.
 
 [[concern]]
 id = "approval"
@@ -39,6 +42,7 @@ concern = "approval"
 files = ["ergon/gates.py", "hooks/*.json"]
 fns = ["guard_reason", "hook", "shell_commands", "git_commands", "human_cmd", "names_outside_data", "state_git_reason", "git_config_reason", "config_edit_reason", "config_write_reason", "config_source_reason", "config_file_reason", "git_config_entries", "git_config_sets", "git_url_args"]
 terms = ["guard", "heredoc", "alias", "human-only verb", "refuses", "read-only mode", "agent edits"]
+uses = ["approval.commit-hook", "gates.policies", "model.config", "plan.category"]
 # introduced_by: guard_reason and hooks/hooks.json came with the initial import 1bbbb87; T-023 67d5131 only moved them
 introduced_by = "none"
 
@@ -48,6 +52,7 @@ concern = "approval"
 files = ["ergon/gates.py", "ergon/gitops.py", "ergon/shared.py"]
 fns = ["approve", "stamp_approved", "approve_ready", "approver", "signing", "approvals", "sign_state", "approve_problem"]
 terms = ["approve", "approval", "approver", "signed", "sign ", "two-person", "keys", "stamp"]
+uses = ["model.digest", "model.config", "plan.category", "obs.history"]
 # introduced_by: approve came with the initial import 1bbbb87 (signing was T-020 cda3bbe); T-023 67d5131 only moved it
 introduced_by = "none"
 
@@ -57,6 +62,7 @@ concern = "approval"
 files = ["ergon/gates.py"]
 fns = ["commit_msg_reason", "commit_msg_hook", "install_commit_hook", "cited_tasks"]
 terms = ["commit-msg"]
+uses = ["approval.stamp", "model.config"]
 # introduced_by: 78f6bde added commit_msg_hook; the suggested T-023 67d5131 only moved it
 introduced_by = "T-014"
 
@@ -66,6 +72,7 @@ concern = "approval"
 files = ["ergon/gates.py", "ergon/cli.py"]
 fns = ["review_interactive", "accept", "reject", "held_branch", "close"]
 terms = ["review -i", "interactive review", "reject", "accept", "review task"]
+uses = ["approval.stamp", "dispatch.ask", "dispatch.conflict", "dispatch.claim", "epic.lifecycle", "gates.policies", "model.digest", "model.touches", "obs.history"]
 # introduced_by: review_interactive and reject came with the initial import 1bbbb87 (accept was T-006); T-023 67d5131 only moved them
 introduced_by = "none"
 
@@ -74,6 +81,7 @@ id = "approval.auto"
 concern = "approval"
 files = ["ergon/dispatch.py", "ergon/found.py", "ergon/gates.py", "ergon/tasks.py"]
 terms = ["automatically", "auto-approved", "auto-approve"]
+uses = ["approval.stamp", "model.digest", "model.config", "plan.category", "obs.history"]
 introduced_by = "T-136"
 
 # ---------------------------------------------------------------- dispatch
@@ -83,6 +91,7 @@ concern = "dispatch"
 files = ["ergon/dispatch.py", "ergon/worker.py", "ergon/prompts.py", "ergon/standing.py", "ergon/unit.py", "ergon/status.py", "ergon/awake.py", "ergon/diagnose.py", "agents"]
 fns = ["prepare", "run_worker", "worker_prompt", "worker_rules", "worker_agents", "worker_settings"]
 terms = ["worker", "prompt"]
+uses = ["approval.stamp", "dispatch.found", "dispatch.ask", "dispatch.conflict", "dispatch.budget", "dispatch.claim", "gates.verify", "gates.reviewer", "gates.weakening", "gates.harden", "gates.policies", "epic.lifecycle", "plan.concepts", "plan.priority", "plan.prep", "model.digest", "model.touches", "obs.history"]
 # introduced_by: run_worker and the task-* agents came with the initial import 1bbbb87; T-005 only added the reviewer agent
 introduced_by = "none"
 
@@ -92,6 +101,7 @@ concern = "dispatch"
 files = ["ergon/dispatch.py", "ergon/found.py", "ergon/prompts.py", "agents"]
 fns = ["parse_found", "file_found", "file_human"]
 terms = ["found", "follow-up", "file a "]
+uses = ["approval.auto", "plan.category", "obs.history"]
 # introduced_by: cfc1ae9 first filed FOUND lines; the suggested T-005 only added the reviewer agent
 introduced_by = "T-001"
 
@@ -101,6 +111,7 @@ concern = "dispatch"
 files = ["ergon/dispatch.py", "ergon/questions.py", "ergon/gates.py"]
 fns = ["parse_questions", "asked", "park", "answer_lines", "answer", "answer_task"]
 terms = ["asks a question", "asking", "answer"]
+uses = ["approval.stamp", "dispatch.conflict", "obs.history"]
 # introduced_by: 1d73ab6 added parse_questions and ergon answer; the suggested T-023 67d5131 only moved code
 introduced_by = "T-028"
 
@@ -110,6 +121,7 @@ concern = "dispatch"
 files = ["ergon/dispatch.py", "ergon/conflicts.py", "ergon/landing.py", "ergon/epic_conflict.py", "ergon/gitops.py", "ergon/gates.py"]
 fns = ["find_conflicts", "conflict_body", "conflict_checks", "conflict_note", "resolved_note", "merge_tree", "merge_check"]
 terms = ["conflict"]
+uses = ["dispatch.worker", "epic.lifecycle", "gates.verify", "gates.policies", "model.digest", "model.touches", "obs.history"]
 # introduced_by: merge_check came with the initial import 1bbbb87 and T-095 1b1c3cd added handing conflicts to the worker; T-023 67d5131 only moved code
 introduced_by = "none"
 
@@ -119,6 +131,7 @@ concern = "dispatch"
 files = ["ergon/dispatch.py", "ergon/budget.py", "ergon/usage_limit.py", "ergon/breakdown.py", "ergon/fix_rounds.py", "ergon/limits.py", "ergon/cli.py"]
 fns = ["print_limit", "rounds_note"]
 terms = ["budget", "dry-run", "estimate", "--help"]
+uses = ["dispatch.conflict", "gates.verify", "gates.weakening", "obs.history"]
 # introduced_by: a budget came with the initial import 1bbbb87, then --budget-total T-010 and print_limit T-055; T-023 67d5131 only moved code
 introduced_by = "none"
 
@@ -128,6 +141,7 @@ concern = "shared"
 files = ["ergon/dispatch.py", "ergon/claims.py", "ergon/tasks.py", "ergon/shared.py", "ergon/serve.py"]
 fns = ["claim", "unclaim", "held_by", "held_elsewhere", "clone_id"]
 terms = ["claim", "held on", "holds it", "other clones"]
+uses = ["approval.stamp", "dispatch.worker", "dispatch.budget", "obs.history"]
 # introduced_by: 57fd98b added claim and held_by; the suggested T-023 67d5131 only moved code
 introduced_by = "T-019"
 
@@ -138,6 +152,7 @@ concern = "gates"
 files = ["ergon/dispatch.py", "ergon/fix_rounds.py", "ergon/weakening.py"]
 fns = ["run_verify", "verify_detail", "verify_lines", "fix_round"]
 terms = ["verify", "fix round"]
+uses = ["dispatch.worker", "gates.weakening", "obs.history"]
 # introduced_by: 298bf5d added run_verify; the suggested T-023 67d5131 only moved it
 introduced_by = "T-004"
 
@@ -147,6 +162,7 @@ concern = "gates"
 files = ["ergon/dispatch.py", "ergon/review.py", "ergon/repro.py", "agents"]
 fns = ["reviewer_tier", "review_agent", "review_diff", "run_review", "review_retry"]
 terms = ["reviewer"]
+uses = ["dispatch.worker", "dispatch.budget", "gates.policies", "gates.weakening", "obs.history"]
 introduced_by = "T-005"
 
 [[component]]
@@ -155,6 +171,7 @@ concern = "gates"
 files = ["ergon/dispatch.py", "ergon/weakening.py", "ergon/prove.py", "ergon/fix_rounds.py", "ergon/repro.py", "ergon/config.py", "ergon/gates.py"]
 fns = ["gate", "veto_lines"]
 terms = ["weaken", "weakening", "suppression", "red-on-base", "prove:", "gate file", "gates (`verify:`"]
+uses = ["dispatch.worker", "gates.verify", "gates.reviewer", "gates.harden", "obs.history"]
 # introduced_by: built up over T-005 (gate), T-026 (veto_lines), T-102 (red-on-base) and T-105 (weaken); T-023 67d5131 only moved code
 introduced_by = "none"
 
@@ -163,6 +180,7 @@ id = "gates.harden"
 concern = "gates"
 files = ["ergon/dispatch.py", "ergon/harden.py", "ergon/history.py", "ergon/tasks.py", "skills/ergon/SKILL.md"]
 terms = ["harden", "incident", "reproduction"]
+uses = ["dispatch.worker", "obs.history"]
 introduced_by = "T-106"
 
 [[component]]
@@ -171,6 +189,7 @@ concern = "gates"
 files = ["ergon/gates.py", "ergon/dispatch.py", "ergon/policies.py", "ergon/shared.py", "ergon/learn.py"]
 fns = ["write_policy", "policies_text", "is_policies"]
 terms = ["policies", "policy", "learn"]
+uses = ["approval.stamp", "dispatch.worker", "gates.harden", "plan.priority", "obs.history"]
 # introduced_by: 0f56c2e added write_policy; the suggested T-023 67d5131 only moved code
 introduced_by = "T-029"
 
@@ -181,6 +200,7 @@ concern = "planning"
 files = ["ergon/gitops.py", "ergon/gates.py", "ergon/tasks.py", "ergon/cli.py", "ergon/serve.py"]
 fns = ["open_epic", "enter_epic", "finish_epic", "epic_complete", "epic_branch"]
 terms = ["epic"]
+uses = ["approval.stamp", "dispatch.conflict", "gates.harden", "obs.history"]
 # introduced_by: open_epic and finish_epic came with the initial import 1bbbb87; T-023 67d5131 only moved them
 introduced_by = "none"
 
@@ -189,6 +209,7 @@ id = "epic.breakdown"
 concern = "planning"
 files = ["ergon/dispatch.py", "ergon/breakdown.py", "ergon/gates.py", "ergon/shared.py", "ergon/serve.py", "ergon/report.py"]
 terms = ["breakdown", "break down"]
+uses = ["approval.stamp", "dispatch.worker", "dispatch.ask", "dispatch.budget", "gates.policies", "plan.intake", "model.digest", "model.touches", "obs.history"]
 introduced_by = "T-099"
 
 [[component]]
@@ -203,6 +224,7 @@ id = "plan.priority"
 concern = "planning"
 files = ["ergon/priority.py", "ergon/tasks.py", "ergon/serve.py", "ergon/grade.py"]
 terms = ["priority", "pin", "grade"]
+uses = ["model.digest", "obs.history"]
 # introduced_by: 771bc13 added priority.py; the suggested T-023 67d5131 only moved tasks.py
 introduced_by = "T-075"
 
@@ -212,6 +234,7 @@ concern = "planning"
 files = ["ergon/concepts.py", "ergon/narrow.py", "concepts.toml"]
 fns = ["links", "missing_depends", "tag", "related"]
 terms = ["concept map", "component", "concern", "related", "tag"]
+uses = ["plan.priority", "ui.serve", "model.config", "model.digest", "obs.history"]
 introduced_by = "T-141"
 
 [[component]]
@@ -220,6 +243,7 @@ concern = "planning"
 files = ["ergon/obsidian.py", "ergon/tasks.py"]
 fns = ["obsidian", "tick", "add_ids", "import_issue"]
 terms = ["import", "obsidian", "vault", "gh#", "write_back", "intake"]
+uses = ["obs.history"]
 # introduced_by: 7368062 added ergon import gh#N, the first intake (Obsidian was T-155); the suggested T-023 67d5131 only moved tasks.py
 introduced_by = "T-013"
 
@@ -228,6 +252,7 @@ id = "plan.prep"
 concern = "planning"
 files = ["ergon/prep.py", "ergon/diagram.py"]
 terms = ["ergon prep", "prep", "stale step"]
+uses = ["plan.priority", "plan.concepts", "plan.fill", "ui.serve", "obs.history"]
 # introduced_by: b9544e0 added ergon prep (T-327)
 introduced_by = "T-327"
 
@@ -237,6 +262,7 @@ concern = "planning"
 files = ["ergon/fill.py"]
 fns = ["fill", "gaps", "run_batch", "apply"]
 terms = ["ergon fill", "fill in", "blank", "gaps", "tier_why"]
+uses = ["plan.priority", "dispatch.worker", "epic.lifecycle", "gates.harden", "model.digest", "obs.history"]
 introduced_by = "T-133"
 
 [[component]]
@@ -245,6 +271,7 @@ concern = "planning"
 files = ["skills/task-audit/SKILL.md", "ergon/tasks.py"]
 fns = ["audit"]
 terms = ["audit", "stale", "retired", "moot", "backlog"]
+uses = ["model.touches"]
 # introduced_by: the task-audit skill and audit came with the initial import 1bbbb87; T-023 67d5131 only moved code
 introduced_by = "none"
 
@@ -282,6 +309,7 @@ id = "ui.serve"
 concern = "visibility"
 files = ["ergon/serve.py", "ergon/serve.css", "ergon/serve.js", "ergon/mock.py"]
 terms = ["board", "/review", "review page", "web", "serve", "chart", "colours"]
+uses = ["dispatch.ask", "dispatch.claim", "plan.concepts", "plan.priority", "plan.prep", "plan.category", "ui.stats", "ui.timeline", "obs.transcripts", "obs.history"]
 introduced_by = "T-030"
 
 [[component]]
@@ -289,6 +317,7 @@ id = "ui.stats"
 concern = "visibility"
 files = ["ergon/report.py", "ergon/metrics.py", "ergon/history.py", "ergon/serve.css"]
 terms = ["stats", "report", "metrics", "chart"]
+uses = ["approval.stamp", "dispatch.ask", "dispatch.budget", "plan.category", "obs.transcripts", "obs.history"]
 # introduced_by: 1bd9c47 added ergon stats; the suggested T-023 67d5131 only moved report code
 introduced_by = "T-007"
 
