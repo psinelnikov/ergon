@@ -750,7 +750,7 @@ def board_page(nonce, query=""):
     trails = by_task(rows)
     c = counts(tasks)
     now = time.time()
-    lv = live(tasks, rows)
+    lv = [x for x in live(tasks, rows) if keep(tasks[x["id"]])]  # T-727: the label limits Live too
     b = [f'<div class=top><h1>{esc(_config.HOME.name)}</h1><span class=crumb>ergon board · read-only · <a href="/metrics">metrics</a></span></div>']
     b.append("<div class=counts>")
     for key, label, anchor in (("approval", "awaiting approval", "#proposed"),
@@ -774,7 +774,7 @@ def board_page(nonce, query=""):
         top = waiting[:PRIORITY_TOP]
         b.append(f'<h2 id=priority>Priority (top {len(top)} of {len(waiting)} not started)</h2>'
                  + priority_table(top, tasks) + grade_line())
-    b.append(f'<h2 id=reviews>Reviews</h2>{reviews_table(rows, tasks)}')
+    b.append(f'<h2 id=reviews>Reviews</h2>{reviews_table([r for r in rows if r.get("event") != "review" or keep(tasks.get(r.get("task")) or {})], tasks)}')
     for status in _tasks.TASK_STATUSES:
         group = sorted((t for t in open_ if t["status"] == status), key=lambda t: prio_key(t, tasks))
         if not group:

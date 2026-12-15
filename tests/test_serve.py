@@ -1827,6 +1827,25 @@ class TestBoardLabelFilter(Project):
         self.assertIn('<a href="/?label=risk%3Ahistory">history</a>', page)
         self.assertNotIn("label filter", page)
 
+    def test_label_filters_live_and_reviews(self):
+        from ergon import history
+        for tid in ("T-001", "T-002"):
+            f = self.task_file(tid)
+            f.write_text(f.read_text().replace("status: proposed", "status: doing", 1))
+        history.path().parent.mkdir(parents=True, exist_ok=True)
+        rows = [{"at": "2026-12-15T10:00:00-05:00", "event": "review", "task": t, "verdict": "pass",
+                 "round": 1, "reason": "reason " + w} for t, w in (("T-001", "alpha"), ("T-002", "beta"))]
+        history.path().write_text("".join(json.dumps(r) + "\n" for r in rows))
+        both = S.board_page("n")
+        self.assertIn("reason alpha", both)
+        self.assertIn("reason beta", both)
+        page = S.board_page("n", "label=risk:history")
+        live = page[page.index("id=live-body"):page.index("id=reviews")]
+        self.assertIn("T-001", live)
+        self.assertNotIn("T-002", live)
+        self.assertIn("reason alpha", page)
+        self.assertNotIn("reason beta", page)
+
     def test_unknown_label_is_an_empty_board_with_a_note_and_is_escaped(self):
         page = S.board_page("n", "label=%3Cscript%3Ealert(1)%3C/script%3E")
         self.assertNotIn("<script>alert", page)
