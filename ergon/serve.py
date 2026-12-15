@@ -2505,7 +2505,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send(200, metrics_page(query, nonce).encode(), "text/html; charset=utf-8", head, nonce)
             if path == "/live.json":
                 tasks, rows = _tasks.load(_config.ITEMS), _history.read()
-                data = {"now_ts": time.time(), "counts": counts(tasks), "doing": live(tasks, rows),
+                keep = label_filter(tasks, query)[0]  # T-730: the same ?label= limit as the board's Live table
+                data = {"now_ts": time.time(), "counts": counts(tasks),
+                        "doing": [x for x in live(tasks, rows) if keep(tasks[x["id"]])],
                         "dispatch": _tasks.dispatch_view(rows=rows)}
                 return self._send(200, json.dumps(data).encode(), "application/json", head)
             m = re.fullmatch(r"/e/(E-\d{3,})", path)

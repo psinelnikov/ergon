@@ -206,6 +206,13 @@ class TestServe(ServeFixture):
         self.assertIn("Which &lt;b&gt;store&lt;/b&gt;?", sec)
         self.assertEqual(json.loads(self.req("GET", "/live.json")[2])["counts"]["answer"], 1)
 
+    def test_live_json_keeps_the_label_filter(self):
+        # T-730: the polled rows keep the board's ?label=. Invariant: a label no task carries keeps nothing.
+        self.assertEqual([x["id"] for x in json.loads(self.req("GET", "/live.json")[2])["doing"]], ["T-002"])
+        self.assertEqual(json.loads(self.req("GET", "/live.json?label=risk:none")[2])["doing"], [])
+        js = (Path(S.__file__).parent / "serve.js").read_text()
+        self.assertIn('"/live.json" + location.search', js)  # the script sends the page's query
+
     def test_live_json(self):
         code, headers, body = self.req("GET", "/live.json")
         self.assertEqual(code, 200)
