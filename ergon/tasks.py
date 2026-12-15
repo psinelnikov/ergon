@@ -2721,6 +2721,19 @@ def _print_run_usage(tid):
                 print(f"    {l}")
 
 
+def _print_labels(t):
+    """A LABELS line for t's concepts, from the concept map's facets. Silent without a map or labels."""
+    if not _config.CONCEPTS:
+        return
+    from . import concepts as _concepts  # imports this module
+    cmap, errs = _concepts.read_map()
+    if errs:
+        return
+    labels = _concepts.labels_of(t, cmap)
+    if labels:
+        print("LABELS  " + "  ".join(f"{f}: {', '.join(v)}" for f, v in labels.items()))
+
+
 def show(args):
     tasks, epics = load(_config.ITEMS), load(_config.EPICS)
     item = tasks.get(args.id) or epics.get(args.id)
@@ -2743,6 +2756,7 @@ def show(args):
             print(f"FOLLOW-UPS  {status_text(t, tasks)}")
             for c in fus:
                 print(f"  {c['id']}  {c['status']:<8}  {category(c):<8}  {c['title']}")
+        _print_labels(t)
         _print_run_usage(args.id)
     if args.id in epics:
         where = _epic_checkout(epics[args.id])

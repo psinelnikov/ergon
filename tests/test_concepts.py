@@ -789,6 +789,53 @@ class TestNoMap(Project):
         self.assertNotIn("<h2>Related</h2>", S.task_page("T-001", "n"))
 
 
+FACETS = """
+[[facet]]
+id = "risk"
+values = ["history", "security"]
+"""
+
+
+class TestLabels(ConceptProject):
+    def label_map(self, labels):
+        m = self.root / "concepts.toml"
+        text = MAP + FACETS
+        text = text.replace('terms = ["guard", "heredoc"]', f'terms = ["guard", "heredoc"]\nlabels = {labels}', 1)
+        m.write_text(text)
+
+    def test_unknown_value_fails_check_naming_component(self):
+        self.label_map('["risk:histroy"]')
+        r = self.ergon("check", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("(approval.guard): label 'risk:histroy': the risk facet doesn't list 'histroy'", r.stdout)
+
+    def test_unknown_facet_and_bad_shape_fail(self):
+        self.label_map('["speed:fast", "plain"]')
+        _, errs = C.check_map(_config.mini_toml((self.root / "concepts.toml").read_text()))
+        self.assertTrue(any("'speed' isn't a [[facet]] id" in e for e in errs))
+        self.assertTrue(any("'plain' isn't facet:value" in e for e in errs))
+
+    def test_labels_of_unions_tagged_components_and_show_prints_them(self):
+        self.label_map('["risk:security"]')
+        text = (self.root / "concepts.toml").read_text().replace(
+            'id = "approval.stamp"\nconcern = "approval"', 'id = "approval.stamp"\nconcern = "approval"\nlabels = ["risk:history"]')
+        (self.root / "concepts.toml").write_text(text)
+        cmap, errs = C.check_map(_config.mini_toml(text))
+        self.assertEqual(errs, [])
+        self.assertEqual(C.labels_of({"concepts": "[approval.guard, approval.stamp]"}, cmap),
+                         {"risk": ["history", "security"]})
+        self.assertEqual(C.labels_of({"concepts": "[ui.board]"}, cmap), {})
+        r = self.ergon("show", "T-004")  # tagged approval.guard, approval.stamp
+        self.assertIn("LABELS  risk: history, security", r.stdout)
+        self.assertNotIn("LABELS", self.ergon("show", "T-006").stdout)
+
+    def test_map_without_facets_parses_as_before(self):
+        cmap, errs = C.check_map(_config.mini_toml(MAP))
+        self.assertEqual(errs, [])
+        self.assertEqual(cmap["facets"], {})
+        self.assertEqual(C.labels_of({"concepts": "[approval.guard]"}, cmap), {})
+
+
 class TestTaskPage(ConceptProject):
     def test_task_page_shows_the_same_lists(self):
         from ergon import serve as S

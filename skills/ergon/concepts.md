@@ -29,6 +29,24 @@ files = ["ergon/__init__.py", "ergon/__main__.py"]   # fnmatch patterns no compo
 label = "Package glue"            # optional
 ```
 
+A map may also declare facets, and a component may carry labels from them:
+
+```toml
+[[facet]]
+id = "risk"                       # same id rules as a component
+values = ["history", "security"]  # the values a label may take
+label = "What a change puts at risk"   # optional
+
+[[component]]
+id = "approval.guard"
+# ... the keys above, and:
+labels = ["risk:security"]        # optional: facet:value strings
+```
+
+`check` fails a label whose facet isn't declared or whose value the facet doesn't list, and names
+the component. A map with no `[[facet]]` and no `labels` works as before. `ergon show T-NNN` prints
+a `LABELS` line for a task: the union of the labels of its tagged components, by facet.
+
 Don't write `[component."approval.guard"]`: the fallback parser has no quoted or dotted table names,
 and `check` refuses that shape on every Python. ergon's own map is `concepts.toml` in its repo.
 
