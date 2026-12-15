@@ -687,6 +687,83 @@ exec "{shutil.which("git")}" "$@"
         self.assertIn("next: re-plan T-003 (proposed)", blocked)
         self.assertIn("act: ergon approve T-003", blocked)
 
+    def test_a_close_is_suggested_and_files_nothing(self):
+        """T-733: NEXT: close writes the suggestion to the Notes line and the row, and changes nothing else."""
+        self.block()  # diagnose = false here, so the block filed the human task T-002
+        before = self.front("T-001")
+        evidence = "T-640 did it in 1a2b3c4 on main; " + "the retry loop is gone there too, " * 14 + "see ergon/x.py"
+        self.assertGreater(len(evidence), 400)  # kept whole: it becomes the close's reason
+        self.env["FAKE_DIAGNOSE"] = f"DIAGNOSIS: the work already landed\nNEXT: close — done — {evidence}"
+        out = self.ergon("diagnose", "T-001").stdout
+        human = "T-002, the human task its block filed, is still proposed: `ergon reject T-002 --reason R` drops it"
+        step = f"close — suggested as done: {evidence}; {human}; a human decides"
+        self.assertIn(f"diagnosis next: {step}", out)
+        self.assertIn(f"diagnose: diagnosis next: {step}", self.task_file("T-001").read_text())
+        self.assertEqual((self.status("T-001"), self.depends("T-001"), self.front("T-001")),
+                         ("blocked", ["T-002"], before))
+        self.assertEqual(sorted(p.name[:5] for p in (self.root / "tasks").rglob("T-*.md")), ["T-001", "T-002"])
+        self.assertEqual(self.rows("status"), [])
+        self.assertEqual(self.rows("diagnosed")[0]["next"], "close")
+        [row] = self.rows("diagnosis_next")
+        self.assertEqual((row["step"], row["as"], row["evidence"], row["human"], row["block_id"]),
+                         ("close", "done", evidence, "T-002", self.rows("blocked")[0]["id"]))
+        self.assertNotIn("filed", row)
+        blocked = self.ergon("review").stdout.split("\nBLOCKED (1)", 1)[1]
+        self.assertIn(f"next: close suggested as done: {evidence}; {human}\n", blocked)
+        self.assertIn(f"act: ergon close T-001 --as done --reason '{evidence}'\n", blocked)
+        # the agent is told about it, in its prompt and in its own file
+        self.assertIn("`NEXT: close — dropped — <evidence>`", self.calls()[0]["prompt"])
+        agent = (Path(__file__).resolve().parent.parent / "agents" / "task-diagnose.md").read_text()
+        self.assertIn("`NEXT: close — done — <evidence>`", agent)
+        # once the human task is dropped, the suggestion stops naming it
+        self.ergon("reject", "T-002", "--reason", "moot", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        self.assertNotIn("T-002", self.ergon("review").stdout.split("\nBLOCKED (1)", 1)[1])
+
+    def test_a_close_without_its_word_or_evidence_is_next_none(self):
+        self.block()
+        hist = self.root / "tasks" / "runs" / "history.jsonl"
+        fresh, text = hist.read_text(), self.task_file("T-001").read_text()
+        for reply, why in (("close — T-640 did it", "starts with neither `done —` nor `dropped —`"),
+                           ("close", "starts with neither"),
+                           ("close — done | dropped — T-640 did it", "starts with neither"),
+                           ("close — done or dropped — T-640 did it", "starts with neither"),
+                           ("close — done", "close — done gives no evidence"),
+                           ("close — dropped — …", "close — dropped gives no evidence")):
+            with self.subTest(reply=reply):
+                hist.write_text(fresh)  # the block undiagnosed again
+                self.task_file("T-001").write_text(text)
+                self.env["FAKE_DIAGNOSE"] = f"DIAGNOSIS: moot\nNEXT: {reply}"
+                out = self.ergon("diagnose", "T-001").stdout
+                self.assertRegex(out, rf"warning: .*{re.escape(why)}.*written as next: none")
+                [row] = self.rows("diagnosed")
+                self.assertEqual(row["next"], "none")
+                self.assertIn(why, row["warning"])
+                self.assertEqual(self.rows("diagnosis_next"), [])
+                self.assertIn("next: none (", self.task_file("T-001").read_text())
+        for reply in ("close — dropped — T-640 did it", "close - dropped - T-640 did it",
+                      "**close** — `dropped`: T-640 did it", "CLOSE: Dropped — T-640 did it"):
+            with self.subTest(reply=reply):
+                hist.write_text(fresh)
+                self.task_file("T-001").write_text(text)
+                self.env["FAKE_DIAGNOSE"] = f"DIAGNOSIS: moot\nNEXT: {reply}"
+                self.ergon("diagnose", "T-001")
+                [row] = self.rows("diagnosis_next")
+                self.assertEqual((row["as"], row["evidence"]), ("dropped", "T-640 did it"))
+
+    def test_a_close_is_suggested_after_a_retry_for_the_same_reason_too(self):
+        """The once-only rule stops a step that could loop. A suggestion moves nothing, so it stays."""
+        self.block()
+        self.ergon("diagnose", "T-001")  # the retry
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("depends: [T-002]", "depends: []"))
+        self.ergon("dispatch", "--ids", "T-001", env=dict(self.env, FAKE_RESULT="RESULT: blocked — the test db is down"))
+        self.env["FAKE_DIAGNOSE"] = "DIAGNOSIS: moot\nNEXT: close — dropped — T-640 removed the db on main"
+        self.ergon("diagnose", "T-001")
+        row = self.rows("diagnosis_next")[-1]
+        # T-002, the first block's question, was reused for this one, so the suggestion names it
+        self.assertEqual((row["step"], row["as"], row["human"]), ("close", "dropped", "T-002"))
+        self.assertEqual((self.status("T-001"), self.depends("T-001")), ("blocked", ["T-002"]))
+
     def test_a_replan_with_commands_files_them_whole_on_their_own_lines(self):
         self.block()
         cmds = ["ergon set T-001 tier opus", "ergon show T-001 --long-flag-that-stays-uncut"]

@@ -21,7 +21,8 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
   ergon next [--tier T]        approved, unblocked tasks an agent of tier T may take
   ergon review [-i]            everything waiting on human approval, and tasks AWAITING A CHOICE
                                of their options (-i: HUMAN ONLY, walk it item by item: tasks to
-                               approve / choose (c) / reject / retier / edit / skip;
+                               approve / choose (c) / reject / retier / edit / skip; blocked
+                               tasks whose diagnosis suggests a close, to close / retry / skip;
                                epic briefs (Why, When it's done, Goal, Out of scope, Constraints)
                                to approve, which opens the epic and leaves its tasks proposed /
                                edit / skip)
@@ -235,16 +236,18 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                task's kept worktree (the main checkout if it's gone) reads the
                                block's reason, Notes, `blocked` row, run log tail, the branch's log,
                                diff and uncommitted files, and the brief, and replies DIAGNOSIS: and
-                               one NEXT: fix (+ one TASK block) | retry — why | replan — note. Writes
-                               a `diagnosis:` Notes line and a `diagnosed` history row naming the
-                               block, then acts on NEXT: fix files the TASK block as a task the blocked
+                               one NEXT: fix (+ one TASK block) | retry — why | replan — note |
+                               close — done|dropped — evidence. Writes a `diagnosis:` Notes
+                               line and a `diagnosed` history row naming the block, then acts on NEXT: fix files the TASK block as a task the blocked
                                one depends on; retry moves the task back to ready (only if its approval
                                holds, and a red gate is green on the base); replan files a human task
-                               the blocked one depends on. Once only: a task that blocks again for the
-                               same reason after a retry gets no next step and waits for a human. A
-                               second retry since the task's approval is refused whatever the reason;
-                               a new approval earns one more. A missing NEXT or a refused block is
-                               written as next: none with a warning.
+                               the blocked one depends on; close files nothing, and only suggests
+                               that a human closes the task (`ergon review` shows the command). Once
+                               only: a task that blocks again for the same reason after a retry gets
+                               no fix, retry or replan and waits for a human. A second retry since
+                               the task's approval is refused whatever the reason; a new approval
+                               earns one more. A missing NEXT, a refused block or a close with no
+                               evidence is written as next: none with a warning.
                                Refuses a task that isn't blocked, is limited or asking, or whose block
                                is already diagnosed. Nothing is written if a checkout or the worktree
                                changed during the run

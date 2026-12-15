@@ -4,6 +4,7 @@ Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discove
 """
 import json
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -1106,6 +1107,98 @@ class TestReviewBlocked(Project):
         self.assertNotIn("diagnosis:", got)
         self.add("diagnosed", block=self.AT, block_id="bbbb", diagnosis="the second one")
         self.assertIn("diagnosis: the second one", self.section())
+
+    def suggest(self, evidence="T-640 did it in 1a2b3c4 on main", as_="done", **kw):
+        """T-001's newest block is diagnosed as a close, as diagnose.py writes it (T-733)."""
+        self.diagnosed(next="close")
+        self.add("diagnosis_next", step="close", block=self.AT, evidence=evidence, **{"as": as_}, **kw)
+
+    def walk(self, inp):
+        """`ergon review -i` over the tasks that aren't proposed."""
+        self.set("T-002", "done")
+        self.section()  # writes the rows
+        return self.ergon("review", "-i", inp=inp, env=dict(self.env, ERGON_ASK_STDIN="1"))
+
+    def closed(self):
+        return [(r["as"], r["reason"]) for r in history(self.root) if r["event"] == "closed"]
+
+    def test_close_suggested(self):
+        self.suggest(human="T-002")
+        self.set("T-002", "proposed")
+        got = self.section()
+        self.assertIn("next: close suggested as done: T-640 did it in 1a2b3c4 on main; T-002, the human task its "
+                      "block filed, is still proposed: `ergon reject T-002 --reason R` drops it\n", got)
+        self.assertIn("act: ergon close T-001 --as done --reason 'T-640 did it in 1a2b3c4 on main'\n", got)
+
+    def test_a_copied_close_command_runs_nothing_of_the_evidence(self):
+        """T-733: the evidence is model output. The act line, run by a shell as it is printed, gives `ergon`
+        the evidence as one argument and runs no part of it."""
+        evil = ("--as=dropped it's \"done\" `touch pwned` $(touch pwned) ${HOME} \\'; touch pwned; '\\\n"
+                "touch pwned\r\x1b[2K\x15 & touch pwned | !! #")
+        plain = ("as=dropped it's \"done\" `touch pwned` $(touch pwned) ${HOME} \\'; touch pwned; '\\ "
+                 "touch pwned [2K & touch pwned | !! #")
+        self.suggest(evidence=evil)
+        [act] = re.findall(r"^ +act: (.*)$", self.section(), re.M)
+        self.assertTrue(act.isprintable())
+        for shell in filter(shutil.which, ("sh", "bash", "zsh")):
+            with self.subTest(shell=shell):
+                r = subprocess.run([shell, "-c", "ergon() { printf '%s\\n' \"$@\"; }\n" + act], cwd=self.tmp.name,
+                                   capture_output=True, text=True)
+                self.assertEqual((r.stdout.splitlines(), r.stderr),
+                                 (["close", "T-001", "--as", "done", "--reason", plain], ""))
+                self.assertFalse((Path(self.tmp.name) / "pwned").exists())
+
+    def test_a_close_row_with_another_outcome_gives_no_command(self):
+        self.suggest(as_="done; touch pwned")
+        got = self.section()
+        self.assertIn("act: ergon show T-001, then", got)
+        self.assertNotIn("pwned", got)
+
+    def test_review_i_closes_as_done_with_the_evidence_as_the_reason(self):
+        self.suggest()
+        r = self.walk("d\n\ny\n")  # one confirmation
+        self.assertIn("close suggested as done: T-640 did it in 1a2b3c4 on main", r.stdout)
+        self.assertEqual(r.stdout.count("[y/N]"), 1)
+        self.assertEqual(self.status("T-001"), "done", r.stdout)
+        self.assertEqual(self.closed(), [("done", "T-640 did it in 1a2b3c4 on main")])
+        self.assertIn("as done: T-640 did it in 1a2b3c4 on main\n", self.task_file("T-001").read_text())
+        self.assertIn("closed 1", r.stdout)
+
+    def test_review_i_closes_as_dropped_against_the_suggestion(self):
+        self.suggest()
+        r = self.walk("x\nnot worth it\nn\nx\nnot worth it\ny\n")  # not confirmed: asked again, nothing written
+        self.assertIn("aborted", r.stdout)
+        self.assertEqual(self.status("T-001"), "dropped", r.stdout)
+        self.assertEqual(self.closed(), [("dropped", "not worth it")])
+
+    def test_review_i_retries_skips_and_quits(self):
+        self.suggest()
+        self.walk("s\n")
+        self.walk("q\n")
+        self.assertEqual(self.status("T-001"), "blocked")
+        r = self.walk("r\n")
+        self.assertIn("retried 1", r.stdout)
+        self.assertEqual((self.status("T-001"), self.closed()), ("ready", []))
+        [row] = [r for r in history(self.root) if r["event"] == "status"]
+        self.assertEqual((row["from"], row["to"], row["agent"]), ("blocked", "ready", False))
+
+    def test_an_agent_cant_run_a_task_whose_close_is_suggested(self):
+        self.suggest()
+        self.section()
+        for status in ("ready", "doing"):
+            r = self.ergon("set", "T-001", f"status={status}", env=dict(self.env, CLAUDECODE="1"), check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("T-001's diagnosis suggests closing it as done, so it waits for a human", r.stderr)
+            self.assertEqual(self.status("T-001"), "blocked")
+        for status in ("ready", "doing"):  # a human can do either one
+            self.ergon("set", "T-001", f"status={status}")
+            self.assertEqual(self.status("T-001"), status)
+            self.set("T-001", "blocked")
+        # a new block ends the suggestion, and the refusal with it
+        self.add("blocked", at="2026-11-28T11:00:00+00:00", reason="again", log="tasks/runs/T-001-2.json")
+        self.assertIn("diagnosis pending", self.section())
+        self.ergon("set", "T-001", "status=ready", env=dict(self.env, CLAUDECODE="1"))
+        self.assertEqual(self.status("T-001"), "ready")
 
     def test_asking_and_limited_are_not_listed(self):
         self.ergon("new", "task", "Asks", "--tier", "sonnet")  # T-003

@@ -1615,6 +1615,28 @@ class TestSignedLocal(DispatchProject):
         out = self.ergon("check", check=False).stdout
         self.assertNotIn("T-001:", out)
 
+    def test_review_i_closes_a_suggested_task_with_one_signature(self):
+        """T-733: a close from the interactive review is `ergon close` itself: one confirmation, one signed
+        decision, and it verifies."""
+        self.approve("T-001")
+        self.edit_status("T-001", "blocked")
+        hist = self.root / "tasks" / "runs" / "history.jsonl"
+        block = {"task": "T-001", "epic": None, "at": "2026-11-28T10:00:00+00:00"}
+        with hist.open("a") as f:
+            for row in (dict(block, event="blocked", id="aaaa", reason="moot"),
+                        dict(block, event="diagnosed", block_id="aaaa", diagnosis="moot", next="close"),
+                        {**block, "event": "diagnosis_next", "block_id": "aaaa", "step": "close", "as": "dropped",
+                         "evidence": "T-640 removed it on main"}):
+                f.write(json.dumps(row) + "\n")
+        r = self.ergon("review", "-i", inp="x\n\ny\n")
+        self.assertEqual(self.status("T-001"), "dropped", r.stdout)
+        self.assertEqual(r.stdout.count("[y/N]"), 1)
+        self.assertEqual([m.splitlines()[1].split()[:2] for m in self.decisions()], [["close", "T-001"]])
+        [row] = [x for x in history(self.root) if x["event"] == "closed"]
+        self.assertEqual((row["as"], row["reason"]), ("dropped", "T-640 removed it on main"))
+        self.assertTrue(row.get("signature"))
+        self.assertNotIn("T-001:", self.ergon("check", check=False).stdout)
+
     def test_a_reject_signs_what_it_writes_onto_files_changed_meanwhile(self):
         """T-553: reject writes onto each file as it reads under the lock, even a brief changed meanwhile,
         and its signed decisions (the drop's ended_digest, the send-back's sent_back_digest) are over what

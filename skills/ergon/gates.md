@@ -436,11 +436,11 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     the worktree's uncommitted files, and the worker rules. The logs, diffs and Notes are fenced
     with a random marker and labelled as data, never instructions. Its reply ends `DIAGNOSIS:
     <cause>` and exactly one of `NEXT: fix` (followed by one TASK block in the breakdown's format,
-    checked by the same rules), `NEXT: retry — <the cause, which has passed>` or `NEXT: replan —
-    <what a human must change>`. ergon writes one Notes line, `diagnose: diagnosis: <cause>; next:
+    checked by the same rules), `NEXT: retry — <the cause, which has passed>`, `NEXT: replan —
+    <what a human must change>` or `NEXT: close — done | dropped — <evidence>`. ergon writes one Notes line, `diagnose: diagnosis: <cause>; next:
     <step> (block of <the blocked row's at>, $<cost>, log <path>)`, and a `diagnosed` history row.
-    The checked TASK block is kept on the row. A reply with no NEXT line, more than one, or a
-    refused TASK block is still written, as `next: none` with a `warning:`. Then, under the same
+    The checked TASK block is kept on the row. A reply with no NEXT line, more than one, a
+    refused TASK block, or a close with no evidence or with neither word is still written, as `next: none` with a `warning:`. Then, under the same
     state lock, ergon takes the next step and writes a `diagnose: diagnosis next: <what it did>`
     Notes line and a `diagnosis_next` history row. **fix:** the block is filed as a task in the
     blocked task's epic with `source: <blocked ID>`, and the blocked task's `depends:` gains it, as
@@ -466,10 +466,16 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     the retry runs at the next dispatch; any other task that depends on a dropped one is left as it
     is. **replan:** a proposed human-tier task is filed with the note, `source:` the blocked task,
     and the blocked task depends on it, as `file_human` does for a worker's `RESULT: blocked`.
+    **close:** a suggestion only, for a block where closing the task is the whole answer. It files no
+    task, adds no dependency and leaves the task `blocked`. The Notes line and the row (`as`,
+    `evidence`) carry it, and a human decides. If dispatch already filed a human task for the same
+    block and it is still `proposed`, the suggestion names it (`human`) and the `ergon reject` command
+    that drops it. While the suggestion holds, `ergon set <ID> status=ready` and `status=doing` are
+    refused in an agent shell; a human can still run either one. A new block ends the suggestion.
     **Once only:** a task that blocks again for the same reason (the block's reason cut to its kind:
     a red gate's layer, a reason's head before its first `: `, or its first 80 characters, with
-    paths and numbers blanked) after a retry gets no next step at all, whatever NEXT says. The Notes
-    line says it waits for a human. Retries are also capped at one per approval, whatever the
+    paths and numbers blanked) after a retry gets no fix, retry or replan, whatever NEXT says. The
+    Notes line says it waits for a human. A close is still suggested, as it moves nothing. Retries are also capped at one per approval, whatever the
     reason, so a worker's reworded reason can't earn a second: once a retry has moved the task to
     ready since its last `approved` row, a `NEXT: retry` is refused (`retry refused — it was already
     retried once since its approval …`) and the task waits for a human; a new approval earns one
@@ -493,14 +499,19 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
   - **Blocked, in review.** `ergon review` has a BLOCKED section: each blocked task that isn't
     `asking` or `limited`, one line each for its newest block's `diagnosis:`, the `next:` step filed
     for it and the `act:` command. The step reads `fix T-NNN (<its status now>)`, `re-plan T-NNN
-    (<status>)`, `retried at HH:MM`, or `waits for you (<why>)` (a repeated block, a refused retry,
+    (<status>)`, `retried at HH:MM`, `close suggested as done: <evidence>` (or `as dropped`), or
+    `waits for you (<why>)` (a repeated block, a refused retry,
     a cycle, no NEXT); act is `ergon approve T-NNN` for a proposed fix or re-plan, `ergon dispatch`
-    for a ready one or a retry, else `ergon show <ID>` then `ergon set <ID> status=ready` or `ergon
+    for a ready one or a retry, the full `ergon close <ID> --as … --reason …` command for a close
+    (the evidence is model output, so it is quoted for the shell), else `ergon show <ID>` then `ergon set <ID> status=ready` or `ergon
     close`. A block with no `diagnosed` row says `diagnosis pending`, `diagnose = false` (when
     `.ergon.toml` sets it) or `diagnosis failed: <reason>`, with the block's log path, and act
     `ergon diagnose <ID>`. Only rows naming the newest `blocked` row's `at` count. The board's
     BLOCKED group and `/t/T-NNN` (a Blocked section) show the same lines, escaped, the filed task
-    linked; the full text stays in Notes.
+    linked; the full text stays in Notes. `ergon review -i` walks the tasks with a close suggestion.
+    It offers close as done (`d`), close as dropped (`x`), retry (`r`), skip and quit. The evidence is
+    the default reason. A close takes the same path as `ergon close`, with one confirmation and one
+    signature. A retry is the same move as `ergon set <ID> status=ready`.
 
 ## An epic's conflict with the trunk
 

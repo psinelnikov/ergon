@@ -143,18 +143,20 @@ commits are).
   `asked` (the worker itself said blocked), `gate` (the layer, when a red gate blocked it)
 - **`diagnosed`**: when `ergon diagnose` wrote a blocked task's diagnosis to its Notes. Fields
   beyond at / task / epic: `block` (the `at` of the `blocked` row it read), `block_id` (its `id`,
-  when the row has one), `diagnosis`, `next` (`fix` / `retry` / `replan` / `none`), `note` (retry's
-  cause or replan's note), `task_block` (for `fix`: the checked TASK block's `title`, `tier`,
+  when the row has one), `diagnosis`, `next` (`fix` / `retry` / `replan` / `close` /
+  `none`), `note` (retry's cause, replan's note, or a close's `done — <evidence>`), `task_block` (for `fix`: the checked TASK block's `title`, `tier`,
   `tier_why`, `category`, `touches`, `depends`, `what`, `done_when`, `options`, `notes`), `warning`
   (why `next` is `none`), `cost`, `seconds`, `log`, `session`, `where` (`worktree` / `main
   checkout`)
 - **`diagnosis_next`**: when `ergon diagnose` acted on a diagnosis's NEXT (or refused to). Fields
-  beyond at / task / epic: `step` (`fix` / `retry` / `replan`; `none` when the once-only rule
+  beyond at / task / epic: `step` (`fix` / `retry` / `replan` / `close`; `none` when the once-only rule
   stopped it; `error` if it crashed), `block`, `block_id` (its `id`, when the row has one),
   `reason_key` (the block's reason as the once-only rule compares it), `wanted` (NEXT, when `step`
   is `none` or `error`), `filed` and `status` (the task a fix or replan filed, and its status),
   `not_auto` (why a fix isn't ready by inheritance), `moved` (true when a retry moved the task to
-  ready), `human` (the proposed human task its block filed, which the retried task still waits on),
+  ready), `human` (the proposed human task its block filed, which the retried task still waits on,
+  or which a close suggestion names), `as` and `evidence` (a close suggestion: `done` or `dropped`,
+  and why),
   `gate` (`{layer, green}` when a red gate was rerun on a clean base), `refused` (why the step
   wasn't taken, a second retry since the task's approval included), `error`
 - **`diagnose_failed`**: when `ergon diagnose` ran but wrote nothing (no DIAGNOSIS line, output that

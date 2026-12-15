@@ -1906,6 +1906,51 @@ def is_blocked(t):
     return t.get("status") == "blocked" and not is_asking(t) and not t.get("limited")
 
 
+CLOSE_AS = ("done", "dropped")
+
+
+def plain_line(s):
+    """s on one line, without control or other unprintable characters (an ESC, a ^U, a bidi mark).
+    For model output a human copies into a terminal, where such a character can act as a keystroke."""
+    return "".join(c for c in " ".join(str(s or "").split()) if c.isprintable())
+
+
+def close_suggestion(t, rows):
+    """T-733: {as, evidence, human} when the diagnosis of t's newest block suggests closing t, else
+    None. `human` is the human task that block filed, or None. Invariants: the suggestion holds only
+    while t is blocked by that same block, so a retry or a new block ends it. Nothing closes t but a
+    human. `as` is checked again here, because close_command writes it unquoted."""
+    if not is_blocked(t):
+        return None
+    mine = [r for r in rows if r.get("task") == t["id"]]
+    blocked = next((r for r in reversed(mine) if r.get("event") == "blocked"), None)
+    step = next((r for r in reversed(mine) if r.get("event") == "diagnosis_next"), None)
+    if not blocked or not step or step.get("step") != "close" or step.get("as") not in CLOSE_AS:
+        return None
+    bid = blocked.get("id")
+    if not (step.get("block_id") == bid if bid else not step.get("block_id") and step.get("block") == blocked.get("at")):
+        return None  # it was for an earlier block
+    evidence = plain_line(step.get("evidence")).lstrip("- ")
+    return {"as": step["as"], "evidence": evidence, "human": step.get("human")} if evidence else None
+
+
+def close_text(s, tasks):
+    """What close suggestion `s` says to a human: the outcome, the evidence and, while it is still
+    proposed, the human task the block filed."""
+    hid = s.get("human")
+    still = (f"; {hid}, the human task its block filed, is still proposed: `ergon reject {hid} --reason R` drops it"
+             if hid and (tasks.get(hid) or {}).get("status") == "proposed" else "")
+    return f"suggested as {s['as']}: {s['evidence']}{still}"
+
+
+def close_command(tid, s):
+    """The `ergon close` command for close suggestion `s`. Invariant: the evidence is model output, so
+    it goes in as one quoted POSIX shell word, and a copied command can't run any part of it. `s` comes
+    from close_suggestion, which drops unprintable characters, and leading dashes argparse would read
+    as an option."""
+    return f"ergon close {tid} --as {s['as']} --reason {shlex.quote(s['evidence'])}"
+
+
 def blocked_view(t, tasks, rows):
     """What `ergon review`, the board and /t/T-NNN say about blocked task t (T-338), from the
     history `rows`: the newest `blocked` row and the `diagnosed` / `diagnose_failed` /
@@ -1950,7 +1995,10 @@ def blocked_view(t, tasks, rows):
         out.update(step="none" + (f" ({why})" if why else "") + "; waits for you", act=wait)
         return out
     kind, fid = step.get("step"), step.get("filed")
-    if kind in ("fix", "replan") and fid:
+    close = close_suggestion(t, rows)
+    if close:
+        out.update(step=f"close {close_text(close, tasks)}", act=close_command(tid, close))
+    elif kind in ("fix", "replan") and fid:
         st = tasks.get(fid, {}).get("status") or step.get("status") or "?"
         out["filed"] = fid
         out["step"] = f"{'fix' if kind == 'fix' else 're-plan'} {fid} ({st})"

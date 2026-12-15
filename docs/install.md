@@ -9,7 +9,7 @@ The only requirements are Python 3.9+ (standard library only) and git. Dispatch 
 | `ergon/` | the CLI package (`ergon -h`; `cli.py` is the entry point), plus the hook entry points |
 | `hooks/hooks.json` | PreToolUse guard and Stop-time `check`. Both do nothing in a repo without `.ergon.toml` |
 | `agents/task-{haiku,sonnet,opus}.md` | worker agents: one task, commit citing its ID, end with `RESULT: done/blocked/asking` |
-| `agents/task-diagnose.md` | read-only agent behind `ergon diagnose T-NNN`: says why a blocked task blocked, then `NEXT: fix`, `retry` or `replan` |
+| `agents/task-diagnose.md` | read-only agent behind `ergon diagnose T-NNN`: says why a blocked task blocked, then `NEXT: fix`, `retry`, `replan` or `close` |
 | `skills/ergon/` | the workflow guide, as a skill |
 | `skills/task-audit/` | finds stale tasks and hands the human the close/drop commands |
 

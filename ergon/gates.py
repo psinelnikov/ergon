@@ -107,6 +107,15 @@ def setf(args):
         if is_task and key == "status" and _tasks.is_asking(item):
             raise SystemExit(f"{args.id} waits on an answer to its worker's question: a human runs "
                              f"`ergon answer {args.id}` in their own terminal (or `ergon close` to give it up)")
+        # T-733: no open human task holds a task whose diagnosis suggests a close, so this does. Whether to
+        # close it or run it again is a human's call.
+        if (is_task and key == "status" and val in ("ready", "doing") and in_agent_shell()
+                and item.get("status") == "blocked"):
+            close_as = _tasks.close_suggestion(item, _history.read())
+            if close_as:
+                raise SystemExit(f"{args.id}'s diagnosis suggests closing it as {close_as['as']}, so it waits for a "
+                                 f"human: `ergon review` shows the close command, and a human's `ergon set {args.id} "
+                                 f"status={val}`, run in their own terminal, runs it again instead")
         if is_task and key == "accept" and val.lower() not in _tasks.YES:
             raise SystemExit("set can only turn `accept:` on (accept=yes); a human clears it by editing the file")
         if is_task and key == "status" and not released:
@@ -769,8 +778,9 @@ def review_interactive(args):
     """HUMAN ONLY: walk the proposed queue one item at a time (an epic whose brief is due, by
     `brief_due`, comes before its tasks, offering `a`: approve the brief alone, as approving the
     epic's ID does), then tasks waiting on an answer to their worker's question (offering `a`:
-    answer it, as `ergon answer` does), then tasks whose review vetoed them (offering `p`: save
-    the finding as a policy). A proposed task with options offers `c`: choose one (the choice
+    answer it, as `ergon answer` does), then blocked tasks whose diagnosis suggests closing them
+    (review_close), then tasks whose review vetoed them (offering `p`: save the finding as a
+    policy). A proposed task with options offers `c`: choose one (the choice
     alone; `a` still approves, and is refused until it has a choice). Every answer lands
     immediately."""
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
@@ -801,7 +811,11 @@ def review_interactive(args):
               and (not args.epic or e["id"] == args.epic) and not args.tier]
     queue = sorted(briefs + [t for t in tasks.values() if t["status"] == "proposed" and pick(t)], key=order)
     queue += sorted((t for t in tasks.values() if _tasks.is_asking(t) and pick(t)), key=order)
-    queue += sorted((t for t in tasks.values() if vetoed(t) and not _tasks.is_asking(t) and pick(t)), key=order)
+    rows = _history.read() if any(_tasks.is_blocked(t) for t in tasks.values()) else []
+    closing = {t["id"] for t in tasks.values() if _tasks.close_suggestion(t, rows) and pick(t)}
+    queue += sorted((tasks[i] for i in closing), key=order)
+    queue += sorted((t for t in tasks.values() if vetoed(t) and not _tasks.is_asking(t) and pick(t)
+                     and t["id"] not in closing), key=order)
     if not queue:
         raise SystemExit("nothing awaiting approval or an answer")
     tally = {"approved": 0, "dropped": 0, "answered": 0, "skipped": 0, "policies": 0}
@@ -834,6 +848,11 @@ def review_interactive(args):
                 if choice == "q":
                     print("  ".join(f"{k} {v}" for k, v in tally.items()))
                     return
+            continue
+        if t["id"] in closing:
+            if not review_close(t["id"], f"[{i}/{len(queue)}]", tally):
+                print("  ".join(f"{k} {v}" for k, v in tally.items()))
+                return
             continue
         while t["status"] != "proposed":
             print(f"\n{'=' * 78}\n[{i}/{len(queue)}]  {t['id']}  {t['title']}  ({t['status']})\n")
@@ -953,6 +972,52 @@ def review_interactive(args):
                 print("  ".join(f"{k} {v}" for k, v in tally.items()))
                 return
     print("\n" + "  ".join(f"{k} {v}" for k, v in tally.items()))
+
+
+def review_close(tid, at, tally):
+    """HUMAN ONLY: one step of the interactive review, for blocked task tid whose diagnosis suggests
+    closing it (tasks.close_suggestion). Offers close as done, close as dropped, retry, skip and quit.
+    Returns False on quit. Invariants: a close is `close` itself, so it has one confirmation, one
+    signature and the same checks as `ergon close`. A retry is the move `ergon set ID status=ready`
+    makes. Both read the task again first."""
+    while True:
+        tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
+        t = tasks.get(tid)
+        s = t and _tasks.close_suggestion(t, _history.read())
+        if not s:
+            print(f"{tid} is now {t['status'] if t else 'gone'}, with no close suggestion; moving on")
+            return True
+        epic = epics.get(t.get("epic"))
+        print(f"\n{'=' * 78}\n{at}  {tid}  {t['title']}  (blocked)"
+              f"\n{epic['id'] + '  ' + epic['title'] if epic else '(no epic)'}\n\nclose {_tasks.close_text(s, tasks)}")
+        choice = ask(f"\n{tid} [{t['tier']}]  close as [d]one  close as dropped [x]  [r]etry  [s]kip  [q]uit > ").lower()
+        if choice in ("d", "x"):
+            reason = ask("reason (enter keeps the evidence above): ") or s["evidence"]
+            try:
+                close(argparse.Namespace(ids=[tid], as_="done" if choice == "d" else "dropped", reason=reason))
+            except SystemExit as err:  # not confirmed, no signing key, or moved on meanwhile: nothing written
+                print(err)
+                continue
+            tally["closed"] = tally.get("closed", 0) + 1
+            return True
+        if choice == "r":
+            try:
+                with _gitops.state_lock("set"):
+                    if not _tasks.close_suggestion(_tasks.load(_config.ITEMS).get(tid) or {}, _history.read()):
+                        raise SystemExit(f"{tid} changed meanwhile; nothing written")
+                    setf(argparse.Namespace(id=tid, pairs=["status=ready"]))
+            except SystemExit as err:
+                print(err)
+                continue
+            waits = [d for d in t.get("depends") or [] if tasks.get(d, {}).get("status") != "done"]
+            print(f"{tid}: now ready" + (f"; it still waits on {', '.join(waits)}" if waits else ""))
+            tally["retried"] = tally.get("retried", 0) + 1
+            return True
+        if choice == "s":
+            tally["skipped"] += 1
+            return True
+        if choice == "q":
+            return False
 
 
 def release_retries(dropped, reason):
@@ -4880,7 +4945,8 @@ def _clears_env(words):
 
 def agent_env_reason(cmd):
     """Why a shell command drops CLAUDECODE / AI_AGENT from what it runs, or None. ergon's agent-shell
-    refusals rest on them alone (in_agent_shell): un-parking a limited task, changing an inherited
+    refusals rest on them alone (in_agent_shell): un-parking a limited task, running a task again that
+    its diagnosis suggests closing, changing an inherited
     approval's category / touches, a re-plan off a task branch, an agent's feature without options.
     By name anywhere in the text (AGENT_VAR_DROP: unset, env -u, NAME=, export -n, declare +x), and by
     clearing the whole environment (_clears_env: env -i, env -, env --ignore-environment, exec -c)
