@@ -160,6 +160,36 @@ terms = ["db"]
         rows = self.rows("--since", "2026-11-03")[0]
         self.assertEqual(rows["c.web"], ["2", "50%", "0", "-", "0", "$0.00", "-", "sonnet", "0"])
 
+    def work(self, subject, *files):
+        for f in files:
+            (self.root / f).parent.mkdir(exist_ok=True)
+            with open(self.root / f, "a") as out:
+                out.write(subject + "\n")
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", subject, cwd=self.root)
+
+    def test_co_change(self):
+        (self.root / "concepts.toml").write_text(
+            self.MAP + '\n[[component]]\nid = "c.doc"\nconcern = "c"\nlabel = "Doc"\nfiles = ["doc/*"]\n'
+            'terms = ["doc"]\n\n[[ignore]]\nid = "skip"\nlabel = "Skip"\nfiles = ["doc/skip.md"]\n')
+        for n in range(1, 8):
+            self.ergon("new", "task", f"T{n}", "--tier", "sonnet")
+        for n in (1, 2):
+            # an ignored file and a file in no component form no pair
+            self.work(f"both (T-00{n})", "web/a.py", "db/a.py", "doc/skip.md", "other.txt")
+        self.work("web half (T-003)", "web/a.py")  # a pair counts across a task's commits
+        self.work("db half (T-003)", "db/a.py")
+        for n in (4, 5):
+            self.work(f"web doc (T-00{n})", "web/a.py", "doc/a.md")
+        for n in (6, 7):
+            self.work(f"db doc (T-00{n})", "db/a.py", "doc/a.md")
+        out = self.ergon("stats", "--co-change").stdout
+        rows = [l.split() for l in out.splitlines() if l.startswith("c.")]
+        # pair, tasks with both, each component's own tasks, examples. web+doc and db+doc: seen twice
+        self.assertEqual(rows, [["c.web", "c.db", "3", "5", "5", "T-001", "T-002", "T-003"]])
+        r = self.ergon("stats", "--co-change", "--epic", "E-001", check=False)
+        self.assertIn("doesn't go with", r.stderr)
+
     def test_epic_and_approver_flags(self):
         self.ergon("new", "epic", "Big")
         self.ergon("new", "task", "In", "--tier", "sonnet", "--epic", "E-001", "--touches", "web/a.py")
