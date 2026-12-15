@@ -171,12 +171,17 @@ terms = ["db"]
     def test_co_change(self):
         (self.root / "concepts.toml").write_text(
             self.MAP + '\n[[component]]\nid = "c.doc"\nconcern = "c"\nlabel = "Doc"\nfiles = ["doc/*"]\n'
-            'terms = ["doc"]\n\n[[ignore]]\nid = "skip"\nlabel = "Skip"\nfiles = ["doc/skip.md"]\n')
+            'terms = ["doc"]\n\n[[component]]\nid = "c.x"\nconcern = "c"\nlabel = "X"\n'
+            'files = ["web/shared.py"]\nterms = ["x"]\n\n[[ignore]]\nid = "skip"\nlabel = "Skip"\nfiles = ["doc/skip.md"]\n')
         for n in range(1, 8):
             self.ergon("new", "task", f"T{n}", "--tier", "sonnet")
         for n in (1, 2):
             # an ignored file and a file in no component form no pair
             self.work(f"both (T-00{n})", "web/a.py", "db/a.py", "doc/skip.md", "other.txt")
+        # web/shared.py is listed by c.web and c.x: it forms no pair, or c.x+c.db would reach 3
+        self.work("shared (T-001)", "web/shared.py")
+        self.work("shared (T-002)", "web/shared.py")
+        self.work("shared (T-003)", "web/shared.py", "db/b.py")
         self.work("web half (T-003)", "web/a.py")  # a pair counts across a task's commits
         self.work("db half (T-003)", "db/a.py")
         for n in (4, 5):

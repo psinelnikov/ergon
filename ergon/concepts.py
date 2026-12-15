@@ -1052,16 +1052,17 @@ def task_files(tasks=None):
 
 def co_change(index, cmap):
     """({component id: [task IDs]}, {(id, id): [task IDs]}) from task_files' index: the tasks whose
-    files fall in each component, and in both of a pair. A file under an [[ignore]] pattern counts
-    for no component, even when a component's files match it too. A pair is in map order. ID lists
-    are sorted."""
+    files fall in each component, and in both of a pair. A file counts for a component only when
+    exactly one component lists it. A file under an [[ignore]] pattern counts for none. A pair is in
+    map order. ID lists are sorted."""
     hit = lambda f, e: any(_config.protect_hit(f, p) for p in e["files"])
     memo = {}
 
     def owners(f):
         if f not in memo:
-            memo[f] = [] if any(hit(f, e) for e in cmap["ignore"].values()) else \
+            hits = [] if any(hit(f, e) for e in cmap["ignore"].values()) else \
                 [i for i, c in cmap["components"].items() if hit(f, c)]
+            memo[f] = hits if len(hits) == 1 else []
         return memo[f]
 
     order = list(cmap["components"])
