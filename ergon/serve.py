@@ -1583,6 +1583,7 @@ def epic_maps(proposed, tasks, epics, flagged, cmap=None):
 
 
 TM_PAD, TM_LINE, TM_HEAD, TM_IN, TM_CH = 8, 16, 22, 10, 6.6  # touch map: padding, row, header, indent, char width
+TM_LANE = 8  # touch and arch maps: the width of one lane of uses arrows
 
 
 def review_map():
@@ -1597,22 +1598,55 @@ def review_map():
     return cmap, None
 
 
+def use_links(cmap):
+    """{(a, b)}: component a uses component b, in a concepts.check_map map."""
+    return {(a, b) for a, c in cmap["components"].items() for b in c["uses"]}
+
+
+def use_arrows(links, tops, edge, lane, marks):
+    """The arrows of the uses links between the boxes in tops ({component id: top y}), and the
+    width the picture needs for them. All boxes end at x=edge. Each arrow leaves a's box, runs down
+    or up a lane right of x=lane and points back at b's box. Arrows share a lane only when their
+    spans don't overlap. marks is arch_svg's. Returns ("", 0) with no link to draw, so a picture
+    without one stays as it was."""
+    spans = sorted(((tops[a] + 8, tops[b] + 14, a, b) for a, b in links if a in tops and b in tops),
+                   key=lambda s: (abs(s[1] - s[0]), min(s[:2]), s[2], s[3]))
+    lanes, out = [], []
+    for y1, y2, a, b in spans:
+        lo, hi = sorted((y1, y2))
+        n = next((n for n, used in enumerate(lanes) if all(hi < u or lo > v for u, v in used)), len(lanes))
+        if n == len(lanes):
+            lanes.append([])
+        lanes[n].append((lo, hi))
+        m = marks.get(("uses", (a, b)))
+        out.append(f'<g class="uses{" ch-" + m if m else ""}"><title>{esc(a)} uses {esc(b)}'
+                   f'{" · " + m if m else ""}</title>'
+                   f'<path class=edge d="M{edge} {y1}H{lane + 6 + n * TM_LANE}V{y2}H{edge}" />'
+                   f'<path class=arrow d="M{edge} {y2}l6 -4v8z" />'
+                   + (f'<text class=mk x={edge + 3} y={y1 - 2}>{AR_MARK[m]}</text>' if m else "") + "</g>")
+    return "".join(out), len(lanes) * TM_LANE + 4 if lanes else 0
+
+
 def touch_map(t, cmap):
-    """t's touches: as inline SVG (concepts.touch_components): component boxes grouped under their
-    concern, each touches: entry drawn inside every component it falls in, a dashed component for
-    a `concepts:` tag no entry reaches, and a "not in the map" box for the entries in no component."""
+    """t's touches: as inline SVG (concepts.touch_components). Component boxes sit under their
+    concern, and each touches: entry is inside every component it falls in. A `concepts:` tag no
+    entry reaches gets a dashed component. Entries in no component go in a "not in the map" box.
+    Components that use any of these, directly or through others, are faded (concepts.used_by).
+    An arrow goes from each drawn component to each drawn one it uses."""
     got = _concepts.touch_components(t, cmap)
     inside = {}
     for e, cs in got["entries"]:
         for c in cs:
             inside.setdefault(c, []).append(e)
     shown = set(inside) | set(got["untouched"])
+    users = {c for c, _ in _concepts.used_by(shown, cmap)} - shown
+    shown |= users
     comps = [c for c in cmap["components"].values() if c["id"] in shown]
     concerns = [k for k in cmap["concerns"] if any(c["concern"] == k for c in comps)]
     texts = [e for e, _ in got["entries"]] + [c["id"] + "  (tagged; no touch falls in it)" for c in comps] \
         + [f'{k} · {cmap["concerns"][k]["label"]}' for k in concerns] + ["not in the map"]
     width = round(TM_PAD * 2 + TM_IN * 2 + 8 + max(len(s) for s in texts) * TM_CH)
-    o, y = [], TM_PAD
+    o, y, tops = [], TM_PAD, {}
 
     def lines(x, y, es):
         return "".join(f'<text class=entry x={x + 8} y={y + TM_HEAD + n * TM_LINE + 11}>{esc(e)}</text>'
@@ -1627,9 +1661,12 @@ def touch_map(t, cmap):
             unreached = c["id"] in got["untouched"]
             h = TM_HEAD + TM_LINE * len(es) + 4
             x, w = TM_PAD + TM_IN, width - 2 * (TM_PAD + TM_IN)
-            parts.append(f'<g class="comp{" untouched" if unreached else ""}">'
+            tops[c["id"]] = y
+            cls = " untouched" if unreached else " user" if c["id"] in users else ""
+            parts.append(f'<g class="comp{cls}">'
                          f'<title>{esc(c["id"] + (" · " + c["label"] if c["label"] else ""))}'
-                         f'{" · tagged, but no touches: entry falls in it" if unreached else ""}</title>'
+                         f'{" · tagged, but no touches: entry falls in it" if unreached else ""}'
+                         f'{" · not changed, but uses what is" if c["id"] in users else ""}</title>'
                          f'<rect x={x} y={y} width={w} height={h} rx=5 />'
                          f'<text class=cid x={x + 8} y={y + 15}>{esc(c["id"])}'
                          + (' <tspan class=warn>(tagged; no touch falls in it)</tspan>' if unreached else "")
@@ -1648,6 +1685,9 @@ def touch_map(t, cmap):
                  f'<text class=chead x={TM_PAD + 8} y={y + 15}>not in the map</text>{lines(TM_PAD, y, got["outside"])}</g>')
         y += h + 8
     height = y - 8 + TM_PAD
+    arrows, room = use_arrows(use_links(cmap), tops, width - TM_PAD - TM_IN, width - TM_PAD, {})
+    o.append(arrows)
+    width += room
     return (f'<svg class=touchmap viewBox="0 0 {width} {height}" width="{width}" height="{height}" role=img '
             f'aria-label="where the touches of {esc(t["id"])} fall in the concept map">' + "".join(o) + "</svg>")
 
@@ -1660,7 +1700,9 @@ def arch_svg(raw, marks, side, eid):
     (concepts.toml shape) through concepts.check_map, so only well-formed entries are drawn;
     component boxes under their concern. marks maps ("concern"|"component", id) to added,
     removed or changed: a marked entry gets its sign and class, and a marked component lists its
-    files; an unmarked one is its id only, so the change stands out in a big map."""
+    files; an unmarked one is its id only, so the change stands out in a big map.
+    An arrow goes from each component to each one it uses. marks holds an arrow's mark under
+    the key "uses" and the pair of ids."""
     cmap = _concepts.check_map(raw)[0]
     comps = list(cmap["components"].values())
     concerns = list(cmap["concerns"].values())
@@ -1672,12 +1714,13 @@ def arch_svg(raw, marks, side, eid):
     texts = [f"~ {c['id']} \u00b7 {c['label']}" for c in comps] + ["   " + f for c in comps for f in c["files"]] \
         + [f"~ {k['id']} \u00b7 {k['label']}" for k in concerns] + [f"{side} (no component)"]
     width = round(TM_PAD * 2 + TM_IN * 2 + 8 + max(len(s) for s in texts) * TM_CH)
-    o, y = [], TM_PAD
+    o, y, tops = [], TM_PAD, {}
     for k in concerns:
         top = y
         y += TM_HEAD
         parts = []
         for c in (c for c in comps if c["concern"] == k["id"]):
+            tops[c["id"]] = y
             m, mk = sign("component", c["id"])
             files = c["files"] if m else []
             h = 20 + TM_LINE * len(files) + (4 if files else 0)
@@ -1704,6 +1747,9 @@ def arch_svg(raw, marks, side, eid):
         o.append(f'<text class=clabel x={TM_PAD} y={y + 12}>{esc(side)} (no component)</text>')
         y += 24
     height = y - 8 + TM_PAD
+    arrows, room = use_arrows(use_links(cmap), tops, width - TM_PAD - TM_IN, width - TM_PAD, marks)
+    o.append(arrows)
+    width += room
     return (f'<svg class=archmap viewBox="0 0 {width} {height}" width="{width}" height="{height}" role=img '
             f'aria-label="{esc(eid)} architecture {esc(side)}">' + "".join(o) + "</svg>")
 
@@ -1725,6 +1771,9 @@ def arch_block(eid, e, tasks):
         out.append(f'<p class="muted arch">no architecture change planned <span class=muted>({when})</span></p>')
         return "".join(out)
     marks = {(kind, i): m for kind in ("concern", "component") for m, ids in diff.get(kind, {}).items() for i in ids}
+    old, new = (use_links(_concepts.check_map(d.get(k))[0]) for k in ("before", "after"))
+    marks.update({("uses", x): "added" for x in new - old})
+    marks.update({("uses", x): "removed" for x in old - new})
     before = {k: m for k, m in marks.items() if m != "added"}
     after = {k: m for k, m in marks.items() if m != "removed"}
     ign = diff.get("ignore")
@@ -1733,6 +1782,7 @@ def arch_block(eid, e, tasks):
                f'<figure><figcaption>after</figcaption>{arch_svg(d["after"], after, "after", eid)}</figure></div>'
                '<p class=legend><b>+</b> added <b>\u2212</b> removed <b>~</b> changed; a marked component lists its '
                'files, hover any for its label and files'
+               + ("; an arrow points from a component to one it uses" if old | new else "")
                + (". [[ignore]] entries " + esc("; ".join(f"{m} {', '.join(ids)}" for m, ids in ign.items() if ids))
                   if ign else "")
                + (f". {when}" if not stale else "") + ".</p>")

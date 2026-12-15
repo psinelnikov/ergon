@@ -1385,6 +1385,31 @@ class TestTouchMap(unittest.TestCase):
         self.assertIn("<span class=muted>no touches: nothing to place on the map</span>", card)
 
 
+    def test_uses_arrows_and_faded_users(self):
+        # T-695: a task touching model.digest's file shows an arrow from a faded approval.stamp box
+        comp = '[[component]]\nid = "{}"\nconcern = "ui"\nfiles = ["{}"]\nterms = ["t"]\n{}'
+        text = '[[concern]]\nid = "ui"\nlabel = "l"\n' + "".join(comp.format(*c) for c in (
+            ("model.digest", "digest.py", ""), ("approval.stamp", "stamp.py", 'uses = ["model.digest"]\n'),
+            ("cli.approve", "approve.py", 'uses = ["approval.stamp"]\n'), ("apart", "apart.py", "")))
+        self.map.write_text(text)
+        t = dict(self.task, touches=["digest.py"], concepts=[])
+        card = self.card(t)
+        svg = re.search(r"<svg class=touchmap.*?</svg>", card, re.S)[0]
+        self.assertRegex(svg, r'<g class="comp"><title>model\.digest</title>')
+        for user in ("approval.stamp", "cli.approve"):  # direct, and through a chain
+            self.assertRegex(svg, rf'<g class="comp user"><title>{re.escape(user)} · not changed, but uses what is</title>')
+        self.assertNotIn(">apart<", svg)
+        self.assertCountEqual(re.findall(r'<g class="uses"><title>([^<]*)</title>', svg),
+                         ["approval.stamp uses model.digest", "cli.approve uses approval.stamp"])
+        self.assertEqual(card, self.card(t))  # the same input gives the same SVG
+        # without uses: no arrow and no lane
+        self.map.write_text(re.sub(r"uses = .*\n", "", text))
+        plain = re.search(r"<svg class=touchmap.*?</svg>", self.card(t), re.S)[0]
+        self.assertNotIn("uses", plain)
+        self.assertNotIn("class=arrow", plain)
+        width = lambda s: int(re.search(r'width="(\d+)"', s)[1])
+        self.assertLess(width(plain), width(svg))
+
     def dep_tasks(self):
         # T-009 changes three components, T-010 (hostile title) waits on it and on done T-001
         a = dict(self.task, epic="E-001", touches=["ergon/serve.py", "ergon/serve.css", "ergon/concepts.py"])
@@ -1523,6 +1548,22 @@ class TestArch(unittest.TestCase):
                          {("component", "a"): "changed"}, "after", 'E-<b>"1')
         self.assertIn('aria-label="E-&lt;b&gt;&quot;1 architecture after"', svg)
         self.assertNotIn("<script>", svg)
+
+    def test_uses_links_marked_added_and_removed(self):
+        before, after = json.loads(json.dumps(ARCH_BEFORE)), json.loads(json.dumps(ARCH_AFTER))
+        before["component"][0]["uses"] = ["plan.tags", "ui.old"]  # ui.board
+        after["component"][0]["uses"] = ["plan.tags"]
+        after["component"][1]["uses"] = ["ui.board"]  # ui.arch
+        self.write(before, after)
+        h = self.block()
+        old, new = re.findall(r"<svg class=archmap.*?</svg>", h, re.S)
+        arrows = lambda s: re.findall(r'<g class="(uses[^"]*)"><title>([^<]*)</title>', s)
+        self.assertCountEqual(arrows(old), [("uses", "ui.board uses plan.tags"),
+                                            ("uses ch-removed", "ui.board uses ui.old · removed")])
+        self.assertCountEqual(arrows(new), [("uses", "ui.board uses plan.tags"),
+                                            ("uses ch-added", "ui.arch uses ui.board · added")])
+        self.assertIn("an arrow points from a component to one it uses", h)
+        self.assertEqual(h, self.block())
 
     def test_missing_file(self):
         h = self.block()
