@@ -1,4 +1,5 @@
 """Preparing a task's worktree and running its headless worker."""
+import builtins
 import datetime
 import json
 import os
@@ -29,6 +30,15 @@ from . import questions as _questions
 from . import repro as _repro
 from . import shared as _shared
 from . import tasks as _tasks
+
+
+def print(*args, sep=" ", end="\n", file=None, flush=False):
+    """builtins.print, with the text and `end` in one write.
+
+    Worker threads and the main thread write progress lines at the same time. builtins.print writes
+    `end` on its own, so another line can get in before it. Invariant: one call, one write.
+    claims, prep and learn use this function too."""
+    builtins.print(sep.join(map(str, args)) + end, end="", file=file, flush=flush)
 
 
 def add_note(t, note, who="dispatch"):
