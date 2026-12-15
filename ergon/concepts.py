@@ -991,6 +991,12 @@ def touch_components(t, cmap):
             "untouched": [c for c in tags(t, cmap) if c not in reached]}
 
 
+def components_of(t, cmap):
+    """t's components: its tags that are in the map, then those its touches: fall in. No duplicates."""
+    reached = (c for _, comps in touch_components(t, cmap)["entries"] for c in comps)
+    return list(dict.fromkeys([*tags(t, cmap), *reached]))
+
+
 def fn_notes(t, cmap, short=False):
     """The function-level entries of t that count as their whole file, one line each: fn_problem's
     message, or fn_reason's with short."""

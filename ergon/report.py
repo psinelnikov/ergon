@@ -17,6 +17,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import concepts as _concepts
 from . import config as _config
 from . import gitops as _gitops
 from . import history as _history
@@ -75,15 +76,18 @@ def _tokens(n):
     return f"{n / 1e6:.2f}M" if n >= 1e6 else f"{n / 1e3:.0f}K" if n >= 1e3 else f"{n:.0f}"
 
 
-def aggregate_stats(runs_dir, tasks, since=None, epic=None, until=None):
+def aggregate_stats(runs_dir, tasks, since=None, epic=None, until=None, groups=None):
     """Per-tier numbers from the dispatch logs in runs_dir, joined with tasks (id -> meta).
     since / until: 'YYYY-MM-DD' (runs started that day or later / that day or earlier); epic: only that epic's tasks.
-    Returns {"breakdown": {runs, cost} of the epic breakdown logs in runs_dir/breakdown/, "tiers": {tier: {runs, done, blocked, timeouts, cost, cache_read (summed tokens)}}, "repeat": {id: blocked
+    Returns {"breakdown": {runs, cost} of the epic breakdown logs in runs_dir/breakdown/, "tiers": {tier: {runs, done, blocked, fixes, timeouts, cost, cache_read (summed tokens)}}, "repeat": {id: blocked
     count} for tasks blocked more than once, "skipped": logs that were unreadable, not JSON
     (and not a timeout), whose task is gone, or misnamed but shaped like a worker log}. Any other JSON in
-    runs_dir whose name isn't a run log's (e.g. dispatch.json) isn't a log and is ignored. A reviewer's log (<ID>-<time>-review[N].json) and
-    a fix round's worker log (<ID>-<time>-fix<N>.json) add their cost to the task's tier but
+    groups: task -> the row keys its runs count under, instead of its tier; "tiers" is then keyed by those. A run
+    counts in full under each key, but once in "repeat" and "skipped". "fixes" counts the fix round logs.
+    Any other JSON in runs_dir whose name isn't a run log's (e.g. dispatch.json) isn't a log and is ignored. A reviewer's log (<ID>-<time>-review[N].json) and
+    a fix round's worker log (<ID>-<time>-fix<N>.json) add their cost to the task's row but
     aren't runs, and neither is a usage-limit stop (limits.stop) or a call that never reached the API (limits.unreachable). A run that ended `RESULT: asking` is a run, neither done nor blocked. Never raises on a bad log."""
+    groups = groups or (lambda t: [t.get("tier") or "?"])
     tiers, per_task, skipped = {}, {}, 0
     for log in sorted(Path(runs_dir).glob("*.json")):
         m = RUN_LOG.match(log.name)
@@ -99,14 +103,25 @@ def aggregate_stats(runs_dir, tasks, since=None, epic=None, until=None):
         day = f"{m['date']}-{m['m']}-{m['d']}"
         if (since and day < since) or (until and day > until):
             continue
-        tier_row = lambda: tiers.setdefault(t.get("tier") or "?", {"runs": 0, "done": 0, "blocked": 0,
-                                                                "timeouts": 0, "cost": 0.0, "cache_read": 0})
+        def rows():
+            return [tiers.setdefault(k, {"runs": 0, "done": 0, "blocked": 0, "fixes": 0,
+                                         "timeouts": 0, "cost": 0.0, "cache_read": 0}) for k in groups(t)]
+
+        def add(**n):
+            for row in rows():
+                for k, v in n.items():
+                    row[k] += v
         if re.search(r"-(review\d*|fix\d+)$", log.stem):
+            fix = bool(re.search(r"-fix\d+$", log.stem))
             try:
                 d = json.loads(log.read_text())
-                tier_row()["cost"] += float(d.get("total_cost_usd") or 0) if isinstance(d, dict) else 0
+                if isinstance(d, dict):
+                    fix = fix and not (_limits.stop(d) or _limits.unreachable(d))
+                    add(cost=float(d.get("total_cost_usd") or 0))
             except (OSError, ValueError, TypeError):
                 pass
+            if fix:
+                add(fixes=1)
             continue
         err = log.with_suffix(".err")
         try:
@@ -123,18 +138,14 @@ def aggregate_stats(runs_dir, tasks, since=None, epic=None, until=None):
                 continue
             d = {}
         if _limits.stop(d) or _limits.unreachable(d):  # a usage-limit stop or an API outage: not a run, neither blocked nor done; it was retried
-            tier_row()["cost"] += float(d.get("total_cost_usd") or 0)
+            add(cost=float(d.get("total_cost_usd") or 0))
             continue
         text = d.get("result") or ""
         found = re.findall(r"^\W*RESULT:\s*(done|blocked|asking)\b", text, re.M)
         verdict = "blocked" if d.get("is_error") or not found else found[-1]
-        row = tier_row()
-        row["runs"] += 1
+        add(runs=1, timeouts=timed_out, cost=float(d.get("total_cost_usd") or 0), cache_read=_cache_read(d))
         if verdict != "asking":  # a question parks the task; it isn't a block
-            row[verdict] += 1
-        row["timeouts"] += timed_out
-        row["cost"] += float(d.get("total_cost_usd") or 0)
-        row["cache_read"] += _cache_read(d)
+            add(**{verdict: 1})
         if verdict == "blocked":
             per_task[t["id"]] = per_task.get(t["id"], 0) + 1
     return {"tiers": tiers, "skipped": skipped, "breakdown": _breakdown_totals(runs_dir, since, until, epic),
@@ -142,8 +153,56 @@ def aggregate_stats(runs_dir, tasks, since=None, epic=None, until=None):
             "repeat": {k: v for k, v in sorted(per_task.items()) if v > 1}}
 
 
+NOT_IN_MAP = "not in the map"
+
+
+def tier_raises(rows, since=None):
+    """{task id: how many times its tier went up}, from history rows in order. A raise is an
+    escalation, or an approval at a higher tier after a re-plan. Relies on every tier change leaving a `created`, `approved`
+    (tier) or `escalated` (to) row. With since, only raises on rows of that day or later count."""
+    rank, last, out = {t: i for i, t in enumerate(_tasks.TIERS)}, {}, {}
+    for r in rows:
+        key = {"created": "tier", "approved": "tier", "escalated": "to"}.get(r.get("event"))
+        tid, tier = r.get("task"), r.get(key) if key else None
+        if not tid or tier not in rank:
+            continue
+        if tid in last and rank[tier] > rank[last[tid]] and not (since and str(r.get("at") or "")[:10] < since):
+            out[tid] = out.get(tid, 0) + 1
+        last[tid] = tier
+    return out
+
+
+def component_stats(args, tasks):
+    """`ergon stats --by component`. --since narrows the runs and tier raises, --epic narrows everything.
+    A task counts in full under each of its components, so the rows don't add up to a total."""
+    cmap = _concepts.load("ergon stats")
+    keys = {tid: _concepts.components_of(t, cmap) or [NOT_IN_MAP] for tid, t in tasks.items()}
+    r = aggregate_stats(_config.RUNS, tasks, since=args.since, epic=args.epic, groups=lambda t: keys[t["id"]])
+    raises = tier_raises(_history.read(), since=args.since)
+    w = max(len(k) for k in [*cmap["components"], NOT_IN_MAP, "component"]) + 2
+    print(f"{'component':<{w}}{'tasks':>6}{'bugfix%':>9}{'runs':>6}{'blocked%':>10}{'fixes':>7}{'cost':>10}"
+          f"{'mean':>9}{'tier':>8}{'raises':>8}")
+    pc = lambda n, d: f"{100 * n / d:.0f}%" if d else "-"
+    for key in [*cmap["components"], NOT_IN_MAP]:
+        mine = [t for tid, t in tasks.items() if key in keys[tid] and (not args.epic or t.get("epic") == args.epic)]
+        row = r["tiers"].get(key) or {"runs": 0, "blocked": 0, "fixes": 0, "cost": 0.0}
+        ended = sorted((t.get("tier") for t in mine if t.get("status") == "done" and t.get("tier") in _tasks.TIERS),
+                       key=_tasks.TIERS.index)
+        print(f"{key:<{w}}{len(mine):>6}{pc(sum(t.get('category') == 'bugfix' for t in mine), len(mine)):>9}"
+              f"{row['runs']:>6}{pc(row['blocked'], row['runs']):>10}{row['fixes']:>7}{'$%.2f' % row['cost']:>10}"
+              f"{('$%.2f' % (row['cost'] / row['runs'])) if row['runs'] else '-':>9}"
+              f"{ended[(len(ended) - 1) // 2] if ended else '-':>8}{sum(raises.get(t['id'], 0) for t in mine):>8}")
+    print("\nA task counts under each of its components. tier: the median tier of its done tasks.")
+    if r["skipped"]:
+        print(f"\nskipped {r['skipped']} unreadable or unmatched log(s)")
+
+
 def stats(args):
     tasks = _tasks.load(_config.ITEMS)
+    if args.by:
+        if args.approver or args.approvers:
+            raise SystemExit("ergon stats: --by doesn't go with --approver or --approvers")
+        return component_stats(args, tasks)
     r = aggregate_stats(_config.RUNS, tasks, since=args.since, epic=args.epic)
     per, measured = _limits.rate()  # percentage points of the 5-hour limit per $, once dispatch has measured it
     print(f"{'tier':<8}{'runs':>5}{'done':>6}{'blocked':>8}{'block%':>8}{'cost':>10}{'mean':>9}{'timeouts':>9}{'cache/run':>11}"
