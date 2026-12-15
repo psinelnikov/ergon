@@ -7,6 +7,7 @@ import sys
 import time
 
 from . import budget as _budget
+from . import concepts as _concepts
 from . import config as _config
 from . import gates as _gates
 from . import gitops as _gitops
@@ -84,7 +85,7 @@ as `proposed` tasks in {eid} with `source: breakdown {eid}`. A human approves ea
 The epic's brief ({path}), without its `## Notes`:
 
 {brief}
-{rules}{policies}{protect}{companions}
+{rules}{policies}{protect}{companions}{uses}
 {existing}
 
 First check the brief's `## Why` and `## When it's done`. If either is empty (no heading, or nothing but
@@ -186,6 +187,20 @@ def protect_text():
                       + "\n" for pr in _config.PROTECT))
 
 
+def uses_text():
+    """The concept map's `uses` links, for the agent to set `depends:` from; '' with no map or no links."""
+    if not _config.CONCEPTS:
+        return ""
+    cmap, _ = _concepts.read_map()  # never raises; its `uses` name only components in the map
+    rows = [f"- {c['id']} uses {', '.join(c['uses'])}\n" for c in cmap["components"].values() if c["uses"]]
+    if not rows:
+        return ""
+    return (f"\nThe concept map ({_config.CONCEPTS.relative_to(_config.HOME)}) lists each component's files. "
+            "Some components use others.\nWhen one task's components use another task's components, give the first "
+            "a `depends:` on the second,\nunless the brief gives a reason not to. Write the second task's block first, "
+            "or name its existing T-NNN.\n" + "".join(rows))
+
+
 def existing_text(eid, tasks):
     """The tasks a breakdown must not repeat: the epic's own (any status), then every other open task."""
     def row(t):
@@ -212,7 +227,7 @@ def breakdown_prompt(e, tasks):
         rules=f"\nThe project's worker rules, which every task's worker follows:\n\n{rules}\n" if rules else "",
         policies=_prompts.REVIEW_POLICIES.format(policies=pol).replace("Do not raise a finding one of them settles",
                                                                 "Don't propose a task one of them rules out") if pol else "",
-        protect=protect_text(), companions=f"\nCompanion repos:\n{comps}" if comps else "",
+        protect=protect_text(), companions=f"\nCompanion repos:\n{comps}" if comps else "", uses=uses_text(),
         existing=existing_text(e["id"], tasks), max=BREAKDOWN_MAX, title_max=BLOCK_TITLE_MAX,
         rule=_prompts.SMALLEST_RULE, block=BLOCK_FORMAT)
 

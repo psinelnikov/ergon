@@ -237,6 +237,169 @@ class TestRelated(ConceptProject):
         self.assertIn("no such task: T-999", r.stderr)
 
 
+USES_MAP = MAP.replace('id = "approval.stamp"\n', 'id = "approval.stamp"\nuses = ["model.digest"]\n') + """\
+
+[[component]]
+id = "model.digest"
+concern = "approval"
+files = ["ergon/model.py"]
+terms = ["digest"]
+"""
+
+USED_HEAD = "COMPONENTS THAT USE WHAT IT CHANGES"
+
+
+class TestUses(unittest.TestCase):
+    def check(self, text):
+        return C.check_map(_config.mini_toml(text))
+
+    def test_an_unknown_id_and_a_self_link_fail(self):
+        cmap, errs = self.check(USES_MAP.replace('["model.digest"]', '["approval.stamp", "made.up", "ui.board"]'))
+        self.assertEqual(errs, ["[[component]] (approval.stamp): uses names itself",
+                                "[[component]] (approval.stamp): uses 'made.up' isn't a [[component]] id"])
+        self.assertEqual(cmap["components"]["approval.stamp"]["uses"], ["ui.board"])
+        _, errs = self.check(USES_MAP.replace('["model.digest"]', '"model.digest"'))
+        self.assertIn("[[component]] #2 (approval.stamp): uses must be a list of strings", errs)
+
+    def test_used_by_follows_a_chain_once_each(self):
+        cmap, errs = self.check(USES_MAP.replace('id = "ui.board"\n',
+                                                 'id = "ui.board"\nuses = ["approval.stamp", "model.digest"]\n')
+                                .replace('id = "approval.guard"\n', 'id = "approval.guard"\nuses = ["ui.board"]\n'))
+        self.assertEqual(errs, [])
+        self.assertEqual(C.used_by(["model.digest"], cmap),
+                         [("approval.stamp", ["approval.stamp", "model.digest"]),
+                          ("ui.board", ["ui.board", "model.digest"]),
+                          ("approval.guard", ["approval.guard", "ui.board", "model.digest"])])
+
+    def test_a_cycle_lists_each_once_and_ends(self):
+        cmap, errs = self.check(USES_MAP.replace('id = "model.digest"\n',
+                                                 'id = "model.digest"\nuses = ["approval.stamp"]\n'))
+        self.assertEqual(errs, [])
+        self.assertEqual(C.used_by(["model.digest"], cmap),
+                         [("approval.stamp", ["approval.stamp", "model.digest"]),
+                          ("model.digest", ["model.digest", "approval.stamp", "model.digest"])])
+
+
+class TestRelatedUses(ConceptProject):
+    def test_a_touched_file_lists_the_components_that_use_it(self):
+        (self.root / "concepts.toml").write_text(USES_MAP)
+        set_field(self.task_file("T-006"), "touches", "[ergon/model.py]")
+        out = self.ergon("related", "T-006").stdout
+        self.assertIn(f"{USED_HEAD}\n  approval.stamp  (approval.stamp uses model.digest)\n", out)
+        # an untagged task still has its touches
+        set_field(self.task_file("T-006"), "concepts", "[]")
+        out = self.ergon("related", "T-006").stdout
+        self.assertIn("no concepts:", out)
+        self.assertIn(f"{USED_HEAD}\n  approval.stamp  (approval.stamp uses model.digest)\n", out)
+
+    def test_tags_count_and_nothing_using_them_says_none(self):
+        (self.root / "concepts.toml").write_text(USES_MAP)
+        set_field(self.task_file("T-006"), "concepts", "[model.digest]")
+        self.assertIn("approval.stamp uses model.digest", self.ergon("related", "T-006").stdout)
+        set_field(self.task_file("T-006"), "concepts", "[ui.board]")
+        self.assertIn(f"{USED_HEAD}\n  none\n", self.ergon("related", "T-006").stdout)
+
+    def test_a_map_without_uses_has_no_list(self):
+        set_field(self.task_file("T-001"), "touches", "[ergon/gates.py]")
+        self.assertNotIn(USED_HEAD, self.ergon("related", "T-001").stdout)
+
+
+LINK_MAP = """\
+[[concern]]
+id = "c"
+
+[[component]]
+id = "lib"
+concern = "c"
+files = ["lib.py"]
+fns = ["alpha", "beta"]
+terms = ["lib"]
+
+[[component]]
+id = "user"
+concern = "c"
+files = ["user.py"]
+terms = ["user"]
+uses = ["lib::alpha"]
+
+[[component]]
+id = "other"
+concern = "c"
+files = ["other.py"]
+terms = ["other"]
+uses = ["user"]
+"""
+
+
+class TestFunctionLinks(ConceptProject):
+    """T-716: `uses` may name one function. Invariant: a link the code can't confirm is wide."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "lib.py").write_text("def alpha(): pass\ndef beta(): pass\n")
+        (self.root / "user.py").write_text("from lib import alpha\ndef go(): alpha()\n")
+        (self.root / "other.py").write_text("def x(): pass\n")
+        self.map(LINK_MAP)
+        patch = mock.patch.object(_config, "REPO", self.root, create=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def map(self, text):
+        (self.root / "concepts.toml").write_text(text)
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "links", cwd=self.root)
+
+    def links(self):
+        cmap, errs = C.check_map(_config.mini_toml((self.root / "concepts.toml").read_text()))
+        self.assertEqual(errs, [])
+        return cmap
+
+    def test_function_links_parse_and_bad_names_fail(self):
+        cmap = self.links()
+        self.assertEqual(cmap["components"]["user"]["links"], {"lib": {"alpha"}})
+        self.assertEqual(cmap["components"]["user"]["uses"], ["lib"])
+        _, errs = C.check_map(_config.mini_toml(LINK_MAP.replace("lib::alpha", "lib::a b")))
+        self.assertEqual(errs, ["[[component]] (user): uses 'lib::a b': 'a b' isn't a function name"])
+
+    def test_used_by_narrows_the_first_link_only(self):
+        cmap = self.links()
+        links = {"user": {"lib": {"alpha"}}}
+        self.assertEqual([c for c, _ in C.used_by(["lib"], cmap, {"lib": {"beta"}}, links)], [])
+        self.assertEqual([c for c, _ in C.used_by(["lib"], cmap, {"lib": {"alpha"}}, links)], ["user", "other"])
+
+    def test_a_confirmed_link_stays_narrow_and_check_is_quiet(self):
+        links, problems = C.link_check(self.links(), C.tracked_files())
+        self.assertEqual((links["user"], problems), ({"lib": {"alpha"}}, []))
+        self.assertNotIn("component user", self.ergon("check").stdout)
+
+    def test_missing_target_unused_link_and_undeclared_use_widen(self):
+        cmap = self.links()
+        cmap["components"]["user"]["links"] = {"lib": {"gone"}}
+        links, problems = C.link_check(cmap, C.tracked_files())
+        self.assertEqual(links["user"], {"lib": None})
+        self.assertIn("component user: uses lib::gone: missing target: lib's fns don't list it", problems)
+        self.assertTrue(any("undeclared direct use of alpha" in p for p in problems))
+        (self.root / "user.py").write_text("def go(): pass\n")
+        sh("git", "commit", "-qam", "drop use", cwd=self.root)
+        links, problems = C.link_check(self.links(), C.tracked_files())
+        self.assertEqual(links["user"], {"lib": None})
+        self.assertEqual(problems, ["component user: uses lib::alpha: unused link: no code of user refers to it"])
+        self.assertIn("unused link", self.ergon("check").stdout)
+
+    def test_related_names_direct_users_and_counts_the_indirect(self):
+        (self.root / "user.py").write_text("from lib import beta\ndef go(): beta()\n")
+        self.map(LINK_MAP.replace('uses = ["lib::alpha"]', 'uses = ["lib::beta"]'))
+        set_field(self.task_file("T-006"), "touches", "[lib.py/::alpha]")
+        out = self.ergon("related", "T-006").stdout
+        self.assertNotIn("user uses lib", out)   # the link names beta, and alpha changes
+        (self.root / "user.py").write_text("from lib import alpha\ndef go(): alpha()\n")
+        self.map(LINK_MAP)
+        out = self.ergon("related", "T-006").stdout
+        self.assertIn("  user  (user uses lib::alpha)\n", out)
+        self.assertIn("  indirectly, through other components (1): other\n", out)
+
+
+
 class TestRelatedFiles(ConceptProject):
     """T-282: the files a task's commits on main changed, and done tasks ranked by file overlap
     weighted by each file's rarity. T-001 and T-004 (done) share a rare file, T-006 (done) shares

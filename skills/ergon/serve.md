@@ -20,6 +20,12 @@ tasks it relates to), `/runs/NAME` (one raw file from `<state>/runs/`). It only 
 HEAD, writes nothing, runs no git and launches no claude. Task text is escaped; the Host header must
 be `localhost` or an IP literal.
 
+The change picture on a `/review` card shows where a task's `touches:` fall in the concept map.
+The architecture picture shows the epic's planned map before and after. In both, an arrow goes from
+a component to each drawn one it `uses`. The change picture also draws, faded, the components that
+use the changed ones, directly or through others. The architecture picture marks an arrow added or
+removed.
+
 `/t/T-NNN`, `/e/E-NNN` and `/review` draw the newest `ergon diagram` file, marked stale after
 the brief changes. With no file, a proposed task or a proposed or open epic names the command.
 

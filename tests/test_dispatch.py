@@ -224,6 +224,16 @@ class TestDispatchLines(unittest.TestCase):
         self.assertEqual([w for w in writes if w], ["  doing    T-003\n"])
 
 
+    def test_the_other_worker_thread_modules_write_a_line_in_one_write(self):
+        """T-717: worker, claims, prep and learn print a line with its newline in one write."""
+        from ergon import claims, learn, prep, worker
+        for mod in (worker, claims, prep, learn):
+            writes = []
+            out = types.SimpleNamespace(write=writes.append, flush=lambda: None)
+            mod.print("a", "b", file=out, flush=True)
+            self.assertEqual([w for w in writes if w], ["a b\n"], mod.__name__)
+
+
 class TestDispatch(DispatchProject):
     def test_dispatch_lands_on_both_sides(self):
         self.ergon("new", "task", "Private only", "--tier", "haiku")
