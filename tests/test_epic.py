@@ -925,8 +925,12 @@ class TestBreakdown(DispatchProject):
         fake = Path(self.tmp.name) / "bin" / "claude"
         fake.write_text(f"#!{sys.executable}\nimport os, time\n"
                         f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+        # T-718: a suite started in the background (`cmd &` in a non-interactive shell) has SIGINT
+        # ignored, and Python keeps an inherited ignore. ergon then never sees the Ctrl-C, the fake
+        # claude sleeps its 60 s, and ergon exits 1 with an empty stderr. Reset SIGINT in the child.
         p = subprocess.Popen([sys.executable, str(ERGON), "breakdown", "E-001"], cwd=self.root, env=self.env,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         # T-431: generous bounds, as the suite can run beside another busy one; the waits end as soon as
         # the fake claude has started or ergon has exited, so a fast machine pays nothing for them
         deadline = time.monotonic() + 60
