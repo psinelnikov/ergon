@@ -4,6 +4,8 @@
 Workers also lack verified guard enforcement, agent detection and sandbox parity.
 An unsupported verdict means dispatch lacks evidence to rely on that guarantee.
 
+The [T-740 follow-up](isolation.md) records the trusted guard, linked worktree, terminal, and network probes.
+
 ## Conditions
 
 On 2026-12-15 I ran Codex CLI 0.177.4 on macOS 27.2.1 arm64 with Git 2.54.0.
