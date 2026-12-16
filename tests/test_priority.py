@@ -161,6 +161,8 @@ class TestPriorityOrder(Project):
         r = self.ergon("dispatch", "--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr[-400:])
         self.assertIn("T-001", self.order("dispatch", "--dry-run"))
+        self.assertIn("skipped  T-002  unknown worker tier 'Sonnet'", r.stdout)
+        self.assertIn("['easy', 'medium', 'hard']", r.stdout)
 
     def test_ungraded_keeps_old_order_within_tier_and_cheaper_tiers_first(self):
         for title, tier in (("O", "hard"), ("S1", "medium"), ("H1", "easy"), ("S2", "medium"), ("H2", "easy")):

@@ -544,7 +544,10 @@ def run_dispatch(args):
                                     f"{_usage_limit.limit_step_text(lim[1])}; a dispatch at or after then resumes it")
                 continue
             skipped.pop(t["id"], None)
-            if t["tier"] == "human":
+            if t.get("tier") == "human":
+                continue
+            if t.get("tier") not in _config.WORKER_TIERS:
+                skipped[t["id"]] = f"unknown worker tier {t.get('tier')!r}. Use one of {_config.WORKER_TIERS}"
                 continue
             why = apr.problem(t) if apr else None
             if why:
