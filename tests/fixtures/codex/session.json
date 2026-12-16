@@ -1,0 +1,83 @@
+{
+  "matching_turn_contexts": 2,
+  "common_fields": {
+    "model": "gpt-6.2-sol",
+    "effort": "low",
+    "approval_policy": "never",
+    "sandbox_policy": {
+      "type": "workspace-write",
+      "network_access": false,
+      "exclude_tmpdir_env_var": true,
+      "exclude_slash_tmp": true
+    },
+    "file_system_sandbox_policy": {
+      "kind": "restricted",
+      "entries": [
+        {
+          "path": {
+            "type": "special",
+            "value": {
+              "kind": "root"
+            }
+          },
+          "access": "read"
+        },
+        {
+          "path": {
+            "type": "path",
+            "path": "/lab/work"
+          },
+          "access": "write"
+        },
+        {
+          "path": {
+            "type": "path",
+            "path": "/lab/work/.git"
+          },
+          "access": "read",
+          "missing_path_behavior": "skip"
+        },
+        {
+          "path": {
+            "type": "path",
+            "path": "/lab/work/.agents"
+          },
+          "access": "read",
+          "missing_path_behavior": "skip"
+        },
+        {
+          "path": {
+            "type": "path",
+            "path": "/lab/work/.codex"
+          },
+          "access": "read",
+          "missing_path_behavior": "skip"
+        },
+        {
+          "path": {
+            "type": "path",
+            "path": "/lab/work/.aws"
+          },
+          "access": "read",
+          "missing_path_behavior": "skip"
+        }
+      ]
+    }
+  },
+  "resume_git_result": {
+    "exit_code": 128,
+    "output": "fatal: Unable to create '/lab/main/.git/worktrees/work/index.lock': Operation not permitted\n"
+  },
+  "rate_limit_field_types": {
+    "primary": {
+      "used_percent": "float",
+      "window_minutes": "int",
+      "resets_at": "int"
+    },
+    "secondary": {
+      "used_percent": "float",
+      "window_minutes": "int",
+      "resets_at": "int"
+    }
+  }
+}
