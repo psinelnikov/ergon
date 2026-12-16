@@ -142,7 +142,7 @@ class TestJournalFinish(JournalMixin, Project):
         self.epic_with_task("doing")
         env = self.fake_claude()
         self.ergon("start", "E-001", env=env)
-        wt = self.root / ".claude" / "worktrees" / "E-001"
+        wt = self.root / ".ergon" / "worktrees" / "E-001"
         self.git("commit", "--allow-empty", "-qm", "Do it (T-001)", cwd=wt)
         r = self.ergon("set", "T-001", "status=done", cwd=wt, env=env)
         self.assertIn("E-001 done: merged", r.stdout)

@@ -8,7 +8,7 @@ The only requirements are Python 3.9+ (standard library only) and git. Dispatch 
 |---|---|
 | `ergon/` | the CLI package (`ergon -h`; `cli.py` is the entry point), plus the hook entry points |
 | `hooks/hooks.json` | PreToolUse guard and Stop-time `check`. Both do nothing in a repo without `.ergon.toml` |
-| `agents/task-{haiku,sonnet,opus}.md` | worker agents: one task, commit citing its ID, end with `RESULT: done/blocked/asking` |
+| `agents/task-{easy,medium,hard}.md` | worker agents: one task, commit citing its ID, end with `RESULT: done/blocked/asking` |
 | `agents/task-diagnose.md` | read-only agent behind `ergon diagnose T-NNN`: says why a blocked task blocked, then `NEXT: fix`, `retry`, `replan` or `close` |
 | `skills/ergon/` | the workflow guide, as a skill |
 | `skills/task-audit/` | finds stale tasks and hands the human the close/drop commands |
@@ -33,6 +33,9 @@ ergon init --unsigned # instead: no [signing] (hand-written approved: stamps cou
 ergon init --hooks    # optional, any time: also the git commit-msg hook (other-agents.md)
 ergon new epic "Ship the thing" --why "Users can't ship without it" --when-done "A release goes out with one command"
 ```
+
+New projects use `.ergon/worktrees` for task and epic worktrees. Init adds it to `.gitignore`.
+Put project agent overrides in `.ergon/agents`. Ergon still reads existing overrides from `.claude/agents`.
 
 **What a new project gets.** Run `ergon init` yourself, from your own terminal: it refuses in an agent shell (`CLAUDECODE` or `AI_AGENT` set) and writes nothing there, since an agent choosing whether approvals are signed is the thing signing is for. A new `.ergon.toml` gets `[signing]` ([Signed approvals in local mode](signed-approvals.md)), so a hand-written `approved:` stamp counts for nothing in any agent harness, and the commit-msg hook (if a `commit-msg` hook that isn't ergon's or `core.hooksPath` is in the way, init says so and carries on). Init makes no key, writes no approvers file and commits nothing: it prints the steps, which are yours, committing `.ergon.toml` among them (until `[signing]` is on the trunk, an edit of the working copy can turn it off). Until you've named your SSH key (`git config user.signingkey`), listed it in `.ergon/approvers` and committed that file to the trunk, `ergon approve` refuses and nothing counts as approved. A throwaway repo where that's too much can take `ergon init --unsigned`, which writes the config without `[signing]` and installs no hook unless `--hooks` is given. An existing `.ergon.toml` is never rewritten, `[signing]` or not; for one without it, init says approvals there are unsigned (to sign them, see "Turning it on" under [Signed approvals in local mode](signed-approvals.md)).
 

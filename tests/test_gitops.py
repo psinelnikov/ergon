@@ -12,7 +12,7 @@ from test_ergon import Project, approve_epic, sh  # noqa: E402
 
 class TestTidyWorktrees(Project):
     def wt(self, eid):
-        path = self.root / ".claude" / "worktrees" / eid
+        path = self.root / ".ergon" / "worktrees" / eid
         sh("git", "worktree", "add", "-q", "--detach", str(path), "main", cwd=self.root)
         return path
 
@@ -35,7 +35,7 @@ class TestTidyWorktrees(Project):
         self.ergon("new", "epic", "Big thing")
         approve_epic(self)
         self.ergon("start", "E-001")
-        epic = self.root / ".claude" / "worktrees" / "E-001"
+        epic = self.root / ".ergon" / "worktrees" / "E-001"
         self.assertTrue(epic.is_dir())
         sh("git", "switch", "-q", "--detach", cwd=epic)  # detached, clean, but its epic is open
         task = self.wt("T-005")

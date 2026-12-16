@@ -138,10 +138,8 @@ never repaired. So is a block that depends on a refused one. At most
 
 
 def breakdown_agent():
-    """The task-breakdown definition (a project's .claude/agents/task-breakdown.md wins over the
-    plugin's). Its tools are always the read-only four, whatever an override's frontmatter says."""
-    path = next(p for p in (_config.AGENTS / f"{BREAKDOWN_AGENT}.md", _config.PLUGIN_AGENTS / f"{BREAKDOWN_AGENT}.md")
-                if p.exists())
+    """Load the task-breakdown agent. Keep its four read-only tools even with an override."""
+    path = _config.agent_file(BREAKDOWN_AGENT)
     m = _tasks.parse(path)
     route = _runner.resolve("hard", fallback=m.get("model"))
     return {"description": m["description"], "model": route.model, "prompt": m["_body"].strip(),

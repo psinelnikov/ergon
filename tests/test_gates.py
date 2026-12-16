@@ -3172,3 +3172,21 @@ class TestWorkerFileToolsStayInWorktree(Project):
         self.assertEqual(self.event("Monitor", {"command": cmd, "description": "d"}), bash)
         self.assertIsNone(self.event("Monitor", {"command": "tail -f log.txt", "description": "d"}))
         self.assertIn("isn't a read-only tool", self.event("Monitor", {"command": "tail -f x"}, read_only=True))
+
+
+class TestErgonWorktreeGuard(Project):
+    def test_guard_protects_tracked_ergon_files_and_allows_worktree_edits(self):
+        folder = self.root / ".ergon"
+        folder.mkdir(exist_ok=True)
+        rules = folder / "WORKER.md"
+        rules.write_text("Use the task brief.\n")
+        sh("git", "add", ".ergon/WORKER.md", cwd=self.root)
+        sh("git", "commit", "-qm", "Add worker rules", cwd=self.root)
+        def edit(path):
+            return {"file_path": str(path), "old_string": "Use the task brief.", "new_string": "Follow the brief."}
+        self.assertIn("tracked in the trunk's checkout", self.guard("Edit", edit(rules)) or "")
+        self.assertIn("tracked in the trunk's checkout",
+                      self.guard("Bash", {"command": "echo x >> .ergon/WORKER.md"}) or "")
+        wt = folder / "worktrees" / "T-001"
+        sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), cwd=self.root)
+        self.assertIsNone(self.guard("Edit", edit(wt / ".ergon" / "WORKER.md"), "--worker", cwd=wt))

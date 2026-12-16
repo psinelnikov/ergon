@@ -11,7 +11,7 @@ This file lives in the main checkout, and every path in it is relative to that c
 ```toml
 trunk = "main"                     # epics branch from and merge back into this
 state = "tasks"                    # <state>/items, <state>/epics, <state>/runs (dispatch logs)
-worktrees = ".claude/worktrees"    # <worktrees>/E-NNN per epic, <worktrees>/T-NNN per dispatched task
+worktrees = ".ergon/worktrees"     # <worktrees>/E-NNN per epic, <worktrees>/T-NNN per dispatched task
 map = "map"                        # cards whose "→ task T-NNN" links `check` keeps honest
 log = "TODO.md"                    # the log that `source: TODO.md:<line>` cites (audit checks the line)
 retired = ".ergon/audit-retired.txt" # `term | gate | note` rows: nouns that make a task stale
@@ -78,7 +78,12 @@ note = "signing keys live here"    # optional, shown in the error
 max_words = 25                     # the longest sentence it lets pass; default 25
 ```
 
-To override a worker agent for one project, put your own `.claude/agents/task-<tier>.md` in the main checkout. Dispatch uses it instead of the plugin's.
+Init sets `worktrees = ".ergon/worktrees"` and adds the folder to `.gitignore`.
+Existing projects keep their configured path. A config without `worktrees` still uses `.claude/worktrees`.
+
+Put project agent overrides in `.ergon/agents/` in the main checkout.
+Ergon checks that folder first, then `.claude/agents/`, then the bundled definitions.
+This order applies to workers, review, breakdown and diagnosis.
 
 ## CLI and model per tier
 

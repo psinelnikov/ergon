@@ -182,9 +182,8 @@ Write one DIAGNOSIS line, one NEXT line and any COMMAND lines, nothing after the
 
 
 def agent():
-    """The task-diagnose definition (a project's .claude/agents/task-diagnose.md wins over the
-    plugin's). Its tools are always the read-only four, whatever an override's frontmatter says."""
-    path = next(p for p in (_config.AGENTS / f"{AGENT}.md", _config.PLUGIN_AGENTS / f"{AGENT}.md") if p.exists())
+    """Load the task-diagnose agent. Keep its four read-only tools even with an override."""
+    path = _config.agent_file(AGENT)
     m = _tasks.parse(path)
     route = _runner.resolve("hard", fallback=m.get("model"))
     return {"description": m["description"], "model": route.model, "prompt": m["_body"].strip(),

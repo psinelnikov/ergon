@@ -22,7 +22,7 @@ class TestBasics(Project):
     def test_init_writes_config_and_gitignore(self):
         self.assertTrue((self.root / ".ergon.toml").exists())
         gi = (self.root / ".gitignore").read_text()
-        for line in ("tasks/items/", "tasks/epics/", "tasks/runs/", ".claude/worktrees/"):
+        for line in ("tasks/items/", "tasks/epics/", "tasks/runs/", ".ergon/worktrees/"):
             self.assertIn(line, gi)
         cfg = (self.root / ".ergon.toml").read_text()
         r = self.ergon("init")  # idempotent
@@ -602,7 +602,7 @@ class TestBasics(Project):
         f = str(self.task_file("T-001"))
         self.assertIsNone(self.guard("Edit", {"file_path": f, "old_string": "## What", "new_string": "## What\nmore"}))
         # A dispatched worker in its task worktree edits and writes its own copy of the same files.
-        wt = self.root / ".claude" / "worktrees" / "T-001"
+        wt = self.root / ".ergon" / "worktrees" / "T-001"
         sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), cwd=self.root)
         for tool, inp in (("Edit", {"file_path": str(wt / "ergon" / "cli.py"), "old_string": "x = 1", "new_string": "x = 2"}),
                           ("Write", {"file_path": str(wt / "README.md"), "content": "ho\n"}),
@@ -2424,7 +2424,7 @@ class TestImport(Project):
         for tid in ("T-001", "T-002"):
             stamp(self.task_file(tid))
         self.ergon("set", "T-001", "status=doing", check=False)  # opens the epic worktree
-        wt = self.root / ".claude" / "worktrees" / "E-001"
+        wt = self.root / ".ergon" / "worktrees" / "E-001"
         for tid in ("T-001", "T-002"):
             self.ergon("set", tid, "status=doing", cwd=wt)
             (wt / f"{tid}.txt").write_text("x\n")
@@ -4097,7 +4097,7 @@ class TestDifficulty(Project):
         from ergon import config, worker
         folder = self.root / ".claude" / "agents"
         folder.mkdir(parents=True, exist_ok=True)
-        with patch.object(config, "AGENTS", folder, create=True):
+        with patch.object(config, "AGENT_DIRS", (folder, config.PLUGIN_AGENTS), create=True):
             self.assertEqual({k: v["model"] for k, v in worker.worker_agents().items()},
                              {"task-easy": "haiku", "task-medium": "sonnet", "task-hard": "opus"})
             for name in ("haiku", "easy"):

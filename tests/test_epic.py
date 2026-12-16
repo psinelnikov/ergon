@@ -45,7 +45,7 @@ class TestEpicBranch(Project):
         stamp(self.task_file("T-001"))
         r = self.ergon("set", "T-001", "status=doing", check=False)
         self.assertNotEqual(r.returncode, 0)
-        wt = self.root / ".claude" / "worktrees" / "E-001"
+        wt = self.root / ".ergon" / "worktrees" / "E-001"
         self.assertTrue(wt.is_dir())
         self.ergon("set", "T-001", "status=doing", cwd=wt)
         (wt / "part1.txt").write_text("x\n")
@@ -70,7 +70,7 @@ class TestEpicBranch(Project):
         for t in ("T-001", "T-002"):
             stamp(self.task_file(t))
         self.ergon("set", "T-001", "status=doing", check=False)  # opens the worktree, refuses
-        self.assertTrue((self.root / ".claude" / "worktrees" / "E-001").is_dir())
+        self.assertTrue((self.root / ".ergon" / "worktrees" / "E-001").is_dir())
         r = self.ergon("set", "T-001", "status=doing", check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("cd there", r.stdout + r.stderr)
@@ -78,7 +78,7 @@ class TestEpicBranch(Project):
             self.ergon("set", "T-001", f"status={st}")
             self.assertIn(f"status: {st}", self.task_file("T-001").read_text())
         # done with no citing commit warns, from main; finishing the last open task closes the epic
-        wt = self.root / ".claude" / "worktrees" / "E-001"
+        wt = self.root / ".ergon" / "worktrees" / "E-001"
         self.ergon("set", "T-001", "status=doing", cwd=wt)
         r = self.ergon("set", "T-001", "status=done")
         self.assertIn("cites T-001", r.stdout + r.stderr)
@@ -122,7 +122,7 @@ exec "{shutil.which("git")}" "$@"
         tries = self.failing_first_add()
         self.ergon("start", "E-001")
         self.assertEqual(tries(), 2)
-        self.assertTrue((self.root / ".claude" / "worktrees" / "E-001" / ".git").is_file())
+        self.assertTrue((self.root / ".ergon" / "worktrees" / "E-001" / ".git").is_file())
 
     def test_fill_checking_out_an_epic_branch(self):
         sh("git", "branch", "epic/x", cwd=self.root)

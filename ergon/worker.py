@@ -54,13 +54,11 @@ def put_status(tid, status, note=None, who="dispatch", drop=()):
 
 def worker_agents():
     """task-<tier> worker definitions, passed inline so a worktree cut from a base that predates
-    them still gets them. A project's own .claude/agents/task-<tier>.md (main checkout) wins over
-    the plugin's agents/task-<tier>.md."""
+    them still gets them. Project overrides take precedence over the bundled definitions."""
     out = {}
     for tier in _config.WORKER_TIERS:
         legacy = _config.LEGACY_TIERS[tier]
-        path = next(p for folder in (_config.AGENTS, _config.PLUGIN_AGENTS)
-                    for name in (tier, legacy) if (p := folder / f"task-{name}.md").exists())
+        path = _config.agent_file(f"task-{tier}", f"task-{legacy}")
         m = _tasks.parse(path)
         route = _runner.resolve(tier, fallback=m.get("model"))
         out[f"task-{tier}"] = {"description": m["description"], "model": route.model, "prompt": m["_body"].strip()}

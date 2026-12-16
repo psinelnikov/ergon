@@ -47,7 +47,7 @@ CONFIG_TEMPLATE = """\
 # ergon: https://github.com/<you>/ergon. Paths are relative to this file (the main checkout).
 trunk = "main"                  # epics branch from and merge back into this
 state = "tasks"                 # task files: <state>/items, <state>/epics, dispatch logs <state>/runs
-worktrees = ".claude/worktrees" # one per started epic and per dispatched task
+worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 # map = "map"                   # cards whose "-> task T-NNN" links `check` keeps honest
 # log = "TODO.md"               # the log a task's `source: TODO.md:<line>` cites
 # retired = ".ergon/audit-retired.txt"  # `term | gate | note` rows for `audit`
@@ -420,6 +420,12 @@ class NotConfigured(Exception):
     pass
 
 
+def agent_file(*names):
+    """Find the first override by directory, then by name within that directory."""
+    return next(path for folder in AGENT_DIRS for name in names
+                if (path := folder / f"{name}.md").is_file())
+
+
 def tier_settings(tables):
     """Validate all tier tables before any call. Keep literal model names intact."""
     if not isinstance(tables, dict):
@@ -631,7 +637,7 @@ def configure(start=None, need_config=True, pin=False):
     counts, so a worktree's or a nested repo's .ergon.toml, or its `.git` file (T-490), can't send
     the command's writes elsewhere. With no config there (an epic branch still adopting ergon) it
     refuses: a human runs it."""
-    global REPO, HOME, CFG, TIER_SETTINGS, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
+    global REPO, HOME, CFG, TIER_SETTINGS, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENT_DIRS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, STATE_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
         FOLLOW_UP_DEPTH, FOLLOW_UPS, FOLLOW_UPS_DEFAULT, BUDGET_CAP, BUDGET_CALL, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
@@ -672,7 +678,7 @@ def configure(start=None, need_config=True, pin=False):
     for key, p in (("state", STATE), ("worktrees", WORKTREES)):
         if not p.resolve().is_relative_to(HOME.resolve()):
             raise NotConfigured(f"{CONFIG_FILE}: {key} must be a path inside the main checkout ({HOME}), got {CFG.get(key)!r}")
-    AGENTS = HOME / ".claude" / "agents"  # project overrides of the plugin's task-<tier>.md
+    AGENT_DIRS = (HOME / ".ergon" / "agents", HOME / ".claude" / "agents", PLUGIN_AGENTS)
     MAIN = CFG.get("trunk", "main")
     MAP = REPO / opt("map") if opt("map") else None
     LOG = opt("log")  # a path relative to the repo, e.g. TODO.md

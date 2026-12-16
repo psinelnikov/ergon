@@ -94,9 +94,8 @@ def reviewer_tier(tier):
 
 
 def review_agent():
-    """The task-review definition (a project's .claude/agents/task-review.md wins over the
-    plugin's), minus a model: run_review sets that from reviewer_tier()."""
-    path = next(p for p in (_config.AGENTS / "task-review.md", _config.PLUGIN_AGENTS / "task-review.md") if p.exists())
+    """Load the task-review agent. Select its model when the reviewer runs."""
+    path = _config.agent_file("task-review")
     m = _tasks.parse(path)
     agent = {"description": m["description"], "prompt": m["_body"].strip()}
     tools = m.get("tools")

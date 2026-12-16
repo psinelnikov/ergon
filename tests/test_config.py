@@ -374,3 +374,30 @@ class TestDispatchModels(DispatchProject):
         seen = Path(self.tmp.name) / "seen"
         self.ergon("dispatch", env=dict(self.env, FAKE_SEEN=str(seen)))
         self.assertEqual([json.loads(line)["model"] for line in seen.read_text().splitlines()], ["first", "second"])
+
+
+class TestProjectPaths(Project):
+    def test_new_worktree_keeps_trunk_clean(self):
+        from ergon import config
+        config.configure(self.root)
+        self.assertEqual(config.WORKTREES, self.root / ".ergon" / "worktrees")
+        self.assertEqual(config.AGENT_DIRS[0], self.root / ".ergon" / "agents")
+        wt = config.WORKTREES / "T-001"
+        sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), cwd=self.root)
+        self.assertTrue((wt / ".git").is_file())
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=self.root).stdout, "")
+
+    def test_old_worktree_path_and_override_order(self):
+        from ergon import breakdown, config, diagnose, review, worker
+        (self.root / ".ergon.toml").write_text('trunk = "main"\n')
+        config.configure(self.root)
+        self.assertEqual(config.WORKTREES, self.root / ".claude" / "worktrees")
+        names = ("task-easy", "task-breakdown", "task-diagnose", "task-review")
+        for folder, description in ((self.root / ".claude" / "agents", "legacy"),
+                                    (self.root / ".ergon" / "agents", "project")):
+            folder.mkdir(parents=True, exist_ok=True)
+            for name in names:
+                (folder / f"{name}.md").write_text(f"---\ndescription: {description}\n---\nWork.")
+            defs = (worker.worker_agents()["task-easy"], breakdown.breakdown_agent(),
+                    diagnose.agent(), review.review_agent())
+            self.assertEqual([d["description"] for d in defs], [description] * len(names))

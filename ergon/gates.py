@@ -4284,7 +4284,8 @@ def outside_worktree_reason(inp, cwd):
 # - the trunk's checkout is _config.HOME, the main worktree, whatever branch it has checked out;
 # - a path counts when it resolves inside HOME to a file `git ls-files` lists there, or to a
 #   directory holding one, outside the state directory, the worktrees directory and .claude/
-#   (scratch; task and epic worktrees live there by default). A task or epic worktree and a
+#   (legacy scratch). Only the configured worktrees folder is exempt under .ergon/.
+#   A task or epic worktree and a
 #   companion checkout are other checkouts, so HOME's ls-files never lists their files;
 # - a new, untracked file isn't refused: it can't make a merge fail over local changes;
 # - a speed bump, not security: a write whose target it can't name (python -c, git apply, xargs,
