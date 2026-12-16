@@ -194,9 +194,12 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
                                   waived=REVIEW_WAIVED.format(reason=waived) if waived else "",
                                   others=REVIEW_OTHERS.format(tasks=others) if others else "",
                                   evidence=_worker.evidence_text(t["id"], *evidence) if evidence else "")
+    route = _runner.resolve(who)
     result = _runner.agent("reviewer", prompt, wt, args.timeout * 60, log, name="task-review",
-                           agents={"task-review": dict(agent, model=_runner.resolve(who).model)},
-                           permission=args.permission_mode, settings=settings, budget=_budget.call_budget(args))
+                           agents={"task-review": dict(agent, model=route.model)},
+                           permission=args.permission_mode, settings=settings,
+                           budget=_budget.call_budget(args) if route.cli == "claude" else None,
+                           route=route, cap_settings=_budget.cap_settings(args))
     fail = lambda why, cost=0, fixable=False, spec=None: (
         f"review ({who}) failed: {why} (review log {log.relative_to(_config.HOME)})", cost, who, fixable, spec)
     if result.killed or result.invalid:

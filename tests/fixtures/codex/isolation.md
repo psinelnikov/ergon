@@ -35,6 +35,12 @@ A HEAD request to `pypi.org` returned 200. Codex blocked a HEAD request to `exam
 Full parity still needs evidence for Ergon's temporary roots, caches, credential paths and tracker commands.
 The probes used one registry, one forbidden domain, one representative credential, and one tracker task.
 
+A follow-up used native command prefix rules for the trusted interpreter and Ergon entry point.
+The rules allowed only the sampled `ergon set` and `ergon new` prefixes. The worker profile kept tracker state read-only.
+`codex execpolicy check` matched the rule and returned `allow` for the sampled `set` command.
+Both commands reached Ergon in `codex exec`, then failed to open the tracker lock. Neither changed state.
+This configuration does not establish Ergon's limited tracker write permissions for Codex.
+
 ## Trusted guard
 
 The fixture used a synchronous `PreToolUse` command with matcher `^(Bash|apply_patch)$` and `onFailure: block`.

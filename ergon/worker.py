@@ -479,9 +479,11 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
     logs = logs or _config.RUNS  # an epic's resolver logs apart (resolve_dir()), as breakdowns do
     logs.mkdir(parents=True, exist_ok=True)
     log = logs / f"{stem}.json"
+    route = _runner.resolve(t["tier"])
     result = _runner.agent("worker", prompt, wt, args.timeout * 60, log, agents=agents, name=f"task-{t['tier']}",
                            permission=args.permission_mode, settings=settings, resume=resume,
-                           budget=_budget.call_budget(args))
+                           budget=_budget.call_budget(args) if route.cli == "claude" else None,
+                           route=route, cap_settings=_budget.cap_settings(args))
     info = {"log": log.relative_to(_config.HOME)}
     if not (result.invalid or result.killed):
         info.update(session=result.session, cost=result.cost or 0)

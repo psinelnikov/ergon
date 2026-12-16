@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from . import codex as _codex
 from . import config as _config
 from . import gates as _gates
 from . import limits as _limits
@@ -24,15 +25,18 @@ DEFAULT_MODELS = {"easy": "haiku", "medium": "sonnet", "hard": "opus"}
 @dataclass(frozen=True)
 class Route:
     cli: str
-    model: str
+    model: Optional[str]
 
 
 def resolve(tier, *, model=None, fallback=None):
     """Only a tier key has aliases. An explicit model always wins, even when it names the default."""
     tier = _config.difficulty(tier)
     settings = _config.TIER_SETTINGS.get(tier, {})
-    chosen = model if model is not None else settings.get("model") or fallback or DEFAULT_MODELS[tier]
-    return Route(settings.get("cli", "claude"), chosen)
+    cli = settings.get("cli", "claude")
+    chosen = model if model is not None else settings.get("model")
+    if chosen is None and cli == "claude":
+        chosen = fallback or DEFAULT_MODELS[tier]
+    return Route(cli, chosen)
 
 
 def available():
@@ -289,9 +293,36 @@ def _budget(cmd, budget):
         cmd += ["--max-budget-usd", str(budget)]
 
 
+def _codex_budget_failure(budget, cap_settings):
+    caps = list(cap_settings)
+    if _config.BUDGET_CAP:
+        caps.append("budget_cap")
+    if budget is not None and not caps:
+        caps.append("--budget")
+    if caps:
+        return f"Codex cannot enforce the spending cap set by {', '.join(dict.fromkeys(caps))}"
+    return None
+
+
+def _agent_route_failure(route, role, budget, cap_settings):
+    if route.cli != "codex":
+        return f"unsupported agent CLI {route.cli!r}"
+    capped = _codex_budget_failure(budget, cap_settings)
+    if capped:
+        return capped
+    if role == "worker":
+        return ("cli = \"codex\" requires verified worker sandbox parity, including restricted tracker access "
+                "and trusted guard and agent-marker checks for each launch")
+    return 'cli = "codex" requires a verified read-only tool allowlist for project calls'
+
+
 def agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings, budget,
-          allow=None, deny=None, resume=None):
+          allow=None, deny=None, resume=None, route=None, cap_settings=()):
     """Run a named agent. Fresh and resumed workers have identical guard and sandbox settings."""
+    if route is not None and route.cli != "claude":
+        refusal = _agent_route_failure(route, role, budget, cap_settings)
+        log.write_text(json.dumps({"error": refusal}))
+        return Result(failure=refusal, invalid=True)
     cmd = ["claude", "-p", "--agents", json.dumps(agents), "--agent", name, "--permission-mode", permission]
     if allow is not None:
         cmd += ["--allowedTools", ",".join(allow), "--disallowedTools", ",".join(deny)]
@@ -344,8 +375,20 @@ def _question(cmd, prompt, cwd, timeout):
     return subprocess.CompletedProcess(cmd, p.returncode, out, "")
 
 
-def helper(prompt, model, budget, timeout, *, read_only_in=None, question=False):
-    """Send the prompt on stdin. Only read-only project calls get tools."""
+def helper(prompt, model, budget, timeout, *, read_only_in=None, question=False, cap_settings=()):
+    """Run a helper for a selected route. Only supported read-only project calls get tools."""
+    if isinstance(model, Route):
+        if model.cli != "claude":
+            if read_only_in is not None or model.cli != "codex":
+                return Result(failure=_agent_route_failure(model, "helper", budget, cap_settings), invalid=True)
+            capped = _codex_budget_failure(budget, cap_settings)
+            if capped:
+                return Result(failure=capped, invalid=True)
+            try:
+                return Result(text=_codex.text(prompt, model.model, timeout))
+            except _codex.TextError as err:
+                return Result(failure=f"Codex text-only call failed: {err}", invalid=True)
+        model = model.model
     if not available():
         return Result(failure="`claude` isn't on PATH")
     tools = "Read,Grep,Glob" if read_only_in else ""
