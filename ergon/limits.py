@@ -207,7 +207,7 @@ def resets_at(lim, now=None):
     now = time.time() if now is None else now
     if isinstance(lim.get("resets_at"), (int, float)) and lim["resets_at"] > now:
         return int(lim["resets_at"])
-    win = probe()
+    win = probe() if lim.get("cli") != "codex" else None
     at = (win or {}).get("resets_at")
     if isinstance(at, (int, float)) and at > now:
         return int(at)

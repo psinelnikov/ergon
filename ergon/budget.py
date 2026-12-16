@@ -179,8 +179,8 @@ def cap_settings(args):
     names = []
     if getattr(args, "budget_total", None) is not None:
         names.append("--budget-total")
-        if getattr(args, "budget_pct", 100) != 100:
-            names.append("--budget-pct")
+    if getattr(args, "budget_pct", 100) != 100:
+        names.append("--budget-pct")
     if getattr(args, "standing_role", None) == "loop":
         names.append("[standing].budget")
     elif getattr(args, "watch", False):

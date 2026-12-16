@@ -1,4 +1,5 @@
 """Prepare the isolated Codex configuration for a dispatched worker."""
+import hashlib
 import json
 import os
 import platform
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 import tomllib
 from pathlib import Path
 
@@ -209,3 +211,63 @@ def prepare(home, cwd, sandbox, git_dirs):
     if verified.get("trustStatus") != "trusted" or verified["currentHash"] != hook["currentHash"]:
         raise PolicyError("Codex did not confirm trust in the Ergon worker guard")
     return binary, env
+
+
+def policy_hash(home):
+    """Identify the verified launch policy that a saved thread used."""
+    digest = hashlib.sha256(VERSION.encode())
+    for name in ("config.toml", "hooks.json"):
+        try:
+            digest.update((home / name).read_bytes())
+        except OSError:
+            raise PolicyError(f"the verified Codex worker file {name} is unavailable") from None
+    return digest.hexdigest()
+
+
+def _turn_context(home, cwd, session):
+    """Read the Codex rollout for this thread and worktree."""
+    try:
+        if str(uuid.UUID(session)) != session:
+            return None
+        paths = list((home / "sessions").glob(f"*/*/*/rollout-*-{session}.jsonl"))
+        if len(paths) != 1 or not paths[0].resolve().is_relative_to(home / "sessions"):
+            return None
+        with paths[0].open("rb") as rollout:
+            meta = json.loads(rollout.readline(1024 * 1024))
+            if meta.get("type") != "session_meta" or meta["payload"]["id"] != session:
+                return None
+            context = None
+            while line := rollout.readline(16 * 1024 * 1024):
+                event = json.loads(line)
+                if event.get("type") == "turn_context":
+                    context = event["payload"]
+        if not context or Path(context["cwd"]).resolve() != Path(cwd).resolve():
+            return None
+        if context.get("approval_policy") != "never" or not isinstance(context.get("model"), str):
+            return None
+        return {"model": context["model"], "effort": context.get("effort")}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+
+def session_context(home, cwd, session):
+    context = _turn_context(home, cwd, session)
+    if context is None:
+        return None
+    try:
+        saved = json.loads((home / f"{session}.json").read_text())
+        if (saved.get("model") == context["model"] and saved.get("effort") == context["effort"]
+                and isinstance(saved.get("policy_hash"), str) and "configured_model" in saved):
+            return saved
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def save_session(home, cwd, session, configured_model, fingerprint):
+    context = _turn_context(home, cwd, session)
+    if context is None:
+        return None
+    context.update(configured_model=configured_model, policy_hash=fingerprint)
+    (home / f"{session}.json").write_text(json.dumps(context))
+    return context

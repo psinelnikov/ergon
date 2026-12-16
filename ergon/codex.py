@@ -1,6 +1,7 @@
 """The OpenAI Responses transport for Codex calls that require zero tools."""
 import json
 import os
+import time
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -12,6 +13,10 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 class TextError(Exception):
     """A text-only call could not return a verified reply."""
+
+    def __init__(self, message, *, transport=False, status=None, retry_at=None):
+        super().__init__(message)
+        self.transport, self.status, self.retry_at = transport, status, retry_at
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -65,9 +70,14 @@ def text(prompt, model, timeout):
         with build_opener(_NoRedirect).open(request, timeout=timeout) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except HTTPError as err:
+        delay = (err.headers or {}).get("Retry-After", "")
         err.close()
-        raise TextError(f"the Responses API returned HTTP {err.code}") from None
-    except (OSError, HTTPException, ValueError):
+        reset = time.time() + int(delay) if delay.isascii() and delay.isdecimal() and len(delay) < 8 else None
+        raise TextError(f"the Responses API returned HTTP {err.code}", transport=True,
+                        status=err.code, retry_at=reset) from None
+    except (OSError, HTTPException):
+        raise TextError("connection failed while contacting the Responses API", transport=True) from None
+    except ValueError:
         raise TextError("the Responses API request failed") from None
     if len(raw) > MAX_RESPONSE_BYTES:
         raise TextError("the Responses API reply exceeded the read limit")

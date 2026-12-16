@@ -442,8 +442,8 @@ def tier_settings(tables):
         if not isinstance(table, dict) or set(table) - {"cli", "model"}:
             raise NotConfigured(f"{where} takes only cli and model")
         cli = table.get("cli", "claude")
-        if cli != "claude":
-            raise NotConfigured(f"{where} unknown CLI {cli!r}. Use claude.")
+        if cli not in ("claude", "codex"):
+            raise NotConfigured(f"{where} unknown CLI {cli!r}. Use claude or codex.")
         model = table.get("model")
         if "model" in table and (not isinstance(model, str) or not model.strip() or model.startswith("-")
                                  or not model.isprintable()):

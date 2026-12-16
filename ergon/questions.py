@@ -159,7 +159,7 @@ def park(t, info, wt, branch, pubs):
     cur.pop("answered", None)
     _worker.add_note(cur, f"asking: {len(qs)} question(s) below; a human answers with `ergon answer {t['id']}`. "
              f"{_conflicts.kept_note(wt, branch, pubs)} (log {info.get('log')}"
-             + (f", `claude --resume {session}` in {wt}" if session != NO_SESSION else "") + ")")
+             + (f", `claude --resume {session}` in {wt}" if session != NO_SESSION and info.get("cli") != "codex" else "") + ")")
     for q, opts in qs:
         _worker.add_note(cur, question_note(q, opts), who="question")
     _tasks.dump(cur, _tasks.TASK_KEYS)

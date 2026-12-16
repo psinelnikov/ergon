@@ -1,5 +1,4 @@
 """The reviewer: its prompt, its agent and running it on a finished branch."""
-import datetime
 import json
 import re
 import time
@@ -200,7 +199,7 @@ def found_lines(found):
 
 
 def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None, found=(), evidence=None,
-               waived=None, others="", decided=()):
+               waived=None, others="", decided=(), *, route=None):
     """Run the reviewer on a finished task branch and record its review event. Returns (failure
     reason or None, cost, reviewer tier, fixable). Only a last line of `REVIEW: pass` passes: no
     such line, a fail, output that isn't JSON, an error, a kill, a timeout, or a reviewer that
@@ -210,9 +209,9 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None,
     returns {"limited": limits.stop()'s dict} as `fixable`, one that couldn't reach the API
     {"offline": limits.unreachable()'s dict}: the task parks, to review again."""
     start = time.monotonic()
-    log = _config.RUNS / (f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}-review"
-                          + (str(rnd) if rnd and rnd > 1 else "") + ".json")
-    route = _runner.resolve(reviewer_tier(tier))
+    route = route or _runner.resolve(reviewer_tier(tier))
+    suffix = "-review" + (str(rnd) if rnd and rnd > 1 else "")
+    log = _worker.call_log(_config.RUNS, t["id"], suffix, route)
     failed, cost, who, fixable, spec = _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log,
                                                    found, evidence, waived, others, decided, route=route)
     seconds = round(time.monotonic() - start, 1)  # the reviewer's own time; the rerun's is the repro's
@@ -223,7 +222,8 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None,
     _history.record("review", t, verdict="limited" if isinstance(fixable, dict) and "limited" in fixable
                     else "offline" if isinstance(fixable, dict) else "fail" if failed else "pass",
                     reviewer=who, tier=tier, reason=failed, seconds=seconds,
-                    log=log, **({} if route.cli == "codex" else {"cost": cost}), **repro, **_worker._round(rnd))
+                    log=log, **_runner.route_fields(route),
+                    **({} if route.cli == "codex" else {"cost": cost}), **repro, **_worker._round(rnd))
     if failed and fixable is True:
         _weakening.save_incident(t, "review", failed, base, branch, pubs, log=log, tier=tier)
     return failed, cost, who, fixable
@@ -238,10 +238,15 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
     trees, repos = [wt] + [pub for _, pub in pubs], [None] + [c["path"] for c, _ in pubs]
     before = tree_state(trees, branch, repos)
     try:
+        if snapshot and not route.model:
+            raise SnapshotError(f'cli = "codex" requires [tiers.{who}].model for the Responses API')
         prompt = review_prompt(t, tier, base, wt, branch, pubs, found, evidence, waived, others, decided, snapshot)
-    except SnapshotError as err:
-        log.write_text(json.dumps({"error": str(err)}))
-        return fail(str(err))
+    except (SnapshotError, OSError, UnicodeError) as err:
+        if not snapshot:
+            raise
+        reason = str(err) if isinstance(err, SnapshotError) else "the complete review snapshot could not be read"
+        log.write_text(json.dumps({"error": reason}))
+        return fail(reason)
     caps = _budget.cap_settings(args)
     if snapshot:
         result = _runner.helper(prompt, route, None, args.timeout * 60, cap_settings=caps)
@@ -262,10 +267,13 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
         return fail("the reviewer changed the branch or worktree; it must stay read-only", cost)
     text = result.text
     if result.limited:
-        return fail(f"stopped by the usage limit: {result.limited['text']}", cost, fixable={"limited": result.limited})
+        return fail(f"stopped by the usage limit: {result.limited['text']}", cost, fixable={"limited": result.limited, "review_route": _runner.route_fields(route)})
     if result.failure:
         why = fail(result.failure, cost)
-        return (why[0], cost, who, {"offline": {"text": why[0][:200]}}, None) if result.offline else why
+        if result.offline:
+            return why[0], cost, who, {"offline": dict(result.offline, text=why[0][:200]),
+                                       "review_route": _runner.route_fields(route)}, None
+        return why
     last = next((l for l in reversed(text.strip().splitlines()) if l.strip()), "")
     m = REVIEW_LINE.match(last.strip(" *`"))
     if not m:

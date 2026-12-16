@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -43,6 +44,30 @@ def resolve(tier, *, model=None, fallback=None):
 
 def available():
     return bool(shutil.which("claude"))
+
+
+def route_fields(route):
+    return {"cli": route.cli, **({"model": route.model} if route.model else {})}
+
+
+def codex_home(cwd):
+    key = hashlib.sha256(os.fsencode(Path(cwd).resolve())).hexdigest()
+    return _config.RUNS / "codex-workers" / key
+
+
+def codex_session(cwd, session):
+    return _codex_worker.session_context(codex_home(cwd), cwd, session)
+
+
+def codex_interruption(text, status=None, retry_after=None):
+    """Classify terminal provider failures without using token counts."""
+    if status == 429 or re.search(
+            r"usage limit|rate limit|too many requests|(?:status|HTTP)[: ]+429", text, re.I):
+        return {"limited": {"cli": "codex", "text": text[:200], "resets_at": retry_after}}
+    if status is None and re.search(
+            r"waiting for network|connection failed|error sending request|network is unreachable", text, re.I):
+        return {"offline": {"cli": "codex", "text": text[:200]}}
+    return {}
 
 
 KILLED = "ergon: killed"
@@ -173,6 +198,8 @@ def run_proc(cmd, cwd, timeout, *, isolated_env=None):
             rec.unlink(missing_ok=True)
     if KILL_ALL.is_set() and p.returncode == -signal.SIGKILL and not err.startswith("timed out"):
         return out or "", KILLED
+    if isolated_env is not None and p.returncode and not (err or "").startswith("timed out"):
+        err = f"Codex CLI exited with status {p.returncode}\n{err or ''}"
     return out or "", err or ""
 
 
@@ -272,6 +299,8 @@ class Result:
     transcript: Optional[str] = None
     invalid: bool = False
     killed: bool = False
+    metadata: Optional[dict] = None
+    fresh_because: Optional[str] = None
 
 
 def _decode(out):
@@ -297,7 +326,7 @@ def _budget(cmd, budget):
         cmd += ["--max-budget-usd", str(budget)]
 
 
-def _codex_budget_failure(budget, cap_settings):
+def codex_budget_failure(budget, cap_settings):
     caps = list(cap_settings)
     if _config.BUDGET_CAP:
         caps.append("budget_cap")
@@ -311,7 +340,7 @@ def _codex_budget_failure(budget, cap_settings):
 def _agent_route_failure(route, role, budget, cap_settings):
     if route.cli != "codex":
         return f"unsupported agent CLI {route.cli!r}"
-    capped = _codex_budget_failure(budget, cap_settings)
+    capped = codex_budget_failure(budget, cap_settings)
     if capped:
         return capped
     return 'cli = "codex" requires a verified read-only tool allowlist for project calls'
@@ -324,6 +353,9 @@ def _codex_worker_result(out, err, resume):
         return Result(failure=err.splitlines()[0], invalid=True)
     events = [_decode(line) for line in out.splitlines()]
     if not events or any(event is None for event in events):
+        interruption = codex_interruption(err)
+        if interruption:
+            return Result(failure=err.splitlines()[0], **interruption)
         return Result(failure="Codex worker output was not JSONL", invalid=True)
     if events[0].get("type") != "thread.started":
         return Result(failure="Codex worker did not report a thread", invalid=True)
@@ -333,28 +365,34 @@ def _codex_worker_result(out, err, resume):
             raise ValueError
     except (ValueError, AttributeError, TypeError):
         return Result(failure="Codex worker reported an incompatible thread", invalid=True)
-    final = None
+    final, failure, fatal = None, None, False
     for event in events:
         if event.get("type") in ("error", "turn.failed"):
             error = event.get("error")
             why = error.get("message") if isinstance(error, dict) else event.get("message")
-            return Result(session=session, failure=f"Codex worker failed: {str(why or 'no error details')[:200]}")
+            if not fatal:
+                failure = str(why or "no error details")
+                fatal = event["type"] == "turn.failed"
         item = event.get("item")
         if event.get("type") == "item.completed" and isinstance(item, dict) and (
                 item.get("type"), item.get("phase")) == ("agent_message", "final_answer"):
             final = item.get("text")
-    if events[-1].get("type") != "turn.completed" or not isinstance(final, str) or not final.strip():
+    if (fatal or err.startswith("Codex CLI exited") or events[-1].get("type") != "turn.completed"
+            or not isinstance(final, str) or not final.strip()):
+        if failure:
+            return Result(session=session, failure=f"Codex worker failed: {failure[:200]}",
+                          **codex_interruption(failure))
         return Result(session=session, failure="Codex worker did not complete with a final answer", invalid=True)
     return Result(text=final, session=session)
 
 
-def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume):
+def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fresh_prompt):
     from . import worker as _worker
     from . import gitops as _gitops
 
     cwd = Path(cwd).resolve()
-    key = hashlib.sha256(os.fsencode(cwd)).hexdigest()
-    home = _config.RUNS / "codex-workers" / key
+    home = codex_home(cwd)
+    fallback = None
     try:
         if resume and str(uuid.UUID(resume)) != resume:
             raise _codex_worker.PolicyError("the Codex resume ID must be a thread UUID")
@@ -369,8 +407,19 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume):
             git_dirs.append((common, _gitops.git("rev-parse", "--absolute-git-dir", cwd=checkout)))
         binary, env = _codex_worker.prepare(home, cwd, _worker.worker_sandbox(), git_dirs)
         cmd = [binary, "exec", "--json", "--strict-config", "--ignore-rules", "-C", str(cwd)]
-        if route.model:
-            cmd.extend(["--model", route.model])
+        model = route.model
+        policy_hash = _codex_worker.policy_hash(home)
+        if resume:
+            context = _codex_worker.session_context(home, cwd, resume)
+            if not context or context["policy_hash"] != policy_hash or context["configured_model"] != model:
+                fallback = "the Codex session no longer matches the worker settings"
+                if fresh_prompt is None:
+                    raise _codex_worker.PolicyError(fallback)
+                resume, prompt = None, fresh_prompt
+            else:
+                model = context["model"]
+        if model:
+            cmd.extend(["--model", model])
         if resume:
             cmd.extend(["resume", resume])
         text = ("Tracker state is read-only. Send FOUND and QUESTION lines to the dispatcher.\n\n"
@@ -383,17 +432,29 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume):
     log.write_text(out)
     if err.strip():
         log.with_suffix(".err").write_text(err)
-    return _codex_worker_result(out, err, resume)
+    result = _codex_worker_result(out, err, resume)
+    result.fresh_because = fallback
+    if result.session:
+        try:
+            context = _codex_worker.save_session(home, cwd, result.session, route.model, policy_hash)
+        except OSError:
+            context = None
+        if context:
+            result.metadata = {key: context[key] for key in ("model", "effort") if context.get(key)}
+    return result
 
 
 def agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings, budget,
-          allow=None, deny=None, resume=None, route=None, cap_settings=()):
+          allow=None, deny=None, resume=None, route=None, cap_settings=(), fresh_prompt=None):
     """Run a named agent. Fresh and resumed workers have identical guard and sandbox settings."""
     if route is not None and route.cli != "claude":
-        if route.cli == "codex" and role == "worker" and not _codex_budget_failure(budget, cap_settings):
-            instructions = agents.get(name, {}).get("prompt", "")
-            return _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume)
-        refusal = _agent_route_failure(route, role, budget, cap_settings)
+        if route.cli == "codex" and role == "worker" and not codex_budget_failure(budget, cap_settings):
+            if permission in ("auto", "never"):
+                instructions = agents.get(name, {}).get("prompt", "")
+                return _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fresh_prompt)
+            refusal = f'cli = "codex" cannot honor --permission-mode {permission}'
+        else:
+            refusal = _agent_route_failure(route, role, budget, cap_settings)
         log.write_text(json.dumps({"error": refusal}))
         return Result(failure=refusal, invalid=True)
     cmd = ["claude", "-p", "--agents", json.dumps(agents), "--agent", name, "--permission-mode", permission]
@@ -409,7 +470,12 @@ def agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings
     if session:
         cmd += ["--resume" if resume else "--session-id", session]
     _budget(cmd, budget)
-    out, err = run_proc(cmd + [prompt], cwd, timeout)
+    try:
+        out, err = run_proc(cmd + [prompt], cwd, timeout)
+    except OSError as error:
+        reason = f"could not launch claude: {error.strerror or error}"
+        log.write_text(json.dumps({"error": reason}))
+        return Result(failure=reason, invalid=True)
     log.write_text(out)
     if err.strip():
         log.with_suffix(".err").write_text(err)
@@ -454,13 +520,16 @@ def helper(prompt, model, budget, timeout, *, read_only_in=None, question=False,
         if model.cli != "claude":
             if read_only_in is not None or model.cli != "codex":
                 return Result(failure=_agent_route_failure(model, "helper", budget, cap_settings), invalid=True)
-            capped = _codex_budget_failure(budget, cap_settings)
+            capped = codex_budget_failure(budget, cap_settings)
             if capped:
                 return Result(failure=capped, invalid=True)
             try:
                 return Result(text=_codex.text(prompt, model.model, timeout))
             except _codex.TextError as err:
-                return Result(failure=f"Codex text-only call failed: {err}", invalid=True)
+                why = f"Codex text-only call failed: {err}"
+                interruption = codex_interruption(
+                    str(err), status=err.status, retry_after=err.retry_at) if err.transport else {}
+                return Result(failure=why, invalid=not interruption, **interruption)
         model = model.model
     if not available():
         return Result(failure="`claude` isn't on PATH")
@@ -491,7 +560,9 @@ def helper(prompt, model, budget, timeout, *, read_only_in=None, question=False,
 
 
 def probe(model, budget, timeout):
-    model = resolve("easy", fallback=model).model
+    route = resolve("easy", fallback=model)
+    if route.cli == "claude":
+        model = route.model
     with tempfile.TemporaryDirectory() as cwd:
         return run_proc(["claude", "-p", "--model", model, "--max-turns", "1",
                          "--max-budget-usd", str(budget), "--output-format", "stream-json",

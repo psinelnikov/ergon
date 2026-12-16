@@ -94,7 +94,11 @@ class TestRunner(unittest.TestCase):
                 patch.object(config, "HOME", self.cwd, create=True), \
                 patch.object(config, "COMPANIONS", [], create=True), patch.object(gitops, "git", return_value="/lab/git"), \
                 patch.object(worker, "worker_sandbox", return_value={}), patch.object(runner, "run_proc") as run, \
-                patch.object(codex_worker, "prepare") as prepare:
+                patch.object(codex_worker, "prepare") as prepare, \
+                patch.object(codex_worker, "policy_hash", return_value="worker-policy"), \
+                patch.object(codex_worker, "session_context") as context:
+            context.return_value = {"configured_model": None, "model": "effective",
+                                    "policy_hash": "worker-policy"}
             for resume in (None, session):
                 with self.subTest(resume=resume):
                     prepare.side_effect = codex_worker.PolicyError("untrusted hook")
@@ -111,7 +115,10 @@ class TestRunner(unittest.TestCase):
                                           resume=resume)
                     cmd = run.call_args.args[0]
                     self.assertEqual("resume" in cmd, bool(resume))
-                    self.assertNotIn("--model", cmd)
+                    if resume:
+                        self.assertEqual(cmd[cmd.index("--model") + 1], "effective")
+                    else:
+                        self.assertNotIn("--model", cmd)
                     self.assertIn("--strict-config", cmd)
                     self.assertIn("Tracker state is read-only", cmd[-1])
                     self.assertIs(run.call_args.kwargs["isolated_env"], env)
@@ -223,6 +230,15 @@ class TestCodexText(unittest.TestCase):
                 self.assertFalse(result.text)
                 opener.return_value.open.assert_called_once()
 
+    def test_usage_limit_reports_a_codex_retry_time(self):
+        with patch.object(codex, "build_opener") as opener, patch.object(codex.time, "time", return_value=100):
+            opener.return_value.open.side_effect = HTTPError(codex.RESPONSES_URL, 429, "fixture",
+                                                             {"Retry-After": "2"}, io.BytesIO())
+            result = runner.helper("prompt", self.route, None, 45)
+        self.assertEqual(result.limited, {"cli": "codex", "text": "the Responses API returned HTTP 429",
+                                          "resets_at": 102})
+        self.assertIsNone(result.cost)
+
     def test_auth_failure_does_not_surface_response_body(self):
         with patch.object(codex, "build_opener") as opener:
             opener.return_value.open.side_effect = HTTPError(codex.RESPONSES_URL, 401, "fixture", {},
@@ -283,6 +299,12 @@ class TestCodexSnapshotReview(unittest.TestCase):
             self.assertIn("--no-ext-diff", call.args)
             self.assertIn("--no-textconv", call.args)
         cli.assert_not_called()
+
+    def test_snapshot_requires_an_explicit_model(self):
+        self.route = runner.Route("codex", None)
+        with patch.object(codex, "text") as request:
+            self.assertIn("[tiers.medium].model", self.check_review()[0])
+            request.assert_not_called()
 
     def test_snapshot_refuses_missing_binary_or_oversized_context_before_api(self):
         cases = (

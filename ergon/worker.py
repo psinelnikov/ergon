@@ -65,6 +65,10 @@ def worker_agents():
     return out
 
 
+def worker_route(tier, agents):
+    return _runner.resolve(tier, fallback=agents[f"task-{tier}"]["model"])
+
+
 # T-464: what a worker's sandboxed Bash may reach beyond its cwd (the task's worktree, which
 # holds its companion worktrees too, prepare()) and the per-user $TMPDIR the sandbox sets; both
 # are Claude Code's defaults. Tool caches a build or test run fills:
@@ -277,13 +281,18 @@ def run_worker(t, base, wt, branch, pubs, args, agents, settings, rnd=None, prom
     back (fix_round's kind, or "review"), for the worker_end row, and `premise` marks a round
     whose prompt carried PREMISE_SECTION (`premise: true` on that row)."""
     start = time.monotonic()
+    fresh = None
     if prompt is None:
         prompt = worker_prompt(t, base, wt, branch, pubs, veto, lines)
-    verdict, why, info = _run_worker(t, wt, args, agents, settings, prompt, resume, rnd)
+    elif resume and worker_route(t["tier"], agents).cli == "codex":
+        fresh = worker_prompt(t, base, wt, branch, pubs, veto, lines) + "\n\n" + prompt
+    verdict, why, info = _run_worker(t, wt, args, agents, settings, prompt, resume, rnd, fresh_prompt=fresh)
     info["seconds"] = round(time.monotonic() - start, 1)
-    _history.record("worker_end", t, tier=t["tier"], verdict=verdict, reason=why,
-                    session=info.get("session"), cost=info.get("cost", 0), seconds=info["seconds"],
-                    log=info.get("log"), **_round(rnd), **({"after": after} if after else {}),
+    metrics = {key: info[key] for key in ("model", "effort", "session", "cost", "fresh_because") if key in info}
+    if info["cli"] == "claude":
+        metrics.update(session=info.get("session"), cost=info.get("cost", 0))
+    _history.record("worker_end", t, tier=t["tier"], verdict=verdict, reason=why, cli=info["cli"],
+                    seconds=info["seconds"], log=info.get("log"), **metrics, **_round(rnd), **({"after": after} if after else {}),
                     **({"premise": True} if premise else {}),
                     **({"from_transcript": info["from_transcript"]} if info.get("from_transcript") else {}))
     if info.get("decided"):  # one row per run that made choices; a run with none records nothing
@@ -472,19 +481,30 @@ def evidence_text(tid, kept, refused=()):
     return out
 
 
-def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, logs=None):
+def call_log(folder, tid, suffix, route):
+    stamp = datetime.datetime.now()
+    path = folder / f"{tid}-{stamp:%Y%m%d-%H%M%S}{suffix}.json"
+    if route.cli == "codex":
+        while path.exists():
+            stamp += datetime.timedelta(seconds=1)
+            path = folder / f"{tid}-{stamp:%Y%m%d-%H%M%S}{suffix}.json"
+    return path
+
+
+def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, logs=None, *, fresh_prompt=None):
     # A fix round's log is <ID>-<time>-fix<N>.json: `stats` counts its cost, not another run.
     suffix = f"-fix{rnd}" if rnd and rnd > 1 else ("-" + t["tier"] if t.get("escalated") else "")
-    stem = f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}{suffix}"
     logs = logs or _config.RUNS  # an epic's resolver logs apart (resolve_dir()), as breakdowns do
     logs.mkdir(parents=True, exist_ok=True)
-    log = logs / f"{stem}.json"
-    route = _runner.resolve(t["tier"])
+    route = worker_route(t["tier"], agents)
+    log = call_log(logs, t["id"], suffix, route)
     result = _runner.agent("worker", prompt, wt, args.timeout * 60, log, agents=agents, name=f"task-{t['tier']}",
                            permission=args.permission_mode, settings=settings, resume=resume,
                            budget=_budget.call_budget(args) if route.cli == "claude" else None,
-                           route=route, cap_settings=_budget.cap_settings(args))
-    info = {"log": log.relative_to(_config.HOME)}
+                           route=route, cap_settings=_budget.cap_settings(args), fresh_prompt=fresh_prompt)
+    info = {"log": log.relative_to(_config.HOME), **_runner.route_fields(route), **(result.metadata or {})}
+    if result.fresh_because:
+        info["fresh_because"] = result.fresh_because
     if not (result.invalid or result.killed):
         info["session"] = result.session
         if route.cli == "claude" or result.cost is not None:

@@ -5403,3 +5403,379 @@ class TestStrandedInSharedMode(test_shared.Shared):
         self.assertEqual(self.status(self.a), "done", r.stdout)
         self.ergon(self.b, "sync", env=self.env_b)
         self.assertNotIn(f"(held: {ann})", self.task(self.b, "T-001").read_text())  # the claim released it
+
+
+CODEX_EXEC_FIXTURE = r"""
+import json, os, subprocess, sys, uuid
+from pathlib import Path
+
+args = sys.argv[1:]
+prompt = args[-1]
+assert args[0] == "exec" and "--strict-config" in args
+assert "Tracker state is read-only" in prompt
+tid = Path.cwd().name
+home = Path(os.environ["CODEX_HOME"])
+marker = home / "fixture-call"
+attempt = int(marker.read_text()) + 1 if marker.exists() else 1
+marker.write_text(str(attempt))
+session = args[args.index("resume") + 1] if "resume" in args else str(uuid.uuid4())
+model = args[args.index("--model") + 1] if "--model" in args else "fixture-default"
+rollouts = home / "sessions" / "2026" / "12" / "16"
+rollouts.mkdir(parents=True, exist_ok=True)
+rollout = rollouts / f"rollout-fixture-{session}.jsonl"
+with rollout.open("a") as stream:
+    if "resume" not in args:
+        print(json.dumps({"type": "session_meta", "payload": {"id": session}}), file=stream)
+    print(json.dumps({"type": "turn_context", "payload": {
+        "cwd": str(Path.cwd()), "model": model, "effort": "low", "approval_policy": "never",
+    }}), file=stream)
+with open(os.environ["CASE_TRACE"], "a") as stream:
+    print(json.dumps({"provider": "codex", "task": tid, "resume": "resume" in args,
+                      "model": model, "prompt": prompt}), file=stream)
+def event(kind, **fields):
+    print(json.dumps({"type": kind, **fields}))
+
+event("thread.started", thread_id=session)
+event("turn.started")
+mode = os.environ.get("CASE_MODE", "")
+if mode in ("offline", "limited") and attempt == 1:
+    error = "Connection failed: error sending request" if mode == "offline" else "usage limit reached"
+    event("error", message=error)
+    sys.exit(1)
+if (mode == "ask" and attempt == 1) or mode == "ask-again":
+    answer = "QUESTION: Which color?\nRESULT: asking"
+elif mode == "escalate":
+    answer = "RESULT: blocked — needs a harder worker"
+elif mode == "conflict" and attempt == 2:
+    subprocess.run(["git", "merge", "--no-edit", "-X", "ours", "main"], check=True, capture_output=True)
+    answer = "RESULT: done"
+else:
+    value = "first attempt" if mode == "verify" and attempt == 1 else "Codex fixture"
+    Path(f"{tid}.txt").write_text(value + "\n")
+    subprocess.run(["git", "add", f"{tid}.txt"], check=True)
+    subprocess.run(["git", "commit", "-qm", f"Change file ({tid})"], check=True)
+    if mode == "conflict":
+        root = Path(os.environ["CASE_ROOT"])
+        (root / f"{tid}.txt").write_text("Concurrent commit\n")
+        subprocess.run(["git", "-C", root, "commit", "-qam", "Change trunk file"], check=True)
+    answer = "RESULT: done"
+    if mode == "found":
+        answer = "FOUND: Track the fixture — update the text\nCATEGORY: chore\nDONE WHEN: Text is updated\n" + answer
+event("item.completed", item={"type": "agent_message", "phase": "final_answer", "text": answer})
+event("turn.completed")
+"""
+
+
+class TestCodexDispatch(DispatchProject):
+    def setUp(self):
+        super().setUp()
+        self.bindir = Path(self.tmp.name) / "bin"
+        stub = self.bindir / "codex"
+        stub.write_text(f"{FAKE_SHEBANG}\n" + CODEX_EXEC_FIXTURE)
+        stub.chmod(0o755)
+        self.trace = Path(self.tmp.name) / "codex-trace.jsonl"
+        self.env.update(CASE_TRACE=str(self.trace), CASE_ROOT=str(self.root))
+        self.env["FAKE_SEEN"] = str(Path(self.tmp.name) / "claude-trace.jsonl")
+        self.base_config = (self.root / ".ergon.toml").read_text()
+
+    def configure(self, worker="codex", reviewer=None, cap=None, model=None):
+        text = "limit_probe = false\n" + self.base_config
+        if reviewer:
+            text = 'review = ["easy"]\n' + text
+        if cap is not None:
+            text = f"budget_cap = {cap}\n" + text
+        text += f'\n[tiers.easy]\ncli = "{worker}"\n'
+        if model:
+            text += f'model = "{model}"\n'
+        if reviewer:
+            text += f'[tiers.medium]\ncli = "{reviewer}"\nmodel = "snapshot-fixture"\n'
+        (self.root / ".ergon.toml").write_text(text)
+
+    def add_task(self, tier="easy", number=1):
+        self.ergon("new", "task", "Change a file", "--tier", tier, "--touches", f"T-{number:03}.txt")
+        stamp(self.task_file(f"T-{number:03}"))
+
+    def run_dispatch(self, *args, mode="", denial=""):
+        patch = '''
+import shutil, time
+from ergon import codex, codex_worker, limits
+def prepare(home, cwd, sandbox, git_dirs):
+    if os.environ.get("CASE_DENIAL"):
+        raise codex_worker.PolicyError(os.environ["CASE_DENIAL"])
+    home.mkdir(parents=True, exist_ok=True)
+    settings, hooks = codex_worker.policy(home, cwd, sandbox, git_dirs)
+    (home / "config.toml").write_text(settings)
+    (home / "hooks.json").write_text(__import__("json").dumps(hooks))
+    return shutil.which("codex"), {**os.environ, "CODEX_HOME": str(home)}
+codex_worker.prepare = prepare
+def review(prompt, model, timeout):
+    assert model == "snapshot-fixture"
+    assert "diff --git" in prompt and "Change a file" in prompt
+    with open(os.environ["CASE_TRACE"], "a") as stream:
+        print(__import__("json").dumps({"provider": "snapshot", "model": model}), file=stream)
+    if os.environ.get("CASE_MODE") == "review-offline":
+        raise codex.TextError("connection failed", transport=True)
+    return "REVIEW: pass"
+codex.text = review
+reset_at = limits.resets_at
+def fixture_reset(lim):
+    if lim.get("cli") == "codex":
+        return int(time.time()) + int(os.environ.get("CASE_RESET", "2"))
+    return reset_at(lim)
+limits.resets_at = fixture_reset
+'''
+        code = PATCHED_DISPATCH.format(root=str(ERGON.parent), patch=patch)
+        env = dict(self.env, CASE_MODE=mode, CASE_DENIAL=denial)
+        return subprocess.run([sys.executable, "-c", code, "dispatch", *args], cwd=self.root, env=env,
+                              text=True, capture_output=True, timeout=25)
+
+    def calls(self):
+        return [json.loads(line) for line in self.trace.read_text().splitlines()] if self.trace.exists() else []
+
+    def rows(self, event):
+        return [row for row in history(self.root) if row["event"] == event]
+
+    def test_codex_worker_and_snapshot_land_without_claude(self):
+        (self.bindir / "claude").unlink()
+        self.env["PATH"] = f"{self.bindir}:/usr/bin:/bin"
+        self.configure(reviewer="codex")
+        self.add_task()
+        result = self.run_dispatch("--max", "1", mode="found")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual([call["provider"] for call in self.calls()], ["codex", "snapshot"])
+        run, = self.rows("worker_end")
+        review, = self.rows("review")
+        self.assertEqual((run["model"], run["effort"], review["verdict"]), ("fixture-default", "low", "pass"))
+        for row in (run, review):
+            self.assertEqual(row["cli"], "codex")
+            self.assertNotIn("cost", row)
+            self.assertIn("seconds", row)
+            self.assertTrue((self.root / row["log"]).is_file())
+        self.assertTrue(self.task_file("T-002").is_file())
+        from ergon import config, serve
+        config.configure(self.root)
+        page = serve.task_page("T-001", "test")
+        for row in (run, review):
+            self.assertIn(Path(row["log"]).name, page)
+        self.assertIn("1 worker run(s), 1 review(s)", page)
+        self.assertNotIn("$0.00 in the journal", page)
+        self.assertNotIn("claude --resume", page)
+
+    def test_claude_worker_codex_review(self):
+        self.configure(worker="claude", reviewer="codex")
+        self.add_task()
+        result = self.run_dispatch("--max", "1")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual(self.rows("worker_end")[0]["cli"], "claude")
+        self.assertEqual(self.rows("review")[0]["cli"], "codex")
+
+    def test_codex_worker_claude_review(self):
+        self.configure(reviewer="claude")
+        self.add_task()
+        result = self.run_dispatch("--max", "1")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual(self.rows("worker_end")[0]["cli"], "codex")
+        self.assertEqual(self.rows("review")[0]["cli"], "claude")
+
+    def test_codex_worker_escalates_to_claude(self):
+        self.configure()
+        self.add_task()
+        result = self.run_dispatch("--max", "1", "--escalate", mode="escalate")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual([row["cli"] for row in self.rows("worker_end")], ["codex", "claude"])
+        self.assertFalse(self.rows("resumed"))
+
+    def test_answered_question_resumes_with_the_saved_model(self):
+        self.configure()
+        self.add_task()
+        result = self.run_dispatch("--max", "1", mode="ask")
+        self.assertEqual(self.status("T-001"), "blocked", result.stdout + result.stderr)
+        self.ergon("answer", "T-001", "Blue", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        result = self.run_dispatch("--max", "1", mode="ask")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertTrue(self.calls()[1]["resume"])
+        self.assertIn("Blue", self.calls()[1]["prompt"])
+        self.assertEqual(len({row["log"] for row in self.rows("worker_end")}), 2)
+
+    def test_answer_with_changed_codex_model_starts_fresh(self):
+        self.configure()
+        self.add_task()
+        self.run_dispatch("--max", "1", mode="ask")
+        self.ergon("answer", "T-001", "Blue", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        self.configure(model="new-model")
+        result = self.run_dispatch("--max", "1", mode="ask")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertFalse(self.calls()[1]["resume"])
+        self.assertIn("Blue", self.calls()[1]["prompt"])
+        self.assertIn("model setting changed", self.rows("fresh_session")[0]["reason"])
+
+    def test_verify_fix_resumes_the_codex_thread(self):
+        self.configure()
+        self.add_task()
+        cfg = self.root / ".ergon.toml"
+        with cfg.open("a") as stream:
+            stream.write('[gates]\nruntime = "grep -q fixture T-001.txt"\n')
+        result = self.run_dispatch("--max", "1", mode="verify")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual([call["resume"] for call in self.calls()], [False, True])
+        self.assertEqual(self.rows("resumed")[0]["round"], 2)
+
+    def test_conflict_round_resumes_the_codex_thread(self):
+        self.configure()
+        (self.root / "T-001.txt").write_text("Initial\n")
+        sh("git", "add", "T-001.txt", cwd=self.root)
+        sh("git", "commit", "-qm", "Seed conflict file", cwd=self.root)
+        self.add_task()
+        result = self.run_dispatch("--max", "1", mode="conflict")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual([call["resume"] for call in self.calls()], [False, True])
+        self.assertEqual(self.rows("resumed")[0]["after"], "conflict")
+
+    def test_recovers_codex_outage_alongside_claude(self):
+        self.configure()
+        self.add_task()
+        self.add_task("medium", 2)
+        result = self.run_dispatch("--interval", "1", "--jobs", "1", mode="offline")
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "done"], result.stdout + result.stderr)
+        self.assertEqual(self.rows("offline")[0]["cli"], "codex")
+        self.assertEqual([row["cli"] for row in self.rows("worker_end")], ["codex", "claude", "codex"])
+
+    def test_recovers_codex_outage_without_claude(self):
+        self.configure()
+        self.add_task()
+        (self.bindir / "claude").unlink()
+        self.env["PATH"] = f"{self.bindir}:/usr/bin:/bin"
+        result = self.run_dispatch("--interval", "1", mode="offline")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual(self.rows("offline")[0]["cli"], "codex")
+        self.assertTrue(self.calls()[1]["resume"])
+
+    def test_recovers_codex_usage_limit(self):
+        self.configure()
+        self.add_task()
+        result = self.run_dispatch("--interval", "1", mode="limited")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual(self.rows("limited")[0]["cli"], "codex")
+        self.assertTrue(self.calls()[1]["resume"])
+
+    def test_codex_usage_limit_allows_claude_to_continue(self):
+        self.configure()
+        self.add_task()
+        self.add_task("medium", 2)
+        result = self.run_dispatch("--interval", "1", "--jobs", "1", mode="limited")
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "done"], result.stdout + result.stderr)
+        self.assertEqual(self.rows("limited")[0]["cli"], "codex")
+        self.assertEqual([row["cli"] for row in self.rows("worker_end")], ["codex", "claude", "codex"])
+
+    def test_switching_worker_provider_leaves_the_old_limit_behind(self):
+        self.configure()
+        self.add_task()
+        self.env["CASE_RESET"] = "60"
+        result = self.run_dispatch("--max", "1", mode="limited")
+        self.assertEqual(self.status("T-001"), "blocked", result.stdout + result.stderr)
+        self.configure(worker="claude")
+        result = self.run_dispatch("--max", "1")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual([row["cli"] for row in self.rows("worker_end")], ["codex", "claude"])
+        self.assertIn("provider changed from codex to claude", self.rows("fresh_session")[0]["reason"])
+
+    def test_pending_snapshot_review_keeps_its_provider(self):
+        self.configure(reviewer="codex")
+        self.add_task()
+        result = self.run_dispatch("--max", "1", mode="review-offline")
+        self.assertEqual(self.status("T-001"), "ready", result.stdout + result.stderr)
+        self.configure(reviewer="claude")
+        result = self.run_dispatch("--max", "1")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual([call["provider"] for call in self.calls()], ["codex", "snapshot", "snapshot"])
+        self.assertEqual([row["verdict"] for row in self.rows("review")], ["offline", "pass"])
+
+    def test_human_only_command_refuses_with_worker_marker(self):
+        import tomllib
+
+        self.configure()
+        self.add_task()
+        self.run_dispatch("--max", "1", mode="ask")
+        config, = (self.root / "tasks" / "runs" / "codex-workers").glob("*/config.toml")
+        settings = tomllib.loads(config.read_text())
+        marker = settings["shell_environment_policy"]["set"]
+        result = self.ergon("answer", "T-001", "Blue", inp="y\n", check=False,
+                            env=dict(self.env, ERGON_ASK_STDIN="1", **marker))
+        self.assertIn("agent shell", result.stderr)
+
+    def test_cap_refusal_before_launch(self):
+        self.add_task()
+        self.add_task(number=2)
+        for cap, flags, setting in (
+            (200, [], "budget_cap"),
+            ('"20%/7d"', [], "budget_cap"),
+            (None, ["--budget", "1"], "--budget"),
+            (None, ["--budget-total", "2"], "--budget-total"),
+            (None, ["--budget-total", "2", "--budget-pct", "50"], "--budget-pct"),
+            (200, ["--watch"], "--watch"),
+            (200, ["--watch", "--standing-role", "loop"], "[standing].budget"),
+        ):
+            with self.subTest(cap=cap, flags=flags):
+                self.configure(cap=cap)
+                result = self.run_dispatch("--jobs", "2", *flags)
+                self.assertIn(setting, result.stderr)
+                self.assertIn("Codex cannot enforce", result.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_worker_policy_and_guard_cover_fresh_and_resumed_calls(self):
+        import shlex
+        import tomllib
+
+        self.configure()
+        self.add_task()
+        wt = self.root / ".claude" / "worktrees" / "T-001"
+        task = self.task_file("T-001")
+        for resume in (False, True):
+            mode = "ask" if not resume else "ask-again"
+            result = self.run_dispatch("--max", "1", mode=mode)
+            self.assertEqual(self.status("T-001"), "blocked", result.stdout + result.stderr)
+            self.assertEqual(self.calls()[-1]["resume"], resume)
+            home, = (self.root / "tasks" / "runs" / "codex-workers").iterdir()
+            config = tomllib.loads((home / "config.toml").read_text())
+            profile = config["permissions"][config["default_permissions"]]
+            fs = profile["filesystem"]
+            common = self.root.resolve() / ".git"
+            self.assertEqual(fs[str(common / "objects")], "write")
+            self.assertEqual(fs[str(common / "worktrees" / "T-001")], "write")
+            self.assertEqual(fs[str(common / "hooks")], "read")
+            self.assertEqual(fs[str(common / "config")], "read")
+            self.assertEqual(fs[str(self.root.resolve() / "tasks")], "read")
+            self.assertEqual(fs[str(Path.home() / ".ssh")], "deny")
+            self.assertEqual(fs[str(Path.home() / ".cache")], "write")
+            self.assertEqual(fs[str(Path("/tmp").resolve())], "write")
+            self.assertEqual(profile["network"]["domains"]["pypi.org"], "allow")
+            self.assertNotIn("github.com", profile["network"]["domains"])
+            self.assertTrue(profile["network"]["allow_local_binding"])
+            hook, = json.loads((home / "hooks.json").read_text())["hooks"]["PreToolUse"][0]["hooks"]
+            self.assertEqual(hook["onFailure"], "block")
+            self.assertFalse(hook.get("async"))
+            for name, command in (
+                ("Bash", f"echo changed > {shlex.quote(str(task))}"),
+                ("apply_patch", f"*** Begin Patch\n*** Delete File: {task}\n*** End Patch"),
+            ):
+                output = subprocess.run(shlex.split(hook["command"]), cwd=wt, text=True,
+                                        input=json.dumps({"cwd": str(wt), "tool_name": name,
+                                                          "tool_input": {"command": command}}),
+                                        capture_output=True, env=self.env, check=True)
+                decision = json.loads(output.stdout)["hookSpecificOutput"]["permissionDecision"]
+                self.assertEqual(decision, "deny")
+            if not resume:
+                self.ergon("answer", "T-001", "Blue", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+
+    def test_launch_denial_blocks_fresh_and_answered_workers(self):
+        self.configure()
+        self.add_task()
+        result = self.run_dispatch("--max", "1", denial="the effective guard is untrusted")
+        self.assertIn("the effective guard is untrusted", result.stdout)
+        self.assertEqual(self.calls(), [])
+        self.ergon("set", "T-001", "status=ready")
+        self.run_dispatch("--max", "1", mode="ask")
+        self.ergon("answer", "T-001", "Blue", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        result = self.run_dispatch("--max", "1", denial="the effective shell marker is missing")
+        self.assertIn("the effective shell marker is missing", result.stdout)
+        self.assertEqual(len(self.calls()), 1)
