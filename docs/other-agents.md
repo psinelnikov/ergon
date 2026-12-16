@@ -7,8 +7,9 @@ Dispatch installs and checks its own worker guard. The interactive hook setup be
 to personal Codex sessions. Dispatch checks the saved thread before a resume and records
 why it starts fresh. Connection failures and usage limits pause the affected provider.
 
-Codex workers require the verified CLI and host. Codex reviews use the zero-tool Responses
-API with an explicit model. Dispatch refuses capped Codex calls, including watch and
+Codex workers require the verified CLI and host. Codex snapshot reviews and text-only helpers
+use Codex CLI 0.178.0 on macOS arm64 with a ChatGPT login and an explicit `gpt-6.2-sol` model.
+Dispatch refuses capped Codex calls, including watch and
 standing calls. [Configuration and recovery](dispatch.md#codex-workers-and-reviews)
 
 ## Interactive guards

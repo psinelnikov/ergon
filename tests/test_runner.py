@@ -1,5 +1,4 @@
 """Headless command and result contracts."""
-import io
 import json
 import os
 import subprocess
@@ -9,8 +8,7 @@ import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
-from urllib.error import HTTPError
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ergon import budget as budget_rules
@@ -271,64 +269,124 @@ class TestRunner(unittest.TestCase):
                     codex_worker._check_settings(active, declared)
 
 
+def codex_completed(text, item_type="agent_message"):
+    events = [
+        {"type": "thread.started"}, {"type": "turn.started"},
+        {"type": "item.completed", "item": {"type": item_type, "text": text, "phase": "final_answer"}},
+        {"type": "turn.completed"},
+    ]
+    return subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, events)), "")
+
+
+def mock_text_cli(case):
+    proc = Mock()
+    for target, key, value in (
+        (codex.platform, "system", lambda: "Darwin"),
+        (codex.platform, "machine", lambda: "arm64"),
+        (codex.shutil, "which", lambda _: "/bin/codex"),
+        (codex.subprocess, "run", proc),
+    ):
+        context = patch.object(target, key, value)
+        context.start()
+        case.addCleanup(context.stop)
+    env = patch.dict(os.environ, {"HOME": "/fixture-home"}, clear=True)
+    env.start()
+    case.addCleanup(env.stop)
+    return proc
+
+
+def cli_results(reply):
+    return [
+        subprocess.CompletedProcess([], 0, "codex-cli 0.178.0\n", ""),
+        subprocess.CompletedProcess([], 0, "", "Logged in using ChatGPT\n"),
+        reply,
+    ]
+
+
 class TestCodexText(unittest.TestCase):
     def setUp(self):
-        credentials = patch.dict(os.environ, {"OPENAI_API_KEY": "fixture"})
-        self.addCleanup(credentials.stop)
-        credentials.start()
+        self.proc = mock_text_cli(self)
+        self.route = runner.Route("codex", "gpt-6.2-sol")
         cap = patch.object(config, "BUDGET_CAP", None)
-        self.addCleanup(cap.stop)
         cap.start()
-        self.route = runner.Route("codex", "test-codex")
-        self.message = {
-            "type": "message", "role": "assistant", "status": "completed",
-            "content": [{"type": "output_text", "text": "done"}],
-        }
+        self.addCleanup(cap.stop)
 
-    def test_request_contains_no_tools_or_session(self):
-        response = {"status": "completed", "output": [{"type": "reasoning"}, self.message]}
-        with patch.object(codex, "build_opener") as opener:
-            opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
+    def test_signed_in_helper_uses_the_proven_launch_settings(self):
+        fixture = Path(__file__).parent / "fixtures/codex/zero-tool-catalog.json"
+
+        def launch(cmd, **options):
+            if "exec" not in cmd:
+                return checks.pop(0)
+            self.assertEqual(list(options["cwd"].iterdir()), [])
+            catalog = json.loads(next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("model_catalog_json=")))
+            self.assertEqual(Path(catalog).read_bytes(), fixture.read_bytes())
+            self.assertEqual(cmd[1:cmd.index("--disable")], [
+                "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+                "--skip-git-repo-check", "-s", "read-only", "-C", str(options["cwd"]), "-m", "gpt-6.2-sol",
+                "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', "-c", "mcp_servers={}",
+                "-c", "tools.experimental_request_user_input={enabled=false}",
+                "-c", f"model_catalog_json={json.dumps(catalog)}",
+            ])
+            features = [cmd[index + 1] for index, arg in enumerate(cmd) if arg == "--disable"]
+            self.assertEqual(features, [
+                "shell_tool", "unified_exec", "hooks", "apps", "plugins", "remote_plugin",
+                "multi_agent", "multi_agent_v2", "default_mode_request_user_input", "send_async_message",
+                "tool_suggest", "image_generation", "view_image", "browser_use", "computer_use",
+                "code_mode", "code_mode_host", "js_repl", "memories", "goals",
+            ])
+            self.assertEqual(cmd[-2:], ["--", "-"])
+            self.assertEqual(options["input"], "prompt")
+            self.assertEqual(options["env"], {"HOME": "/fixture-home"})
+            return reply
+
+        *checks, reply = cli_results(codex_completed("done"))
+        self.proc.side_effect = launch
+        result = runner.helper("prompt", self.route, None, 45)
+        self.assertEqual(result.text, "done")
+        self.assertIsNone(result.session)
+
+        checks[:] = cli_results(reply)[:2]
+        with patch.dict(os.environ, dict.fromkeys(
+                ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "CODEX_BASE_URL"), "ignored")):
+            self.assertEqual(runner.helper("prompt", self.route, None, 45).text, "done")
+
+    def test_unverified_host_refuses_before_cli(self):
+        with patch.object(codex.platform, "machine", return_value="x86_64"):
             result = runner.helper("prompt", self.route, None, 45)
-        request = opener.return_value.open.call_args.args[0]
-        self.assertEqual(opener.return_value.open.call_args.kwargs["timeout"], 45)
-        self.assertEqual(request.full_url, codex.RESPONSES_URL)
-        self.assertEqual(json.loads(request.data), {
-            "model": "test-codex", "input": "prompt", "tools": [], "tool_choice": "none", "store": False,
-        })
-        self.assertEqual((result.text, result.cost, result.session, result.failure), ("done", None, None, None))
+        self.assertIn("macOS arm64", result.failure)
+        self.proc.assert_not_called()
 
-    def test_refuses_tool_calls_even_after_text(self):
-        for kind in ("function_call", "custom_tool_call", "mcp_call", "apply_patch_call", "unknown"):
-            response = {"status": "completed", "output": [self.message, {"type": kind}]}
-            with self.subTest(kind=kind), patch.object(codex, "build_opener") as opener:
-                opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
+    def test_unverified_version_refuses_before_exec(self):
+        self.proc.return_value = subprocess.CompletedProcess([], 0, "codex-cli 0.177.4", "")
+        result = runner.helper("prompt", self.route, None, 45)
+        self.assertIn("require codex-cli 0.178.0", result.failure)
+        self.proc.assert_called_once()
+
+    def test_unverified_catalog_refuses_before_exec(self):
+        self.proc.return_value = cli_results(None)[0]
+        with patch.object(codex, "CATALOG", b"changed"):
+            result = runner.helper("prompt", self.route, None, 45)
+        self.assertIn("catalog failed verification", result.failure)
+        self.proc.assert_called_once()
+
+    def test_unverified_model_refuses_before_cli(self):
+        result = runner.helper("prompt", runner.Route("codex", "other"), None, 45)
+        self.assertIn("explicit model gpt-6.2-sol", result.failure)
+        self.proc.assert_not_called()
+
+    def test_api_login_refuses_before_exec(self):
+        self.proc.side_effect = [cli_results(None)[0], subprocess.CompletedProcess([], 0, "", "Logged in using API key")]
+        result = runner.helper("prompt", self.route, None, 45)
+        self.assertIn("sign in to Codex with ChatGPT", result.failure)
+        self.assertEqual(self.proc.call_count, 2)
+
+    def test_tool_items_reject_the_reply(self):
+        for kind in ("command_execution", "file_change", "mcp_tool_call", "web_search", "unknown"):
+            with self.subTest(kind=kind):
+                self.proc.side_effect = cli_results(codex_completed("done", kind))
                 result = runner.helper("prompt", self.route, None, 45)
                 self.assertIn("tool call or unknown output", result.failure)
                 self.assertFalse(result.text)
-                opener.return_value.open.assert_called_once()
-
-    def test_usage_limit_reports_a_codex_retry_time(self):
-        with patch.object(codex, "build_opener") as opener, patch.object(codex.time, "time", return_value=100):
-            opener.return_value.open.side_effect = HTTPError(codex.RESPONSES_URL, 429, "fixture",
-                                                             {"Retry-After": "2"}, io.BytesIO())
-            result = runner.helper("prompt", self.route, None, 45)
-        self.assertEqual(result.limited, {"cli": "codex", "text": "the Responses API returned HTTP 429",
-                                          "resets_at": 102})
-        self.assertIsNone(result.cost)
-
-    def test_auth_failure_does_not_surface_response_body(self):
-        with patch.object(codex, "build_opener") as opener:
-            opener.return_value.open.side_effect = HTTPError(codex.RESPONSES_URL, 401, "fixture", {},
-                                                             io.BytesIO(b"private server error"))
-            result = runner.helper("prompt", self.route, None, 45)
-        self.assertTrue(result.failure.endswith("HTTP 401"))
-
-    def test_missing_api_key_stops_before_network(self):
-        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}), patch.object(codex, "build_opener") as opener:
-            result = runner.helper("prompt", self.route, None, 45)
-        self.assertIn("OPENAI_API_KEY", result.failure)
-        opener.assert_not_called()
 
 
 class TestCodexSnapshotReview(unittest.TestCase):
@@ -361,6 +419,28 @@ class TestCodexSnapshotReview(unittest.TestCase):
                                   SimpleNamespace(timeout=1), {}, "{}", self.log, evidence=evidence,
                                   route=self.route)
 
+    def test_signed_in_cli_returns_a_snapshot_review(self):
+        self.route = runner.Route("codex", "gpt-6.2-sol")
+        proc = mock_text_cli(self)
+        proc.side_effect = cli_results(codex_completed("REVIEW: pass"))
+        with patch.object(review._gitops, "git", return_value="test diff"):
+            self.assertIsNone(self.check_review()[0])
+        self.assertIn("test diff", proc.call_args.kwargs["input"])
+        self.assertNotIn("OPENAI_API_KEY", proc.call_args.kwargs["env"])
+
+    def test_cli_interruptions_keep_the_assigned_review_route(self):
+        self.route = runner.Route("codex", "gpt-6.2-sol")
+        proc = mock_text_cli(self)
+        for kind, message in (("limited", "You have hit your usage limit"),
+                              ("offline", "Connection failed: error sending request"),
+                              ("offline", "unexpected status 503 Service Unavailable")):
+            with self.subTest(kind=kind), patch.object(review._gitops, "git", return_value="test diff"):
+                event = {"type": "turn.failed", "error": {"message": message}}
+                proc.side_effect = cli_results(subprocess.CompletedProcess([], 1, json.dumps(event), ""))
+                _, _, _, parked, _ = self.check_review()
+                self.assertEqual(parked[kind]["cli"], "codex")
+                self.assertEqual(parked["review_route"], runner.route_fields(self.route))
+
     def test_snapshot_contains_main_diff_companion_diff_and_full_evidence(self):
         data = b"first line\nlast line\n"
         (self.evidence_dir / "test.log").write_bytes(data)
@@ -384,7 +464,7 @@ class TestCodexSnapshotReview(unittest.TestCase):
             self.assertIn("[tiers.medium].model", self.check_review()[0])
             request.assert_not_called()
 
-    def test_snapshot_refuses_missing_binary_or_oversized_context_before_api(self):
+    def test_snapshot_refuses_invalid_context_before_cli(self):
         cases = (
             (["main diff", "companion diff"], ([{"name": "missing.txt", "bytes": 1, "caption": ""}], []),
              "unavailable"),

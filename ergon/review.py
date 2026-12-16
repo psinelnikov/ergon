@@ -239,7 +239,7 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
     before = tree_state(trees, branch, repos)
     try:
         if snapshot and not route.model:
-            raise SnapshotError(f'cli = "codex" requires [tiers.{who}].model for the Responses API')
+            raise SnapshotError(f'cli = "codex" requires [tiers.{who}].model for the zero-tool Codex CLI')
         prompt = review_prompt(t, tier, base, wt, branch, pubs, found, evidence, waived, others, decided, snapshot)
     except (SnapshotError, OSError, UnicodeError) as err:
         if not snapshot:

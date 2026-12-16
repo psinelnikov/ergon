@@ -11,16 +11,19 @@ When review is enabled, dispatch resolves the reviewer one tier higher, up to `h
 review = ["easy"]
 
 [tiers.easy]
-cli = "codex"
+cli = "claude"
 
 [tiers.medium]
 cli = "codex"
-model = "gpt-5.4"
+model = "gpt-6.2-sol"
 ```
 
-A Codex worker with no `model` uses the Codex CLI default. A Codex reviewer needs an explicit
-Responses API model and `OPENAI_API_KEY`. Use an API model that your key can access.
-A snapshot review needs no local Codex binary. Use `cli = "claude"` for either tier to mix providers.
+A Codex worker with no `model` uses the Codex CLI default. Snapshot reviewers and text-only
+helpers require an explicit `model = "gpt-6.2-sol"` and Codex CLI 0.178.0 on macOS arm64.
+Sign in to the CLI with ChatGPT. Ergon removes API keys from the launch environment.
+Codex workers and zero-tool calls currently require different CLI versions.
+The example uses Claude for the worker so the reviewer can use Codex CLI 0.178.0.
+[Zero-tool launch evidence](../tests/fixtures/codex/zero-tool-live.md)
 
 ### Spending caps
 

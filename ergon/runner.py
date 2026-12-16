@@ -180,11 +180,13 @@ def codex_session(cwd, session):
 
 def codex_interruption(text, status=None, retry_after=None):
     """Classify terminal provider failures without using token counts."""
-    if status == 429 or re.search(
-            r"usage limit|rate limit|too many requests|(?:status|HTTP)[: ]+429", text, re.I):
+    code = re.search(r"\b(?:status|HTTP)[: ]+(\d{3})\b", text, re.I)
+    if status is None and code:
+        status = int(code[1])
+    if status == 429 or re.search(r"usage[ _]limit|rate[ _]limit|too many requests", text, re.I):
         return {"limited": {"cli": "codex", "text": text[:200], "resets_at": retry_after}}
-    if status is None and re.search(
-            r"waiting for network|connection failed|error sending request|network is unreachable", text, re.I):
+    if (status is not None and 500 <= status <= 599) or (status is None and re.search(
+            r"waiting for network|connection failed|error sending request|network is unreachable", text, re.I)):
         return {"offline": {"cli": "codex", "text": text[:200]}}
     return {}
 
@@ -685,8 +687,7 @@ def helper(prompt, model, budget, timeout, *, read_only_in=None, question=False,
                 return Result(text=_codex.text(prompt, model.model, timeout))
             except _codex.TextError as err:
                 why = f"Codex text-only call failed: {err}"
-                interruption = codex_interruption(
-                    str(err), status=err.status, retry_after=err.retry_at) if err.transport else {}
+                interruption = codex_interruption(str(err)) if err.transport else {}
                 return Result(failure=why, invalid=not interruption, **interruption)
         model = model.model
     if not available():
