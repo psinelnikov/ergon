@@ -86,7 +86,10 @@ This verifies the recorded settings when supplied again. It does not establish i
 Use `codex debug models` for the installed CLI.
 Match `models[].slug` and read `supported_reasoning_levels[].effort` and `default_reasoning_level`.
 For this model the catalog listed low, medium, high, xhigh, max and ultra. Low was the default.
-Only low ran here. The bundled catalog and a local catalog lookup both listed the rejected model.
+Only low ran here.
+
+[models.json](models.json) preserves the relevant fields from `codex debug models --bundled`.
+Both the bundled catalog and a local catalog lookup listed the rejected model.
 **Unsupported for account entitlement or arbitrary effort overrides from catalog data alone.**
 
 Refuse an unverified explicit effort. Check provider, model, effort, sandbox and guard before resume.
@@ -190,6 +193,8 @@ Both had `used_percent`, `window_minutes` and integer `resets_at` fields.
 **Unsupported for reliable exhaustion detection.** No live call hit a usage limit.
 
 Pause affected calls on a confirmed limit. Preserve pending reviews on their assigned provider.
-Use a verified reset when available. Otherwise retry a permitted provider check with bounded exponential backoff.
+Use a verified reset when available.
+
+Without a reset, retry a permitted provider check with bounded exponential backoff.
 Keep the provider paused if the retry bound expires. Continue independent work on healthy providers.
 Never infer available budget from a missing reset.
