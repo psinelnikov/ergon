@@ -5870,7 +5870,8 @@ def guard_hook(args):
     too, and records the refusal; only the interactive guard fails open on one. This process can't
     refuse once it is killed: the dispatched guards' command (worker.fail_closed) turns its death into
     Claude Code's exit 2."""
-    harness = getattr(args, "harness", None) or DEFAULT_HARNESS
+    requested_harness = getattr(args, "harness", None)
+    harness = requested_harness or DEFAULT_HARNESS
     edge = EDGES.get(harness)
     if edge is None:
         print(f"ergon guard: unknown harness {harness!r} (known: {', '.join(sorted(EDGES))}), so it refuses",
@@ -5882,6 +5883,13 @@ def guard_hook(args):
         text = sys.stdin.read()
         try:
             ev, bad = edge.parse(text), None
+            # The installed hook can receive Codex patches without a harness flag.
+            # Route only that tool through the strict Codex parser and the same guard rules.
+            if not requested_harness and ev.tool == "apply_patch" and not (args.worker or read_only):
+                harness = "codex"
+                edge = EDGES[harness]
+                patch = edge.parse(text)
+                ev = GuardEvent(patch.tool, patch.inp, patch.cwd, ev.project)
         except Exception as err:  # noqa: BLE001 - a payload the edge can't read is refused, below
             ev, bad = None, err
         try:
