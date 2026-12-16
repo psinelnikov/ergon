@@ -4,14 +4,17 @@ The workflow guide on this: [`dispatch.md`](../skills/ergon/dispatch.md), [`gate
 
 ## Codex isolation
 
-Codex dispatch remains blocked pending the worker sandbox and reviewer tool checks in T-740.
-The runner refuses a Codex worker or reviewer before starting a process. Fresh calls and resumes use the same check.
-The tested guard and permission settings are in the [Codex isolation evidence](../tests/fixtures/codex/isolation.md).
+The Codex worker policy checks the CLI version, effective permissions, shell marker, and hook trust before launch.
+It supports the tested Codex CLI 0.177.4 on macOS arm64. Fresh calls and resumes use the same checks.
+Codex workers get read-only tracker state. Dispatch validates and files their `FOUND` and `QUESTION` output.
+T-740 integrates this policy with provider selection, session handling, and recovery.
 
-The runner has a separate Responses API path for a Codex text-only route.
-It needs an explicit API model and `OPENAI_API_KEY`. It sends an empty tool list and rejects tool calls in the reply.
+Codex reviews use a snapshot of the brief, full diffs, and collected text evidence.
+Missing, binary, or oversized review material blocks the API request. A failed snapshot review goes to a human.
+Snapshot reviews and other Codex text-only calls need an explicit API model and `OPENAI_API_KEY`.
+The request sends an empty tool list. The runner rejects tool calls in the response.
 This path uses the API key's billing. The runner refuses Codex calls subject to a spending cap before any request.
-[Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create/)
+[Isolation evidence](../tests/fixtures/codex/isolation.md) and [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create/).
 
 ## Running tasks
 

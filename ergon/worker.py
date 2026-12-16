@@ -486,7 +486,9 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
                            route=route, cap_settings=_budget.cap_settings(args))
     info = {"log": log.relative_to(_config.HOME)}
     if not (result.invalid or result.killed):
-        info.update(session=result.session, cost=result.cost or 0)
+        info["session"] = result.session
+        if route.cli == "claude" or result.cost is not None:
+            info["cost"] = result.cost or 0
     if result.transcript:
         info["from_transcript"] = result.transcript
     if result.limited:

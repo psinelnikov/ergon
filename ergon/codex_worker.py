@@ -1,0 +1,211 @@
+"""Prepare the isolated Codex configuration for a dispatched worker."""
+import json
+import os
+import platform
+import select
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+from . import config as _config
+from . import gates as _gates
+
+
+VERSION = "codex-cli 0.177.4"
+PROFILE = "ergon-worker"
+FEATURES = {
+    "hooks": True, "network_proxy": True, "unified_exec": True, "unified_exec_tty": False,
+    "shell_snapshot": False, "plugins": False, "apps": False, "browser_use": False,
+    "browser_use_external": False, "in_app_browser": False, "computer_use": False,
+    "image_generation": False, "multi_agent_v2": False, "goals": False,
+    "unbounded_connection_retries": False, "remote_plugin": False, "remote_control": False,
+    "tool_suggest": False,
+}
+
+
+class PolicyError(Exception):
+    """A required Codex launch protection could not be verified."""
+
+
+def _quote(value):
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def policy(home, cwd, sandbox, git_dirs):
+    """Return settings and a hook declaration owned by the dispatcher."""
+    cwd, home = Path(cwd).resolve(), Path(home).resolve()
+    project, state = _config.HOME.resolve(), _config.STATE.resolve()
+    package = _config.PKG.resolve()
+    command = shlex.join([sys.executable, "-I", str(package), "hook", "guard", "--harness", "codex",
+                          "--worker", "--project", str(project)])
+    hook = {"type": "command", "command": command, "timeout": 10, "onFailure": "block"}
+    hooks = {"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [hook]}]}}
+    fs = sandbox["filesystem"]
+    permissions = {str(Path(p).expanduser().resolve()): "write" for p in fs["allowWrite"]}
+    permissions.update({str(project): "read", str(state): "read", str(home): "deny", str(package): "read"})
+    for path in fs["denyWrite"]:
+        permissions[str(Path(path).parent.resolve())] = "read"
+    for common_dir, git_dir in git_dirs:
+        common, linked = Path(common_dir).resolve(), Path(git_dir).resolve()
+        if common == linked or not linked.is_relative_to(common / "worktrees"):
+            raise PolicyError("Codex workers require a linked Git worktree")
+        permissions[str(common)] = "read"
+        for name in ("objects", "refs/heads", "logs/refs/heads"):
+            permissions[str(common / name)] = "write"
+        permissions[str(linked)] = "write"
+        permissions.update({str(linked / name): "read" for name in ("config", "config.worktree", "hooks")})
+    permissions.update({str(Path(p).expanduser().resolve()): "read" for p in fs["denyWrite"]})
+    permissions.update({str(Path(p).expanduser().resolve()): "deny" for p in fs["denyRead"]})
+    permissions[str(Path.home().resolve() / ".codex")] = "deny"
+    config = [
+        'approval_policy = "never"', f'default_permissions = "{PROFILE}"', 'web_search = "disabled"',
+        'allow_login_shell = false', 'check_for_update_on_startup = false',
+        "[features]",
+        *(f"{key} = {str(value).lower()}" for key, value in FEATURES.items()),
+        "[agents]", "enabled = false",
+        "[shell_environment_policy]", 'inherit = "none"',
+        "[shell_environment_policy.set]", 'AI_AGENT = "1"',
+        f'PATH = {_quote(os.environ.get("PATH", os.defpath))}',
+        f'HOME = {_quote(Path.home())}',
+        f'[projects.{_quote(project)}]', 'trust_level = "untrusted"',
+    ]
+    if cwd != project:
+        config.extend([f'[projects.{_quote(cwd)}]', 'trust_level = "untrusted"'])
+    config.extend([
+        f"[permissions.{PROFILE}]", 'extends = ":workspace"',
+        f"[permissions.{PROFILE}.filesystem]",
+        *(f'{_quote(path)} = "{access}"' for path, access in permissions.items()),
+        f"[permissions.{PROFILE}.network]", "enabled = true", "allow_local_binding = true",
+        "allow_upstream_proxy = false",
+        f"[permissions.{PROFILE}.network.domains]",
+        *(f'{_quote(domain)} = "allow"' for domain in (*sandbox["network"]["allowedDomains"], "127.0.0.1", "localhost")),
+    ])
+    return "\n".join(config) + "\n", hooks
+
+
+def _inspect(binary, cwd, env):
+    """Read the effective configuration and hooks without starting a model turn."""
+    requests = (
+        {"id": 1, "method": "initialize", "params": {
+            "clientInfo": {"name": "ergon", "version": "1"}, "capabilities": {"experimentalApi": True},
+        }},
+        {"id": 2, "method": "config/read", "params": {"cwd": str(cwd)}},
+        {"id": 3, "method": "hooks/list", "params": {"cwds": [str(cwd)]}},
+    )
+    results = []
+    with subprocess.Popen([binary, "app-server"], cwd=cwd, env=env, bufsize=0,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as server:
+        buffer = b""
+        try:
+            for request in requests:
+                server.stdin.write((json.dumps(request) + "\n").encode())
+                deadline = time.monotonic() + 8
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise PolicyError("Codex hook discovery timed out")
+                    if b"\n" in buffer:
+                        line, _, buffer = buffer.partition(b"\n")
+                        reply = json.loads(line)
+                        if reply.get("id") == request["id"]:
+                            break
+                        continue
+                    if not select.select([server.stdout], [], [], left)[0]:
+                        raise PolicyError("Codex hook discovery timed out")
+                    chunk = os.read(server.stdout.fileno(), 65536)
+                    if not chunk or len(buffer) + len(chunk) > 1_000_000:
+                        raise PolicyError("Codex hook discovery did not return a usable reply")
+                    buffer += chunk
+                if "result" not in reply:
+                    raise PolicyError("Codex hook discovery did not return a usable reply")
+                results.append(reply["result"])
+        finally:
+            server.kill()
+    return results[1]["config"], results[2]
+
+
+def _check_settings(active, config):
+    expected = tomllib.loads(config)
+    for key in ("approval_policy", "default_permissions", "allow_login_shell", "web_search", "projects"):
+        if active.get(key) != expected[key]:
+            raise PolicyError(f"Codex did not apply the worker setting {key}")
+    for key in ("sandbox_mode", "sandbox_workspace_write", "mcp_servers", "notify", "profile"):
+        if active.get(key):
+            raise PolicyError(f"unexpected Codex worker setting {key}")
+    for feature, value in FEATURES.items():
+        if active["features"].get(feature) != value:
+            raise PolicyError(f"Codex did not apply the worker feature {feature}")
+    if active["agents"].get("enabled") is not False:
+        raise PolicyError("Codex did not disable worker subagent tools")
+    env = {key: value for key, value in active["shell_environment_policy"].items() if value is not None}
+    if env != expected["shell_environment_policy"]:
+        raise PolicyError("Codex did not apply the worker shell environment and agent marker")
+    selected = {key: value for key, value in active["permissions"][PROFILE].items() if value is not None}
+    for table in ("filesystem", "network"):
+        selected[table] = {key: value for key, value in selected[table].items() if value is not None}
+    if selected != expected["permissions"][PROFILE]:
+        raise PolicyError("Codex did not apply the worker filesystem and network profile")
+
+
+def _expected_hook(listing, home, expected):
+    groups = listing.get("data")
+    if not isinstance(groups, list) or len(groups) != 1 or not isinstance(groups[0], dict):
+        raise PolicyError("could not verify the effective Codex guard")
+    group = groups[0]
+    hooks = group.get("hooks") or []
+    if not isinstance(hooks, list) or len(hooks) != 1 or group.get("errors") or group.get("warnings"):
+        raise PolicyError("Codex must load exactly one trusted worker guard")
+    hook = hooks[0]
+    key = f"{home / 'hooks.json'}:pre_tool_use:0:0"
+    fields = {"key": key, "command": expected, "matcher": ".*", "async": False, "enabled": True,
+              "eventName": "preToolUse", "handlerType": "command", "source": "user", "timeoutSec": 10}
+    if (not isinstance(hook, dict) or any(hook.get(k) != value for k, value in fields.items())
+            or not isinstance(hook.get("currentHash"), str) or not hook["currentHash"].startswith("sha256:")):
+        raise PolicyError("the effective Codex hook differs from the Ergon worker guard")
+    return hook
+
+
+def prepare(home, cwd, sandbox, git_dirs):
+    """Install and verify the policy before each fresh or resumed worker launch."""
+    if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+        raise PolicyError("the Codex worker sandbox is verified only on macOS arm64")
+    binary = shutil.which("codex")
+    if not binary:
+        raise PolicyError("codex is not on PATH")
+    binary = str(Path(binary).resolve())
+    home, cwd = Path(home).resolve(), Path(cwd).resolve()
+    if not home.is_relative_to(_config.RUNS.resolve()) or home.is_relative_to(cwd):
+        raise PolicyError("the Codex configuration must be in dispatcher state outside the worktree")
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG", "OPENAI_API_KEY", "CODEX_API_KEY")
+           if key in os.environ}
+    env.update(CODEX_HOME=str(home))
+    env[_config.MAIN_CHECKOUT_ENV] = str(_config.HOME.resolve())
+    env[_gates.WORKTREE_ENV] = str(cwd)
+    try:
+        version = subprocess.run([binary, "--version"], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                                 capture_output=True, check=True, text=True, timeout=5)
+        if version.stdout.strip() != VERSION:
+            raise PolicyError(f"the Codex worker policy requires {VERSION}")
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config, hooks = policy(home, cwd, sandbox, git_dirs)
+        config_path = home / "config.toml"
+        config_path.write_text(config)
+        (home / "hooks.json").write_text(json.dumps(hooks))
+        expected = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        active, listing = _inspect(binary, cwd, env)
+        _check_settings(active, config)
+        hook = _expected_hook(listing, home, expected)
+        config_path.write_text(config + f"\n[hooks.state.{_quote(hook['key'])}]\n"
+                               f"trusted_hash = {_quote(hook['currentHash'])}\n")
+        active, listing = _inspect(binary, cwd, env)
+        _check_settings(active, config)
+        verified = _expected_hook(listing, home, expected)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        raise PolicyError("could not prepare the Codex worker policy") from None
+    if verified.get("trustStatus") != "trusted" or verified["currentHash"] != hook["currentHash"]:
+        raise PolicyError("Codex did not confirm trust in the Ergon worker guard")
+    return binary, env

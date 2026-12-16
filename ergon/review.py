@@ -1,7 +1,9 @@
 """The reviewer: its prompt, its agent and running it on a finished branch."""
 import datetime
+import json
 import re
 import time
+from pathlib import Path
 
 from . import budget as _budget
 from . import config as _config
@@ -37,10 +39,19 @@ The diff, `git diff {base}...{branch}`{size}:
 
 {diff}
 {found}{waived}{others}
+{verdict_rules}
+"""
+REPRO_GUIDE = """
 A `REVIEW: fail` comes with its proof on the lines before it: `REPRO: <one-line shell command>` that
 exits non-zero on this branch's tip because of the defect, and `EXPECT: <what it shows when the task
 is right>`; or `REPRO: none — <which out-of-bounds rule>` for a fail no run can prove. Dispatch reruns
 the command in a fresh checkout of the tip; a fail it doesn't prove goes to a human, not a fix round.
+"""
+SNAPSHOT_GUIDE = """
+Review only this snapshot. Check the brief, diff, and evidence.
+End with `REVIEW: pass` or `REVIEW: fail — <reason>`.
+End with `REVIEW: incomplete — <what is missing>` if the snapshot cannot support a verdict.
+Report findings with file and line references where possible. Do not request commands or tools.
 """
 REVIEW_OTHERS = """
 This branch had a conflict with its base, and a conflict round merged it. The other side's tasks,
@@ -85,7 +96,13 @@ Fail the branch (`REVIEW: fail`) if a DECIDED line settles behaviour a user woul
 brief left open (that was a `QUESTION:` for a human), and name the line.
 """
 REVIEW_DIFF_MAX = 100_000  # characters inlined per diff; past that the reviewer runs git diff itself
+SNAPSHOT_MAX = 100_000  # bytes in the complete Codex review prompt
 REVIEW_LINE = re.compile(r"^\W*REVIEW:\s*(pass|fail)\b[\s—:–-]*(.*)$")
+INCOMPLETE_LINE = re.compile(r"^\W*REVIEW:\s*incomplete\b[\s—:–-]*(.*)$")
+
+
+class SnapshotError(Exception):
+    """A review needs material the snapshot cannot supply."""
 
 
 def reviewer_tier(tier):
@@ -104,13 +121,51 @@ def review_agent():
     return agent
 
 
-def review_diff(base, branch, repo=None):
-    """(diff text for the prompt, size note). Past REVIEW_DIFF_MAX the prompt gets the stat only."""
+def review_diff(base, branch, repo=None, *, snapshot=False):
+    """Return the full text diff, or a size note for a reviewer that can fetch it."""
+    if snapshot:
+        try:
+            diff = _gitops.git("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+                               "--submodule=short", f"{base}...{branch}", raw=True, cwd=repo)
+        except (_gitops.GitError, UnicodeError):
+            raise SnapshotError("a complete text diff could not be read") from None
+        if "\0" in diff or re.search(r"^Binary files .* differ$", diff, re.MULTILINE):
+            raise SnapshotError("the diff contains a binary change")
+        if len(diff.encode("utf-8")) > SNAPSHOT_MAX:
+            raise SnapshotError("a full diff exceeds the snapshot size limit")
+        return diff or "(empty)", ""
     diff = _gitops.git("diff", f"{base}...{branch}", raw=True, cwd=repo)
     if len(diff) <= REVIEW_DIFF_MAX:
         return diff or "(empty)", ""
     stat = _gitops.git("diff", "--stat", f"{base}...{branch}", raw=True, cwd=repo)
     return stat, f" (too long to inline at {len(diff)} characters: its --stat follows; run it yourself)"
+
+
+def snapshot_evidence(tid, kept, refused):
+    """Include the full text of each evidence file copied by the dispatcher."""
+    if refused:
+        raise SnapshotError("the dispatcher could not collect all of the worker's evidence")
+    root = _worker.evidence_dir(tid)
+    remaining = SNAPSHOT_MAX
+    out = []
+    for entry in kept:
+        name = entry["name"]
+        path = root / name
+        if Path(name).name != name or root.is_symlink() or path.is_symlink() or not path.is_file():
+            raise SnapshotError(f"evidence file {name!r} is unavailable")
+        try:
+            with path.open("rb") as evidence:
+                data = evidence.read(remaining + 1)
+            if len(data) > remaining:
+                raise SnapshotError("the evidence exceeds the snapshot size limit")
+            text = data.decode("utf-8")
+        except (OSError, UnicodeError):
+            raise SnapshotError(f"evidence file {name!r} is unavailable as text") from None
+        if len(data) != entry["bytes"] or "\0" in text:
+            raise SnapshotError(f"evidence file {name!r} is incomplete or binary")
+        remaining -= len(data)
+        out.append(f"\nEvidence file `{name}` ({entry['caption'] or 'no caption'}):\n\n{text}\n")
+    return "".join(out)
 
 
 def tree_state(trees, branch, repos):
@@ -157,8 +212,9 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None,
     start = time.monotonic()
     log = _config.RUNS / (f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}-review"
                           + (str(rnd) if rnd and rnd > 1 else "") + ".json")
+    route = _runner.resolve(reviewer_tier(tier))
     failed, cost, who, fixable, spec = _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log,
-                                                   found, evidence, waived, others, decided)
+                                                   found, evidence, waived, others, decided, route=route)
     seconds = round(time.monotonic() - start, 1)  # the reviewer's own time; the rerun's is the repro's
     repro = {}
     if failed and fixable is True:  # a fail that claims a defect: rerun its proof before a fix round
@@ -166,42 +222,35 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None,
         repro = {"repro": row}
     _history.record("review", t, verdict="limited" if isinstance(fixable, dict) and "limited" in fixable
                     else "offline" if isinstance(fixable, dict) else "fail" if failed else "pass",
-                    reviewer=who, tier=tier, reason=failed, cost=cost, seconds=seconds,
-                    log=log, **repro, **_worker._round(rnd))
+                    reviewer=who, tier=tier, reason=failed, seconds=seconds,
+                    log=log, **({} if route.cli == "codex" else {"cost": cost}), **repro, **_worker._round(rnd))
     if failed and fixable is True:
         _weakening.save_incident(t, "review", failed, base, branch, pubs, log=log, tier=tier)
     return failed, cost, who, fixable
 
 
 def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, found=(), evidence=None,
-                waived=None, others="", decided=()):
+                waived=None, others="", decided=(), *, route):
     who = reviewer_tier(tier)
-    trees, repos = [wt] + [pub for _, pub in pubs], [None] + [c["path"] for c, _ in pubs]
-    before = tree_state(trees, branch, repos)
-    diff, size = review_diff(base, branch)
-    companions = ""
-    for c, pub in pubs:
-        cdiff, csize = review_diff(c["trunk"], branch, c["path"])
-        companions += (f"\nCompanion repo {c['name']}: worktree {pub}, branch {branch} cut from its "
-                       f"{c['trunk']}. Its diff, `git -C {pub} diff {c['trunk']}...{branch}`{csize}:\n\n{cdiff}\n")
-    rules = _worker.worker_rules()
-    pol = _policies.policies_text()
-    brief, notes = _worker.brief_and_notes(_tasks.difficulty_text(t["_path"].read_text()))
-    prompt = REVIEW_PROMPT.format(id=t["id"], wt=wt, branch=branch, base=base, tier=tier, companions=companions,
-                                  rules=(f"\nThe worker followed these project rules:\n\n{rules}\n" if rules else "")
-                                  + (_prompts.REVIEW_POLICIES.format(policies=pol) if pol else ""),
-                                  text=brief, notes=_worker.notes_block(notes), diff=diff, size=size, found=found_lines(found) + decided_text(decided),
-                                  waived=REVIEW_WAIVED.format(reason=waived) if waived else "",
-                                  others=REVIEW_OTHERS.format(tasks=others) if others else "",
-                                  evidence=_worker.evidence_text(t["id"], *evidence) if evidence else "")
-    route = _runner.resolve(who)
-    result = _runner.agent("reviewer", prompt, wt, args.timeout * 60, log, name="task-review",
-                           agents={"task-review": dict(agent, model=route.model)},
-                           permission=args.permission_mode, settings=settings,
-                           budget=_budget.call_budget(args) if route.cli == "claude" else None,
-                           route=route, cap_settings=_budget.cap_settings(args))
+    snapshot = route.cli == "codex"
     fail = lambda why, cost=0, fixable=False, spec=None: (
         f"review ({who}) failed: {why} (review log {log.relative_to(_config.HOME)})", cost, who, fixable, spec)
+    trees, repos = [wt] + [pub for _, pub in pubs], [None] + [c["path"] for c, _ in pubs]
+    before = tree_state(trees, branch, repos)
+    try:
+        prompt = review_prompt(t, tier, base, wt, branch, pubs, found, evidence, waived, others, decided, snapshot)
+    except SnapshotError as err:
+        log.write_text(json.dumps({"error": str(err)}))
+        return fail(str(err))
+    caps = _budget.cap_settings(args)
+    if snapshot:
+        result = _runner.helper(prompt, route, None, args.timeout * 60, cap_settings=caps)
+        log.write_text(json.dumps({"error": result.failure} if result.failure else {"result": result.text}))
+    else:
+        result = _runner.agent("reviewer", prompt, wt, args.timeout * 60, log, name="task-review",
+                               agents={"task-review": dict(agent, model=route.model)},
+                               permission=args.permission_mode, settings=settings,
+                               budget=_budget.call_budget(args), route=route, cap_settings=caps)
     if result.killed or result.invalid:
         return fail(result.failure)
     cost = result.cost or 0
@@ -220,7 +269,37 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
     last = next((l for l in reversed(text.strip().splitlines()) if l.strip()), "")
     m = REVIEW_LINE.match(last.strip(" *`"))
     if not m:
+        missing = INCOMPLETE_LINE.match(last.strip(" *`")) if snapshot else None
+        if missing:
+            return fail(f"snapshot incomplete: {missing[1] or 'the reviewer needs more context'}", cost)
         return fail("reviewer didn't end with a `REVIEW: pass` or `REVIEW: fail` line", cost)
     if m[1] == "pass":
         return None, cost, who, False, None
-    return fail(m[2].strip(" *`") or "(no reason given)", cost, fixable=True, spec=_repro.parse_repro(text))
+    reason = m[2].strip(" *`") or "(no reason given)"
+    if snapshot:
+        return fail(reason, cost)
+    return fail(reason, cost, fixable=True, spec=_repro.parse_repro(text))
+
+
+def review_prompt(t, tier, base, wt, branch, pubs, found, evidence, waived, others, decided, snapshot):
+    diff, size = review_diff(base, branch, snapshot=snapshot)
+    companions = ""
+    for c, pub in pubs:
+        cdiff, csize = review_diff(c["trunk"], branch, c["path"], snapshot=snapshot)
+        companions += (f"\nCompanion repo {c['name']}: worktree {pub}, branch {branch} cut from its "
+                       f"{c['trunk']}. Its diff, `git -C {pub} diff {c['trunk']}...{branch}`{csize}:\n\n{cdiff}\n")
+    rules = _worker.worker_rules()
+    pol = _policies.policies_text()
+    brief, notes = _worker.brief_and_notes(_tasks.difficulty_text(t["_path"].read_text()))
+    evidence_text = snapshot_evidence if snapshot else _worker.evidence_text
+    prompt = REVIEW_PROMPT.format(id=t["id"], wt=wt, branch=branch, base=base, tier=tier, companions=companions,
+                                  rules=(f"\nThe worker followed these project rules:\n\n{rules}\n" if rules else "")
+                                  + (_prompts.REVIEW_POLICIES.format(policies=pol) if pol else ""),
+                                  text=brief, notes=_worker.notes_block(notes), diff=diff, size=size, found=found_lines(found) + decided_text(decided),
+                                  waived=REVIEW_WAIVED.format(reason=waived) if waived else "",
+                                  others=REVIEW_OTHERS.format(tasks=others) if others else "",
+                                  evidence=evidence_text(t["id"], *evidence) if evidence else "",
+                                  verdict_rules=SNAPSHOT_GUIDE if snapshot else REPRO_GUIDE)
+    if snapshot and len(prompt.encode("utf-8")) > SNAPSHOT_MAX:
+        raise SnapshotError("the complete review snapshot exceeds the size limit")
+    return prompt

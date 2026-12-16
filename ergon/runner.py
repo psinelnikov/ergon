@@ -1,4 +1,5 @@
 """Run headless calls. Callers own the prompts and interpret the final text."""
+import hashlib
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import codex as _codex
+from . import codex_worker as _codex_worker
 from . import config as _config
 from . import gates as _gates
 from . import limits as _limits
@@ -125,7 +127,7 @@ def live_procs(wt):
     return [g for _, g in sorted(live)]
 
 
-def run_proc(cmd, cwd, timeout):
+def run_proc(cmd, cwd, timeout, *, isolated_env=None):
     """Run a worker in its own session (a terminal Ctrl-C doesn't reach it) so the dispatcher
     decides what an interrupt means. Returns (stdout, stderr); stderr starts with KILLED if
     kill_workers() ended it. A KeyboardInterrupt (Ctrl-C outside dispatch's own SIGINT handler:
@@ -136,14 +138,16 @@ def run_proc(cmd, cwd, timeout):
     an agent shell's `ergon set`/`new` take config and state from there, not from its worktree's
     `.git` file, which it can rewrite."""
     home = getattr(_config, "HOME", None)  # None before configure(): the limits probe may run first
-    env = {**os.environ, _config.MAIN_CHECKOUT_ENV: str(home)} if home else None
+    env = isolated_env if isolated_env is not None else (
+        {**os.environ, _config.MAIN_CHECKOUT_ENV: str(home)} if home else None)
     if env is not None:  # the worker guard's own worktree (gates.outside_worktree_reason, T-634)
         env[_gates.WORKTREE_ENV] = str(Path(cwd).resolve())
     with PROCS_LOCK:
         if KILL_ALL.is_set():
             return "", KILLED
+        options = {"stdin": subprocess.DEVNULL} if isolated_env is not None else {}
         p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, start_new_session=True, env=env)
+                             text=True, start_new_session=True, env=env, **options)
         PROCS.add(p)
     rec = _record_proc(p.pid, cwd)  # T-651: outlives a dispatch killed while p runs
     try:
@@ -310,16 +314,85 @@ def _agent_route_failure(route, role, budget, cap_settings):
     capped = _codex_budget_failure(budget, cap_settings)
     if capped:
         return capped
-    if role == "worker":
-        return ("cli = \"codex\" requires verified worker sandbox parity, including restricted tracker access "
-                "and trusted guard and agent-marker checks for each launch")
     return 'cli = "codex" requires a verified read-only tool allowlist for project calls'
+
+
+def _codex_worker_result(out, err, resume):
+    if err.startswith(KILLED):
+        return Result(failure="killed by a second Ctrl-C", killed=True)
+    if err.startswith("timed out"):
+        return Result(failure=err.splitlines()[0], invalid=True)
+    events = [_decode(line) for line in out.splitlines()]
+    if not events or any(event is None for event in events):
+        return Result(failure="Codex worker output was not JSONL", invalid=True)
+    if events[0].get("type") != "thread.started":
+        return Result(failure="Codex worker did not report a thread", invalid=True)
+    session = events[0].get("thread_id")
+    try:
+        if str(uuid.UUID(session)) != session or (resume and session != resume):
+            raise ValueError
+    except (ValueError, AttributeError, TypeError):
+        return Result(failure="Codex worker reported an incompatible thread", invalid=True)
+    final = None
+    for event in events:
+        if event.get("type") in ("error", "turn.failed"):
+            error = event.get("error")
+            why = error.get("message") if isinstance(error, dict) else event.get("message")
+            return Result(session=session, failure=f"Codex worker failed: {str(why or 'no error details')[:200]}")
+        item = event.get("item")
+        if event.get("type") == "item.completed" and isinstance(item, dict) and (
+                item.get("type"), item.get("phase")) == ("agent_message", "final_answer"):
+            final = item.get("text")
+    if events[-1].get("type") != "turn.completed" or not isinstance(final, str) or not final.strip():
+        return Result(session=session, failure="Codex worker did not complete with a final answer", invalid=True)
+    return Result(text=final, session=session)
+
+
+def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume):
+    from . import worker as _worker
+    from . import gitops as _gitops
+
+    cwd = Path(cwd).resolve()
+    key = hashlib.sha256(os.fsencode(cwd)).hexdigest()
+    home = _config.RUNS / "codex-workers" / key
+    try:
+        if resume and str(uuid.UUID(resume)) != resume:
+            raise _codex_worker.PolicyError("the Codex resume ID must be a thread UUID")
+        git_dirs = []
+        checkouts = [(cwd, _config.HOME)] + [(cwd / c["rel"], c["path"]) for c in _config.COMPANIONS
+                                             if (cwd / c["rel"] / ".git").exists()]
+        for checkout, origin in checkouts:
+            common = _gitops.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=checkout)
+            trusted = _gitops.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=origin)
+            if Path(common).resolve() != Path(trusted).resolve():
+                raise _codex_worker.PolicyError("the worktree does not belong to its configured repository")
+            git_dirs.append((common, _gitops.git("rev-parse", "--absolute-git-dir", cwd=checkout)))
+        binary, env = _codex_worker.prepare(home, cwd, _worker.worker_sandbox(), git_dirs)
+        cmd = [binary, "exec", "--json", "--strict-config", "--ignore-rules", "-C", str(cwd)]
+        if route.model:
+            cmd.extend(["--model", route.model])
+        if resume:
+            cmd.extend(["resume", resume])
+        text = ("Tracker state is read-only. Send FOUND and QUESTION lines to the dispatcher.\n\n"
+                + instructions + "\n\n" + prompt)
+        out, err = run_proc([*cmd, "--", text], cwd, timeout, isolated_env=env)
+    except (_codex_worker.PolicyError, _gitops.GitError, OSError, ValueError) as error:
+        reason = f'cli = "codex" worker launch refused: {error}'
+        log.write_text(json.dumps({"error": reason}))
+        return Result(failure=reason, invalid=True)
+    log.write_text(out)
+    if err.strip():
+        log.with_suffix(".err").write_text(err)
+    return _codex_worker_result(out, err, resume)
 
 
 def agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings, budget,
           allow=None, deny=None, resume=None, route=None, cap_settings=()):
     """Run a named agent. Fresh and resumed workers have identical guard and sandbox settings."""
     if route is not None and route.cli != "claude":
+        if route.cli == "codex" and role == "worker" and not _codex_budget_failure(budget, cap_settings):
+            instructions = agents.get(name, {}).get("prompt", "")
+            return _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume)
         refusal = _agent_route_failure(route, role, budget, cap_settings)
         log.write_text(json.dumps({"error": refusal}))
         return Result(failure=refusal, invalid=True)

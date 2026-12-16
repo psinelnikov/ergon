@@ -32,13 +32,14 @@ The tested profile supports one linked worktree commit with those protections.
 With the network proxy enabled, the worker bound and connected to loopback.
 The profile set `allow_local_binding = true` and allowed `127.0.0.1` and `pypi.org`.
 A HEAD request to `pypi.org` returned 200. Codex blocked a HEAD request to `example.com` under the allowlist.
-Full parity still needs evidence for Ergon's temporary roots, caches, credential paths and tracker commands.
-The probes used one registry, one forbidden domain, one representative credential, and one tracker task.
+
+This initial probe covered one registry, one forbidden domain, one representative credential, and one tracker task.
 
 A follow-up used native command prefix rules for the trusted interpreter and Ergon entry point.
 The rules allowed only the sampled `ergon set` and `ergon new` prefixes. The worker profile kept tracker state read-only.
 `codex execpolicy check` matched the rule and returned `allow` for the sampled `set` command.
 Both commands reached Ergon in `codex exec`, then failed to open the tracker lock. Neither changed state.
+
 This configuration does not establish Ergon's limited tracker write permissions for Codex.
 
 ## Trusted guard
@@ -59,6 +60,7 @@ The tests used persisted hash trust and supplied the same settings again for res
 Both failure sentinels stayed absent. Both failure edits left the worktree file unchanged.
 The hook logged receipt of the event before the injected kill.
 A fresh control with `onFailure` omitted ran the same kind of shell probe after the hook died.
+
 The CLI still reported a successful turn when it blocked a tool call. Check tool outputs and side effects.
 [Codex CLI 0.173.0 release notes](https://github.com/openai/codex/releases/tag/rust-v0.173.0)
 
@@ -79,6 +81,7 @@ The launch configuration can set the marker. Dispatch still needs to enforce the
 With `-s read-only`, the shell read the worktree file. A shell write failed with `Operation not permitted`.
 The patch tool rejected a worktree edit because the sandbox was read-only and approval policy was `never`.
 The probe covered shell and patch. It did not establish a complete reviewer tool inventory.
+
 The profile controls local execution. MCP servers and other tool surfaces have separate controls.
 [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
 
@@ -86,13 +89,23 @@ The text-only candidate disabled `shell_tool` and `unified_exec` and used `-s re
 The CLI rejected a scripted `exec_command` as unsupported. It still routed `apply_patch` and returned a sandbox denial.
 The mock request omitted the tool list even when the shell worked. Omission could not certify that tools were disabled.
 
-## Proposed design for human review
+## Approved worker and review policy
 
-Pin a verified CLI version and launch workers with a trusted permission profile and guard.
-Check the runtime policy, guard trust and marker before every fresh call and resume.
-Keep Codex workers disabled until the profile meets Ergon's full contract.
+The revised design keeps tracker writes in dispatch. Workers send `FOUND` and `QUESTION` output through the existing protocol.
+Codex reviews receive a complete snapshot through the zero-tool Responses path.
+The tests cover main and companion diffs, text evidence, incomplete snapshots, and tool calls in replies.
 
-Give reviewers a closed tool allowlist. Verify every enabled tool against write probes in the worktree and tracker.
-Reject launch when the launcher cannot verify the tool inventory.
-Use a separate text-only request path that sends zero tools and rejects tool calls in the response.
-Keep Codex spending-cap refusal at prelaunch.
+The worker policy pins Codex CLI 0.177.4 on macOS arm64.
+Before launch, app-server confirmed the effective profile, marker, and trusted synchronous guard.
+With the generated profile, a fresh worker patched and committed the file. A resumed call wrote a marker.
+Trunk stayed at red. A denied optional `packed-refs.lock` write did not prevent the linked commit.
+
+Ergon's launch path completed a fresh call and resumed the same thread with the local fixture provider.
+Both calls ran allowed shell probes. The resumed call refused an edit to the tracker task.
+
+The generated profile denied the synthetic credential read and writes to tracker state, Git config, hooks, and guard settings.
+The worker wrote to a temporary path and a synthetic cache. The configured marker caused Ergon to refuse `init`.
+The network probe bound and connected to loopback, reached `pypi.org`, and refused `example.com`.
+
+The launch disables the CLI's interactive terminal option. The separate PTY control confirmed the marker-based refusal on the same CLI version.
+The model endpoint was a local fixture. These checks used no account credentials or billed model request.
