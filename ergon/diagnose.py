@@ -186,7 +186,8 @@ def agent():
     plugin's). Its tools are always the read-only four, whatever an override's frontmatter says."""
     path = next(p for p in (_config.AGENTS / f"{AGENT}.md", _config.PLUGIN_AGENTS / f"{AGENT}.md") if p.exists())
     m = _tasks.parse(path)
-    return {"description": m["description"], "model": m.get("model") or "opus", "prompt": m["_body"].strip(),
+    route = _runner.resolve("hard", fallback=m.get("model"))
+    return {"description": m["description"], "model": route.model, "prompt": m["_body"].strip(),
             "tools": ["Read", "Grep", "Glob", "Bash"]}
 
 

@@ -80,6 +80,34 @@ max_words = 25                     # the longest sentence it lets pass; default 
 
 To override a worker agent for one project, put your own `.claude/agents/task-<tier>.md` in the main checkout. Dispatch uses it instead of the plugin's.
 
+## CLI and model per tier
+
+Set either field or both in a worker tier table. For example, this config selects a model for each difficulty.
+
+```toml
+[tiers.easy]
+cli = "claude"
+model = "haiku"
+
+[tiers.medium]
+model = "sonnet"
+
+[tiers.hard]
+model = "opus"
+```
+
+Only `claude` is available. It is also the default CLI. Use each difficulty once, under its name or its alias.
+For example, `[tiers.easy]` and `[tiers.haiku]` conflict even if they agree. The `human` tier has no CLI.
+
+An explicit `--model` overrides the table. Model names are literal. Ergon never translates them into difficulty names.
+Without a configured model, workers use the project agent's model or the bundled default.
+The reviewer uses the next tier above the worker, up to `hard`. Its default is that tier's Claude model.
+Run `ergon dispatch --dry-run` to see the worker and reviewer choices.
+
+Breakdown and diagnosis use `hard` and keep their agent defaults.
+Epic questions, intent classification, limit probes and standalone `restate` use `easy`.
+Other helpers use `medium`. A `prep` run uses one model for all steps, including `restate`.
+
 ## The writing style check
 
 With a `[style]` table, `ergon check` prints one line that counts three kinds of flag:

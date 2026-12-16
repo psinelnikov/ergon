@@ -17,6 +17,24 @@ from . import gates as _gates
 from . import limits as _limits
 
 
+# Model defaults can change independently of the tier names in signed digests.
+DEFAULT_MODELS = {"easy": "haiku", "medium": "sonnet", "hard": "opus"}
+
+
+@dataclass(frozen=True)
+class Route:
+    cli: str
+    model: str
+
+
+def resolve(tier, *, model=None, fallback=None):
+    """Only a tier key has aliases. An explicit model always wins, even when it names the default."""
+    tier = _config.difficulty(tier)
+    settings = _config.TIER_SETTINGS.get(tier, {})
+    chosen = model if model is not None else settings.get("model") or fallback or DEFAULT_MODELS[tier]
+    return Route(settings.get("cli", "claude"), chosen)
+
+
 def available():
     return bool(shutil.which("claude"))
 
@@ -357,6 +375,7 @@ def helper(prompt, model, budget, timeout, *, read_only_in=None, question=False)
 
 
 def probe(model, budget, timeout):
+    model = resolve("easy", fallback=model).model
     with tempfile.TemporaryDirectory() as cwd:
         return run_proc(["claude", "-p", "--model", model, "--max-turns", "1",
                          "--max-budget-usd", str(budget), "--output-format", "stream-json",

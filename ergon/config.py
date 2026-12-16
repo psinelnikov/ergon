@@ -32,12 +32,12 @@ TASK_BRANCH = "task/"
 WORKER_TIERS = ["easy", "medium", "hard"]
 LEGACY_TIERS = {"easy": "haiku", "medium": "sonnet", "hard": "opus"}
 TIER_ALIASES = {old: tier for tier, old in LEGACY_TIERS.items()}
+TIER_SETTINGS = {}
 
 
 def difficulty(value):
     """Translate only tier fields. Model names and unknown values keep their spelling."""
     return TIER_ALIASES.get(value, value) if isinstance(value, str) else value
-
 
 
 TRACKER_ID = re.compile(r"\b[TE]-\d{3,}\b")
@@ -196,6 +196,11 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # [[two_person]]
 # tiers = ["hard"]
 # touches = ["server/auth/**"]
+
+# [tiers] selects the CLI and model for each difficulty. Both fields are optional.
+# [tiers.easy]
+# cli = "claude"
+# model = "haiku"
 
 # Paths or nouns no task below a tier may touch; `check` fails an open task that does.
 # [[protect]]
@@ -415,6 +420,32 @@ class NotConfigured(Exception):
     pass
 
 
+def tier_settings(tables):
+    """Validate all tier tables before any call. Keep literal model names intact."""
+    if not isinstance(tables, dict):
+        raise NotConfigured(f"{CONFIG_FILE}: tiers must be a table with keys from {WORKER_TIERS}")
+    settings, keys = {}, {}
+    for key, table in tables.items():
+        tier = difficulty(key)
+        where = f"{CONFIG_FILE}: [tiers.{key}]"
+        if tier not in WORKER_TIERS:
+            raise NotConfigured(f"{where} needs a worker tier from {WORKER_TIERS}")
+        if tier in keys:
+            raise NotConfigured(f"{where} and [tiers.{keys[tier]}] both configure {tier}")
+        keys[tier] = key
+        if not isinstance(table, dict) or set(table) - {"cli", "model"}:
+            raise NotConfigured(f"{where} takes only cli and model")
+        cli = table.get("cli", "claude")
+        if cli != "claude":
+            raise NotConfigured(f"{where} unknown CLI {cli!r}. Use claude.")
+        model = table.get("model")
+        if "model" in table and (not isinstance(model, str) or not model.strip() or model.startswith("-")
+                                 or not model.isprintable()):
+            raise NotConfigured(f"{where} model must be a nonempty model name")
+        settings[tier] = {"cli": cli, "model": model}
+    return settings
+
+
 def budget_cap(v):
     """budget_cap's value read: None (unset), or {"amount", "unit": "usd" | "pct", "window": "24h" |
     "5h" | "7d", "text"}. A number is USD over a rolling 24 hours: the only spelling an API key can
@@ -488,6 +519,11 @@ def mini_toml(text, name=CONFIG_FILE):
         if m := re.fullmatch(r"\[\[\s*([\w-]+)\s*\]\]", line):
             cur = {}
             out.setdefault(m.group(1), []).append(cur)
+        elif m := re.fullmatch(r"\[\s*tiers\s*\.\s*([\w-]+)\s*\]", line):
+            tables = out.setdefault("tiers", {})
+            if not isinstance(tables, dict) or m[1] in tables:
+                raise NotConfigured(f"{name}:{n}: duplicate or conflicting [tiers.{m[1]}]")
+            cur = tables[m[1]] = {}
         elif m := re.fullmatch(r"\[\s*([\w-]+)\s*\]", line):
             cur = out.setdefault(m.group(1), {})
         elif m := re.fullmatch(r"([\w-]+)\s*=\s*(.+)", line):
@@ -595,7 +631,7 @@ def configure(start=None, need_config=True, pin=False):
     counts, so a worktree's or a nested repo's .ergon.toml, or its `.git` file (T-490), can't send
     the command's writes elsewhere. With no config there (an epic branch still adopting ergon) it
     refuses: a human runs it."""
-    global REPO, HOME, CFG, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
+    global REPO, HOME, CFG, TIER_SETTINGS, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, STATE_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
         FOLLOW_UP_DEPTH, FOLLOW_UPS, FOLLOW_UPS_DEFAULT, BUDGET_CAP, BUDGET_CALL, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
@@ -621,6 +657,7 @@ def configure(start=None, need_config=True, pin=False):
         CFG = {}
     else:
         CFG = read_config(path)
+    TIER_SETTINGS = tier_settings(CFG.get("tiers", {}))
     opt = lambda k: CFG.get(k) or None
     STATE = HOME / CFG.get("state", "tasks")
     ITEMS = STATE / "items"  # tasks with no epic

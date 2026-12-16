@@ -143,7 +143,8 @@ def breakdown_agent():
     path = next(p for p in (_config.AGENTS / f"{BREAKDOWN_AGENT}.md", _config.PLUGIN_AGENTS / f"{BREAKDOWN_AGENT}.md")
                 if p.exists())
     m = _tasks.parse(path)
-    return {"description": m["description"], "model": m.get("model") or "opus", "prompt": m["_body"].strip(),
+    route = _runner.resolve("hard", fallback=m.get("model"))
+    return {"description": m["description"], "model": route.model, "prompt": m["_body"].strip(),
             "tools": ["Read", "Grep", "Glob", "Bash"]}
 
 

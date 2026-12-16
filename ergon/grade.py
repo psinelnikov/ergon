@@ -336,6 +336,8 @@ def set_fields(text, fields):
 
 def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
     """Keep the result and cost fields that prep steps use."""
+    if who == "intent":
+        model = _runner.resolve("easy", fallback=model).model
     result = _runner.helper(text, model, budget, timeout, read_only_in=read_only_in)
     if result.failure:
         suffix = "" if result.failure.endswith("isn't on PATH") else "; nothing written"

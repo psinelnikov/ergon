@@ -18,6 +18,7 @@ import sys
 
 from . import config as _config
 from . import history as _history
+from . import runner as _runner
 from . import worker as _worker
 
 print = _worker.print  # one write per line (T-717)
@@ -51,11 +52,13 @@ def due():
     return {s: (list(fns[s][0]()) if s in _config.PREP else None) for s in STEPS}
 
 
-def run(model="sonnet", budget=None, cap=None):
+def run(model=None, budget=None, cap=None):
     """Run each step that is on and has something stale, in order. Every call is capped at
     `budget`; once `cap` (USD, the whole run) is spent no new step starts, and a step's calls are
     capped at what is left. Returns {steps: {step: its run's info}, skipped: {step: why}, cost,
     warnings: [..]}. A step's failure is a warning; the next step still runs."""
+    if model is None:
+        model = _runner.resolve("medium").model
     fns = functions()
     out = {"steps": {}, "skipped": {}, "cost": 0.0, "warnings": []}
     try:

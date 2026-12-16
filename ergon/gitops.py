@@ -465,11 +465,13 @@ def journal_inputs(eid, tasks, epics, rows):
     return "\n".join(out)
 
 
-def journal_entry(eid, model="sonnet", budget=None):
+def journal_entry(eid, model=None, budget=None):
     """Ask claude for epic `eid`'s journal entry and write it. Returns the path; raises GitError."""
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
     if eid not in epics:
         raise GitError(f"no such epic: {eid}")
+    if model is None:
+        model = _runner.resolve("medium").model
     prompt = JOURNAL_PROMPT.format(inputs=journal_inputs(eid, tasks, epics, _history.read()))
     result = _runner.helper(prompt, model, budget, JOURNAL_TIMEOUT)
     if result.failure:

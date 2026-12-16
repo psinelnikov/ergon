@@ -699,7 +699,7 @@ def run_dispatch(args):
             return info
         budget = held(budget)
         try:
-            info = _learn.run(budget=budget, by="dispatch")
+            info = _learn.run(model=_runner.resolve("medium").model, budget=budget, by="dispatch")
         except SystemExit as err:  # the claude call failed: a warning, never a reason to stop
             info["warning"] = str(err)
             print(f"  warning: {err}", file=sys.stderr, flush=True)
@@ -1863,8 +1863,22 @@ def run_dispatch(args):
             print(f"  would run  finish   {e['id']}  every task closed: merge {_gitops.epic_branch(e)} into "
                   f"{_config.MAIN} ahead of queued tasks (the resolver, or the gates on its merge with a "
                   f"moved trunk, first if it can't land as cut)  {e['title']}")
+        def routes(tier, reviewed):
+            worker = _runner.resolve(tier, model=agents[f"task-{tier}"]["model"])
+            text = f", worker {worker.cli} {worker.model}"
+            if reviewed:
+                review = _runner.resolve(_review.reviewer_tier(tier))
+                text += f", reviewer {review.cli} {review.model}"
+            return text
+
         for t in plan:
             e = epics.get(t.get("epic"))
+            tier = t["tier"]
+            reviewed = tier in _config.REVIEW
+            choices = routes(tier, reviewed)
+            if args.escalate and tier in _config.WORKER_TIERS[:-1]:
+                up = _config.WORKER_TIERS[_config.WORKER_TIERS.index(tier) + 1]
+                choices += f", if blocked at {tier}" + routes(up, reviewed or up in _config.REVIEW)
             print(f"  would run  {t['id']}  {t['tier']:<6}  on {_gitops.epic_branch(e) if e else _config.MAIN}"
                   + also(t) + (f", reviewed by {_review.reviewer_tier(t['tier'])} ({rounds})"
                                if t["tier"] in _config.REVIEW else "")
@@ -1888,7 +1902,7 @@ def run_dispatch(args):
                   + (f", restarts {_usage_limit.limit_step_text(_tasks.limited(t)[1])} (the usage limit has reset)"
                      if _tasks.limited(t) else "")
                   + (f", carries on {_usage_limit.limit_step_text(offs[t['id']]['step'])} (an API outage stopped "
-                     "it; a probe first)" if offs.get(t["id"]) else "") + f"  {t['title']}")
+                     "it; a probe first)" if offs.get(t["id"]) else "") + choices + f"  {t['title']}")
         bplan = to_break(tasks)
         bmodel = _breakdown.breakdown_agent()["model"] if bplan else ""
         for e in bplan:
