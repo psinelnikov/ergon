@@ -62,9 +62,11 @@ def worker_agents():
     the plugin's agents/task-<tier>.md."""
     out = {}
     for tier in _config.WORKER_TIERS:
-        path = next(p for p in (_config.AGENTS / f"task-{tier}.md", _config.PLUGIN_AGENTS / f"task-{tier}.md") if p.exists())
+        legacy = _config.LEGACY_TIERS[tier]
+        path = next(p for folder in (_config.AGENTS, _config.PLUGIN_AGENTS)
+                    for name in (tier, legacy) if (p := folder / f"task-{name}.md").exists())
         m = _tasks.parse(path)
-        out[f"task-{tier}"] = {"description": m["description"], "model": m.get("model") or tier,
+        out[f"task-{tier}"] = {"description": m["description"], "model": m.get("model") or legacy,
                                "prompt": m["_body"].strip()}
     return out
 
@@ -506,7 +508,7 @@ def worker_prompt(t, base, wt, branch, pubs, veto=None, lines=None):
             companions += _prompts.COMPANION_NONE.format(name=c["name"], shared=c["path"])
     rules = worker_rules()
     pol = _policies.policies_text()
-    brief, notes = brief_and_notes(t["_path"].read_text())
+    brief, notes = brief_and_notes(_tasks.difficulty_text(t["_path"].read_text()))
     return _prompts.WORKER_PROMPT.format(id=t["id"], wt=wt, branch=branch, base=base, retry=retry,
                                 nested=nested, companions=companions, gates=gates_text(t),
                                 evmax=EVIDENCE_MAX // 1_000_000,

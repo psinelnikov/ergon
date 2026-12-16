@@ -37,7 +37,7 @@ from . import status as _status
 from . import weakening as _weakening
 
 
-TIERS = ["haiku", "sonnet", "opus", "human"]
+TIERS = ["easy", "medium", "hard", "human"]
 
 
 def id_key(i):
@@ -184,6 +184,8 @@ def parse_text(text, where="task file"):
     if not m:
         raise SystemExit(f"{where}: missing frontmatter")
     meta, bad = parse_fields(m.group(1))
+    if "tier" in meta:
+        meta["tier"] = _config.difficulty(meta["tier"])
     meta["_body"] = m.group(2)
     meta["_bad"] = bad
     return meta
@@ -233,7 +235,8 @@ def render(meta, keys):
     written so parse_text reads it back as it is (T-511, see _field_lines)."""
     lines = ["---"]
     for k in keys + [k for k in meta if k not in keys and not k.startswith("_")]:
-        lines += _field_lines(k, meta.get(k, ""))
+        value = meta.get(k, "")
+        lines += _field_lines(k, _config.difficulty(value) if k == "tier" else value)
     lines.append("---")
     return "\n".join(lines) + "\n" + meta["_body"]
 
@@ -959,15 +962,17 @@ def brief_digest(t, version=None):
     return hashlib.sha256(json.dumps(doc, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+# Both digest versions must hash the original tier name. Rewriting a task must preserve its signed approval.
 def _digest_fields(t):
     """The frontmatter part of brief_digest's document, the same in both versions."""
     if is_epic(t):
         return {"kind": "epic", "id": str(t.get("id") or "").strip(),
                 "title": " ".join(str(t.get("title") or "").split())}
+    tier = str(t.get("tier") or "").strip()
     doc = {
         "id": str(t.get("id") or "").strip(),
         "title": " ".join(str(t.get("title") or "").split()),
-        "tier": str(t.get("tier") or "").strip(),
+        "tier": _config.LEGACY_TIERS.get(tier, tier),
         "touches": sorted({str(x).strip().strip("/") for x in t.get("touches") or [] if str(x).strip()}),
         "accept": "yes" if str(t.get("accept") or "").strip().lower() in YES else "",
     }
@@ -1750,10 +1755,20 @@ def print_options(t, indent="  "):
         print(l)
 
 
+def difficulty_text(text):
+    """Update the tier in frontmatter only. Keep comments, formatting and the whole body."""
+    head, sep, body = text.partition("\n---\n")
+    if not sep:
+        return text
+    head = re.sub(r"""(?m)^(tier[ \t]*:[ \t]*['"]?)(\w+)(?=['"]?[ \t]*(?:#.*)?$)""",
+                  lambda m: m[1] + _config.difficulty(m[2]), head)
+    return head + sep + body
+
+
 def rendered_text(t):
     """t's task file text with its `## Options` section's body replaced by the rendered options (the
     `Chosen:` line kept), so neither the written order nor a `(recommended)` shows."""
-    text = t["_path"].read_text()
+    text = difficulty_text(t["_path"].read_text())
     if not has_options(t):
         return text
     chosen = next(iter(chosen_lines(text)), None)

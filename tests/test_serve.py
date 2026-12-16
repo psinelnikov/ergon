@@ -39,8 +39,8 @@ class ServeFixture(Project):
         self.home = Path(self.tmp.name) / "home"  # ~/.claude/projects lives here for the server
         self.env = dict(self.env, HOME=str(self.home))
         self.ergon("new", "epic", "Ship it")
-        for title, tier in (("Done thing", "sonnet"), ("Running thing", "opus"), ("Held thing", "opus"),
-                            ("Evil " + HOSTILE, "haiku"), ("Answer the worker", "human")):
+        for title, tier in (("Done thing", "medium"), ("Running thing", "hard"), ("Held thing", "hard"),
+                            ("Evil " + HOSTILE, "easy"), ("Answer the worker", "human")):
             self.ergon("new", "task", title, "--tier", tier, "--epic", "E-001")
         for tid, status in (("T-001", "done"), ("T-002", "doing"), ("T-003", "review")):
             f = self.task_file(tid)
@@ -56,21 +56,21 @@ class ServeFixture(Project):
         wt = ".claude/worktrees/T-001"
         log = "tasks/runs/T-001-20261116-120000.json"
         rows = [
-            row("2026-11-16T12:00:00+00:00", "T-001", "dispatched", tier="sonnet", worktree=wt, branch="task/T-001"),
-            row("2026-11-16T12:05:00+00:00", "T-001", "worker_end", tier="sonnet", verdict="done", reason="did it",
+            row("2026-11-16T12:00:00+00:00", "T-001", "dispatched", tier="medium", worktree=wt, branch="task/T-001"),
+            row("2026-11-16T12:05:00+00:00", "T-001", "worker_end", tier="medium", verdict="done", reason="did it",
                 session="s-1", cost=0.5, seconds=300, log=log),
-            row("2026-11-16T12:06:00+00:00", "T-001", "review", verdict="fail", reviewer="opus", tier="sonnet",
+            row("2026-11-16T12:06:00+00:00", "T-001", "review", verdict="fail", reviewer="hard", tier="medium",
                 reason="missing <tests>", cost=0.25, seconds=60, log="tasks/runs/T-001-20261116-120600-review.json"),
-            row("2026-11-16T12:07:00+00:00", "T-001", "resumed", session="s-1", round=2, tier="sonnet"),
-            row("2026-11-16T12:09:00+00:00", "T-001", "worker_end", tier="sonnet", verdict="done", reason="fixed",
+            row("2026-11-16T12:07:00+00:00", "T-001", "resumed", session="s-1", round=2, tier="medium"),
+            row("2026-11-16T12:09:00+00:00", "T-001", "worker_end", tier="medium", verdict="done", reason="fixed",
                 session="s-1", cost=0.125, seconds=120, log="tasks/runs/T-001-20261116-120700-fix2.json", round=2),
-            row("2026-11-16T12:10:00+00:00", "T-001", "review", verdict="pass", reviewer="opus", tier="sonnet",
+            row("2026-11-16T12:10:00+00:00", "T-001", "review", verdict="pass", reviewer="hard", tier="medium",
                 reason=None, cost=0.125, seconds=50, log="tasks/runs/T-001-20261116-121000-review2.json", round=2),
             row("2026-11-16T12:11:00+00:00", "T-001", "landed", base="epic/E-001", branch="task/T-001", commit="abc"),
-            row("2026-11-16T13:00:00+00:00", "T-002", "dispatched", tier="opus", worktree=".claude/worktrees/T-002"),
-            row("2026-11-16T13:10:00+00:00", "T-002", "worker_end", tier="opus", verdict="done", cost=1.0, seconds=600),
-            row("2026-11-16T13:11:00+00:00", "T-002", "review", verdict="fail", reviewer="opus", cost=0.5, seconds=60),
-            row("2026-11-16T13:12:00+00:00", "T-002", "dispatched", tier="opus", round=2, fresh_because="cold"),
+            row("2026-11-16T13:00:00+00:00", "T-002", "dispatched", tier="hard", worktree=".claude/worktrees/T-002"),
+            row("2026-11-16T13:10:00+00:00", "T-002", "worker_end", tier="hard", verdict="done", cost=1.0, seconds=600),
+            row("2026-11-16T13:11:00+00:00", "T-002", "review", verdict="fail", reviewer="hard", cost=0.5, seconds=60),
+            row("2026-11-16T13:12:00+00:00", "T-002", "dispatched", tier="hard", round=2, fresh_because="cold"),
         ]
         (self.runs / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
         (self.runs / "T-001-20261116-120000.json").write_text(json.dumps(
@@ -922,7 +922,7 @@ class TestReview(ServeFixture):
         self.assertEqual(code, 200)
         self.assertEqual(re.findall(r'<section class=card id="(T-\d+)">', page), ["T-004", "T-005"])
         self.assertIn("<h1>Proposed tasks (2)</h1>", page)
-        self.assertIn("<b>1</b>haiku", page)
+        self.assertIn("<b>1</b>easy", page)
         self.assertIn("<b>1</b>human", page)
         self.assertIn("1 of 2 have every dependency done", page)  # T-004's T-001 is done; T-005 waits
         self.assertIn('<a class=more href="/review">', self.req("GET", "/")[2])  # the board links it
@@ -1167,7 +1167,7 @@ class TestReview(ServeFixture):
 class TestServeUnits(unittest.TestCase):
     def test_held_elsewhere_marker_is_shown_and_escaped(self):
         from ergon import config as C, tasks as T
-        t = {"id": "T-009", "tier": "opus", "title": "x", "status": "review", "tags": [],
+        t = {"id": "T-009", "tier": "hard", "title": "x", "status": "review", "tags": [],
              "_body": "## Notes\n- 2026-11-22 dispatch: done (held: <b>dana</b>@laptop)\n"}
         real = C.SHARED
         try:
@@ -1331,7 +1331,7 @@ class TestTouchMap(unittest.TestCase):
         p = mock.patch.object(C, "RUNS", Path(self.tmp.name) / "runs", create=True)  # no arch file
         p.start()
         self.addCleanup(p.stop)
-        self.task = {"id": "T-009", "tier": "sonnet", "title": "x", "status": "proposed",
+        self.task = {"id": "T-009", "tier": "medium", "title": "x", "status": "proposed",
                      "touches": ["ergon/serve.py/::task_page", "ergon/serve.css", "README.md",
                                  'docs/<script>alert("x")</script>.md'],
                      "concepts": ["ui.board", "plan.tags"], "_body": "## What\nx\n\n## Done when\ny\n"}
@@ -1420,9 +1420,9 @@ class TestTouchMap(unittest.TestCase):
     def dep_tasks(self):
         # T-009 changes three components, T-010 (hostile title) waits on it and on done T-001
         a = dict(self.task, epic="E-001", touches=["ergon/serve.py", "ergon/serve.css", "ergon/concepts.py"])
-        b = {"id": "T-010", "tier": "haiku", "title": HOSTILE, "status": "ready", "epic": "E-001",
+        b = {"id": "T-010", "tier": "easy", "title": HOSTILE, "status": "ready", "epic": "E-001",
              "depends": ["T-009", "T-001"], "touches": ["README.md"]}
-        c = {"id": "T-001", "tier": "haiku", "title": "old", "status": "done", "epic": "E-001", "touches": ["ergon/serve.py"]}
+        c = {"id": "T-001", "tier": "easy", "title": "old", "status": "done", "epic": "E-001", "touches": ["ergon/serve.py"]}
         return {t["id"]: t for t in (a, b, c)}
 
     def test_dep_map_shows_components(self):
@@ -1598,7 +1598,7 @@ class TestArch(unittest.TestCase):
 
     def test_review_section_above_its_map(self):
         self.write(ARCH_BEFORE, ARCH_AFTER)
-        t = dict(self.tasks["T-001"], status="proposed", tier="sonnet", title="t")
+        t = dict(self.tasks["T-001"], status="proposed", tier="medium", title="t")
         h = S.epic_maps([t], {"T-001": t}, {"E-001": self.epic}, {})
         self.assertLess(h.index('<h3 class=mhead id="map-E-001">'), h.index("<svg class=archmap"))
         self.assertLess(h.rindex("<svg class=archmap"), h.index("<svg class=depmap"))
@@ -1668,27 +1668,27 @@ class TestEpicTimeline(ServeFixture):
         rows = [
             row(a("10:00"), "T-001", "created"), row(a("10:00"), "T-002", "created"), row(a("10:00"), "T-003", "created"),
             row(a("11:00"), "T-001", "approved"), row(a("10:30"), "T-002", "approved"), row(a("10:30"), "T-003", "approved"),
-            row(a("11:30"), "T-001", "dispatched", tier="sonnet", worktree=".claude/worktrees/T-001"),
-            row(a("11:40"), "T-001", "worker_end", tier="sonnet", verdict="done", cost=0.5, seconds=600, session="s-1"),
+            row(a("11:30"), "T-001", "dispatched", tier="medium", worktree=".claude/worktrees/T-001"),
+            row(a("11:40"), "T-001", "worker_end", tier="medium", verdict="done", cost=0.5, seconds=600, session="s-1"),
             row(a("11:41"), "T-001", "verify", ok=True, seconds=30),
-            row(a("11:42"), "T-001", "review", verdict="fail", reviewer="opus", reason="no <tests>", cost=0.25, seconds=60),
-            row(a("11:45"), "T-001", "resumed", session="s-1", round=2, tier="sonnet"),
-            row(a("11:50"), "T-001", "worker_end", tier="sonnet", verdict="done", cost=0.125, seconds=300, round=2),
-            row(a("11:52"), "T-001", "review", verdict="pass", reviewer="opus", cost=0.125, seconds=60, round=2),
+            row(a("11:42"), "T-001", "review", verdict="fail", reviewer="hard", reason="no <tests>", cost=0.25, seconds=60),
+            row(a("11:45"), "T-001", "resumed", session="s-1", round=2, tier="medium"),
+            row(a("11:50"), "T-001", "worker_end", tier="medium", verdict="done", cost=0.125, seconds=300, round=2),
+            row(a("11:52"), "T-001", "review", verdict="pass", reviewer="hard", cost=0.125, seconds=60, round=2),
             row(a("11:53"), "T-001", "landed", base="epic/E-001"),
-            row(a("11:00"), "T-002", "dispatched", tier="haiku"),
-            row(a("11:10"), "T-002", "worker_end", tier="haiku", verdict="blocked", reason="needs the schema", cost=0.25, seconds=600),
+            row(a("11:00"), "T-002", "dispatched", tier="easy"),
+            row(a("11:10"), "T-002", "worker_end", tier="easy", verdict="blocked", reason="needs the schema", cost=0.25, seconds=600),
             row(a("11:10"), "T-002", "blocked", reason="needs the schema"),
             row(a("12:00"), "T-002", "status", to="ready"),
-            row(a("12:05"), "T-002", "dispatched", tier="haiku"),
-            row(a("12:15"), "T-002", "worker_end", tier="haiku", verdict="done", cost=0.5, seconds=600),
+            row(a("12:05"), "T-002", "dispatched", tier="easy"),
+            row(a("12:15"), "T-002", "worker_end", tier="easy", verdict="done", cost=0.5, seconds=600),
             row(a("12:16"), "T-002", "landed", base="epic/E-001"),
-            row(a("11:00"), "T-003", "dispatched", tier="opus"),
-            row(a("11:05"), "T-003", "worker_end", tier="opus", verdict="asking", cost=1.0, seconds=300),
+            row(a("11:00"), "T-003", "dispatched", tier="hard"),
+            row(a("11:05"), "T-003", "worker_end", tier="hard", verdict="asking", cost=1.0, seconds=300),
             row(a("11:05"), "T-003", "question", questions=[{"text": "which db?", "options": []}]),
             row(a("11:30"), "T-003", "answered", by="p"),
-            row(a("11:31"), "T-003", "resumed", session="s", tier="opus", after="answer"),
-            row(a("11:40"), "T-003", "worker_end", tier="opus", verdict="done", cost=1.0, seconds=540),
+            row(a("11:31"), "T-003", "resumed", session="s", tier="hard", after="answer"),
+            row(a("11:40"), "T-003", "worker_end", tier="hard", verdict="done", cost=1.0, seconds=540),
             row(a("11:41"), "T-003", "review_hold"),
             row(a("12:30"), "T-003", "accepted", by="p"),
             row(a("12:31"), "T-003", "landed", base="epic/E-001"),
@@ -1816,9 +1816,9 @@ class TestBoardLabelFilter(Project):
         for title in ("Tagged thing", "Plain thing"):
             self.ergon("new", "task", title, "--tier", "sonnet")
         f = self.task_file("T-001")
-        f.write_text(f.read_text().replace("tier: sonnet\n", "tier: sonnet\nconcepts: [ui.a]\n", 1))
+        f.write_text(f.read_text().replace("tier: medium\n", "tier: medium\nconcepts: [ui.a]\n", 1))
         f = self.task_file("T-002")
-        f.write_text(f.read_text().replace("tier: sonnet\n", "tier: sonnet\nconcepts: [ui.b]\n", 1))
+        f.write_text(f.read_text().replace("tier: medium\n", "tier: medium\nconcepts: [ui.b]\n", 1))
         C.configure(self.root)
 
     def test_label_filters_the_board(self):
@@ -1873,10 +1873,10 @@ class TestMetrics(ServeFixture):
         self.assertIn("Landed per week", page)
         self.assertIn("2026-W47", page)
         stats = self.ergon("stats").stdout
-        row = next(l for l in stats.splitlines() if l.startswith("sonnet")).split()
-        self.assertIn(f"<td>sonnet</td><td class=num>{row[1]}</td><td class=num>{row[2]}</td>"
+        row = next(l for l in stats.splitlines() if l.startswith("medium")).split()
+        self.assertIn(f"<td>medium</td><td class=num>{row[1]}</td><td class=num>{row[2]}</td>"
                       f"<td class=num>{row[3]}</td><td class=num>{row[4]}</td><td class=num>{row[5]}</td>", page)
-        self.assertIn("<td>sonnet</td><td class=num>1</td><td class=num>1</td>", page)
+        self.assertIn("<td>medium</td><td class=num>1</td><td class=num>1</td>", page)
         # the same range, filtered: nothing before the fixture's day
         _, _, empty = self.req("GET", "/metrics?until=2020-01-01")
         self.assertIn("No runs yet", empty)

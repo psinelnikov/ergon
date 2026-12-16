@@ -143,22 +143,22 @@ The full rule, every case included, is in `approval.md`. In short:
 - Pick work with `ergon next --tier <your tier>`. Take only tasks at your tier or below. To run many
   at once, see Dispatch below.
 
-## Tiers: the cheapest one that will get it right
+## Task difficulty
 
-| Tier | Give it | Signals |
+Upgrade all shared clones before writing new names. Old aliases and signed approvals still work.
+
+| Tier | Alias | Use for |
 |---|---|---|
-| `haiku` | Mechanical and fully specified | One file or a few. The exact change is already written in the task. Checking it is trivial (a grep, a lint, a doc row). No judgment about behavior |
-| `sonnet` | Scoped engineering | One app or subsystem, clear acceptance criteria, has to read code and run tests. Most bug fixes, doc-drift passes, config fixes |
-| `opus` | Cross-cutting, ambiguous, or security-sensitive | Spans subsystems or repos. Touches auth, signing, secrets or a stated invariant. Root cause unknown. Needs a design decision first |
-| `human` | Things no model should or can do | Live production changes, third-party consoles, credentials, on-chain or legal actions, risk or policy calls |
+| `easy` | `haiku` | Fully specified edits with a trivial check |
+| `medium` | `sonnet` | Scoped engineering in one subsystem with clear acceptance tests |
+| `hard` | `opus` | Cross-cutting, ambiguous or security-sensitive work, including signing and unknown causes |
+| `human` | | Production, consoles, credentials, on-chain or legal actions, policy and risk decisions |
 
-A project can pin minimums with `[[protect]]` in `.ergon.toml` (`touches = ["server/auth/**",
-"prod-db"]`, `min_tier = "opus"` or `"human"`, optional `note`). `ergon check` fails any open task
-whose `touches:` match a pattern (fnmatch, also against parent directories) but whose tier is below
-the minimum. Done and dropped tasks are ignored.
+`[[protect]]` in `.ergon.toml` sets `min_tier` for `touches` patterns, with an optional `note`.
+`ergon check` matches paths and parent directories with fnmatch. It fails open tasks below the minimum.
 
-When in doubt, go one tier up. Put the reason in `tier_why:` in one line. If a task has a human step
-and a code step, split it into two tasks and link them with `depends:`.
+When in doubt, go one tier up. Give a one-line reason in `tier_why:`.
+Split human and code steps into tasks linked by `depends:`.
 
 ## Priority: what goes first
 
@@ -170,7 +170,7 @@ and a code step, split it into two tasks and link them with `depends:`.
   counts as the neutral 50, and out-of-range values are clamped.
 - **`unblocks`**: how many open tasks depend on this one, directly or through a chain. Done and
   dropped tasks don't count.
-- **`size`**: haiku 1, sonnet 3, opus 8, human 3.
+- **`size`**: easy 1, medium 3, hard 8, human 3.
 
 Order: tasks pinned `first` go to the top, tasks pinned `last` to the bottom, and the rest sit
 between by score, highest first. Ties go to the cheaper tier, then the lower ID. `ergon next`,
@@ -265,7 +265,7 @@ card already describes, add the link there.
 ---
 id: T-012
 title: Imperative, ≤70 chars
-tier: sonnet            # haiku | sonnet | opus | human
+tier: medium            # easy | medium | hard | human
 category: feature       # optional: feature | bugfix | refactor | chore (empty or unknown reads as feature)
 status: proposed        # proposed | ready | doing | review | blocked | done | dropped
 epic: E-002             # optional
@@ -436,7 +436,7 @@ answers.
    AWAITING APPROVAL.
 2. Once the brief is approved, `ergon dispatch` breaks the epic down by itself if it has no tasks
    yet (see Dispatch, **Breakdown**), and `ergon breakdown E-00N [--budget USD]` does it on demand.
-   Either way, one read-only opus agent (`task-breakdown`) replies with TASK blocks, and each block
+   Either way, one read-only hard agent (`task-breakdown`) replies with TASK blocks, and each block
    that passes `check`'s rules is filed as a `proposed` task with `source: breakdown E-00N`. With
    the brief's Why or When it's done empty (no heading, or only whitespace), the agent writes no
    TASK blocks: it asks the human instead, one `QUESTION:` line per question, each with an
@@ -491,7 +491,7 @@ edits existing ones.
   conflict, merge the trunk into the epic branch), then run `ergon finish E-00N`. `set E-00N
   status=done` is refused, so an epic can't close with its branch unmerged.
 - **A conflict with the trunk, resolved by an agent.** `ergon finish E-00N --resolve [--budget USD]
-  [--timeout MIN]` hands the conflict to one `claude -p --agent task-opus` in the epic's worktree;
+  [--timeout MIN]` hands the conflict to one `claude -p --agent task-hard` in the epic's worktree;
   dispatch runs the same resolver when a landing completes a conflicting epic. Details: `gates.md`,
   "An epic's conflict with the trunk".
 - **A clean merge into a moved trunk is gated (T-435).** With gates set and the trunk moved, `ergon
@@ -532,7 +532,7 @@ What a dispatched worker must know:
 - **Status is the dispatcher's.** Workers never run `ergon set` (it refuses on a `task/` branch);
   they end with `RESULT: done`, `RESULT: blocked — <why>` or `RESULT: asking`. Work they find but
   don't do goes on `FOUND: <title> — <why>` lines before the RESULT line, each followed by at least
-  one `DONE WHEN: …` line and optionally `TOUCHES: a, b`, `TIER: haiku|sonnet|opus|human — <why>`
+  one `DONE WHEN: …` line and optionally `TOUCHES: a, b`, `TIER: easy|medium|hard|human — <why>`
   and `CATEGORY: feature|bugfix|refactor|chore` lines; a feature adds a `SINGLE:` line, or `CRUX:`
   and `OPTION:` lines (the one rule). Each becomes a task after the run.
 - **Questions.** A worker that needs a decision ends with one `QUESTION: <text>` line per question,

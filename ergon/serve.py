@@ -1044,7 +1044,7 @@ def unjournaled(tid, trail, tier=None):
         else:
             got = re.findall(r"^\W*RESULT:\s*(done|blocked)\b", text, re.M)
             verdict = got[-1] if got and not d.get("is_error") else "blocked"
-        suffix = p.stem.rsplit("-", 1)[1]
+        suffix = _config.difficulty(p.stem.rsplit("-", 1)[1])
         out.append({"kind": kind, "verdict": verdict, "cost": d.get("total_cost_usd"),
                     "tier": suffix if suffix in _config.WORKER_TIERS else None if kind.startswith("review") else tier,
                     "session": d.get("session_id") if not kind.startswith("review") else None,

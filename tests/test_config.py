@@ -115,7 +115,7 @@ class TestProtect(Project):
         self.ergon("new", "task", "D", "--tier", "sonnet", "--touches", "web/app.py")
         r = self.ergon("check", check=False)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("T-001: touches server/auth/login.py (protect server/auth/**) needs tier opus+", r.stdout)
+        self.assertIn("T-001: touches server/auth/login.py (protect server/auth/**) needs tier hard+", r.stdout)
         self.assertIn("T-003", r.stdout)
         self.assertNotIn("T-002", r.stdout)
         self.assertNotIn("T-004", r.stdout)

@@ -1,5 +1,11 @@
 # Configure: `.ergon.toml`
 
+Use `easy`, `medium`, `hard` or `human` for task difficulty.
+Ergon accepts `haiku`, `sonnet` and `opus` as aliases for the first three tiers, respectively.
+It writes the new names on the next edit and preserves existing signed approvals.
+Upgrade every clone of a shared project before writing new tier names.
+Project worker files can use either spelling. Within one folder, `task-easy.md` wins over `task-haiku.md`.
+
 This file lives in the main checkout, and every path in it is relative to that checkout. Every key is optional:
 
 ```toml
@@ -12,7 +18,7 @@ retired = ".ergon/audit-retired.txt" # `term | gate | note` rows: nouns that mak
 worker_rules = ".ergon/WORKER.md"  # inlined into every dispatched prompt; `ergon rules` prints it
 verify = "make test"               # run in the task worktree before landing; non-zero exit blocks (a task's `verify:` field overrides)
 verify_rounds = 2                   # a red verify goes back to the worker this many times first; 0 blocks at once
-review = ["haiku", "sonnet"]       # worker tiers whose branches a reviewer one tier up must pass before landing
+review = ["easy", "medium"]       # worker tiers whose branches a reviewer one tier up must pass before landing
 policies = ".ergon/policies.md"     # settled review findings, human-written in the interactive review (p); inlined into worker and reviewer prompts
 review_rounds = 2                  # a review fail goes back to the worker, then review again, this many times; then the task blocks (0: at once)
                                    #   a fail that claims a defect carries `REPRO: <shell command>` and `EXPECT: <what it shows when the task is
@@ -61,11 +67,11 @@ forbid_tracker_ids = true
 policy = "docs/public-boundary.md" # cited to workers as the reason
 
 [[accept]]                         # repeatable; matching tasks stop at `review` until a human runs `ergon accept`
-tiers = ["opus"]                   # and/or touches = ["server/**"]; a task's own `accept: yes` also opts in
+tiers = ["hard"]                   # and/or touches = ["server/**"]; a task's own `accept: yes` also opts in
 
 [[protect]]                        # repeatable; `check` fails an open task below min_tier that touches these
 touches = ["server/auth/**", "prod-db"]  # fnmatch patterns against a task's touches:
-min_tier = "opus"                  # or "human"
+min_tier = "hard"                  # or "human"
 note = "signing keys live here"    # optional, shown in the error
 
 [style]                            # turns on the writing style line of `ergon check`

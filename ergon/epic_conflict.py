@@ -18,14 +18,14 @@ from . import worker as _worker
 # ---------- an epic's conflict with the trunk ----------
 # When an epic's last task lands but its branch conflicts with the trunk (finish_epic raises
 # ConflictError), a resolver merges the trunk in, in the epic's worktree: one `claude -p --agent
-# task-opus`, outside the state lock, with the conflict round's contract and checks
+# task-hard`, outside the state lock, with the conflict round's contract and checks
 # (conflict_checks), plus a merge commit that cites the epic. Then the trunk's gates run in that
 # worktree. A miss puts the epic branch back where it was, so nothing changes; a pass leaves
 # finish_epic to merge it as usual, under the lock. `ergon finish E-NNN --resolve` runs it, and
 # so does dispatch, once, when conflict_rounds is above 0. No one resumes a resolver: there's no
 # task to park, so a question or a block only says why nothing merged.
 
-EPIC_AGENT_TIER = "opus"
+EPIC_AGENT_TIER = "hard"
 
 EPIC_CONFLICT_RULES = """
 Resolve only the conflicted hunks, so that both sides' intent survives: the commits above, and the

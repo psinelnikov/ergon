@@ -51,7 +51,7 @@ BLOCK_TITLE_MAX = 120  # a TASK block's title, in characters; agents/task-breakd
 
 # A TASK block as the breakdown agent writes one; the diagnosis agent (diagnose.py) writes its fix the same way.
 BLOCK_FORMAT = """TASK: <title: what changes, one line>
-tier: <haiku | sonnet | opus | human>
+tier: <easy | medium | hard | human>
 tier_why: <one line: why that tier>
 category: <feature | bugfix | refactor | chore; empty reads as feature>
 single: <a feature with one variant only (see below): why no second variant meets the rule; else leave the line out>
@@ -316,6 +316,7 @@ def check_block(n, f, tasks, ids, refused):
     for k in BLOCK_FIELDS:
         if k not in f and k not in BLOCK_OPTIONAL:
             return f"no `{k}:` line"
+    f["tier"] = _config.difficulty(f["tier"])
     if f["tier"] not in _tasks.TIERS:
         return f"tier {f['tier']!r} not in {_tasks.TIERS}"
     if not f["tier_why"]:

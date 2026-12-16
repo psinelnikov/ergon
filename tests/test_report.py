@@ -36,9 +36,9 @@ class TestStats(Project):
         (runs / "dispatch.json").write_text(json.dumps({"pid": 1, "beat": "x"}))  # not a log: ignored
         (runs / "notes.json").write_text("not json")  # neither a log's name nor its shape: ignored
         out = self.ergon("stats", "--since", "2026-11-01").stdout
-        rows = {l.split()[0]: l.split() for l in out.splitlines() if l.split()[:1] in (["sonnet"], ["haiku"])}
-        self.assertEqual(rows["sonnet"], ["sonnet", "3", "1", "2", "67%", "$2.00", "$0.67", "0", "0"])
-        self.assertEqual(rows["haiku"], ["haiku", "2", "1", "1", "50%", "$0.25", "$0.12", "1", "0"])
+        rows = {l.split()[0]: l.split() for l in out.splitlines() if l.split()[:1] in (["medium"], ["easy"])}
+        self.assertEqual(rows["medium"], ["medium", "3", "1", "2", "67%", "$2.00", "$0.67", "0", "0"])
+        self.assertEqual(rows["easy"], ["easy", "2", "1", "1", "50%", "$0.25", "$0.12", "1", "0"])
         self.assertIn("T-001 x2", out)
         self.assertIn("skipped 2", out)
 
@@ -67,7 +67,7 @@ class TestStats(Project):
         for name, extra in (("20261101", use(1_000_000)), ("20261110", use(2_500_000)), ("20261120", {})):
             (runs / f"T-001-{name}-100000.json").write_text(json.dumps(
                 {"result": "RESULT: done", "total_cost_usd": 1, **extra}))
-        row = lambda *a: [l.split() for l in self.ergon("stats", *a).stdout.splitlines() if l.startswith("opus")][0]
+        row = lambda *a: [l.split() for l in self.ergon("stats", *a).stdout.splitlines() if l.startswith("hard")][0]
         # a log without usage counts as 0 and is a run, not skipped: (1.0M + 2.5M + 0) / 3
         self.assertEqual(row()[-1], "1.17M")
         self.assertNotIn("skipped", self.ergon("stats").stdout)
@@ -81,8 +81,8 @@ class TestStats(Project):
         (runs / "T-001-20261102-100000.json").write_text(json.dumps(
             {"result": "You've hit your session limit", "is_error": True, "total_cost_usd": 0}))
         out = self.ergon("stats").stdout
-        row = [l.split() for l in out.splitlines() if l.split()[:1] == ["sonnet"]][0]
-        self.assertEqual(row[:5], ["sonnet", "1", "1", "0", "0%"])
+        row = [l.split() for l in out.splitlines() if l.split()[:1] == ["medium"]][0]
+        self.assertEqual(row[:5], ["medium", "1", "1", "0", "0%"])
         self.assertNotIn("T-001 x", out)
 
     def test_stats_ignores_an_outage_run(self):  # T-559
@@ -93,8 +93,8 @@ class TestStats(Project):
         (runs / "T-001-20261102-100000.json").write_text(json.dumps(
             {"result": "", "is_error": True, "api_error": "connection_failed", "total_cost_usd": 0}))
         out = self.ergon("stats").stdout
-        row = [l.split() for l in out.splitlines() if l.split()[:1] == ["sonnet"]][0]
-        self.assertEqual(row[:5], ["sonnet", "1", "1", "0", "0%"])
+        row = [l.split() for l in out.splitlines() if l.split()[:1] == ["medium"]][0]
+        self.assertEqual(row[:5], ["medium", "1", "1", "0", "0%"])
         self.assertNotIn("T-001 x", out)
 
 
@@ -144,8 +144,8 @@ terms = ["db"]
         stamp(self.task_file("T-001"), record=True)
         end(self.task_file("T-001"), "done")
         with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
-            for row in ({"event": "escalated", "task": "T-001", "from": "sonnet", "to": "opus"},
-                        {"event": "approved", "task": "T-001", "tier": "opus"}):  # no second raise
+            for row in ({"event": "escalated", "task": "T-001", "from": "medium", "to": "hard"},
+                        {"event": "approved", "task": "T-001", "tier": "hard"}):  # no second raise
                 f.write(json.dumps({"at": "2026-11-02T10:00:00+00:00", **row}) + "\n")
         self.log("T-001-20261101-100000.json", "RESULT: blocked — x", 1.0)
         self.log("T-001-20261102-100000.json", "RESULT: done", 2.0)
@@ -153,12 +153,12 @@ terms = ["db"]
         self.log("T-003-20261001-100000.json", "RESULT: done", 4.0)
         rows, out = self.rows()
         # tasks, bugfix%, runs, blocked%, fixes, cost, mean, tier, raises
-        self.assertEqual(rows["c.web"], ["2", "50%", "2", "50%", "1", "$3.50", "$1.75", "sonnet", "1"])
+        self.assertEqual(rows["c.web"], ["2", "50%", "2", "50%", "1", "$3.50", "$1.75", "medium", "1"])
         self.assertEqual(rows["c.db"], ["1", "0%", "0", "-", "0", "$0.00", "-", "-", "0"])
         self.assertEqual(rows["not in the map"], ["1", "0%", "1", "0%", "0", "$4.00", "$4.00", "-", "0"])
         self.assertIn("A task counts under each of its components.", out)
         rows = self.rows("--since", "2026-11-03")[0]
-        self.assertEqual(rows["c.web"], ["2", "50%", "0", "-", "0", "$0.00", "-", "sonnet", "0"])
+        self.assertEqual(rows["c.web"], ["2", "50%", "0", "-", "0", "$0.00", "-", "medium", "0"])
 
     def work(self, subject, *files):
         for f in files:
@@ -268,19 +268,19 @@ class TestApproverSignals(Project):
             return {"at": f"{day}T10:00:00+00:00", "task": tid, "epic": None, "event": event, **kw}
         ap = lambda tid, by, tier, **kw: r("2026-11-02", tid, "approved", by=by, tier=tier, **kw)
         return [
-            ap("T-001", "Tester", "sonnet"), r("2026-11-03", "T-001", "landed"),
-            ap("T-002", "Tester", "haiku", approvers=["Tester", "Bob"]), r("2026-11-03", "T-002", "landed"),
-            ap("T-003", "Tester", "haiku"),
-            r("2026-11-03", "T-003", "escalated", **{"from": "haiku", "to": "sonnet"}),
+            ap("T-001", "Tester", "medium"), r("2026-11-03", "T-001", "landed"),
+            ap("T-002", "Tester", "easy", approvers=["Tester", "Bob"]), r("2026-11-03", "T-002", "landed"),
+            ap("T-003", "Tester", "easy"),
+            r("2026-11-03", "T-003", "escalated", **{"from": "easy", "to": "medium"}),
             r("2026-11-04", "T-003", "landed"),
-            ap("T-004", "Bob", "opus"), r("2026-11-03", "T-004", "review", verdict="fail"),
+            ap("T-004", "Bob", "hard"), r("2026-11-03", "T-004", "review", verdict="fail"),
             r("2026-11-03", "T-004", "review", verdict="fail"), r("2026-11-04", "T-004", "review", verdict="pass"),
             r("2026-11-04", "T-004", "landed"),
-            ap("T-005", "Tester", "sonnet"), r("2026-11-03", "T-005", "question"),
+            ap("T-005", "Tester", "medium"), r("2026-11-03", "T-005", "question"),
             r("2026-11-03", "T-005", "blocked", reason="x", asked=True),
-            ap("T-006", "Tester", "sonnet"),
+            ap("T-006", "Tester", "medium"),
             r("2026-11-03", "T-006", "blocked", reason="outside: trunk red", asked=False),
-            ap("T-007", "Bob", "opus"), r("2026-11-03", "T-007", "landed"),
+            ap("T-007", "Bob", "hard"), r("2026-11-03", "T-007", "landed"),
             r("2026-11-04", "T-007", "rejected", **{"from": "review", "to": "ready"}),
             r("2026-10-01", "T-009", "approved", by="Bob", tier="human"),  # before --since
         ]
@@ -308,7 +308,7 @@ class TestApproverSignals(Project):
         row = self.line(out, "Tester").split()
         # approved landed esc% block% asked% fixes/landed sent-back% mix
         self.assertEqual(row[1:8], ["5", "3", "20%", "0%", "20%", "0.00", "0%"])
-        self.assertEqual(" ".join(row[8:]), "h 2 / s 3")
+        self.assertEqual(" ".join(row[8:]), "e 2 / m 3")
         self.assertNotRegex(out, r"(?m)^(Bob|Carol) ")
 
     def test_other_approver(self):
@@ -316,7 +316,7 @@ class TestApproverSignals(Project):
         self.assertNotRegex(out, r"(?m)^Tester ")
         row = self.line(out, "Bob").split()
         self.assertEqual(row[1:8], ["3", "3", "0%", "0%", "0%", "0.67", "33%"])  # the outside: block isn't Bob's
-        self.assertEqual(" ".join(row[8:]), "h 1 / o 2")
+        self.assertEqual(" ".join(row[8:]), "e 1 / h 2")
 
     def test_all_approvers_stamp_and_since(self):
         out = self.stats("--approvers")
@@ -332,16 +332,16 @@ class TestApproverSignals(Project):
         f.write_text(f.read_text().replace("approved: ", "approved: ???? ", 1))
         with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as h:
             h.write(json.dumps({"at": "2026-11-03T10:00:00+00:00", "task": "T-010", "epic": None,
-                                "event": "approved", "tier": "haiku"}) + "\n")
+                                "event": "approved", "tier": "easy"}) + "\n")
         self.assertRegex(self.stats("--approvers"), r"(?m)^\(unknown\) +1 ")
 
     def test_auto_approved_counts_under_root_approver(self):
         def r(tid, **kw):
             return {"at": "2026-11-03T10:00:00+00:00", "task": tid, "epic": None, **kw}
         with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as h:
-            for row in (r("T-020", event="approved", by="auto", tier="haiku", root="T-004", parent="T-004", depth=1),
+            for row in (r("T-020", event="approved", by="auto", tier="easy", root="T-004", parent="T-004", depth=1),
                         r("T-020", event="landed"),
-                        r("T-021", event="approved", by="auto", tier="haiku", root="T-999", parent="T-999", depth=1)):
+                        r("T-021", event="approved", by="auto", tier="easy", root="T-999", parent="T-999", depth=1)):
                 h.write(json.dumps(row) + "\n")
         out = self.stats("--approvers")
         self.assertEqual(self.line(out, "Bob").split()[1:3], ["4", "4"])  # T-002, T-004, T-007 and T-020
@@ -382,7 +382,7 @@ class TestReport(Project):
                       "      Q2 Keep the old flag?\n\n", out)
         self.assertNotIn("unrelated policy note", out)
         self.assertEqual(out.count("T-003"), 2)  # its row and its reply hint, not under Blocked
-        self.assertRegex(out, r"Awaiting approval\n  1 proposed\n    -\s+sonnet\s+1")
+        self.assertRegex(out, r"Awaiting approval\n  1 proposed\n    -\s+medium\s+1")
         self.assertNotIn("Human tasks", out)
         self.assertNotIn("Spend", out)
         self.assertTrue((self.root / "tasks" / ".report-last").exists())

@@ -364,10 +364,10 @@ class TestNarrowWireframe(Project):
             return M.mock_stale(_tasks.load(_config.ITEMS)[tid], entry)
 
         # by hand (`ergon review`'s t sets tier and tier_why), then by `ergon fill`, which adds a Notes line
-        by_hand = re.sub(r"(?m)^tier_why: .*$", "tier_why: small", filed.replace("tier: human", "tier: opus"))
-        by_fill, wrote, _ = fill.apply(filed, {"tier": "sonnet", "tier_why": "small"}, "sonnet")
+        by_hand = re.sub(r"(?m)^tier_why: .*$", "tier_why: small", filed.replace("tier: human", "tier: hard"))
+        by_fill, wrote, _ = fill.apply(filed, {"tier": "medium", "tier_why": "small"}, "medium")
         self.assertEqual(wrote, ["tier"])
-        for text in (filed.replace("tier: human", "tier: haiku"), by_hand, by_fill):
+        for text in (filed.replace("tier: human", "tier: easy"), by_hand, by_fill):
             self.assertNotEqual(text, filed)
             self.assertFalse(stale(text), text)
             self.assertNotIn(tid, M.due())  # what prep redraws

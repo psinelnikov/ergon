@@ -11,7 +11,7 @@ SMALLEST_RULE = ("Build the smallest thing that meets the real requirements, and
 FOUND_CLAUSE = (
     "`FOUND: <title> — <why>` followed right after by `DONE WHEN: …` (required: at least one line per FOUND, "
     "what makes the follow-up finished; several lines are fine) and these optional lines: `TOUCHES: a, b`, "
-    "`TIER: haiku|sonnet|opus|human — <why>`, `CATEGORY: feature|bugfix|refactor|chore` (feature: new behaviour "
+    "`TIER: easy|medium|hard|human — <why>`, `CATEGORY: feature|bugfix|refactor|chore` (feature: new behaviour "
     "a user would notice; bugfix: existing behaviour is wrong, security holes included; refactor: same "
     "behaviour, better code; chore: docs, help text, tests, config, tooling); judge a feature by the smallest-thing "
     "rule, \"" + SMALLEST_RULE + "\" If one approach meets it, give that one and a `SINGLE: <why no second variant "

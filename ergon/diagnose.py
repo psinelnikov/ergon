@@ -488,7 +488,7 @@ def tree_state(wt, pubs, branch):
 
 
 def prompt(t, row, base, branch, where, wt, pubs, fence):
-    brief, notes = split_notes(t["_path"].read_text())  # the file as it is: frontmatter and body
+    brief, notes = split_notes(_tasks.difficulty_text(t["_path"].read_text()))  # the file as it is: frontmatter and body
     rel, log_tail, err = run_log(row)
     comps = "".join(f"\nThe {c['name']} branch {branch}, against its trunk {c['trunk']}:\n<<<branch {fence}>>>\n"
                     f"{fenced(branch_text(branch, c['trunk'], p, c['path']), fence)}\n<<<end {fence}>>>\n"

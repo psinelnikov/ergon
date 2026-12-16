@@ -162,7 +162,7 @@ class TestFiles(unittest.TestCase):
 
 class TestStale(unittest.TestCase):
     def setUp(self):
-        self.task = {"id": "T-001", "title": "One", "tier": "sonnet", "status": "ready", "epic": "E-001",
+        self.task = {"id": "T-001", "title": "One", "tier": "medium", "status": "ready", "epic": "E-001",
                      "_body": "## What\nx\n"}
         self.dropped = dict(self.task, id="T-002", status="dropped")
         self.epic = {"id": "E-001", "title": "Epic", "status": "open", "_body": "## Why\ny\n"}

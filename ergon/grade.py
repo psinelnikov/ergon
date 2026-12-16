@@ -319,7 +319,8 @@ def one_line(text):
 
 def set_fields(text, fields):
     """`text` with each frontmatter key in `fields` set (replaced where it is, else appended at
-    the end of the frontmatter). Every other byte of the file stays as it was."""
+    the end of the frontmatter). Also update legacy tier names."""
+    text = _tasks.difficulty_text(text)
     m = re.match(r"---\n(.*?)\n---\n?", text, re.S)
     if not m:
         raise ValueError("missing frontmatter")

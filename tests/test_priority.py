@@ -15,7 +15,7 @@ from test_ergon import Project, stamp  # noqa: E402
 class TestPriority(unittest.TestCase):
     @staticmethod
     def mk(*specs):
-        return {s["id"]: {"tier": "sonnet", "status": "ready", **s} for s in specs}
+        return {s["id"]: {"tier": "medium", "status": "ready", **s} for s in specs}
 
     def test_unblocks_chain_and_diamond(self):
         from ergon.priority import unblocks
@@ -61,7 +61,7 @@ class TestPriority(unittest.TestCase):
     def test_sonnet_with_two_dependents_outranks_haiku_at_mid_cod(self):
         from ergon.priority import score
         ts = self.mk({"id": "A", "cod": 50}, {"id": "B", "depends": ["A"]}, {"id": "C", "depends": ["A"]},
-                     {"id": "H", "tier": "haiku", "cod": 50})
+                     {"id": "H", "tier": "easy", "cod": 50})
         self.assertGreater(score(ts["A"], ts), score(ts["H"], ts))
 
     def test_pin_buckets(self):
@@ -84,14 +84,14 @@ class TestPriority(unittest.TestCase):
     def test_equal_score_tie_breaks_on_tier_then_id(self):
         from ergon.priority import sort_key
         # haiku cod 20 -> 20; sonnet cod 60 -> 20
-        ts = self.mk({"id": "T-9", "tier": "haiku", "cod": 20}, {"id": "T-2", "cod": 60},
+        ts = self.mk({"id": "T-9", "tier": "easy", "cod": 20}, {"id": "T-2", "cod": 60},
                      {"id": "T-1", "cod": 60})
         order = sorted(ts.values(), key=lambda t: sort_key(t, ts))
         self.assertEqual([t["id"] for t in order], ["T-9", "T-1", "T-2"])
 
     def test_digest_ignores_priority_fields(self):
         from ergon.tasks import brief_digest
-        t = {"id": "T-1", "title": "x", "tier": "sonnet", "touches": ["a"], "_body": "## What\n\nx\n"}
+        t = {"id": "T-1", "title": "x", "tier": "medium", "touches": ["a"], "_body": "## What\n\nx\n"}
         base = brief_digest(t)
         for extra in ({"cod": "90"}, {"cod_why": "because"}, {"graded": "2026-11-17 abc"}, {"pin": "first"}):
             self.assertEqual(brief_digest({**t, **extra}), base)
@@ -102,10 +102,10 @@ class TestUnknownTier(unittest.TestCase):
         from ergon.priority import sort_key
         from ergon.tasks import TIERS
         mk =TestPriority.mk
-        base = mk({"id": "A", "tier": "opus"}, {"id": "B", "tier": "haiku"}, {"id": "C"})
+        base = mk({"id": "A", "tier": "hard"}, {"id": "B", "tier": "easy"}, {"id": "C"})
         want = sorted(base, key=lambda i: sort_key(base[i], base))
         for bad in ("Sonnet", None, ""):
-            ts = mk({"id": "A", "tier": "opus"}, {"id": "B", "tier": "haiku"}, {"id": "C"},
+            ts = mk({"id": "A", "tier": "hard"}, {"id": "B", "tier": "easy"}, {"id": "C"},
                     {"id": "X", "tier": bad})
             got = sorted(ts, key=lambda i: sort_key(ts[i], ts))
             self.assertEqual([i for i in got if i != "X"], want)
@@ -132,7 +132,7 @@ class TestPriorityOrder(Project):
         for i in (3, 4):
             f = self.task_file(f"T-00{i}")
             f.write_text(re.sub(r"^depends:.*$", "depends: [T-002]", f.read_text(), flags=re.M))
-        self.setcod("T-001", 10)  # sonnet beats haiku only while cod < 25: (c+2*25)/3 > c
+        self.setcod("T-001", 10)  # medium beats easy only while cod < 25: (c+2*25)/3 > c
         self.setcod("T-002", 10)
         out = self.ergon("next").stdout
         self.assertEqual(self.order("next")[:2], ["T-002", "T-001"], out)
@@ -157,13 +157,13 @@ class TestPriorityOrder(Project):
         for i in (1, 2):
             stamp(self.task_file(f"T-00{i}"))
         f = self.task_file("T-002")
-        f.write_text(f.read_text().replace("tier: haiku", "tier: Sonnet", 1))
+        f.write_text(f.read_text().replace("tier: easy", "tier: Sonnet", 1))
         r = self.ergon("dispatch", "--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr[-400:])
         self.assertIn("T-001", self.order("dispatch", "--dry-run"))
 
     def test_ungraded_keeps_old_order_within_tier_and_cheaper_tiers_first(self):
-        for title, tier in (("O", "opus"), ("S1", "sonnet"), ("H1", "haiku"), ("S2", "sonnet"), ("H2", "haiku")):
+        for title, tier in (("O", "hard"), ("S1", "medium"), ("H1", "easy"), ("S2", "medium"), ("H2", "easy")):
             self.ergon("new", "task", title, "--tier", tier)
         for i in range(1, 6):
             stamp(self.task_file(f"T-00{i}"))

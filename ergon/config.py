@@ -29,7 +29,17 @@ GUIDE = PLUGIN / "skills" / "ergon" / "SKILL.md"
 PLUGIN_AGENTS = PLUGIN / "agents"
 EPIC_FILE = "EPIC.md"
 TASK_BRANCH = "task/"
-WORKER_TIERS = ["haiku", "sonnet", "opus"]
+WORKER_TIERS = ["easy", "medium", "hard"]
+LEGACY_TIERS = {"easy": "haiku", "medium": "sonnet", "hard": "opus"}
+TIER_ALIASES = {old: tier for tier, old in LEGACY_TIERS.items()}
+
+
+def difficulty(value):
+    """Translate only tier fields. Model names and unknown values keep their spelling."""
+    return TIER_ALIASES.get(value, value) if isinstance(value, str) else value
+
+
+
 TRACKER_ID = re.compile(r"\b[TE]-\d{3,}\b")
 PREP_STEPS = ("fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram")  # `ergon prep` runs them in this order
 
@@ -52,8 +62,8 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # verify_rounds = 2             # on a red verify, resume the worker with the output and verify again, up to
 #                               # this many times; then block (0: block at once). A worker that ends
 #                               # `RESULT: blocked — outside: <why>` costs no round: verify reruns once as is
-# review = ["haiku", "sonnet"]  # worker tiers whose branches a reviewer one tier up must pass before
-#                               # landing (opus reviews opus)
+# review = ["easy", "medium"]  # worker tiers whose branches a reviewer one tier up must pass before
+#                               # landing (hard reviews hard)
 # review_rounds = 2             # on a review fail, hand the findings back to the worker and review
 #                               # again, up to this many times; then block (0: block on the first fail)
 # conflict_rounds = 1           # a branch that conflicts with its base goes back to its worker to merge the
@@ -126,7 +136,7 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # tests = ["tests/**", "**/*_test.go"]   # the project's test files (fnmatch, like protect). A branch that adds or
 #                               # changes one must prove it: on its base with only its test files overlaid,
 #                               # runtime goes red, or the worker gets a fix round (a task's `prove: no` opts out)
-# prove_tiers = ["sonnet", "opus"]   # worker tiers whose branches get that proof (default: every worker tier)
+# prove_tiers = ["medium", "hard"]   # worker tiers whose branches get that proof (default: every worker tier)
 
 # What `ergon dispatch --standing` runs with, in place of command-line options. It also needs budget_cap.
 # [standing]
@@ -144,7 +154,7 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # A task matches a rule if its tier is in tiers (when given) and a touches: entry matches (when
 # given). A task's own `accept: yes` opts it in too. Nothing opts a task out.
 # [[accept]]
-# tiers = ["opus"]
+# tiers = ["hard"]
 # touches = ["server/**"]       # fnmatch patterns, like [[protect]]
 
 # Tasks whose done needs runtime evidence: the worker ends with `EVIDENCE: <path> — <what it shows>`
@@ -152,7 +162,7 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # task page; a done with none goes to a fix round. Matched like [[accept]]; a task's own
 # `evidence: yes` opts it in too.
 # [[evidence]]
-# tiers = ["sonnet"]
+# tiers = ["medium"]
 # touches = ["ui/**"]
 
 # A separate repo checked out inside this one that tasks may change, e.g. a public product
@@ -184,13 +194,13 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # different principals in the approvers file before it leaves `proposed`. Matched like [[accept]]:
 # its tier is in tiers (when given) and a touches: entry matches (when given).
 # [[two_person]]
-# tiers = ["opus"]
+# tiers = ["hard"]
 # touches = ["server/auth/**"]
 
 # Paths or nouns no task below a tier may touch; `check` fails an open task that does.
 # [[protect]]
 # touches = ["server/auth/**", "prod-db"]   # fnmatch patterns against a task's touches:
-# min_tier = "opus"             # or "human"
+# min_tier = "hard"             # or "human"
 # note = "signing keys live here"
 """
 
@@ -640,6 +650,8 @@ def configure(start=None, need_config=True, pin=False):
     # by default. After --escalate, either the task's own tier or the one that finished counts.
     REVIEW = CFG.get("review") or []
     REVIEW = [REVIEW] if isinstance(REVIEW, str) else REVIEW
+    if isinstance(REVIEW, list):
+        REVIEW = [difficulty(x) for x in REVIEW]
     if not isinstance(REVIEW, list) or any(x not in WORKER_TIERS for x in REVIEW):
         raise NotConfigured(f"{CONFIG_FILE}: review lists worker tiers to review, from {WORKER_TIERS}")
     # A review fail goes back to the worker this many times before the task blocks (T-026). The
@@ -678,7 +690,7 @@ def configure(start=None, need_config=True, pin=False):
     # base with only those files overlaid. Off without tests; prove_tiers narrows it (an empty list
     # turns it off for every tier).
     TESTS = list(dict.fromkeys(x.strip().strip("/") for x in GATES.get("tests") or []))
-    PROVE_TIERS = list(GATES["prove_tiers"]) if "prove_tiers" in GATES else list(WORKER_TIERS)
+    PROVE_TIERS = [difficulty(x) for x in GATES.get("prove_tiers", WORKER_TIERS)]
     if any(x not in WORKER_TIERS for x in PROVE_TIERS):
         raise NotConfigured(f"{CONFIG_FILE}: [gates] prove_tiers lists worker tiers, from {WORKER_TIERS}")
     REVIEW_ROUNDS = count("review_rounds", 2)
@@ -852,7 +864,8 @@ def configure(start=None, need_config=True, pin=False):
         GATE_FILES = list(dict.fromkeys(GATE_FILES + [path]))
     PROTECT.clear()
     for n, pr in enumerate(CFG.get("protect") or [], 1):
-        if pr.get("min_tier") not in _tasks.TIERS or not pr.get("touches"):
+        pr["min_tier"] = difficulty(pr.get("min_tier"))
+        if pr["min_tier"] not in _tasks.TIERS or not pr.get("touches"):
             raise NotConfigured(f"{CONFIG_FILE}: [[protect]] #{n} needs touches and a min_tier in {_tasks.TIERS}")
         PROTECT.append({"touches": [str(x).strip("/") for x in pr["touches"]],
                         "min_tier": pr["min_tier"], "note": pr.get("note", "")})
@@ -864,6 +877,8 @@ def configure(start=None, need_config=True, pin=False):
                 raise NotConfigured(f"{CONFIG_FILE}: {key} must be a [[{key}]] table")
             tiers, touches = rule.get("tiers") or [], rule.get("touches") or []
             tiers = [tiers] if isinstance(tiers, str) else tiers
+            if isinstance(tiers, list):
+                tiers = [difficulty(x) for x in tiers]
             touches = [touches] if isinstance(touches, str) else touches
             if (not (tiers or touches) or not isinstance(tiers, list) or not isinstance(touches, list)
                     or any(x not in allowed for x in tiers)):

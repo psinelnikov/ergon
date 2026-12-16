@@ -316,7 +316,7 @@ def pyramid_section(args):
     print(f"  answers to workers' questions (not catches): {c['answers']}")
 
 
-MIX = {"haiku": "h", "sonnet": "s", "opus": "o", "human": "hu"}
+MIX = {"easy": "e", "medium": "m", "hard": "h", "human": "hu"}
 
 
 def _mix(tiers):

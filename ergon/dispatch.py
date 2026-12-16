@@ -110,7 +110,7 @@ def history_since(offset):
                 except ValueError:
                     r = None
                 if isinstance(r, dict) and "event" in r:
-                    out.append((pos, r))
+                    out.append((pos, _history.normalize_tiers(r)))
                 pos += len(line)
     except OSError:
         pass
@@ -1042,7 +1042,7 @@ def run_dispatch(args):
                     layer, blog = _found.base_gate_log(t, failed, base)
                 except (_gitops.GitError, OSError):
                     layer, blog = None, None
-                if blog:  # red on the base too: a sonnet task can fix that
+                if blog:  # red on the base too: a medium task can fix that
                     info["base_red"] = (layer, base, blog)
                 elif layer:  # green there: flaky or environmental, a human gets both logs
                     info["base_green"] = f" Rerun on a clean {base}: green. Branch run: {failed}"
@@ -1706,7 +1706,7 @@ def run_dispatch(args):
                 if verdict == "blocked" and info.get("base_red"):
                     layer, bbase, blog = info["base_red"]
                     hid, title, new = _found.file_gate_fix(t, layer, bbase, why, blog, epics)
-                    print(f"  proposed {hid}  ({'sonnet' if new else 'already open'}, {t['id']} now depends on it)  {title}")
+                    print(f"  proposed {hid}  ({'medium' if new else 'already open'}, {t['id']} now depends on it)  {title}")
                     if info.get("block_id"):  # T-614: the victim waits on hid, with no agent diagnosis
                         _history.record("base_red", t, block_id=info["block_id"], fix=hid, layer=layer, base=bbase)
                 elif verdict == "blocked" and info.get("asked") and _config.DIAGNOSE:

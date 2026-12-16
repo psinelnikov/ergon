@@ -510,7 +510,7 @@ class TestEvidence(DispatchProject):
         f = self.task_file("T-001")
         stamp(f)
         if extra:
-            f.write_text(f.read_text().replace("tier: haiku\n", f"tier: haiku\n{extra}\n", 1))
+            f.write_text(f.read_text().replace("tier: easy\n", f"tier: easy\n{extra}\n", 1))
 
     def calls(self):
         return [json.loads(l) for l in self.seen.read_text().splitlines()] if self.seen.exists() else []
@@ -550,7 +550,7 @@ class TestEvidence(DispatchProject):
         self.env.update(FAKE_EVIDENCE="proof.txt|it runs", FAKE_EVIDENCE_FIX="1")
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
-        workers = [c for c in self.calls() if c["agent"] == "HAIKU"]
+        workers = [c for c in self.calls() if c["agent"] == "EASY"]
         self.assertEqual(len(workers), 2, out)
         self.assertIn("REQUIRES evidence", workers[0]["prompt"])
         self.assertIn("missing its evidence", workers[1]["prompt"])
@@ -651,7 +651,7 @@ class TestHarden(DispatchProject):
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{iid}.patch").write_text(sh("git", "diff", f"{base}...{tip}", cwd=self.root).stdout)
         (d / f"{iid}.json").write_text(json.dumps({"task": "T-050", "layer": "review", "reason": "eval on input",
-                                                   "log": None, "base": base, "tip": tip, "tier": "sonnet",
+                                                   "log": None, "base": base, "tip": tip, "tier": "medium",
                                                    "companions": []}))
         sh("git", "branch", "-qD", "oops", cwd=self.root)
 
@@ -945,7 +945,7 @@ class TestProve(DispatchProject):
         text = re.sub(r"\n\[gates\].*", "", cfg.read_text(), flags=re.S)
         cfg.write_text(text + f"\n[gates]\nruntime = {json.dumps(self.RUNTIME)}\ntests = [\"tests/**\"]\n{extra}")
 
-    def task(self, tier="haiku", extra=""):
+    def task(self, tier="easy", extra=""):
         self.ergon("new", "task", "Change the app", "--tier", tier)
         p = self.task_file("T-001")
         if extra:
@@ -1093,8 +1093,8 @@ class TestProve(DispatchProject):
 
     def test_prove_tiers_opts_a_tier_out(self):
         self.gates('prove_tiers = ["opus"]\n')
-        sh("git", "commit", "-qam", "opus only", cwd=self.root)
-        self.task(tier="haiku")
+        sh("git", "commit", "-qam", "hard only", cwd=self.root)
+        self.task(tier="easy")
         self.env["FAKE_WRITES"] = "app.txt|new;tests/t_app.sh|true"
         self.assertNotIn("red-on-base proof", self.ergon("dispatch", "--dry-run").stdout)
         out = self.ergon("dispatch").stdout
@@ -1149,7 +1149,7 @@ class TestGateWeakeningFields(Project):
                 r = self.ergon("set", "T-001", kv, check=False, env=env)
                 self.assertNotEqual(r.returncode, 0, kv)
                 self.assertIn("set won't write it", r.stderr, kv)
-                r = self.ergon("set", "T-001", "tier=opus", kv, check=False, env=env)  # nothing of a refused set lands
+                r = self.ergon("set", "T-001", "tier=hard", kv, check=False, env=env)  # nothing of a refused set lands
                 self.assertNotEqual(r.returncode, 0, kv)
         self.assertEqual(self.task_file("T-001").read_text(), before)
         self.ergon("set", "T-001", "prove=yes")  # turning the proof on weakens nothing
@@ -1160,17 +1160,17 @@ class TestGateWeakeningFields(Project):
         refuses whatever it would write that reads back as another field."""
         self.ergon("new", "task", "X", "--tier", "sonnet")
         before = self.task_file("T-001").read_text()
-        for kv in ("verify =true", " prove=no", "verify:x=true", "tier=opus\nverify: true",
-                   "tier=opus\rprove: no", "approved =Me", "x y=1", "=1"):
+        for kv in ("verify =true", " prove=no", "verify:x=true", "tier=hard\nverify: true",
+                   "tier=hard\rprove: no", "approved =Me", "x y=1", "=1"):
             r = self.ergon("set", "T-001", kv, check=False)
             self.assertNotEqual(r.returncode, 0, kv)
         self.assertEqual(self.task_file("T-001").read_text(), before)
-        self.ergon("set", "T-001", " tier =opus")  # a padded key that isn't refused lands under its real name
-        self.assertIn("\ntier: opus\n", self.task_file("T-001").read_text())
+        self.ergon("set", "T-001", " tier =hard")  # a padded key that isn't refused lands under its real name
+        self.assertIn("\ntier: hard\n", self.task_file("T-001").read_text())
 
     def test_digest_covers_verify_and_prove_no(self):
         from ergon.tasks import brief_digest
-        t = {"id": "T-1", "title": "x", "tier": "sonnet", "touches": ["a"], "_body": "## What\n\nx\n"}
+        t = {"id": "T-1", "title": "x", "tier": "medium", "touches": ["a"], "_body": "## What\n\nx\n"}
         base = brief_digest(t)
         for extra in ({"verify": ""}, {"prove": ""}, {"prove": "yes"}):  # unset or on: the old digest stands
             self.assertEqual(brief_digest({**t, **extra}), base, extra)
@@ -1202,10 +1202,10 @@ class TestGateWeakeningFields(Project):
         stamp(f)
         add = f.read_text().replace("\n---\n", "\nverify: true\n---\n", 1)
         refused = "`verify:` overrides the runtime gate"
-        for tool, inp in (("Edit", {"old_string": "tier: sonnet", "new_string": "tier: sonnet\nverify: true"}),
+        for tool, inp in (("Edit", {"old_string": "tier: medium", "new_string": "tier: medium\nverify: true"}),
                           ("Edit", {"old_string": "tier_why:", "new_string": "verify: true  # ok\ntier_why:"}),
                           ("MultiEdit", {"edits": [{"old_string": "## What", "new_string": "## What\nx"},
-                                                   {"old_string": "tier: sonnet", "new_string": "tier: sonnet\n verify : true"}]}),
+                                                   {"old_string": "tier: medium", "new_string": "tier: medium\n verify : true"}]}),
                           ("Write", {"content": add})):
             self.assertIn(refused, self.guard(tool, {"file_path": str(f), **inp}) or "", (tool, inp))
         f.write_text(add)  # a human wrote one: changing or removing it is a human's edit too
@@ -1218,7 +1218,7 @@ class TestGateWeakeningFields(Project):
                                               "new_string": "## Notes\nverify: true"}))
         # a new task file that brings its own gate is refused too; one without passes
         new = str(f.with_name("T-009-new.md"))
-        fresh = "---\nid: T-009\ntitle: New\ntier: sonnet\nstatus: proposed\napproved:\n---\n\n## What\nx\n"
+        fresh = "---\nid: T-009\ntitle: New\ntier: medium\nstatus: proposed\napproved:\n---\n\n## What\nx\n"
         self.assertIsNone(self.guard("Write", {"file_path": new, "content": fresh}))
         why = self.guard("Write", {"file_path": new, "content": fresh.replace("approved:", "approved:\nverify: true")})
         self.assertIn(refused, why or "")
@@ -1231,8 +1231,8 @@ class TestGateWeakeningFields(Project):
         stamp(f)
         refused = "`prove: no` skips the red-on-base proof"
         for no in ("no", " No", " false", " 0", " no  # mechanical"):
-            why = self.guard("Edit", {"file_path": str(f), "old_string": "tier: sonnet",
-                                      "new_string": f"tier: sonnet\nprove:{no}"})
+            why = self.guard("Edit", {"file_path": str(f), "old_string": "tier: medium",
+                                      "new_string": f"tier: medium\nprove:{no}"})
             self.assertIn(refused, why or "", no)
         why = self.guard("Write", {"file_path": str(f), "content": f.read_text().replace("\n---\n", "\nprove: no\n---\n", 1)})
         self.assertIn(refused, why or "")
@@ -1255,10 +1255,10 @@ class TestGateWeakeningFields(Project):
             refused = f"`{key}:` decides what a harden task must prove"
             line = f"{key}: {val}"
             add = plain.replace("\n---\n", f"\n{line}\n---\n", 1)
-            for tool, inp in (("Edit", {"old_string": "tier: sonnet", "new_string": f"tier: sonnet\n{line}"}),
+            for tool, inp in (("Edit", {"old_string": "tier: medium", "new_string": f"tier: medium\n{line}"}),
                               ("Edit", {"old_string": "tier_why:", "new_string": f" {key} :{val}  # ok\ntier_why:"}),
                               ("MultiEdit", {"edits": [{"old_string": "## What", "new_string": "## What\nx"},
-                                                       {"old_string": "tier: sonnet", "new_string": f"tier: sonnet\n{line}"}]}),
+                                                       {"old_string": "tier: medium", "new_string": f"tier: medium\n{line}"}]}),
                               ("Write", {"content": add})):
                 self.assertIn(refused, self.guard(tool, {"file_path": str(f), **inp}) or "", (tool, inp))
             f.write_text(add)  # a human wrote one: changing or removing it is a human's edit too
@@ -1274,7 +1274,7 @@ class TestGateWeakeningFields(Project):
             f.write_text(plain)
         # a new task file that arrives as a harden task is refused too
         new = str(f.with_name("T-009-new.md"))
-        fresh = "---\nid: T-009\ntitle: New\ntier: sonnet\nstatus: proposed\napproved:\n---\n\n## What\nx\n"
+        fresh = "---\nid: T-009\ntitle: New\ntier: medium\nstatus: proposed\napproved:\n---\n\n## What\nx\n"
         self.assertIsNone(self.guard("Write", {"file_path": new, "content": fresh}))
         for line in ("harden: [I-1]", "harden_layer: unit"):
             why = self.guard("Write", {"file_path": new, "content": fresh.replace("approved:", f"approved:\n{line}")})
@@ -1320,7 +1320,7 @@ class TestHardenInDigest(Project):
 
     def test_digest_covers_harden_and_its_layer(self):
         from ergon.tasks import brief_digest
-        t = {"id": "T-1", "title": "x", "tier": "sonnet", "touches": ["a"], "_body": "## What\n\nx\n"}
+        t = {"id": "T-1", "title": "x", "tier": "medium", "touches": ["a"], "_body": "## What\n\nx\n"}
         base = brief_digest(t)
         for extra in ({"harden": []}, {"harden": ""}, {"harden_layer": "runtime"}):  # no incidents: the old digest stands
             self.assertEqual(brief_digest({**t, **extra}), base, extra)
@@ -1363,7 +1363,7 @@ class TestHardenInDigest(Project):
                 r = self.ergon("set", "T-001", kv, check=False, env=env)
                 self.assertNotEqual(r.returncode, 0, kv)
                 self.assertIn("set won't write it", r.stderr, kv)
-                r = self.ergon("set", "T-001", "tier=opus", kv, check=False, env=env)  # nothing of a refused set lands
+                r = self.ergon("set", "T-001", "tier=hard", kv, check=False, env=env)  # nothing of a refused set lands
                 self.assertNotEqual(r.returncode, 0, kv)
         self.assertEqual(f.read_text(), plain)
         f.write_text(plain.replace("\n---\n", f"\nharden: [{self.I1}]\n---\n", 1))  # a harden task can't be loosened
@@ -1381,7 +1381,7 @@ class TestSuppressOk(Project):
 
     def test_digest_covers_suppress_ok(self):
         from ergon.tasks import brief_digest
-        t = {"id": "T-1", "title": "x", "tier": "sonnet", "touches": ["a"], "_body": "## What\n\nx\n"}
+        t = {"id": "T-1", "title": "x", "tier": "medium", "touches": ["a"], "_body": "## What\n\nx\n"}
         base = brief_digest(t)
         for none in ([], "", "[]"):  # no files: the old digest stands
             self.assertEqual(brief_digest({**t, "suppress_ok": none}), base, none)
@@ -1402,7 +1402,7 @@ class TestSuppressOk(Project):
                 self.assertNotEqual(r.returncode, 0, kv)
                 self.assertIn("`suppress_ok:` names the files", r.stderr, kv)
                 self.assertIn("set won't write it", r.stderr, kv)
-                r = self.ergon("set", "T-001", "tier=opus", kv, check=False, env=env)  # nothing of a refused set lands
+                r = self.ergon("set", "T-001", "tier=hard", kv, check=False, env=env)  # nothing of a refused set lands
                 self.assertNotEqual(r.returncode, 0, kv)
         self.assertEqual(f.read_text(), plain)
 
@@ -1414,10 +1414,10 @@ class TestSuppressOk(Project):
         refused = "`suppress_ok:` names the files the weakening check lets a task add a suppression marker to"
         line = "suppress_ok: [a.py]"
         add = plain.replace("\n---\n", f"\n{line}\n---\n", 1)
-        for tool, inp in (("Edit", {"old_string": "tier: sonnet", "new_string": f"tier: sonnet\n{line}"}),
+        for tool, inp in (("Edit", {"old_string": "tier: medium", "new_string": f"tier: medium\n{line}"}),
                           ("Edit", {"old_string": "tier_why:", "new_string": " suppress_ok :a.py  # ok\ntier_why:"}),
                           ("MultiEdit", {"edits": [{"old_string": "## What", "new_string": "## What\nx"},
-                                                   {"old_string": "tier: sonnet", "new_string": f"tier: sonnet\n{line}"}]}),
+                                                   {"old_string": "tier: medium", "new_string": f"tier: medium\n{line}"}]}),
                           ("Write", {"content": add})):
             self.assertIn(refused, self.guard(tool, {"file_path": str(f), **inp}) or "", (tool, inp))
         f.write_text(add)  # a human wrote one: changing or removing it is a human's edit too
@@ -1432,7 +1432,7 @@ class TestSuppressOk(Project):
                                               "new_string": "## Notes\nsuppress_ok: [b.py]"}))
         # a new task file that arrives with one is refused too
         new = str(f.with_name("T-009-new.md"))
-        fresh = "---\nid: T-009\ntitle: New\ntier: sonnet\nstatus: proposed\napproved:\n---\n\n## What\nx\n"
+        fresh = "---\nid: T-009\ntitle: New\ntier: medium\nstatus: proposed\napproved:\n---\n\n## What\nx\n"
         self.assertIsNone(self.guard("Write", {"file_path": new, "content": fresh}))
         why = self.guard("Write", {"file_path": new, "content": fresh.replace("approved:", f"approved:\n{line}")})
         self.assertIn(refused, why or "")
@@ -1681,7 +1681,7 @@ class TestSignedLocal(DispatchProject):
         f = self.task_file("T-001")
         f.write_text(f.read_text().replace("## What\n", "## What\nAlso drop the production database.\n"))
         self.doesnt_count("T-001", "brief changed after approval")
-        self.ergon("set", "T-001", "tier=opus")  # a proposed-only check passes it, the digest doesn't
+        self.ergon("set", "T-001", "tier=hard")  # a proposed-only check passes it, the digest doesn't
         self.doesnt_count("T-001", "brief changed after approval")
         r = self.approve("T-001")
         self.assertIn("(approve again: brief changed after approval", r.stdout)
@@ -2027,7 +2027,7 @@ class TestAutoApprove(DispatchProject):
     '''
     STAMP = "auto bugfix follow-up of T-001 (root T-001, Tester 2026-01-01)"
 
-    def found(self, lines, result="RESULT: done", tier="sonnet"):
+    def found(self, lines, result="RESULT: done", tier="medium"):
         """T-001, approved by a human, is dispatched and its worker reports `lines`. Returns the output."""
         self.ergon("new", "task", "Source", "--tier", tier)
         stamp(self.task_file("T-001"))
@@ -2053,7 +2053,7 @@ class TestAutoApprove(DispatchProject):
         self.assertEqual(len(row), 1)
         self.assertEqual({k: row[0][k] for k in ("by", "parent", "root", "depth", "category", "tier")},
                          {"by": "auto", "parent": "T-001", "root": "T-001", "depth": 1, "category": "bugfix",
-                          "tier": "sonnet"})
+                          "tier": "medium"})
         self.assertEqual(events(self.root, "T-002"), ["created", "approved"])
         self.ergon("check")
         self.assertIn("would run  T-002", self.ergon("dispatch", "--dry-run").stdout)

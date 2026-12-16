@@ -1,7 +1,7 @@
 """ergon: a task tracker where humans approve and agents execute.
 
 One markdown file per task / epic, frontmatter holds the state. Each task is sized by the
-cheapest model tier that can do it; no agent starts one until a human approves it. The
+difficulty tier that can do it; no agent starts one until a human approves it. The
 workflow and the approval rule: `ergon guide`. Per-project settings: .ergon.toml in the
 repo's main checkout (`ergon init` writes one). No dependencies beyond the standard library.
 
@@ -27,7 +27,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                to approve, which opens the epic and leaves its tasks proposed /
                                edit / skip)
   ergon show ID
-  ergon new task "Title" --tier sonnet [--epic E-001] [--touches a,b] [--source LOG.md:42]
+  ergon new task "Title" --tier medium [--epic E-001] [--touches a,b] [--source LOG.md:42]
                       [--category C] [--single "<why>" | --crux "<text>" --option "<lens>: <approach> | <optimizes for> | <gives up> | <regret if>" ...]
                       [--no-follow-ups]
                                A feature is judged by the smallest-thing rule: "Build the smallest
@@ -828,21 +828,21 @@ def main():
         "--unsigned", action="store_true",
         help="write a new config without [signing]: hand-written approved: stamps count (no hook unless --hooks)")
     b = sub.add_parser("board")
-    b.add_argument("--tier", choices=_tasks.TIERS)
+    b.add_argument("--tier", type=_config.difficulty, choices=_tasks.TIERS)
     b.add_argument("--epic")
     b.add_argument("--all", action="store_true", help="include done and dropped")
     n = sub.add_parser("next")
-    n.add_argument("--tier", choices=_tasks.TIERS)
+    n.add_argument("--tier", type=_config.difficulty, choices=_tasks.TIERS)
     rv = sub.add_parser("review")
     rv.add_argument("-i", "--interactive", action="store_true", help="HUMAN ONLY: decide item by item (tasks and epic briefs)")
     rv.add_argument("--epic")
-    rv.add_argument("--tier", choices=_tasks.TIERS)
+    rv.add_argument("--tier", type=_config.difficulty, choices=_tasks.TIERS)
     s = sub.add_parser("show")
     s.add_argument("id")
     nw = sub.add_parser("new")
     nw.add_argument("kind", choices=["task", "epic"])
     nw.add_argument("title")
-    nw.add_argument("--tier")
+    nw.add_argument("--tier", type=_config.difficulty)
     nw.add_argument("--category", help="feature, bugfix, refactor or chore (default: empty, reads as feature)")
     nw.add_argument("--epic")
     nw.add_argument("--touches")
@@ -879,7 +879,7 @@ def main():
                          "something a person could check; with both flags given nothing is asked")
     im = sub.add_parser("import", help="a GitHub issue as a proposed task: gh#123 or gh:OWNER/REPO#123")
     im.add_argument("ref", metavar="gh#N")
-    im.add_argument("--tier", help="default: human, until someone sizes it")
+    im.add_argument("--tier", type=_config.difficulty, help="default: human, until someone sizes it")
     im.add_argument("--category", help="feature, bugfix, refactor or chore")
     im.add_argument("--epic")
     im.add_argument("--touches")
@@ -892,7 +892,7 @@ def main():
     fi = sub.add_parser("finish", help="merge a complete epic's branch into the trunk and close it")
     fi.add_argument("id")
     fi.add_argument("--resolve", action="store_true",
-                    help="if the branch conflicts with the trunk, a resolver agent (claude -p, task-opus) merges the "
+                    help="if the branch conflicts with the trunk, a resolver agent (claude -p, task-hard) merges the "
                          "trunk in, in the epic's worktree; its merge is checked and the trunk's gates run there "
                          "before anything merges")
     fi.add_argument("--budget", type=float, help="--resolve: max USD for the resolver's call (--max-budget-usd)")
@@ -1042,7 +1042,7 @@ def main():
         "`limited until HH:MM`; only dispatch writes the mark. A human's close clears it, and a human's "
         "`ergon set T-NNN status=ready` (or doing) un-parks the task early, dropping the mark (refused inside "
         "an agent shell)."))
-    d.add_argument("--tier", choices=_config.WORKER_TIERS)
+    d.add_argument("--tier", type=_config.difficulty, choices=_config.WORKER_TIERS)
     d.add_argument("--epic")
     d.add_argument("--ids", help="comma-separated task IDs (still only ready ones)")
     d.add_argument("--max", type=int, help="tasks to launch this run. Without it (and without --watch) dispatch drains the queue: "
@@ -1066,7 +1066,7 @@ def main():
                         "move back to ready meanwhile is relaunched without a restart")
     d.add_argument("--interval", type=float, help="seconds between rescans for newly approved tasks while workers run, and with --watch (default 30)")
     d.add_argument("--escalate", action="store_true",
-                   help="when a worker reports blocked, retry once one tier up (haiku→sonnet→opus)")
+                   help="when a worker reports blocked, retry once one tier up (easy→medium→hard)")
     d.add_argument("--until-done", type=int, default=0, metavar="N",
                    help="when a worker stops short (timeout, error, output that isn't JSON, no RESULT line), "
                         "run up to N more rounds on the same branch, resuming its session or starting a fresh "

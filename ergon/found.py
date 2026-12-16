@@ -14,9 +14,6 @@ from . import worker as _worker
 NO_DONE_WHEN_NOTE = "no Done when: the worker gave none; `ergon fill {id}` writes one"
 
 
-FOUND_TIERS = ("haiku", "sonnet", "opus", "human")
-
-
 FOUND_CATEGORIES = ("feature", "bugfix", "refactor", "chore")  # tasks.CATEGORIES; a circular import
 
 
@@ -150,8 +147,8 @@ def parse_found(text):
                 cur["category"] = val.lower()
         elif "tier" not in cur:
             tm = re.match(r"^(\w+)\s*(?:[—–]\s*(.*))?$", val)
-            if tm and tm[1].lower() in FOUND_TIERS:
-                cur["tier"], cur["tier_why"] = tm[1].lower(), _worker.md_trim(tm[2])
+            if tm and _config.difficulty(tm[1].lower()) in _tasks.TIERS:
+                cur["tier"], cur["tier_why"] = _config.difficulty(tm[1].lower()), _worker.md_trim(tm[2])
     return out
 
 
@@ -560,7 +557,7 @@ def file_human(t, why, epics, by="blocked", title=None):
 
 
 def file_gate_fix(t, layer, base, why, log, epics):
-    """The trunk's gate is red: file a proposed sonnet task "Make <layer> gate green on <base>"
+    """The trunk's gate is red: file a proposed medium task "Make <layer> gate green on <base>"
     and make the blocked task depend on it. An open one for that base and layer (not done or
     dropped) is reused: the blocked task joins its dependents. Returns (id, title, new).
     Caller holds the state lock."""
@@ -573,13 +570,13 @@ def file_gate_fix(t, layer, base, why, log, epics):
         what = (f"The {layer} gate is red on {base} itself, found while working {t['id']}. "
                 f"Worker's reason: {why}\n\nGate output on a clean worktree of {base}:\n\n```\n{log}\n```")
         body = _tasks.TASK_BODY.replace("## What\n", f"## What\n{what}\n", 1)
-        meta = {"id": tid, "title": title, "tier": "sonnet", "status": "proposed",
+        meta = {"id": tid, "title": title, "tier": "medium", "status": "proposed",
                 "epic": t.get("epic") or "", "depends": [], "touches": [],
                 "source": t["id"], "created": _tasks.today(), "approved": "", "tier_why": "",
                 "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
         _tasks.preset_follow_ups(meta)  # T-506: no category reads as a feature
         _tasks.dump(meta, _tasks.TASK_KEYS)
-        _history.record("created", meta, tier="sonnet", title=title, source=t["id"], by="blocked")
+        _history.record("created", meta, tier="medium", title=title, source=t["id"], by="blocked")
     cur = _tasks.load(_config.ITEMS)[t["id"]]
     if tid not in (cur.get("depends") or []):
         cur["depends"] = list(cur.get("depends") or []) + [tid]

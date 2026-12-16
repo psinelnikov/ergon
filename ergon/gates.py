@@ -132,6 +132,8 @@ def setf(args):
                 and (key != "category" or _tasks.category({"category": val}) != _tasks.category(item))
                 and (in_agent_shell() or _gitops.current_branch().startswith(_config.TASK_BRANCH))):
             raise SystemExit(f"{args.id}: " + replan_reason(key, item.get("status")).replace("<ID>", args.id))
+        if is_task and key == "tier":
+            val = _config.difficulty(val)
         if is_task and key == "tier" and val not in _tasks.TIERS:
             raise SystemExit(f"tier must be one of {_tasks.TIERS}")
         if is_task and key == "category" and val and val not in _tasks.CATEGORIES:
@@ -950,7 +952,7 @@ def review_interactive(args):
                 tally["dropped"] += 1
                 break
             if choice == "t":
-                tier = ask(f"tier {_tasks.TIERS}: ").lower()
+                tier = _config.difficulty(ask(f"tier {_tasks.TIERS}: ").lower())
                 if tier not in _tasks.TIERS:
                     print(f"not a tier: {tier!r}")
                     continue

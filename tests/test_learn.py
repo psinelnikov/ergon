@@ -23,7 +23,7 @@ class TestTitlesKeepHashAndBracket(Project):
         from ergon import breakdown as B, learn as L, tasks as T
         for title in ("[docs] Fix #3", "Fix crash #12"):
             self.assertIsNone(L.title_problem(title))
-            f = {"title": title, "tier": "sonnet", "tier_why": "x", "what": "w", "done": "d", "touches": [], "depends": []}
+            f = {"title": title, "tier": "medium", "tier_why": "x", "what": "w", "done": "d", "touches": [], "depends": []}
             self.assertNotIn("title", B.check_block(1, f, {}, {}, set()) or "title")
             text = T.render({"id": "T-1", "title": title, "_body": "x\n"}, T.TASK_KEYS)
             self.assertEqual(T.parse_text(text)["title"], title)
@@ -60,7 +60,7 @@ class LearnProject(Project):
         d = self.runs / "incidents"
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{iid}.json").write_text(json.dumps({"task": iid[:5], "layer": layer, "reason": reason,
-                                                   "log": None, "base": "x", "tip": "y", "tier": "sonnet"}))
+                                                   "log": None, "base": "x", "tip": "y", "tier": "medium"}))
         (d / f"{iid}.patch").write_text(f"+++ b/{iid}.py\n+try:\n+    parse()\n+except:\n+    pass\n")
 
     def human(self):
@@ -85,7 +85,7 @@ class LearnProject(Project):
         return dict({"title": "Lint for bare except clauses", "incidents": list(ids), "layer": "static",
                      "check": "a lint rule that flags `except:` with no exception type",
                      "why": "Workers swallow parse errors with a bare except.", "task": None,
-                     "tier": "sonnet", "tier_why": "one lint rule", "touches": ["ruff.toml"], "prose": None}, **extra)
+                     "tier": "medium", "tier_why": "one lint rule", "touches": ["ruff.toml"], "prose": None}, **extra)
 
 
 class TestLearn(LearnProject):
@@ -105,7 +105,7 @@ class TestLearn(LearnProject):
             self.assertIn(f"<<<incident {iid} {fence}>>>", prompt)
         t = self.fields("T-004")
         self.assertEqual((t["status"], t["tier"], t["source"], t["harden"], t["harden_layer"], t["epic"], t["approved"]),
-                         ("proposed", "sonnet", "learn", [self.A, self.B, self.C], "static", "", ""))
+                         ("proposed", "medium", "learn", [self.A, self.B, self.C], "static", "", ""))
         self.assertEqual(t["touches"], ["ruff.toml"])
         self.assertIn("a lint rule that flags `except:`", t["_body"])
         self.assertIn("The harden proof passes", t["_body"])
@@ -318,7 +318,7 @@ class TestLearn(LearnProject):
         self.incident(self.D, "runtime", "something else")
         out = self.ergon("learn", env=self.reply(
             self.bare_except(self.A, title="Lone static waits"),
-            self.bare_except(self.B, layer="review", title="Check the spec by eye", tier="opus",
+            self.bare_except(self.B, layer="review", title="Check the spec by eye", tier="hard",
                              check="read it\n## Done when\n- nothing"),
             self.bare_except(self.C, self.D, "T-999-20260101-000000", self.B, layer="constraint", task="T-004",
                              title="Make dates a type", touches=["src/dates.py", "a b", "[x]"]),
@@ -332,7 +332,7 @@ class TestLearn(LearnProject):
         from ergon.tasks import sections
         self.assertIn("A policy in the policies file names this class", sections(rev["_body"], "done when"))
         self.assertNotIn("- nothing", sections(rev["_body"], "done when"))  # the reply's heading can't add one
-        self.assertEqual((con["tier"], con["harden"], con["harden_layer"]), ("sonnet", [self.C, self.D], "runtime"))
+        self.assertEqual((con["tier"], con["harden"], con["harden_layer"]), ("medium", [self.C, self.D], "runtime"))
         self.assertEqual(con["touches"], ["src/dates.py"])
         self.assertEqual(self.fields("T-004")["harden"], ["T-009-20261001-120000"])  # an approved task never grows
         [rec] = list((self.runs / "learn").glob("learn-*.json"))
@@ -898,7 +898,7 @@ class TestLensOptions(Project):
             so a hot page is fetched four times
           Example strength: one worker serves the dashboard and its page loads in 20 ms
           You’ll notice: the second page load is instant
-          Tier fit: sonnet
+          Tier fit: medium
           Leaves behind: a `cache_size` config key
           Size: ~80 lines
           Complexity: 2/5
@@ -932,7 +932,7 @@ class TestLensOptions(Project):
         self.assertEqual(opts.crux.settled_by, "how many workers run in a year, from the capacity plan")
         m = opts[0]
         self.assertEqual((m.touches, m.tier_fit, m.notice, m.precedent), (
-            "ergon/cache.py, config.toml", "sonnet", "the second page load is instant", "ergon/tasks.py:412"))
+            "ergon/cache.py, config.toml", "medium", "the second page load is instant", "ergon/tasks.py:412"))
         self.assertEqual((m.size, m.complexity, m.uncertainty, m.reuse), (
             "~80 lines", "2/5", "1/5 — the LRU shape is well trodden", "4/5"))
         self.assertEqual(m.done_when_changes, "adds a hit-rate line to the stats")  # a bullet, and its continuation
@@ -988,7 +988,7 @@ class TestLensOptions(Project):
               Gives up: simplicity, since redis is one more service to run
               Regret if: the load never grows and redis sits there idle
             """)
-        t = {"id": "T-009", "title": "Cache it", "tier": "sonnet", "touches": ["a.py"],
+        t = {"id": "T-009", "title": "Cache it", "tier": "medium", "touches": ["a.py"],
              "_body": "## What\nx\n\n## Done when\n- y\n\n## Options\n" + lens + "\n## Notes\n"}
         self.assertEqual(ergon.tasks.brief_digest(t), "1b80065ffec8ea02901d904a18d23c79600dbf89ae4160c12e11ff9ad684729a")
         self.assertEqual(ergon.tasks.option_lines(t, ""), [
@@ -1112,7 +1112,7 @@ class TestLensOptions(Project):
                 "Chosen: own by Pavel Sinelnikov 2026-11-20 — a file cache, keyed by path\n":
                     "3c4a77648052e4cbbf29e3dfe0b4aca6d30cc90435711a119e2122de06bfe9cb"}
         for chosen, digest in want.items():
-            t = {"id": "T-042", "title": "Cache it", "tier": "sonnet", "touches": ["ergon/tasks.py"], "_body": body % chosen}
+            t = {"id": "T-042", "title": "Cache it", "tier": "medium", "touches": ["ergon/tasks.py"], "_body": body % chosen}
             self.assertEqual(ergon.tasks.brief_digest(t), digest, chosen)
 
 
@@ -1277,7 +1277,7 @@ class TestLensChoose(Project):
 
     def test_choose_writes_one_lens_and_a_row(self):
         f = self.lens_task(flags=("--touches", "ergon/a.py,ergon/b.py"))
-        f.write_text(f.read_text().replace("tier: sonnet\n", "tier: sonnet\naccept: yes\n"))
+        f.write_text(f.read_text().replace("tier: medium\n", "tier: medium\naccept: yes\n"))
         fields = lambda: {k: ergon.tasks.parse(f).get(k) for k in ("tier", "touches", "accept", "approved", "status")}
         before = fields()
         self.assertIn("`ergon choose T-001 <lens>`", self.ergon("show", "T-001").stdout)

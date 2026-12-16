@@ -90,7 +90,7 @@ REVIEW_LINE = re.compile(r"^\W*REVIEW:\s*(pass|fail)\b[\s—:–-]*(.*)$")
 
 
 def reviewer_tier(tier):
-    """Who reviews a tier's work: one tier above, capped at opus (opus reviews opus)."""
+    """Who reviews a tier's work: one tier above, capped at hard (hard reviews hard)."""
     return _config.WORKER_TIERS[min(_config.WORKER_TIERS.index(tier) + 1, len(_config.WORKER_TIERS) - 1)]
 
 
@@ -188,7 +188,7 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
                        f"{c['trunk']}. Its diff, `git -C {pub} diff {c['trunk']}...{branch}`{csize}:\n\n{cdiff}\n")
     rules = _worker.worker_rules()
     pol = _policies.policies_text()
-    brief, notes = _worker.brief_and_notes(t["_path"].read_text())
+    brief, notes = _worker.brief_and_notes(_tasks.difficulty_text(t["_path"].read_text()))
     prompt = REVIEW_PROMPT.format(id=t["id"], wt=wt, branch=branch, base=base, tier=tier, companions=companions,
                                   rules=(f"\nThe worker followed these project rules:\n\n{rules}\n" if rules else "")
                                   + (_prompts.REVIEW_POLICIES.format(policies=pol) if pol else ""),
@@ -196,7 +196,7 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
                                   waived=REVIEW_WAIVED.format(reason=waived) if waived else "",
                                   others=REVIEW_OTHERS.format(tasks=others) if others else "",
                                   evidence=_worker.evidence_text(t["id"], *evidence) if evidence else "")
-    cmd = ["claude", "-p", "--agents", json.dumps({"task-review": dict(agent, model=who)}),
+    cmd = ["claude", "-p", "--agents", json.dumps({"task-review": dict(agent, model=_config.LEGACY_TIERS[who])}),
            "--agent", "task-review", "--permission-mode", args.permission_mode, "--settings", settings,
            "--output-format", "json"]
     budget = _budget.call_budget(args)
