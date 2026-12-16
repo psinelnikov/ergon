@@ -1,10 +1,10 @@
 """An epic's conflict with the trunk: a resolver merges the trunk in."""
 import re
-import shutil
 import subprocess
 import time
 
 from . import config as _config
+from . import runner as _runner
 from . import conflicts as _conflicts
 from . import gitops as _gitops
 from . import history as _history
@@ -154,7 +154,7 @@ def resolve_epic(e, args, info=None):
     try:
         verdict, why, finfo = _worker._run_worker(tt, wt, args, _worker.worker_agents(), _worker.worker_settings(), prompt, logs=resolve_dir())
     except KeyboardInterrupt:  # `finish --resolve` in a terminal (dispatch's own SIGINT handler never raises this)
-        _worker.kill_workers()  # the resolver runs in its own session, so the Ctrl-C didn't reach it
+        _runner.kill_workers()  # the resolver runs in its own session, so the Ctrl-C didn't reach it
         raise SystemExit(f"{eid} not merged: interrupted. {put_back(wt, branch, old)}")
     seconds = round(time.monotonic() - start, 1)
     _history.record("worker_end", e, tier=EPIC_AGENT_TIER, verdict=verdict, reason=why, session=finfo.get("session"),
@@ -255,7 +255,7 @@ def gate_epic(e, args, info=None, agent=False):
             verdict, why, finfo = _worker._run_worker(tt, wt, args, _worker.worker_agents(), _worker.worker_settings(), prompt,
                                                       logs=resolve_dir())
         except KeyboardInterrupt:
-            _worker.kill_workers()
+            _runner.kill_workers()
             raise SystemExit(f"{eid} not merged: interrupted. {put_back(wt, branch, old)}")
         except Exception as err:  # noqa: BLE001
             return False, f"the fix worker crashed: {err}. {put_back(wt, branch, old)}"
@@ -290,7 +290,7 @@ def finish_resolve(args):
     if not _gitops.epic_complete(args.id, _tasks.load(_config.ITEMS)):
         raise SystemExit(f"{args.id} still has open tasks")
     resolve = bool(getattr(args, "resolve", False))
-    if resolve and not shutil.which("claude"):
+    if resolve and not _runner.available():
         raise SystemExit("no `claude` on PATH")
     args.permission_mode = getattr(args, "permission_mode", None) or "auto"
     if resolve:

@@ -4233,7 +4233,7 @@ def shared_companion_reason(tool, inp):
     return None
 
 
-# The dispatched worker's worktree, set by worker.run_proc in the agent's environment (T-634). The
+# The dispatched worker's worktree, set by runner.run_proc in the agent's environment (T-634). The
 # guard's process inherits it from Claude Code, whose environment the worker's own shell can't change.
 WORKTREE_ENV = "ERGON_WORKTREE"
 

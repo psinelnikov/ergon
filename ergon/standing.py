@@ -4,7 +4,6 @@ import fcntl
 import hashlib
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -13,6 +12,7 @@ import time
 from pathlib import Path
 
 from . import config as _config
+from . import runner as _runner
 from . import gates as _gates
 from . import limits as _limits
 from . import status as _status
@@ -139,7 +139,7 @@ def standing_start(args):
         raise SystemExit("--standing and --dry-run don't combine")
     if _config.REPO != _config.HOME:
         raise SystemExit(f"run dispatch from the main checkout ({_config.HOME})")
-    if not shutil.which("claude"):
+    if not _runner.available():
         raise SystemExit("no `claude` on PATH")
     path = standing_lock_path()
     path.parent.mkdir(parents=True, exist_ok=True)

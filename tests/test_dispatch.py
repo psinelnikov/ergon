@@ -1733,14 +1733,14 @@ class TestUntilDone(DispatchProject):
 
     def test_second_ctrl_c_and_timeout_are_told_apart(self):
         from unittest import mock
-        from ergon import worker as d
+        from ergon import runner, worker as d
         agents = {"task-medium": {"model": "m"}}
         t = {"id": "T-001", "tier": "medium"}
         args = mock.Mock(permission_mode="auto", budget=None, timeout=1)
         runs = Path(self.tmp.name) / "runs"
         runs.mkdir()
-        for err, stopped in ((d.KILLED, False), ("timed out after 1 min\n", True)):
-            with mock.patch.object(d, "run_proc", return_value=("", err)), \
+        for err, stopped in ((runner.KILLED, False), ("timed out after 1 min\n", True)):
+            with mock.patch.object(runner, "run_proc", return_value=("", err)), \
                     mock.patch.object(d._config, "RUNS", runs, create=True), \
                     mock.patch.object(d._config, "HOME", Path(self.tmp.name), create=True):
                 v, why, info = d._run_worker(t, self.root, args, agents, "{}", "p")

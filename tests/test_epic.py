@@ -939,7 +939,7 @@ class TestBreakdown(DispatchProject):
         self.assertTrue(pidfile.exists(), "the fake claude never started")
         child = int(pidfile.read_text())
         # T-434: the fake can write its pid while ergon is still between Popen() and the try in
-        # worker.run_proc (a loaded machine preempts it there). A SIGINT in that gap leaves the child
+        # runner.run_proc (a loaded machine preempts it there). A SIGINT in that gap leaves the child
         # running with the pipes open, so communicate() hangs. Give ergon time to reach communicate().
         time.sleep(1)
         p.send_signal(signal.SIGINT)

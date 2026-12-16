@@ -1,14 +1,13 @@
 """The reviewer: its prompt, its agent and running it on a finished branch."""
 import datetime
-import json
 import re
 import time
 
 from . import budget as _budget
 from . import config as _config
+from . import runner as _runner
 from . import gitops as _gitops
 from . import history as _history
-from . import limits as _limits
 from . import policies as _policies
 from . import prompts as _prompts
 from . import repro as _repro
@@ -196,41 +195,26 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
                                   waived=REVIEW_WAIVED.format(reason=waived) if waived else "",
                                   others=REVIEW_OTHERS.format(tasks=others) if others else "",
                                   evidence=_worker.evidence_text(t["id"], *evidence) if evidence else "")
-    cmd = ["claude", "-p", "--agents", json.dumps({"task-review": dict(agent, model=_config.LEGACY_TIERS[who])}),
-           "--agent", "task-review", "--permission-mode", args.permission_mode, "--settings", settings,
-           "--output-format", "json"]
-    budget = _budget.call_budget(args)
-    if budget:
-        cmd += ["--max-budget-usd", str(budget)]
-    out, err = _worker.run_proc(cmd + [prompt], wt, args.timeout * 60)
-    log.write_text(out)
-    if err.strip():
-        log.with_suffix(".err").write_text(err)
+    result = _runner.agent("reviewer", prompt, wt, args.timeout * 60, log, name="task-review",
+                           agents={"task-review": dict(agent, model=_config.LEGACY_TIERS[who])},
+                           permission=args.permission_mode, settings=settings, budget=_budget.call_budget(args))
     fail = lambda why, cost=0, fixable=False, spec=None: (
         f"review ({who}) failed: {why} (review log {log.relative_to(_config.HOME)})", cost, who, fixable, spec)
-    if err.startswith(_worker.KILLED):
-        return fail("killed by a second Ctrl-C")
-    try:
-        d = json.loads(out)
-        if not isinstance(d, dict):
-            raise ValueError
-    except ValueError:
-        return fail("reviewer output wasn't JSON" + (f" ({err.strip().splitlines()[0]})" if err.strip() else ""))
-    cost = d.get("total_cost_usd") or 0
+    if result.killed or result.invalid:
+        return fail(result.failure)
+    cost = result.cost or 0
     try:
         changed = tree_state(trees, branch, repos) != before
     except _gitops.GitError:
         changed = True
     if changed:
         return fail("the reviewer changed the branch or worktree; it must stay read-only", cost)
-    text = d.get("result") or ""
-    lim = _limits.stop(d)
-    if lim:
-        return fail(f"stopped by the usage limit: {lim['text']}", cost, fixable={"limited": lim})
-    if d.get("is_error"):
-        # a call that never reached the API gave no verdict on the branch: an outage, not a failed review (T-558)
-        why = fail(f"reviewer errored ({d.get('subtype') or d.get('terminal_reason')}): {text[:200]}", cost)
-        return (why[0], cost, who, {"offline": {"text": why[0][:200]}}, None) if _limits.unreachable(d) else why
+    text = result.text
+    if result.limited:
+        return fail(f"stopped by the usage limit: {result.limited['text']}", cost, fixable={"limited": result.limited})
+    if result.failure:
+        why = fail(result.failure, cost)
+        return (why[0], cost, who, {"offline": {"text": why[0][:200]}}, None) if result.offline else why
     last = next((l for l in reversed(text.strip().splitlines()) if l.strip()), "")
     m = REVIEW_LINE.match(last.strip(" *`"))
     if not m:

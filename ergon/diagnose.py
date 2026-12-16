@@ -77,13 +77,13 @@ import hashlib
 import json
 import re
 import secrets
-import shutil
 import sys
 import time
 from pathlib import Path
 
 from . import breakdown as _breakdown
 from . import config as _config
+from . import runner as _runner
 from . import found as _found
 from . import gitops as _gitops
 from . import history as _history
@@ -629,28 +629,15 @@ def _run(t, row, args, log, info):
     branch, base = _config.TASK_BRANCH + t["id"], base_of(t, epics)
     where, wt, pubs = places(t, branch)
     info["where"] = "worktree" if wt else "main checkout"
-    cmd = ["claude", "-p", "--agents", json.dumps({AGENT: agent()}), "--agent", AGENT,
-           "--permission-mode", "dontAsk", "--allowedTools", ",".join(ALLOW),
-           "--disallowedTools", ",".join(DENY), "--settings", _worker.worker_settings(read_only=True),
-           "--output-format", "json"]
-    if args.budget:
-        cmd += ["--max-budget-usd", str(args.budget)]
     text = prompt(t, row, base, branch, where, wt, pubs, secrets.token_hex(8))
     before = tree_state(wt, pubs, branch)
-    out, err = _worker.run_proc(cmd + [text], where, args.timeout * 60)
-    log.write_text(out)
-    if err.strip():
-        log.with_suffix(".err").write_text(err)
-    if err.startswith(_worker.KILLED):
-        return "killed by a second Ctrl-C"
-    try:
-        d = json.loads(out)
-        if not isinstance(d, dict):
-            raise ValueError
-    except ValueError:
-        return "diagnose output wasn't JSON" + (f" ({err.strip().splitlines()[0]})" if err.strip() else "")
-    info.update(cost=d.get("total_cost_usd") or 0, session=d.get("session_id"))
-    reply = d.get("result") or ""
+    result = _runner.agent("diagnose", text, where, args.timeout * 60, log,
+                           agents={AGENT: agent()}, name=AGENT, permission="dontAsk",
+                           allow=ALLOW, deny=DENY, settings=_worker.worker_settings(read_only=True), budget=args.budget)
+    if result.killed or result.invalid:
+        return result.failure
+    info.update(cost=result.cost or 0, session=result.session)
+    reply = result.text
     try:
         changed = tree_state(wt, pubs, branch) != before
     except _gitops.GitError as e:
@@ -658,8 +645,8 @@ def _run(t, row, args, log, info):
     if changed:
         return ("a checkout or the task's worktree changed during the diagnosis (its `git status`, HEAD or a "
                 "listed file's content; it must stay read-only); nothing written")
-    if d.get("is_error"):
-        return f"diagnose errored ({d.get('subtype') or d.get('terminal_reason')}): {reply[:200]}"
+    if result.failure:
+        return result.failure
     got = parse_reply(reply, tasks)
     if not got["diagnosis"]:
         return "the reply has no DIAGNOSIS line; nothing written"
@@ -969,7 +956,7 @@ def diagnose(args):
     why, row = refusal(t, args.id)
     if why:
         raise SystemExit(f"refused: {why}")
-    if not shutil.which("claude"):
+    if not _runner.available():
         raise SystemExit("no `claude` on PATH")
     _config.RUNS.mkdir(exist_ok=True)
     branch = _config.TASK_BRANCH + args.id

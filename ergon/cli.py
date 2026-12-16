@@ -401,10 +401,7 @@ import json
 import os
 import re
 import shlex
-import shutil
-import signal
 import sys
-import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -414,6 +411,7 @@ from . import breakdown as _breakdown
 from . import budget as _budget
 from . import concepts as _concepts
 from . import config as _config
+from . import runner as _runner
 from . import diagnose as _diagnose
 from . import dispatch as _dispatch
 from . import epic_conflict as _epic_conflict
@@ -761,7 +759,7 @@ def journal(args):
     if not todo:
         print("every epic's journal entry is newer than its last history row; --all writes them again")
         return
-    if not shutil.which("claude"):
+    if not _runner.available():
         raise SystemExit("ergon journal: `claude` isn't on PATH")
     failed = 0
     for eid in todo:

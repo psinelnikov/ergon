@@ -290,8 +290,9 @@ class TestCommand(Project):
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": json.dumps(NO_CHANGE)}), "")
 
         tasks, items = self.items()
-        with mock.patch.object(_grade.shutil, "which", return_value="/bin/claude"), \
-                mock.patch.object(_grade.subprocess, "run", fake_run):
+        from ergon import runner
+        with mock.patch.object(runner.shutil, "which", return_value="/bin/claude"), \
+                mock.patch.object(runner.subprocess, "run", fake_run):
             D.diagram_item(items["T-001"], tasks)
         [(cmd, cwd)] = seen
         self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Grep,Glob")

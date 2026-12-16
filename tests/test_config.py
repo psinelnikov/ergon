@@ -242,11 +242,11 @@ class TestAgentPinnedConfig(unittest.TestCase):
     def test_run_proc_names_the_main_checkout_to_agents(self):
         # T-490: every agent dispatch starts (worker, reviewer, breakdown, diagnosis) gets HOME in its
         # environment, overriding any it inherited (a dispatch run inside another worker's shell).
-        from ergon import config, worker
+        from ergon import config, runner
         (self.root / ".ergon.toml").write_text('state = "tasks"\n')
         config.configure(self.root)
         with mock.patch.dict(os.environ, {config.MAIN_CHECKOUT_ENV: "/somewhere/else"}):
-            out, err = worker.run_proc([sys.executable, "-c", f"import os; print(os.environ[{config.MAIN_CHECKOUT_ENV!r}])"],
+            out, err = runner.run_proc([sys.executable, "-c", f"import os; print(os.environ[{config.MAIN_CHECKOUT_ENV!r}])"],
                                        self.wt, 60)
         self.assertEqual(out.strip(), str(self.root), err)
 

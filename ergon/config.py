@@ -531,7 +531,7 @@ def git_toplevels(start):
 # shell they take config and state from pinned_home's checkout, never the cwd's (T-475).
 AGENT_PINNED = ("set", "new")
 # The main checkout, as an absolute path, in the environment of every agent dispatch starts
-# (worker.run_proc, T-490). An agent can't change it for an exempt `ergon set`/`new`: the sandbox runs
+# (runner.run_proc, T-490). An agent can't change it for an exempt `ergon set`/`new`: the sandbox runs
 # a command that sets a variable (`VAR=… ergon set`, `export …; ergon set`) sandboxed whole, and a Bash
 # call's environment doesn't carry over to the next one. It is as trusted as CLAUDECODE, which pinning
 # itself rests on (gates.in_agent_shell).

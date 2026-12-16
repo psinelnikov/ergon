@@ -4,7 +4,6 @@ import builtins
 import json
 import os
 import re
-import shutil
 import signal
 import sys
 import threading
@@ -18,6 +17,7 @@ from . import budget as _budget
 from . import claims as _claims
 from . import concepts as _concepts
 from . import config as _config
+from . import runner as _runner
 from . import conflicts as _conflicts
 from . import epic_conflict as _epic_conflict
 from . import fix_rounds as _fix_rounds
@@ -270,7 +270,7 @@ def recover_stranded():
     for t, pid in gone:
         r = rows[t["id"]]
         wt, branch = r.get("worktree"), r.get("branch")
-        live = _worker.live_procs(_config.HOME / wt) if wt else []
+        live = _runner.live_procs(_config.HOME / wt) if wt else []
         if live:  # T-651: a worker the dead dispatch started still runs (and may write) in its worktree
             busy.append((t, pid, live))
             continue
@@ -378,7 +378,7 @@ def run_dispatch(args):
     if claims and not _shared.joined():
         raise SystemExit(f"{_config.STATE} isn't a worktree of {_shared.branch()} yet, so dispatch can't claim "
                          f"tasks: run `ergon sync --join` (or `ergon sync --init`) first")
-    if not shutil.which("claude") and not args.dry_run:
+    if not _runner.available() and not args.dry_run:
         raise SystemExit("no `claude` on PATH")
     if not args.dry_run:
         _config.RUNS.mkdir(exist_ok=True)
@@ -2054,7 +2054,7 @@ def run_dispatch(args):
                       f"({'--stop' if standing else 'Ctrl-C'} again kills them and marks them blocked)", flush=True)
             else:
                 print("\n  interrupt: killing running workers", flush=True)
-                _worker.kill_workers()
+                _runner.kill_workers()
             stop_evt.set()
         before = _limits.probe() if probing else None
         st = pstate()
@@ -2473,7 +2473,7 @@ def run_dispatch(args):
         # the pool is done, so no call runs beside the last learn job's or the journal's: each may
         # have all that's left (T-509)
         args.holds = None
-        if before and (results or breaks or diags) and not _worker.KILL_ALL.is_set() and not outage:
+        if before and (results or breaks or diags) and not _runner.KILL_ALL.is_set() and not outage:
             window = _limits.measure(before, _limits.probe(), spent())  # (in an outage it couldn't read the window)
         if not stopped and not reloading and paused <= time.time() and not battery_wait and not outage \
                 and learn_due():
@@ -2551,7 +2551,7 @@ def run_dispatch(args):
                 + ([f"failed: {', '.join(failed)} (the next dispatch tries again; `ergon diagnose T-ID` now)"]
                    if failed else [])).lstrip("; ") + ". `ergon review` lists each block's next step")
     if stopped:
-        print("\ninterrupted: stopped launching" + ("; killed running workers" if _worker.KILL_ALL.is_set() else ""))
+        print("\ninterrupted: stopped launching" + ("; killed running workers" if _runner.KILL_ALL.is_set() else ""))
     if battery_wait:
         print(f"\npaused by low battery ({battery_wait[0]}%, discharging): launched nothing more. "
               "The next `ergon dispatch` once it charges or reaches "

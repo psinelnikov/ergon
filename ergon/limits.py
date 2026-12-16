@@ -14,12 +14,11 @@ so the rate is an upper bound, never an exact split.
 On an API key there is no window: probe() returns None and nothing is shown. `limit_probe =
 false` in .ergon.toml turns the probes off.
 """
-import json
 import re
-import tempfile
 import time
 
 from . import config as _config
+from . import runner as _runner
 from . import history as _history
 
 PROBE_TIMEOUT = 90  # seconds
@@ -35,46 +34,16 @@ def enabled():
 
 
 def parse(out):
-    """The 5-hour window in `claude -p --output-format stream-json` output, as
-    {"utilization": 0..1, "resets_at": epoch seconds, "cost": the call's USD}, or None. When the
-    event also carries the weekly window, it comes as "seven_day": {"utilization", "resets_at"}
-    (budget_cap's "N%/7d" measures against it)."""
-    win, cost = None, 0.0
-    for line in (out or "").splitlines():
-        try:
-            d = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(d, dict):
-            continue
-        if d.get("type") == "result":
-            cost = float(d.get("total_cost_usd") or 0)
-        if d.get("type") != "rate_limit_event" or win:
-            continue
-        info = d.get("rate_limit_info") or {}
-        w = (info.get("unifiedWindows") or {}).get("five_hour")
-        if not w and info.get("rateLimitType") == "five_hour" and "utilization" in info:
-            w = {"utilization": info["utilization"], "resetsAt": info.get("resetsAt")}
-        if isinstance(w, dict) and isinstance(w.get("utilization"), (int, float)):
-            win = {"utilization": float(w["utilization"]), "resets_at": w.get("resetsAt")}
-            wk = (info.get("unifiedWindows") or {}).get("seven_day")
-            if isinstance(wk, dict) and isinstance(wk.get("utilization"), (int, float)):
-                win["seven_day"] = {"utilization": float(wk["utilization"]), "resets_at": wk.get("resetsAt")}
-    return dict(win, cost=cost) if win else None
+    return _runner.window(out)
 
 
 def _probe_out(always=False):
     """The probe call's stream-json output, or None: probes off (unless `always`), `claude` failed
     or timed out. Never raises."""
-    from . import worker as _worker  # worker imports this module
     try:
         if not always and not enabled():
             return None
-        with tempfile.TemporaryDirectory() as cwd:  # no project hooks or CLAUDE.md to load
-            return _worker.run_proc(["claude", "-p", "--model", "haiku", "--max-turns", "1",
-                                       "--max-budget-usd", str(PROBE_BUDGET),
-                                       "--output-format", "stream-json", "--verbose", "Reply: ok"],
-                                      cwd, PROBE_TIMEOUT)[0]
+        return _runner.probe("haiku", PROBE_BUDGET, PROBE_TIMEOUT)
     except _config.NotConfigured:
         raise
     except Exception:  # noqa: BLE001 - a probe is a nicety, never a reason to stop
@@ -94,24 +63,11 @@ def active(now=None):
     parked task's mark — {"free": True} if a result came back at all, meaning this login isn't
     limited, or None when inconclusive (probes off, `claude` failed, no result line)."""
     out = _probe_out()
-    res = _result_line(out)
+    res = _runner.result_line(out)
     if res is None:
         return None
     s = stop(res, now)
     return {"limited": s} if s else {"free": True}
-
-
-def _result_line(out):
-    """The last `result` message in stream-json output `out`, or None."""
-    res = None
-    for line in (out or "").splitlines():
-        try:
-            d = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(d, dict) and d.get("type") == "result" and isinstance(d.get("result"), str):
-            res = d
-    return res
 
 
 def measure(before, after, cost):
@@ -300,7 +256,7 @@ def reachable():
     the call never reached it (unreachable()), None when inconclusive (`claude` failed, timed out
     or printed no result). Runs even with `limit_probe = false`: it is what ends dispatch's pause
     in an outage. Never raises."""
-    res = _result_line(_probe_out(always=True))
+    res = _runner.result_line(_probe_out(always=True))
     if res is None:
         return None
     return not unreachable(res)

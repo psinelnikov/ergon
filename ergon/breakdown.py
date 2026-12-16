@@ -1,14 +1,13 @@
 """Breakdown: an approved epic broken down into proposed tasks by a read-only agent."""
 import datetime
-import json
 import re
-import shutil
 import sys
 import time
 
 from . import budget as _budget
 from . import concepts as _concepts
 from . import config as _config
+from . import runner as _runner
 from . import gates as _gates
 from . import gitops as _gitops
 from . import history as _history
@@ -439,30 +438,16 @@ def _run_breakdown(e, args, log, info, gate, sync):
     if missing:
         info["asked"] = missing
     agent = breakdown_agent()
-    cmd = ["claude", "-p", "--agents", json.dumps({BREAKDOWN_AGENT: agent}), "--agent", BREAKDOWN_AGENT,
-           "--permission-mode", "dontAsk", "--allowedTools", ",".join(BREAKDOWN_ALLOW),
-           "--disallowedTools", ",".join(BREAKDOWN_DENY), "--settings", _worker.worker_settings(read_only=True),
-           "--output-format", "json"]
-    budget = _budget.call_budget(args)
-    if budget:
-        cmd += ["--max-budget-usd", str(budget)]
     before = checkout_state()
-    out, err = _worker.run_proc(cmd + [breakdown_prompt(e, tasks)], _config.HOME, args.timeout * 60)
-    log.write_text(out)
-    if err.strip():
-        log.with_suffix(".err").write_text(err)
-    if err.startswith(_worker.KILLED):
-        return "blocked", "killed by a second Ctrl-C"
-    try:
-        d = json.loads(out)
-        if not isinstance(d, dict):
-            raise ValueError
-    except ValueError:
-        return "blocked", "breakdown output wasn't JSON" + (f" ({err.strip().splitlines()[0]})" if err.strip() else "")
-    info.update(cost=d.get("total_cost_usd") or 0, session=d.get("session_id"))
-    text = d.get("result") or ""
-    if d.get("is_error"):
-        return "blocked", f"breakdown errored ({d.get('subtype') or d.get('terminal_reason')}): {text[:200]}"
+    result = _runner.agent("breakdown", breakdown_prompt(e, tasks), _config.HOME, args.timeout * 60, log,
+                           agents={BREAKDOWN_AGENT: agent}, name=BREAKDOWN_AGENT, permission="dontAsk",
+                           allow=BREAKDOWN_ALLOW, deny=BREAKDOWN_DENY, settings=_worker.worker_settings(read_only=True),
+                           budget=_budget.call_budget(args))
+    if not (result.killed or result.invalid):
+        info.update(cost=result.cost or 0, session=result.session)
+    if result.failure:
+        return "blocked", result.failure
+    text = result.text
     try:
         changed = checkout_state() != before
     except _gitops.GitError as err:
@@ -556,7 +541,7 @@ def print_breakdown(info, indent="  "):
 
 def breakdown(args):
     """`ergon breakdown E-NNN`: break an approved open epic down now, whether or not it has tasks."""
-    if not shutil.which("claude"):
+    if not _runner.available():
         raise SystemExit("no `claude` on PATH")
     epics = _tasks.load(_config.EPICS)
     e = epics.get(args.id)

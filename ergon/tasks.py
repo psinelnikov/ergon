@@ -11,11 +11,9 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -24,6 +22,7 @@ from pathlib import Path
 
 from . import budget as _budget
 from . import config as _config
+from . import runner as _runner
 from . import gates as _gates
 from . import gitops as _gitops
 from . import harden as _harden
@@ -2992,30 +2991,15 @@ def _claude_json(prompt):
     """The JSON object one haiku call with no tools replies with, or None: claude missing, failing,
     over EPIC_ASK_TIMEOUT, or a reply that isn't one. Runs in an empty folder (no project CLAUDE.md or
     hooks) and in its own session, so a timeout ends whatever claude started too. Never reads stdin."""
-    if not shutil.which("claude"):
+    result = _runner.helper(prompt, "haiku", None, EPIC_ASK_TIMEOUT, question=True)
+    if result.failure:
         return None
-    cmd = ["claude", "-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--output-format", "json"]
+    m = re.search(r"\{.*\}", result.text, re.S)
     try:
-        with tempfile.TemporaryDirectory() as cwd:
-            p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, encoding="utf-8", start_new_session=True)
-            try:
-                out = p.communicate(prompt, timeout=EPIC_ASK_TIMEOUT)[0]
-            except BaseException:  # a timeout, or the person's Ctrl-C, which doesn't reach its session
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                p.communicate()
-                raise
-        d = json.loads(out)
-        if not isinstance(d, dict) or d.get("is_error") or p.returncode:
-            return None
-        m = re.search(r"\{.*\}", str(d.get("result") or ""), re.S)
         d = json.loads(m[0]) if m else None
-        return d if isinstance(d, dict) else None
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+    except ValueError:
         return None
+    return d if isinstance(d, dict) else None
 
 
 class EpicAsker:
