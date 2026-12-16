@@ -128,12 +128,14 @@ def setf(args):
                              f"file a new task, or ask a human to change it")
         # T-649: category is a re-plan field too (the approval signs it); a no-op relabel such as
         # empty -> feature changes no canonical category, so it passes.
-        if (is_task and key in ("touches", "tier", "category") and item.get("status") != "proposed"
+        if (is_task and key in ("touches", "tier", "category", "effort") and item.get("status") != "proposed"
                 and (key != "category" or _tasks.category({"category": val}) != _tasks.category(item))
                 and (in_agent_shell() or _gitops.current_branch().startswith(_config.TASK_BRANCH))):
             raise SystemExit(f"{args.id}: " + replan_reason(key, item.get("status")).replace("<ID>", args.id))
         if is_task and key == "tier":
             val = _config.difficulty(val)
+        if is_task and key == "effort" and val and not _config.effort_level(val):
+            raise SystemExit("effort must be a level name")
         if is_task and key == "tier" and val not in _tasks.TIERS:
             raise SystemExit(f"tier must be one of {_tasks.TIERS}")
         if is_task and key == "category" and val and val not in _tasks.CATEGORIES:
@@ -5294,7 +5296,7 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     # Shared mode's digest un-approves such an edit; local mode has only this and dispatch's record
     # of the approved touches: (weakening.approved_touches).
     if not (p.name == _config.EPIC_FILE or is_flat_epic(path)) and before and fb.get("status", "") != "proposed":
-        for key in ("touches", "tier"):
+        for key in ("touches", "tier", "effort"):
             if fm_value(fb, key) != fm_value(fa, key):
                 return replan_reason(key, fb.get("status") or "approved")
         # T-649: the signed approval records the canonical category, which decides corrective reach
@@ -5459,7 +5461,10 @@ def fm_value(fm, key):
 
 
 def replan_reason(key, status):
-    """Why an agent may not change `key` (touches, tier or category) of a task that is `status`, past proposed."""
+    """Explain why a change to an approved field needs a new approval."""
+    if key == "effort":
+        return (f"`effort:` is part of the {status} task's approval. Ask the user to edit it and run "
+                "`ergon approve <ID>` again.")
     return (f"`{key}:` of a {status} task is part of what a human approved (touches: names the gate files the "
             f"weakening check lets it change; tier: picks the model; category: is signed with the brief and "
             f"decides its follow-ups' corrective reach), so an agent doesn't change it: that's a "

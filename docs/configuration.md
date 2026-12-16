@@ -87,7 +87,7 @@ This order applies to workers, review, breakdown and diagnosis.
 
 ## CLI and model per tier
 
-Set either field or both in a worker tier table. For example, this config selects a model for each difficulty.
+Set the fields you need in each worker tier table. This example selects a model for each difficulty.
 
 ```toml
 [tiers.easy]
@@ -101,17 +101,52 @@ model = "sonnet"
 model = "opus"
 ```
 
-Only `claude` is available. It is also the default CLI. Use each difficulty once, under its name or its alias.
+`claude` is the default CLI. Use each difficulty once, under its name or its alias.
 For example, `[tiers.easy]` and `[tiers.haiku]` conflict even if they agree. The `human` tier has no CLI.
 
 An explicit `--model` overrides the table. Model names are literal. Ergon never translates them into difficulty names.
-Without a configured model, workers use the project agent's model or the bundled default.
+Without a configured model, Claude Code workers use the project agent's model or the bundled default.
+Codex workers use the Codex CLI default.
 The reviewer uses the next tier above the worker, up to `hard`. Its default is that tier's Claude model.
 Run `ergon dispatch --dry-run` to see the worker and reviewer choices.
 
 Breakdown and diagnosis use `hard` and keep their agent defaults.
 Epic questions, intent classification, limit probes and standalone `restate` use `easy`.
 Other helpers use `medium`. A `prep` run uses one model for all steps, including `restate`.
+
+### Claude Code worker effort
+
+```toml
+[tiers.hard]
+cli = "claude"
+model = "claude-opus-5-5"
+effort = "high"
+```
+
+Set `effort: medium` in a task brief to override the active tier's effort.
+Use `ergon set T-NNN effort=medium` while the task is proposed.
+If both settings are absent, Claude Code uses its own configuration and defaults.
+Reviewers and helpers use their usual settings. A signed approval covers `effort:` when set.
+Upgrade every clone of a shared project before writing new tier names or `effort:`.
+
+| Models in Claude Code 2.1.348 | Levels |
+| --- | --- |
+| Opus, Sonnet and Haiku 5.5, Opus and Sonnet 5, Opus 4.8 and 4.7 | `low`, `medium`, `high`, `xhigh`, `max` |
+| Opus and Sonnet 4.6 | `low`, `medium`, `high`, `max` |
+
+Ergon pins the `opus`, `sonnet` and `haiku` aliases to the 5.5 model IDs for explicit effort.
+The probe checks the effective model and effort on Anthropic's first-party provider.
+Clear a conflicting `CLAUDE_CODE_EFFORT_LEVEL` or set it to the selected level.
+The probe refuses conflicting Claude Code settings, including a lower effort cap.
+
+To update the adapter, check Anthropic's [effort table](https://code.claude.com/docs/en/model-config#effort-levels)
+and [versioned release notes](https://github.com/anthropics/claude-code/releases/tag/v2.1.348).
+Run `claude --version` and check `--effort` in `claude --help`.
+Verify the `get_settings` response with the candidate CLI version before changing the evidence in `ergon/runner.py`.
+Send only the `initialize` and `get_settings` requests to the settings probe.
+Repeat the probe with a conflicting effort cap and environment setting.
+
+See the [Codex worker effort example](dispatch.md#codex-worker-effort) for Codex levels.
 
 ## The writing style check
 

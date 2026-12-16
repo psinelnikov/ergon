@@ -5420,6 +5420,7 @@ attempt = int(marker.read_text()) + 1 if marker.exists() else 1
 marker.write_text(str(attempt))
 session = args[args.index("resume") + 1] if "resume" in args else str(uuid.uuid4())
 model = args[args.index("--model") + 1] if "--model" in args else "fixture-default"
+effort = json.loads(args[args.index("-c") + 1].partition("=")[2]) if "-c" in args else None
 rollouts = home / "sessions" / "2026" / "12" / "16"
 rollouts.mkdir(parents=True, exist_ok=True)
 rollout = rollouts / f"rollout-fixture-{session}.jsonl"
@@ -5427,11 +5428,11 @@ with rollout.open("a") as stream:
     if "resume" not in args:
         print(json.dumps({"type": "session_meta", "payload": {"id": session}}), file=stream)
     print(json.dumps({"type": "turn_context", "payload": {
-        "cwd": str(Path.cwd()), "model": model, "effort": "low", "approval_policy": "never",
+        "cwd": str(Path.cwd()), "model": model, "effort": effort or "low", "approval_policy": "never",
     }}), file=stream)
 with open(os.environ["CASE_TRACE"], "a") as stream:
     print(json.dumps({"provider": "codex", "task": tid, "resume": "resume" in args,
-                      "model": model, "prompt": prompt}), file=stream)
+                      "model": model, "effort": effort, "prompt": prompt}), file=stream)
 def event(kind, **fields):
     print(json.dumps({"type": kind, **fields}))
 
@@ -5478,7 +5479,7 @@ class TestCodexDispatch(DispatchProject):
         self.env["FAKE_SEEN"] = str(Path(self.tmp.name) / "claude-trace.jsonl")
         self.base_config = (self.root / ".ergon.toml").read_text()
 
-    def configure(self, worker="codex", reviewer=None, cap=None, model=None):
+    def configure(self, worker="codex", reviewer=None, cap=None, model=None, effort=None):
         text = "limit_probe = false\n" + self.base_config
         if reviewer:
             text = 'review = ["easy"]\n' + text
@@ -5487,6 +5488,8 @@ class TestCodexDispatch(DispatchProject):
         text += f'\n[tiers.easy]\ncli = "{worker}"\n'
         if model:
             text += f'model = "{model}"\n'
+        if effort:
+            text += f'effort = "{effort}"\n'
         if reviewer:
             text += f'[tiers.medium]\ncli = "{reviewer}"\nmodel = "snapshot-fixture"\n'
         (self.root / ".ergon.toml").write_text(text)
@@ -5498,7 +5501,7 @@ class TestCodexDispatch(DispatchProject):
     def run_dispatch(self, *args, mode="", denial=""):
         patch = '''
 import shutil, time
-from ergon import codex, codex_worker, limits
+from ergon import codex, codex_worker, limits, runner
 def prepare(home, cwd, sandbox, git_dirs):
     if os.environ.get("CASE_DENIAL"):
         raise codex_worker.PolicyError(os.environ["CASE_DENIAL"])
@@ -5508,6 +5511,13 @@ def prepare(home, cwd, sandbox, git_dirs):
     (home / "hooks.json").write_text(__import__("json").dumps(hooks))
     return shutil.which("codex"), {**os.environ, "CODEX_HOME": str(home)}
 codex_worker.prepare = prepare
+def check_effort(binary, cwd, env, model, effort, args):
+    assert args == ["-c", "model_reasoning_effort=" + __import__("json").dumps(effort)]
+codex_worker.check_effort = check_effort
+def claude_effort_args(route, cwd, command, resume):
+    assert route.model == "sonnet"
+    return ["--effort", route.effort]
+runner._claude_effort_args = claude_effort_args
 def review(prompt, model, timeout):
     assert model == "snapshot-fixture"
     assert "diff --git" in prompt and "Change a file" in prompt
@@ -5610,7 +5620,7 @@ limits.resets_at = fixture_reset
         self.assertIn("model setting changed", self.rows("fresh_session")[0]["reason"])
 
     def test_verify_fix_resumes_the_codex_thread(self):
-        self.configure()
+        self.configure(model="gpt-6.2-sol", effort="medium")
         self.add_task()
         cfg = self.root / ".ergon.toml"
         with cfg.open("a") as stream:
@@ -5618,7 +5628,36 @@ limits.resets_at = fixture_reset
         result = self.run_dispatch("--max", "1", mode="verify")
         self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
         self.assertEqual([call["resume"] for call in self.calls()], [False, True])
+        self.assertEqual([call["effort"] for call in self.calls()], ["medium", "medium"])
+        self.assertEqual([(row["requested_effort"], row["effective_effort"]) for row in self.rows("dispatched")],
+                         [("medium", "medium"), ("medium", "medium")])
         self.assertEqual(self.rows("resumed")[0]["round"], 2)
+
+    def test_changed_effort_starts_fresh_with_the_answer(self):
+        self.configure(model="gpt-6.2-sol", effort="low")
+        self.add_task()
+        self.run_dispatch("--max", "1", mode="ask")
+        self.ergon("answer", "T-001", "Blue", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        self.configure(model="gpt-6.2-sol", effort="high")
+        result = self.run_dispatch("--max", "1", mode="ask")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual([(call["resume"], call["effort"]) for call in self.calls()],
+                         [(False, "low"), (False, "high")])
+        self.assertIn("Blue", self.calls()[-1]["prompt"])
+        self.assertIn("effort setting changed", self.rows("fresh_session")[-1]["reason"])
+
+    def test_effort_uses_the_active_tier_or_task_after_escalation(self):
+        for number, task_level, expected in ((1, None, ("low", "high")), (2, "medium", ("medium", "medium"))):
+            self.configure(model="gpt-6.2-sol", effort="low")
+            with (self.root / ".ergon.toml").open("a") as stream:
+                stream.write('[tiers.medium]\neffort = "high"\n')
+            self.add_task(number=number)
+            if task_level:
+                task = self.task_file(f"T-{number:03}")
+                task.write_text(task.read_text().replace("status: ready", f"status: ready\neffort: {task_level}"))
+            result = self.run_dispatch("--max", "1", "--escalate", mode="escalate")
+            self.assertEqual(self.status(f"T-{number:03}"), "done", result.stdout + result.stderr)
+            self.assertEqual(tuple(row["effective_effort"] for row in self.rows("worker_end")[-2:]), expected)
 
     def test_conflict_round_resumes_the_codex_thread(self):
         self.configure()

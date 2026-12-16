@@ -11,7 +11,7 @@ SMALLEST_RULE = ("Build the smallest thing that meets the real requirements, and
 FOUND_CLAUSE = (
     "`FOUND: <title> — <why>` followed right after by `DONE WHEN: …` (required: at least one line per FOUND, "
     "what makes the follow-up finished; several lines are fine) and these optional lines: `TOUCHES: a, b`, "
-    "`TIER: easy|medium|hard|human — <why>`, `CATEGORY: feature|bugfix|refactor|chore` (feature: new behaviour "
+    "`TIER: easy|medium|hard|human — <why>`, `EFFORT: <worker level>`, `CATEGORY: feature|bugfix|refactor|chore` (feature: new behaviour "
     "a user would notice; bugfix: existing behaviour is wrong, security holes included; refactor: same "
     "behaviour, better code; chore: docs, help text, tests, config, tooling); judge a feature by the smallest-thing "
     "rule, \"" + SMALLEST_RULE + "\" If one approach meets it, give that one and a `SINGLE: <why no second variant "
@@ -89,8 +89,7 @@ that passes without your change proves nothing and goes back to you.
 WORKER_WEAKEN = """
 Before any gate, dispatch vetoes a branch that changes a gate file ({files})
 unless this task's approved touches: names that file{markers}. Fix the code, not the gate; if a
-rule is wrong, say so on a FOUND line. Don't edit this task's touches:, suppress_ok: or tier:
-(that's a re-plan).
+rule is wrong, say so on a FOUND line. Leave the approved touches:, suppress_ok:, tier: and effort: fields as they are.
 """
 
 WORKER_POLICIES = """

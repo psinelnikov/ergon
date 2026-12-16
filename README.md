@@ -99,6 +99,7 @@ The guide to the workflow, schema and rules is [`skills/ergon/SKILL.md`](skills/
 **Running agents**
 
 - [Dispatch](docs/dispatch.md): reviews, retries, standing dispatch, starting it at login (launchctl / systemctl), outages, diagnosing blocked tasks; guide: [dispatch](skills/ergon/dispatch.md)
+- Worker effort examples for [Claude Code](docs/configuration.md#claude-code-worker-effort) and [Codex](docs/dispatch.md#codex-worker-effort).
 - Gates and verification: [guide](skills/ergon/gates.md)
 - [History](skills/ergon/history.md)
 

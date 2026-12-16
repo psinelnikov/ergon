@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ergon import budget as budget_rules
-from ergon import codex, codex_worker, config, gitops, review, runner, worker
+from ergon import breakdown, codex, codex_worker, config, fill, found, gitops, review, runner, tasks, worker
 
 
 class TestRunner(unittest.TestCase):
@@ -23,6 +23,84 @@ class TestRunner(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.cwd = Path(tmp.name)
         self.log = self.cwd / "run.json"
+
+    def test_worker_effort_precedence_and_unfamiliar_models(self):
+        for cli, model in (("claude", "claude-sonnet-5-5"), ("codex", "gpt-6.2-sol")):
+            for task_level, tier_level, expected in (
+                    ("high", "medium", "high"), (None, "medium", "medium"), (None, None, None)):
+                with self.subTest(cli=cli, task=task_level, tier=tier_level), patch.object(
+                        config, "TIER_SETTINGS", {"medium": {"cli": cli, "model": model, "effort": tier_level}}):
+                    base = runner.resolve("medium")
+                    selected = runner.worker_effort(base, {"id": "T-001", "effort": task_level}, "sonnet")
+                    self.assertEqual(selected.effort, expected)
+                    self.assertIsNone(base.effort)
+            route = runner.Route(cli, "unfamiliar")
+            self.assertIsNone(runner.worker_effort(route, {}, "medium").effort)
+
+    def test_both_adapters_refuse_unknown_models_and_unsupported_levels(self):
+        for cli, known in (("claude", "claude-sonnet-4-6"), ("codex", "gpt-5.5")):
+            for model, why in (("unfamiliar", "support is unknown"), (known, "supported values")):
+                with self.subTest(cli=cli, model=model), patch.object(config, "BUDGET_CAP", None), \
+                        patch.object(runner, "run_proc") as run:
+                    route = runner.Route(cli, model, "ultra", "T-001 effort")
+                    result = runner.agent("worker", "work", self.cwd, 60, self.log, agents={}, name="worker",
+                                          permission="auto", settings="{}", budget=None, route=route)
+                    for text in (cli, model, "T-001 effort", "ultra", why):
+                        self.assertIn(text, result.failure)
+                    run.assert_not_called()
+
+    def test_claude_explicit_effort_checks_applied_settings_and_repeats_the_flags(self):
+        model = "claude-haiku-5-5"
+        route = runner.Route("claude", model, "high", "[tiers.easy].effort")
+        version = subprocess.CompletedProcess([], 0, runner.CLAUDE_EFFORT_VERSION, "")
+        agents = {"worker": {"model": model}}
+        for resume in (None, "old-session"):
+            for applied in ("high", "low"):
+                result = {"type": "control_response", "response": {
+                    "subtype": "success", "request_id": "get_settings", "response": {
+                        "served_settings_state": "ineligible",
+                        "applied": {"apiProvider": "firstParty", "model": model, "effort": applied}}}}
+                probe = subprocess.CompletedProcess([], 0, json.dumps(result), "")
+                with self.subTest(resume=resume, applied=applied), patch.dict(os.environ, {}, clear=True), \
+                        patch.object(runner.subprocess, "run", side_effect=[version, probe]) as preflight, \
+                        patch.object(runner, "run_proc", return_value=('{"result":"done"}', "")) as run:
+                    reply = runner.agent("worker", "work", self.cwd, 60, self.log, agents=agents, name="worker",
+                                         permission="auto", settings="{}", budget=None, route=route, resume=resume)
+                    requests = [json.loads(line)["request"]["subtype"]
+                                for line in preflight.call_args.kwargs["input"].splitlines()]
+                    self.assertEqual(requests, ["initialize", "get_settings"])
+                    if applied == "low":
+                        self.assertIn("applied different model or effort", reply.failure)
+                        run.assert_not_called()
+                    else:
+                        command = run.call_args.args[0]
+                        self.assertEqual(command[command.index("--effort") + 1], "high")
+                        self.assertEqual("--resume" in command, resume is not None)
+                        self.assertEqual(reply.metadata["effective_effort"], "high")
+
+    def test_codex_catalog_and_effective_effort_check(self):
+        catalog = Path(__file__).parent / "fixtures/codex/models.json"
+        levels = {model["slug"]: tuple(level["effort"] for level in model["supported_reasoning_levels"])
+                  for model in json.loads(catalog.read_text())["models"]}
+        self.assertEqual(runner.CODEX_EFFORT, levels)
+        with patch.object(codex_worker, "_inspect", return_value=({"model": "gpt-6.2-sol",
+                                                                 "model_reasoning_effort": "low"}, {})):
+            route = runner.Route("codex", "gpt-6.2-sol", "medium", "T-001 effort")
+            with self.assertRaisesRegex(codex_worker.PolicyError, "configuration overrides"):
+                codex_worker.check_effort("codex", self.cwd, {}, route.model, route.effort,
+                                          runner._codex_effort_args(route))
+
+    def test_effort_brief_and_proposal_formats(self):
+        brief = {"id": "T-001", "title": "Change a file", "tier": "easy"}
+        for version in (1, 2):
+            digest = tasks.brief_digest(brief, version)
+            self.assertEqual(tasks.brief_digest(dict(brief, effort=""), version), digest)
+            self.assertNotEqual(tasks.brief_digest(dict(brief, effort="low"), version), digest)
+        self.assertEqual(fill.clean({"tier": "easy", "tier_why": "One file", "effort": "low"}, ["tier"])["effort"],
+                         "low")
+        self.assertIn("effort", breakdown.BLOCK_OPTIONAL)
+        _, _, fields = found.parse_found("FOUND: Change a file — Improve copy\nEFFORT: low\nTIER: easy")[0]
+        self.assertEqual((fields["tier"], fields["effort"]), ("easy", "low"))
 
     def test_worker_fresh_and_resumed(self):
         with patch.object(config, "HOME", self.cwd, create=True), patch.object(config, "COMPANIONS", [], create=True), \

@@ -277,7 +277,11 @@ def resume_choice(session, wt, *, task=None, route=None):
                 return False, "the Codex session evidence is missing"
             if context["configured_model"] != route.model:
                 return False, "the Codex worker model setting changed"
-            return True, None
+            why = _runner.resume_effort_problem(route, previous, context)
+            return not why, why
+        why = _runner.resume_effort_problem(route, previous)
+        if why:
+            return False, why
     for cwd in dict.fromkeys([str(wt), os.path.realpath(wt)]):
         got = transcripts.last_request(session, cwd)
         if got:
@@ -316,7 +320,8 @@ def fix_round(t, tier, base, wt, branch, pubs, args, agents, settings, session, 
     lines = ((evidence_lines if evid else weaken_lines if weaken else harden_lines if harden else prove_lines if prove
               else verify_lines)(veto)) if verify else None
     after = kind if verify else "review"
-    resume, fresh_because = resume_choice(session, wt, task=t, route=_worker.worker_route(tier, agents))
+    route = _worker.worker_route(tier, agents, t)
+    resume, fresh_because = resume_choice(session, wt, task=t, route=route)
     tt = dict(t, tier=tier)
     if resume:
         _history.record("resumed", t, session=session, round=rnd, tier=tier)
@@ -344,17 +349,20 @@ def fix_round(t, tier, base, wt, branch, pubs, args, agents, settings, session, 
             head, _, rest = prompt.partition("\n")
             prompt = f"{head}\n\n{merged.rstrip()}\n{rest}"
         verdict, why, info = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd,
-                                        prompt=prompt + premise, resume=session, after=after, premise=bool(premise))
+                                        prompt=prompt + premise, resume=session, after=after, premise=bool(premise),
+                                        route=route)
     else:
-        _history.record("dispatched", t, tier=tier, **_runner.route_fields(_worker.worker_route(tier, agents)), base=base,
-                        branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
-                        round=rnd, fresh_because=fresh_because)
+        if route.effort is None:
+            _history.record("dispatched", t, tier=tier, **_runner.route_fields(route), base=base,
+                            branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
+                            round=rnd, fresh_because=fresh_because)
         print(f"  {what:<8} {t['id']}  round {n}/{rounds}: fresh session ({fresh_because})", flush=True)
         lines = (merged + lines) if merged and lines else lines
         if premise:
             lines = (lines or _repro.veto_lines(veto)) + premise
         verdict, why, info = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd,
-                                        veto=veto, lines=lines, after=after, premise=bool(premise))
+                                        veto=veto, lines=lines, after=after, premise=bool(premise),
+                                        fresh_because=fresh_because, route=route)
     info["fresh_because"] = info.get("fresh_because") or fresh_because
     info["resumed"] = resume and not info["fresh_because"]
     return verdict, why, info

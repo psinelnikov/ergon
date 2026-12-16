@@ -148,7 +148,7 @@ OUTAGE_LINES = ("An earlier run on this task stopped during {what} because dispa
 def offline_row(t, rows=None):
     """The `offline` history row that t's next launch restarts from, or None (see OFFLINE)."""
     for r in reversed(_history.read() if rows is None else rows):
-        if r.get("task") == t["id"] and r.get("event") in (OFFLINE, "dispatched", "approved", "status"):
+        if r.get("task") == t["id"] and r.get("event") in (OFFLINE, "dispatch_claimed", "dispatched", "approved", "status"):
             return r if r["event"] == OFFLINE else None
     return None
 
@@ -232,16 +232,16 @@ def stranded(tasks, rows=None):
     newest, pid = {}, {}
     for r in rows:
         tid = r.get("task")
-        if tid and r.get("event") in ("dispatched", "status", "approved"):
+        if tid and r.get("event") in ("dispatch_claimed", "dispatched", "status", "approved"):
             newest[tid] = r
-            if r["event"] != "dispatched":
+            if r["event"] not in ("dispatch_claimed", "dispatched"):
                 pid.pop(tid, None)
             elif isinstance(r.get("pid"), int) and not isinstance(r.get("pid"), bool):
                 pid[tid] = r["pid"]  # the launch's; a round's row carries none, so it keeps the launch's
     gone, unknown = [], []
     for tid, t in sorted(tasks.items(), key=lambda kv: _tasks.id_key(kv[0])):
         r = newest.get(tid)
-        if t.get("status") != "doing" or not r or r["event"] != "dispatched":
+        if t.get("status") != "doing" or not r or r["event"] not in ("dispatch_claimed", "dispatched"):
             continue
         if tid not in pid:
             unknown.append((t, "its launch predates T-650, so no dispatch process is on record for it"))
@@ -266,7 +266,7 @@ def recover_stranded():
     and a line on stdout; say why each other `doing` task this clone launched is left alone. Returns
     the IDs put back. Caller holds the state lock (in shared mode, after the scan's sync)."""
     gone, unknown = stranded(_tasks.load(_config.ITEMS))
-    rows = {r["task"]: r for r in _history.read() if r.get("event") == "dispatched" and r.get("task")}
+    rows = {r["task"]: r for r in _history.read() if r.get("event") in ("dispatch_claimed", "dispatched") and r.get("task")}
     back, busy = [], []
     for t, pid in gone:
         r = rows[t["id"]]
@@ -1183,20 +1183,24 @@ def run_dispatch(args):
         if held:  # parks at this round, which restarts once a probe answers; its merge gets the checks (T-552)
             info["conflict"] = _conflicts.conflict_context(found, n, body, info["conflicts"])
             return held
-        resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=_worker.worker_route(tier, agents))
+        route = _worker.worker_route(tier, agents, t)
+        resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=route)
         tt = dict(t, tier=tier)
         if resume:
             _history.record("resumed", t, session=session, round=rnd, tier=tier, after="conflict")
             print(f"  conflict {t['id']}  round {n}/{rounds} ({what}): resumed {session}", flush=True)
             v, w, finfo = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd, resume=session,
-                                     prompt=_conflicts.CONFLICT_PROMPT.format(id=t["id"], n=n, rounds=rounds, body=body))
+                                     prompt=_conflicts.CONFLICT_PROMPT.format(id=t["id"], n=n, rounds=rounds, body=body),
+                                     route=route)
         else:
-            _history.record("dispatched", t, tier=tier, **_runner.route_fields(_worker.worker_route(tier, agents)), base=base,
-                            branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
-                            round=rnd, fresh_because=fresh_because, after="conflict")
+            if route.effort is None:
+                _history.record("dispatched", t, tier=tier, **_runner.route_fields(route), base=base,
+                                branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
+                                round=rnd, fresh_because=fresh_because, after="conflict")
             print(f"  conflict {t['id']}  round {n}/{rounds} ({what}): fresh session ({fresh_because})", flush=True)
             v, w, finfo = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd,
-                                     lines=_conflicts.CONFLICT_LINES.format(n=n, rounds=rounds, body=body))
+                                     lines=_conflicts.CONFLICT_LINES.format(n=n, rounds=rounds, body=body),
+                                     after="conflict", fresh_because=fresh_because, route=route)
         info["round_cost"] = finfo.get("cost", 0)
         info["cost"] = info.get("cost", 0) + info["round_cost"]
         info["found"] = (info.get("found") or []) + (finfo.get("found") or [])
@@ -1345,22 +1349,25 @@ def run_dispatch(args):
                 return held
             info["rnd"] = rnd = info.get("rnd", 1) + 1
             session = info.get("session")
-            resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=_worker.worker_route(tier, agents))
+            route = _worker.worker_route(tier, agents, t)
+            resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=route)
             fmt = dict(id=t["id"], n=n, rounds=limit, why=why, branch=branch, wt=wt)
             tt = dict(t, tier=tier)
             if resume:
                 _history.record("resumed", t, session=session, round=rnd, tier=tier, after="until_done")
                 print(f"  until-done {t['id']}  round {n}/{limit} ({why}): resumed {session}", flush=True)
                 v, w, finfo = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd, resume=session,
-                                         prompt=_fix_rounds.UNTIL_DONE_PROMPT.format(**fmt) + extra, after="until_done")
+                                         prompt=_fix_rounds.UNTIL_DONE_PROMPT.format(**fmt) + extra, after="until_done", route=route)
             else:
-                _history.record("dispatched", t, tier=tier, **_runner.route_fields(_worker.worker_route(tier, agents)), base=base,
-                                branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
-                                round=rnd, fresh_because=fresh_because, after="until_done")
+                if route.effort is None:
+                    _history.record("dispatched", t, tier=tier, **_runner.route_fields(route), base=base,
+                                    branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
+                                    round=rnd, fresh_because=fresh_because, after="until_done")
                 print(f"  until-done {t['id']}  round {n}/{limit} ({why}): fresh session ({fresh_because})",
                       flush=True)
                 v, w, finfo = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd,
-                                         lines=_fix_rounds.UNTIL_DONE_LINES.format(**fmt) + extra, after="until_done")
+                                         lines=_fix_rounds.UNTIL_DONE_LINES.format(**fmt) + extra, after="until_done",
+                                         fresh_because=fresh_because, route=route)
             info["round_cost"] = finfo.get("cost", 0)
             info["cost"] = info.get("cost", 0) + info["round_cost"]
             for k in ("found", "policy", "evidence", "decided"):
@@ -1406,7 +1413,8 @@ def run_dispatch(args):
         what = _usage_limit.limit_step_text(step)
         text = lim.get("text") or ("an API outage" if off else "the usage limit")
         conflict = _questions.limited_conflict(lim)
-        resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=_worker.worker_route(tier, agents))
+        route = _worker.worker_route(tier, agents, t)
+        resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=route)
         tt = dict(t, tier=tier, escalated=True) if up else t
         if resume:
             _history.record("resumed", t, session=session, tier=tier, after=after, step=step)
@@ -1416,12 +1424,13 @@ def run_dispatch(args):
                                            round=_usage_limit.limit_round_lines(lim)) if off else
                       _usage_limit.LIMIT_PROMPT.format(id=t["id"], what=what, text=text, branch=branch, wt=wt, tail=tail))
             v, w, info = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, prompt=prompt, resume=session,
-                                    after=after)
+                                    after=after, route=route)
         else:
             print(f"  {tag} {t['id']}  {back}: {what}, fresh session ({fresh_because})", flush=True)
             lines = (OUTAGE_LINES if off else _usage_limit.LIMIT_LINES).format(
                 what=what, text=text, round=_usage_limit.limit_round_lines(lim)) + _fix_rounds.UNTIL_DONE_TAIL
-            v, w, info = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, lines=lines, after=after)
+            v, w, info = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, lines=lines, after=after,
+                                           fresh_because=fresh_because, route=route)
         info["fresh_because"] = info.get("fresh_because") or fresh_because
         info["resumed"] = resume and not info["fresh_because"]
         if info["fresh_because"]:
@@ -1567,20 +1576,22 @@ def run_dispatch(args):
                 first, why1 = t["tier"], lim.get("escalated") or (
                     "(before an API outage stopped it)" if lim.get("event") == OFFLINE else "(before the usage limit stopped it)")
         elif answered:  # a human answered its question: resume that session, or a fresh worker
+            route = _worker.worker_route(t["tier"], agents, t)
             resume, fresh_because = _fix_rounds.resume_choice(
                 None if answered == _questions.NO_SESSION else answered, wt, task=t,
-                route=_worker.worker_route(t["tier"], agents))
+                route=route)
             if resume:
                 _history.record("resumed", t, session=answered, tier=t["tier"], after="answer")
                 print(f"  answer   {t['id']}  resumed {answered}", flush=True)
                 note = _questions.ANSWER_NOTE + (_questions.ANSWER_CONFLICT.format(n=conflict.get("round")) if conflict else "")
                 prompt = _questions.ANSWER_PROMPT.format(id=t["id"], qa=_questions.qa_text(t), note=note, branch=branch, wt=wt)
                 verdict, why, info = _worker.run_worker(t, base, wt, branch, pubs, args, agents, settings,
-                                                prompt=prompt, resume=answered)
+                                                prompt=prompt, resume=answered, route=route)
             else:
                 print(f"  answer   {t['id']}  fresh session ({fresh_because})", flush=True)
                 verdict, why, info = _worker.run_worker(t, base, wt, branch, pubs, args, agents, settings,
-                                                lines=_questions.answer_lines(t, conflict))
+                                                lines=_questions.answer_lines(t, conflict), fresh_because=fresh_because,
+                                                route=route)
             info["fresh_because"] = info.get("fresh_because") or fresh_because
             info["resumed"] = resume and not info["fresh_because"]
             if info["fresh_because"]:
@@ -2388,16 +2399,21 @@ def run_dispatch(args):
                                     continue
                                 if not claims:
                                     _worker.put_status(t["id"], "doing", drop=("answered", _usage_limit.LIMITED))
-                                _history.record("dispatched", t, tier=t["tier"], **_runner.route_fields(_worker.worker_route(t["tier"], agents)),
-                                                base=base, branch=branch, worktree=wt, pid=os.getpid(),  # T-650: stranded()
-                                                companions=[c["name"] for c, _ in pubs],
-                                                **_weakening.approval_record(t),  # approved_touches, _harden, _suppress_ok
-                                                **({"answered": True} if answered else {}),
-                                                **({"after": "limit", "step": lim[1]} if lim else
-                                                   {"after": "outage", "step": off.get("step") or "worker"} if off else {}),
-                                                **({"beside": beside,
-                                                    "beside_touches": sorted({x for _, g in sharing for x in g})}
-                                                   if sharing else {}))
+                                route = _worker.worker_route(t["tier"], agents, t)
+                                fields = dict(pid=os.getpid(), **_weakening.approval_record(t),
+                                              **({"answered": True} if answered else {}),
+                                              **({"after": "limit", "step": lim[1]} if lim else
+                                                 {"after": "outage", "step": off.get("step") or "worker"} if off else {}),
+                                              **({"beside": beside,
+                                                  "beside_touches": sorted({x for _, g in sharing for x in g})}
+                                                 if sharing else {}))
+                                event = "dispatched"
+                                if route.effort is not None:
+                                    event = "dispatch_claimed"
+                                    t["_dispatch"] = fields
+                                _history.record(event, t, tier=t["tier"], **_runner.route_fields(route),
+                                                **_runner.effort_fields(route), base=base, branch=branch, worktree=wt,
+                                                companions=[c["name"] for c, _ in pubs], **fields)
                                 print(f"  doing    {t['id']}  {t['tier']:<6}  {branch} from {base}"
                                       + also(t) + (f"  (after the usage limit: {_usage_limit.limit_step_text(lim[1])})" if lim else "")
                                       + (f"  (after an API outage: {_usage_limit.limit_step_text(off.get('step'))})" if off else "")

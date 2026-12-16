@@ -2318,6 +2318,22 @@ class TestDigestVersionsSignedLocal(DispatchProject):
         self.assertIn("tier: easy", f.read_text())
         self.counts("T-001")
 
+    def test_effort_requires_a_new_signature_and_its_field_is_guarded(self):
+        f = self.task_file("T-001")
+        self.approve("T-001")
+        self.counts("T-001")
+        edit = {"tool_name": "Edit", "tool_input": {
+            "file_path": str(f), "old_string": "tier: easy", "new_string": "tier: easy\neffort: low"}}
+        result = self.ergon("hook", "guard", inp=json.dumps(edit))
+        reason = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("`effort:` is part of the ready task's approval", reason)
+        result = self.ergon("set", "T-001", "effort=low", env=dict(self.env, AI_AGENT="1"), check=False)
+        self.assertIn("`effort:` is part of the ready task's approval", result.stderr)
+        self.edit(f, "tier: easy", "tier: easy\neffort: low")
+        self.assertNotIn("  T-001  ", self.ergon("next").stdout)
+        self.approve("T-001")
+        self.counts("T-001")
+
     def test_a_v1_approval_keeps_verifying_and_a_new_section_needs_a_v2_one(self):
         f = self.task_file("T-001")
         for old, new in (V1_WHAT, V1_DONE):

@@ -42,8 +42,8 @@ BREAKDOWN_MAX = 30  # TASK blocks filed per run; past that every block is refuse
 BREAKDOWN_SOURCE = "breakdown {eid}"
 BLOCK_START = re.compile(r"^\W*TASK:[ \t]*(.*?)[ \t*`]*$")
 BLOCK_END = re.compile(r"^\W*END TASK\W*$")
-BLOCK_FIELDS = ("tier", "tier_why", "category", "single", "touches", "depends")
-BLOCK_OPTIONAL = ("category", "single")  # category left out reads as a feature; single only on a one-variant feature
+BLOCK_FIELDS = ("tier", "tier_why", "effort", "category", "single", "touches", "depends")
+BLOCK_OPTIONAL = ("category", "single", "effort")
 BLOCK_SECTIONS = ("what", "done when", "options", "notes")
 BLOCK_OPTIONS = (2, 4)  # a feature block's number of options, at least and at most
 BLOCK_TITLE_MAX = 120  # a TASK block's title, in characters; agents/task-breakdown.md states it (T-308)
@@ -52,6 +52,7 @@ BLOCK_TITLE_MAX = 120  # a TASK block's title, in characters; agents/task-breakd
 BLOCK_FORMAT = """TASK: <title: what changes, one line>
 tier: <easy | medium | hard | human>
 tier_why: <one line: why that tier>
+effort: <optional provider effort level for the worker>
 category: <feature | bugfix | refactor | chore; empty reads as feature>
 single: <a feature with one variant only (see below): why no second variant meets the rule; else leave the line out>
 touches: <comma-separated paths or names it changes; may be empty; a function the concept map lists can be named as <path>/::<fn>>
@@ -126,7 +127,7 @@ that favours one option in its wording (fact fields included) is refused. No opt
 option stays within the epic's Goal and Constraints. An old numbered list is refused. Blocks are numbered 1, 2, 3, … in the order you write them, and `depends` may name only an earlier
 block. Each block is checked as `ergon check` would check it. A block with a title over {title_max} characters
 an unknown, missing or repeated field, an empty tier_why (or one holding ` #`
-or wrapped in `[...]`), a tier below a `[[protect]]` minimum for a path it touches, an unknown category, a touches:
+or wrapped in `[...]`), an invalid effort level name, a tier below a `[[protect]]` minimum for a path it touches, an unknown category, a touches:
 entry holding `[`, `]` or `#`, a depends: entry that isn't an earlier block or an existing undropped T-NNN, a feature
 with neither `## Options` nor a `single:` line, one with both, a `single:` line that is empty, an `## Options` section that breaks the lens rules (or has a `Chosen:` line, a fact field
 or `Settled by:` with no text, a `Combines with:` line, or a `Precedent:`
@@ -317,6 +318,8 @@ def check_block(n, f, tasks, ids, refused):
     f["tier"] = _config.difficulty(f["tier"])
     if f["tier"] not in _tasks.TIERS:
         return f"tier {f['tier']!r} not in {_tasks.TIERS}"
+    if "effort" in f and not _config.effort_level(f["effort"]):
+        return "effort must be a level name"
     if not f["tier_why"]:
         return "empty tier_why"
     if re.search(r"(?:^|\s)#", f["tier_why"]) or (f["tier_why"].startswith("[") and f["tier_why"].endswith("]")):
@@ -509,6 +512,8 @@ def file_blocks(e, blocks, info):
                 "depends": f["_depends"], "touches": f["_touches"], "source": source,
                 "created": _tasks.today(), "approved": "", "tier_why": f["tier_why"],
                 "_path": e["_path"].parent / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
+        if f.get("effort"):
+            meta["effort"] = f["effort"]
         if f.get("_single"):
             meta[_tasks.SINGLE_KEY] = f["_single"]
         _tasks.preset_follow_ups(meta)  # T-498: a feature block gets follow_ups_default

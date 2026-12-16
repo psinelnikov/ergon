@@ -197,10 +197,11 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 # tiers = ["hard"]
 # touches = ["server/auth/**"]
 
-# [tiers] selects the CLI and model for each difficulty. Both fields are optional.
+# [tiers] selects the CLI, model and worker effort for each difficulty.
 # [tiers.easy]
 # cli = "claude"
 # model = "haiku"
+# effort = "low"
 
 # Paths or nouns no task below a tier may touch; `check` fails an open task that does.
 # [[protect]]
@@ -426,6 +427,11 @@ def agent_file(*names):
                 if (path := folder / f"{name}.md").is_file())
 
 
+def effort_level(value):
+    """Accept a level name. Each adapter checks which levels it supports."""
+    return isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", value) is not None
+
+
 def tier_settings(tables):
     """Validate all tier tables before any call. Keep literal model names intact."""
     if not isinstance(tables, dict):
@@ -439,8 +445,8 @@ def tier_settings(tables):
         if tier in keys:
             raise NotConfigured(f"{where} and [tiers.{keys[tier]}] both configure {tier}")
         keys[tier] = key
-        if not isinstance(table, dict) or set(table) - {"cli", "model"}:
-            raise NotConfigured(f"{where} takes only cli and model")
+        if not isinstance(table, dict) or set(table) - {"cli", "model", "effort"}:
+            raise NotConfigured(f"{where} takes only cli, model and effort")
         cli = table.get("cli", "claude")
         if cli not in ("claude", "codex"):
             raise NotConfigured(f"{where} unknown CLI {cli!r}. Use claude or codex.")
@@ -449,6 +455,10 @@ def tier_settings(tables):
                                  or not model.isprintable()):
             raise NotConfigured(f"{where} model must be a nonempty model name")
         settings[tier] = {"cli": cli, "model": model}
+        if "effort" in table:
+            if not effort_level(table["effort"]):
+                raise NotConfigured(f"{where} effort must be a level name")
+            settings[tier]["effort"] = table["effort"]
     return settings
 
 

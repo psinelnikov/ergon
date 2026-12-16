@@ -65,8 +65,9 @@ def worker_agents():
     return out
 
 
-def worker_route(tier, agents):
-    return _runner.resolve(tier, fallback=agents[f"task-{tier}"]["model"])
+def worker_route(tier, agents, task=None):
+    route = _runner.resolve(tier, fallback=agents[f"task-{tier}"]["model"])
+    return _runner.worker_effort(route, task, tier) if task is not None else route
 
 
 # T-464: what a worker's sandboxed Bash may reach beyond its cwd (the task's worktree, which
@@ -274,7 +275,7 @@ def prepare(t, epics):
 
 
 def run_worker(t, base, wt, branch, pubs, args, agents, settings, rnd=None, prompt=None, resume=None, veto=None, lines=None,
-               after=None, premise=False):
+               after=None, premise=False, fresh_because=None, route=None):
     """Run one headless worker and record its worker_end. Returns (verdict, reason, run info);
     never raises. A fix round (rnd, from 2) either resumes the worker's session with `prompt`, or
     starts a fresh worker whose prompt quotes the reviewer's `veto`; `after` names what sent it
@@ -282,13 +283,34 @@ def run_worker(t, base, wt, branch, pubs, args, agents, settings, rnd=None, prom
     whose prompt carried PREMISE_SECTION (`premise: true` on that row)."""
     start = time.monotonic()
     fresh = None
+    route = route or worker_route(t["tier"], agents, t)
     if prompt is None:
         prompt = worker_prompt(t, base, wt, branch, pubs, veto, lines)
-    elif resume and worker_route(t["tier"], agents).cli == "codex":
+    elif resume and (route.cli == "codex" or route.effort is not None):
         fresh = worker_prompt(t, base, wt, branch, pubs, veto, lines) + "\n\n" + prompt
-    verdict, why, info = _run_worker(t, wt, args, agents, settings, prompt, resume, rnd, fresh_prompt=fresh)
+    on_launch = None
+    if route.effort is not None or t.get("_dispatch"):
+        fields = t.get("_dispatch", {})
+
+        def on_launch(effective, fallback):
+            extras = {**fields, **_round(rnd)}
+            fields.clear()
+            if after:
+                extras["after"] = after
+            because = fallback or fresh_because
+            if because:
+                extras["fresh_because"] = because
+            if effective is not None:
+                extras["effective_effort"] = effective
+            _history.record("dispatched", t, tier=t["tier"], **_runner.route_fields(route),
+                            **_runner.effort_fields(route), base=base, branch=branch, worktree=wt,
+                            companions=[c["name"] for c, _ in pubs], **extras)
+
+    verdict, why, info = _run_worker(t, wt, args, agents, settings, prompt, resume, rnd, fresh_prompt=fresh,
+                                    route=route, on_launch=on_launch)
     info["seconds"] = round(time.monotonic() - start, 1)
-    metrics = {key: info[key] for key in ("model", "effort", "session", "cost", "fresh_because") if key in info}
+    metrics = {key: info[key] for key in ("model", "effort", "requested_effort", "effective_effort",
+                                         "session", "cost", "fresh_because") if key in info}
     if info["cli"] == "claude":
         metrics.update(session=info.get("session"), cost=info.get("cost", 0))
     _history.record("worker_end", t, tier=t["tier"], verdict=verdict, reason=why, cli=info["cli"],
@@ -491,18 +513,21 @@ def call_log(folder, tid, suffix, route):
     return path
 
 
-def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, logs=None, *, fresh_prompt=None):
+def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, logs=None, *, fresh_prompt=None,
+                route=None, on_launch=None):
     # A fix round's log is <ID>-<time>-fix<N>.json: `stats` counts its cost, not another run.
     suffix = f"-fix{rnd}" if rnd and rnd > 1 else ("-" + t["tier"] if t.get("escalated") else "")
     logs = logs or _config.RUNS  # an epic's resolver logs apart (resolve_dir()), as breakdowns do
     logs.mkdir(parents=True, exist_ok=True)
-    route = worker_route(t["tier"], agents)
+    route = route or worker_route(t["tier"], agents)
     log = call_log(logs, t["id"], suffix, route)
     result = _runner.agent("worker", prompt, wt, args.timeout * 60, log, agents=agents, name=f"task-{t['tier']}",
                            permission=args.permission_mode, settings=settings, resume=resume,
                            budget=_budget.call_budget(args) if route.cli == "claude" else None,
-                           route=route, cap_settings=_budget.cap_settings(args), fresh_prompt=fresh_prompt)
-    info = {"log": log.relative_to(_config.HOME), **_runner.route_fields(route), **(result.metadata or {})}
+                           route=route, cap_settings=_budget.cap_settings(args), fresh_prompt=fresh_prompt,
+                           on_launch=on_launch)
+    info = {"log": log.relative_to(_config.HOME), **_runner.route_fields(route), **_runner.effort_fields(route),
+            **(result.metadata or {})}
     if result.fresh_because:
         info["fresh_because"] = result.fresh_because
     if not (result.invalid or result.killed):

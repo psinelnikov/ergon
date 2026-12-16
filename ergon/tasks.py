@@ -993,6 +993,8 @@ def _digest_fields(t):
     follow_ups = delegated(t)  # T-486: only when set, so a brief without one keeps its digest
     if follow_ups:
         doc["follow_ups"] = follow_ups
+    if t.get("effort"):
+        doc["effort"] = t["effort"]
     return doc
 
 

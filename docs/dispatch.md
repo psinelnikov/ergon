@@ -45,6 +45,36 @@ Dispatch retries Codex connection failures with bounded backoff. A usage-limit r
 the affected call until the reported reset or a fallback retry time. Calls on healthy providers
 can continue. A parked review keeps its assigned provider and model.
 
+### Codex worker effort
+
+```toml
+[tiers.easy]
+cli = "codex"
+model = "gpt-6.2-sol"
+effort = "low"
+```
+
+The task's `effort:` wins over the active tier's `effort`. If neither is set, dispatch leaves the level to Codex.
+An explicit level requires a model with versioned evidence. Unfamiliar models can use the provider default.
+Codex checks the effective configuration before launch and the recorded turn after launch.
+
+| Model in Codex CLI 0.177.4 | Levels |
+| --- | --- |
+| `gpt-6.2-sol` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
+| `gpt-5.5` | `low`, `medium`, `high`, `xhigh` |
+
+These levels come from the [T-739 catalog fixture](../tests/fixtures/codex/models.json).
+The [session fixture](../tests/fixtures/codex/session.json) records `low` on fresh and resumed turns.
+Model access depends on your account.
+Refresh the evidence with `codex --version` and `codex debug models --bundled`.
+Verify the settings probe and recorded effort on fresh and resumed turns before updating the table in `ergon/runner.py`.
+
+Both CLIs reuse the effort on compatible fixes and resumes.
+Dispatch starts a fresh session and records a reason if the effort changes or the previous effort cannot be verified.
+An escalation uses the new tier's effort unless the task provides a level.
+Review and helper calls own their settings.
+See the [Claude Code worker effort example](configuration.md#claude-code-worker-effort) for Claude Code levels.
+
 ### Snapshot reviews
 
 The reviewer receives the brief, full diffs, and collected text evidence in one request.

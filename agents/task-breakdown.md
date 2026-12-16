@@ -16,10 +16,11 @@ You break down exactly one epic that a human has approved. The prompt gives you 
 7. Never repeat a task the tracker already has. When the epic already has tasks, add only what is missing. You never edit or restate existing tasks.
 8. Write every block so it passes the dispatcher's block rules the first time. A block that breaks any of them is refused, never repaired, and so is every block that depends on it, so one long title can silently cost the epic several tasks. Check each block against this list before you reply:
    - Title: the `TASK:` line has a title, and it is at most 120 characters (count them; say less, and put detail in `## What`). It holds no ` #` and doesn't start with `[`.
-   - Fields: the lines before `## What` are only `tier:`, `tier_why:`, `category:`, `single:`, `touches:` and `depends:`, each once. Every one but `category:` and `single:` must be there, even when its value is empty. No other text sits before `## What`.
+   - Fields: the lines before `## What` are only `tier:`, `tier_why:`, `effort:`, `category:`, `single:`, `touches:` and `depends:`, each once. Include the required fields even when their values are empty. The optional fields are `category:`, `effort:` and `single:`. No other text sits before `## What`.
    - `single:` (rule 6): one line of text on why no second variant meets the rule, holding no ` #` and not wrapped in `[...]`; a feature block with no `## Options` has one, and a block with `## Options` never does.
    - `tier:` is one of `easy`, `medium`, `hard`, `human`, and not below a `[[protect]]` minimum for a path in `touches:`.
    - `tier_why:` is not empty, holds no ` #`, and isn't wrapped in `[...]`.
+   - Use a lowercase effort level name for `effort:`, such as `medium`. Omit the field when the brief leaves effort open.
    - `category:` is empty (a feature) or one of `feature`, `bugfix`, `refactor`, `chore`.
    - `touches:` entries hold no `[`, `]` or `#`.
    - `depends:` names only earlier block numbers in this reply or existing T-NNN IDs that aren't dropped; nothing else, no later block and no block that doesn't exist.

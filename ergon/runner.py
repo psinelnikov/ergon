@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
 
@@ -29,6 +29,8 @@ DEFAULT_MODELS = {"easy": "haiku", "medium": "sonnet", "hard": "opus"}
 class Route:
     cli: str
     model: Optional[str]
+    effort: Optional[str] = None
+    effort_source: Optional[str] = None
 
 
 def resolve(tier, *, model=None, fallback=None):
@@ -48,6 +50,123 @@ def available():
 
 def route_fields(route):
     return {"cli": route.cli, **({"model": route.model} if route.model else {})}
+
+
+def worker_effort(route, task, tier):
+    """Choose the worker level once. Reviews and helpers only resolve CLI and model."""
+    tier = _config.difficulty(tier)
+    if task.get("effort"):
+        return replace(route, effort=task["effort"], effort_source=f"{task['id']} effort")
+    value = _config.TIER_SETTINGS.get(tier, {}).get("effort")
+    return replace(route, effort=value, effort_source=f"[tiers.{tier}].effort") if value is not None else route
+
+
+def effort_fields(route):
+    return {"requested_effort": route.effort} if route.effort is not None else {}
+
+
+# Keep the evidence and update instructions in docs/configuration.md.
+CLAUDE_EFFORT_VERSION = "2.1.348 (Claude Code)"
+CLAUDE_LEVELS = ("low", "medium", "high", "xhigh", "max")
+CLAUDE_ALIASES = {name: f"claude-{name}-5-5" for name in ("opus", "sonnet", "haiku")}
+CLAUDE_EFFORT = {
+    **dict.fromkeys((*CLAUDE_ALIASES.values(), "claude-opus-5", "claude-sonnet-5",
+                     "claude-opus-4-8", "claude-opus-4-7"), CLAUDE_LEVELS),
+    **dict.fromkeys(("claude-opus-4-6", "claude-sonnet-4-6"), ("low", "medium", "high", "max")),
+}
+# T-739 captured these entries from codex debug models --bundled at 0.177.4.
+CODEX_EFFORT_VERSION = "codex-cli 0.177.4"
+CODEX_EFFORT = {
+    "gpt-6.2-sol": ("low", "medium", "high", "xhigh", "max", "ultra"),
+    "gpt-5.5": ("low", "medium", "high", "xhigh"),
+}
+
+
+class EffortError(ValueError):
+    pass
+
+
+def _effort_error(route, why):
+    return EffortError(f"{route.effort_source} requests {route.effort!r} for CLI {route.cli}, "
+                       f"model {route.model or '(provider default)'}: {why}")
+
+
+def _check_level(route, levels):
+    if levels is None:
+        raise _effort_error(route, "effort support is unknown for this model")
+    values = ", ".join(levels)
+    if route.effort not in levels:
+        raise _effort_error(route, f"supported values are {values}")
+    return values
+
+
+def _claude_effort_args(route, cwd, command, resume):
+    model = CLAUDE_ALIASES.get(route.model, route.model)
+    values = _check_level(route, CLAUDE_EFFORT.get(model))
+    try:
+        version = subprocess.run(["claude", "--version"], cwd=cwd, capture_output=True,
+                                 text=True, check=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        raise _effort_error(route, "cannot verify the Claude Code version") from None
+    if version != CLAUDE_EFFORT_VERSION:
+        raise _effort_error(route, f"effort support is unknown on {version!r}. Evidence covers {CLAUDE_EFFORT_VERSION}")
+    override = os.environ.get("CLAUDE_CODE_EFFORT_LEVEL")
+    if override is not None and override != route.effort:
+        raise _effort_error(route, f"CLAUDE_CODE_EFFORT_LEVEL overrides the selection. Supported values are {values}")
+
+    # Pin aliases and query settings without sending a user message or enabling tools.
+    flags = ["--model", model, "--effort", route.effort]
+    probe = [*command, *flags, "--strict-mcp-config", "--tools", "", "--no-session-persistence",
+             "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+    if resume:
+        probe += ["--resume", resume]
+    requests = "".join(json.dumps({"type": "control_request", "request_id": name,
+                                   "request": {"subtype": name}}) + "\n"
+                       for name in ("initialize", "get_settings"))
+    try:
+        out = subprocess.run(probe, cwd=cwd, input=requests, capture_output=True,
+                             text=True, check=True, timeout=15).stdout
+        replies = [json.loads(line).get("response", {}) for line in out.splitlines()]
+        settings = next(reply["response"] for reply in replies
+                        if reply.get("request_id") == "get_settings" and reply.get("subtype") == "success")
+        applied = settings["applied"]
+        effective = settings.get("effective") or {}
+        env = effective.get("env") or {}
+        if not isinstance(applied, dict) or not isinstance(env, dict):
+            raise ValueError("invalid settings response")
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError, KeyError, StopIteration):
+        raise _effort_error(route, f"Claude Code could not verify applied settings. Supported values are {values}") from None
+    if settings.get("served_settings_state") not in ("ineligible", "loaded"):
+        raise _effort_error(route, f"Claude Code could not verify managed settings. Supported values are {values}")
+    if any(source.get("CLAUDE_CODE_DISABLE_THINKING") == "1" or source.get("MAX_THINKING_TOKENS") == "0"
+           for source in (os.environ, env)) or effective.get("alwaysThinkingEnabled") is False:
+        raise _effort_error(route, f"Claude Code thinking is disabled. Supported values are {values}")
+    if effective.get("fallbackModel"):
+        raise _effort_error(route, f"cannot verify effort on a configured fallback model. Supported values are {values}")
+    if (applied.get("apiProvider"), applied.get("model"), applied.get("effort")) != ("firstParty", model, route.effort):
+        raise _effort_error(route, f"Claude Code applied different model or effort settings. Supported values are {values}")
+    return flags
+
+
+def _codex_effort_args(route):
+    _check_level(route, CODEX_EFFORT.get(route.model))
+    if _codex_worker.VERSION != CODEX_EFFORT_VERSION:
+        raise _effort_error(route, f"effort support is unknown for {_codex_worker.VERSION}")
+    return ["-c", f"model_reasoning_effort={json.dumps(route.effort)}"]
+
+
+def resume_effort_problem(route, previous, context=None):
+    """Keep legacy Claude resumes when neither launch selected effort."""
+    requested = previous.get("requested_effort") if previous else None
+    if requested != route.effort:
+        return "the worker effort setting changed"
+    if route.effort is not None:
+        effective = context.get("effort") if context is not None else previous.get("effective_effort")
+        if effective != route.effort:
+            return "the worker's effective effort cannot be verified"
+        if route.cli == "claude" and previous.get("model") != route.model:
+            return "the Claude Code worker model setting changed"
+    return None
 
 
 def codex_home(cwd):
@@ -386,14 +505,15 @@ def _codex_worker_result(out, err, resume):
     return Result(text=final, session=session)
 
 
-def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fresh_prompt):
+def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fresh_prompt, on_launch):
     from . import worker as _worker
     from . import gitops as _gitops
 
     cwd = Path(cwd).resolve()
-    home = codex_home(cwd)
     fallback = None
     try:
+        effort_args = _codex_effort_args(route) if route.effort is not None else []
+        home = codex_home(cwd)
         if resume and str(uuid.UUID(resume)) != resume:
             raise _codex_worker.PolicyError("the Codex resume ID must be a thread UUID")
         git_dirs = []
@@ -406,12 +526,16 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
                 raise _codex_worker.PolicyError("the worktree does not belong to its configured repository")
             git_dirs.append((common, _gitops.git("rev-parse", "--absolute-git-dir", cwd=checkout)))
         binary, env = _codex_worker.prepare(home, cwd, _worker.worker_sandbox(), git_dirs)
+        if effort_args:
+            _codex_worker.check_effort(binary, cwd, env, route.model, route.effort, effort_args)
         cmd = [binary, "exec", "--json", "--strict-config", "--ignore-rules", "-C", str(cwd)]
         model = route.model
         policy_hash = _codex_worker.policy_hash(home)
         if resume:
             context = _codex_worker.session_context(home, cwd, resume)
-            if not context or context["policy_hash"] != policy_hash or context["configured_model"] != model:
+            if (not context or context["policy_hash"] != policy_hash or context["configured_model"] != model
+                    or context.get("requested_effort") != route.effort
+                    or (effort_args and context.get("effort") != route.effort)):
                 fallback = "the Codex session no longer matches the worker settings"
                 if fresh_prompt is None:
                     raise _codex_worker.PolicyError(fallback)
@@ -420,12 +544,18 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
                 model = context["model"]
         if model:
             cmd.extend(["--model", model])
+        cmd.extend(effort_args)
         if resume:
             cmd.extend(["resume", resume])
         text = ("Tracker state is read-only. Send FOUND and QUESTION lines to the dispatcher.\n\n"
                 + instructions + "\n\n" + prompt)
+        if on_launch:
+            on_launch(route.effort, fallback)
         out, err = run_proc([*cmd, "--", text], cwd, timeout, isolated_env=env)
     except (_codex_worker.PolicyError, _gitops.GitError, OSError, ValueError) as error:
+        if route.effort is not None and not isinstance(error, EffortError):
+            values = ", ".join(CODEX_EFFORT[route.model])
+            error = _effort_error(route, f"cannot verify the launch ({error}). Supported values are {values}")
         reason = f'cli = "codex" worker launch refused: {error}'
         log.write_text(json.dumps({"error": reason}))
         return Result(failure=reason, invalid=True)
@@ -436,22 +566,29 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
     result.fresh_because = fallback
     if result.session:
         try:
-            context = _codex_worker.save_session(home, cwd, result.session, route.model, policy_hash)
+            context = _codex_worker.save_session(home, cwd, result.session, route.model, policy_hash, route.effort)
         except OSError:
             context = None
         if context:
             result.metadata = {key: context[key] for key in ("model", "effort") if context.get(key)}
+            if context.get("effort"):
+                result.metadata["effective_effort"] = context["effort"]
+        if effort_args and not (result.failure or result.limited or result.offline):
+            if not context or context["effort"] != route.effort or context["model"] != route.model:
+                result.failure = str(_effort_error(route, "the Codex turn did not confirm the selected model and effort"))
+            else:
+                result.metadata["effective_effort"] = route.effort
     return result
 
 
 def agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings, budget,
-          allow=None, deny=None, resume=None, route=None, cap_settings=(), fresh_prompt=None):
+          allow=None, deny=None, resume=None, route=None, cap_settings=(), fresh_prompt=None, on_launch=None):
     """Run a named agent. Fresh and resumed workers have identical guard and sandbox settings."""
     if route is not None and route.cli != "claude":
         if route.cli == "codex" and role == "worker" and not codex_budget_failure(budget, cap_settings):
             if permission in ("auto", "never"):
                 instructions = agents.get(name, {}).get("prompt", "")
-                return _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fresh_prompt)
+                return _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fresh_prompt, on_launch)
             refusal = f'cli = "codex" cannot honor --permission-mode {permission}'
         else:
             refusal = _agent_route_failure(route, role, budget, cap_settings)
@@ -462,7 +599,23 @@ def agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings
         cmd += ["--allowedTools", ",".join(allow), "--disallowedTools", ",".join(deny)]
     cmd += ["--settings", settings]
     session = None
+    effort_args = []
+    fallback = None
     if role == "worker":
+        if route is not None and route.effort is not None:
+            try:
+                try:
+                    effort_args = _claude_effort_args(route, cwd, cmd, resume)
+                except EffortError:
+                    if not resume or fresh_prompt is None:
+                        raise
+                    effort_args = _claude_effort_args(route, cwd, cmd, None)
+                    resume, prompt = None, fresh_prompt
+                    fallback = "Claude Code could not verify the selected effort on the saved session"
+            except EffortError as error:
+                log.write_text(json.dumps({"error": str(error)}))
+                return Result(failure=str(error), invalid=True)
+            cmd += effort_args
         # Never load MCP servers from the user or project into a worker.
         cmd.append("--strict-mcp-config")
         session = resume or str(uuid.uuid4())
@@ -471,6 +624,8 @@ def agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings
         cmd += ["--resume" if resume else "--session-id", session]
     _budget(cmd, budget)
     try:
+        if on_launch:
+            on_launch(route.effort, fallback)
         out, err = run_proc(cmd + [prompt], cwd, timeout)
     except OSError as error:
         reason = f"could not launch claude: {error.strerror or error}"
@@ -495,6 +650,9 @@ def agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings
         return Result(failure=why, invalid=True)
     result = _result(data, role)
     result.transcript = transcript
+    result.fresh_because = fallback
+    if effort_args:
+        result.metadata = {"effort": route.effort, "effective_effort": route.effort}
     return result
 
 

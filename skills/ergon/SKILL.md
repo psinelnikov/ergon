@@ -34,7 +34,7 @@ should outlive your machine goes in a commit message, not in a task file.
 orphan state branch (`ergon-state`) that a team keeps in step with `ergon sync`. **Never run `ergon
 sync`, and never push**; don't cite a `proposed` task's ID anywhere durable (sync can renumber it).
 With `[shared]` or `[signing]`, approvals are SSH-signed over the brief's digest, which covers the
-title, tier, touches, accept, the gate-weakening fields and the whole body except `## Notes` (any
+title, tier, effort when set, touches, accept, the gate-weakening fields and the whole body except `## Notes` (any
 section, and text above the first heading): writing `status: ready` or an `approved:` stamp yourself
 does nothing, editing an approved brief (adding a section included) un-approves it, and follow-ups
 stay `proposed`. Never touch the approvers file, `<state>/approvals/` or `[signing]`.
@@ -110,7 +110,7 @@ The full rule, every case included, is in `approval.md`. In short:
 - **Agents never write `approved:`, never set `status: ready` on a proposed task, and never work a
   task that isn't `ready`.** The guard hook (`ergon hook guard`) refuses agent edits of a task
   file's `status:`, `approved:`, `asking:`, `answered:`, `pin:` or `Chosen:` line or an
-  existing Notes line, of `touches:` or `tier:` past `proposed` (a re-plan: a worker ends `RESULT: blocked — re-plan: <why>`), shell
+  existing Notes line, of `touches:`, `tier:` or `effort:` past `proposed` (a re-plan: a worker ends `RESULT: blocked — re-plan: <why>`), shell
   writes to task files, writes to `<state>/runs/`, git commands that repoint the `[shared]` remote
   or the trunk's remote (`branch.<trunk>.remote` / `merge`; `git remote set-url`, `git branch -u`, `git push -u`, `git config`, `-c`; in `approval.md`), and
   `approve`/`reject`/`close`/`accept`/`answer`/`pin`/`choose`/`review -i`. Its Stop hook runs

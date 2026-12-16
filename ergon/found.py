@@ -119,7 +119,7 @@ def parse_found(text):
                 cur = {}
                 out.append((_worker.md_trim(m[1]), _worker.md_trim(m[2]), cur))
             continue
-        m = re.match(r"^\W*(TOUCHES|DONE WHEN|TIER|CATEGORY|OPTIONS|SINGLE|CRUX|OPTION-FIELD|OPTION):\s*(.*?)\s*$", line)
+        m = re.match(r"^\W*(TOUCHES|DONE WHEN|TIER|EFFORT|CATEGORY|OPTIONS|SINGLE|CRUX|OPTION-FIELD|OPTION):\s*(.*?)\s*$", line)
         if not m:
             if line.strip():
                 cur = None
@@ -142,6 +142,9 @@ def parse_found(text):
             cur.setdefault("lens", []).append(parse_lens_option(val))
         elif m[1] == "OPTION-FIELD":
             found_field(cur, val)
+        elif m[1] == "EFFORT":
+            if _config.effort_level(val):
+                cur.setdefault("effort", val)
         elif m[1] == "CATEGORY":
             if "category" not in cur and val.lower() in FOUND_CATEGORIES:
                 cur["category"] = val.lower()
@@ -438,6 +441,8 @@ def file_found(t, found, epics, vouch=True):
                 "tier_why": (extra.get("tier_why") or "") if sized else
                 f"tier of the task that found it ({t['id']}); size it before approving",
                 "_path": _tasks.task_home(t, epics) / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
+        if extra.get("effort"):
+            meta["effort"] = extra["effort"]
         if single:
             meta[_tasks.SINGLE_KEY] = single
         # T-498: a feature (CATEGORY feature or none) gets follow_ups_default; decide_inheritance below

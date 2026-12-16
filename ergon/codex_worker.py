@@ -89,7 +89,7 @@ def policy(home, cwd, sandbox, git_dirs):
     return "\n".join(config) + "\n", hooks
 
 
-def _inspect(binary, cwd, env):
+def _inspect(binary, cwd, env, args=()):
     """Read the effective configuration and hooks without starting a model turn."""
     requests = (
         {"id": 1, "method": "initialize", "params": {
@@ -99,7 +99,7 @@ def _inspect(binary, cwd, env):
         {"id": 3, "method": "hooks/list", "params": {"cwds": [str(cwd)]}},
     )
     results = []
-    with subprocess.Popen([binary, "app-server"], cwd=cwd, env=env, bufsize=0,
+    with subprocess.Popen([binary, *args, "app-server"], cwd=cwd, env=env, bufsize=0,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as server:
         buffer = b""
         try:
@@ -128,6 +128,16 @@ def _inspect(binary, cwd, env):
         finally:
             server.kill()
     return results[1]["config"], results[2]
+
+
+def check_effort(binary, cwd, env, model, effort, effort_args):
+    """Confirm the launch overrides in the same isolated Codex configuration."""
+    try:
+        active, _ = _inspect(binary, cwd, env, ["-c", f"model={_quote(model)}", *effort_args])
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        raise PolicyError("Codex could not report the effective model and effort") from None
+    if active.get("model") != model or active.get("model_reasoning_effort") != effort:
+        raise PolicyError("Codex configuration overrides the selected model or model_reasoning_effort")
 
 
 def _check_settings(active, config):
@@ -264,10 +274,10 @@ def session_context(home, cwd, session):
     return None
 
 
-def save_session(home, cwd, session, configured_model, fingerprint):
+def save_session(home, cwd, session, configured_model, fingerprint, requested_effort=None):
     context = _turn_context(home, cwd, session)
     if context is None:
         return None
-    context.update(configured_model=configured_model, policy_hash=fingerprint)
+    context.update(configured_model=configured_model, policy_hash=fingerprint, requested_effort=requested_effort)
     (home / f"{session}.json").write_text(json.dumps(context))
     return context
