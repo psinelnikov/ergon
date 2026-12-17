@@ -158,8 +158,10 @@ def resolve_epic(e, args, info=None):
         raise SystemExit(f"{eid} not merged: interrupted. {put_back(wt, branch, old)}")
     seconds = round(time.monotonic() - start, 1)
     _history.record("worker_end", e, tier=EPIC_AGENT_TIER, verdict=verdict, reason=why, session=finfo.get("session"),
-                    cost=finfo.get("cost", 0), seconds=seconds, log=finfo.get("log"), after="conflict")
+                    cost=finfo.get("cost"), seconds=seconds, log=finfo.get("log"), after="conflict",
+                    cli=finfo.get("cli"), model=finfo.get("model"))
     info["cost"] = info.get("cost", 0) + finfo.get("cost", 0)
+    info.update(offline=finfo.get("offline"), limited=finfo.get("limited"))
     failed = None
     if verdict == "asking":
         failed = "the resolver asked instead of merging: " + "; ".join(q for q, _ in finfo.get("questions") or [])
@@ -263,6 +265,7 @@ def gate_epic(e, args, info=None, agent=False):
                         cost=finfo.get("cost", 0), seconds=round(time.monotonic() - start, 1), log=finfo.get("log"),
                         after="gate")
         info["cost"] = info.get("cost", 0) + finfo.get("cost", 0)
+        info.update(offline=finfo.get("offline"), limited=finfo.get("limited"))
         if verdict != "done":
             failed = f"the fix worker ended {verdict}: {why}; the gates were red: {failed}"
             break
@@ -290,8 +293,6 @@ def finish_resolve(args):
     if not _gitops.epic_complete(args.id, _tasks.load(_config.ITEMS)):
         raise SystemExit(f"{args.id} still has open tasks")
     resolve = bool(getattr(args, "resolve", False))
-    if resolve and not _runner.available():
-        raise SystemExit("no `claude` on PATH")
     args.permission_mode = getattr(args, "permission_mode", None) or "auto"
     if resolve:
         ok, why = resolve_epic(e, args)

@@ -465,20 +465,20 @@ def journal_inputs(eid, tasks, epics, rows):
     return "\n".join(out)
 
 
-def journal_entry(eid, model=None, budget=None):
-    """Ask claude for epic `eid`'s journal entry and write it. Returns the path; raises GitError."""
+def journal_entry(eid, model=None, budget=None, *, cap_settings=()):
+    """Write the medium-tier helper's journal entry for an epic. Return its path."""
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
     if eid not in epics:
         raise GitError(f"no such epic: {eid}")
-    if model is None:
-        model = _runner.resolve("medium").model
+    route = _runner.resolve("medium", model=model)
+    model = route.model
     prompt = JOURNAL_PROMPT.format(inputs=journal_inputs(eid, tasks, epics, _history.read()))
-    result = _runner.helper(prompt, model, budget, JOURNAL_TIMEOUT)
+    result = _runner.helper(prompt, route, budget, JOURNAL_TIMEOUT, cap_settings=cap_settings)
     if result.failure:
         raise GitError(result.failure)
     body = result.text.strip()
     if not body:
-        raise GitError("claude's reply was empty")
+        raise GitError("the journal reply was empty")
     out = {"generated": _history.now(), "model": model, "cost": result.cost, "epic": eid, "body": body}
     folder = journal_dir()
     folder.mkdir(parents=True, exist_ok=True)
@@ -493,7 +493,7 @@ def journal_entry(eid, model=None, budget=None):
     return path
 
 
-def flush_journals(budget=None):
+def flush_journals(budget=None, *, cap_settings=()):
     """Write the entries of epics finished by this command, unless `journal = false`, each call
     capped at `budget` USD when given. Call it with no lock held. A failure prints one warning and
     never fails the command."""
@@ -502,7 +502,7 @@ def flush_journals(budget=None):
         return
     for eid in queue:
         try:
-            path = journal_entry(eid, budget=budget)
+            path = journal_entry(eid, budget=budget, cap_settings=cap_settings)
             print(f"{eid} journal entry: {path.relative_to(_config.HOME)}")
         except GitError as err:
             print(f"warning: no journal entry for {eid}: {err}", file=sys.stderr)

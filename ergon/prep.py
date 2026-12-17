@@ -16,6 +16,7 @@ arch and diagram write files under <state>/runs.
 """
 import sys
 
+from . import budget as _budget
 from . import config as _config
 from . import history as _history
 from . import runner as _runner
@@ -52,13 +53,12 @@ def due():
     return {s: (list(fns[s][0]()) if s in _config.PREP else None) for s in STEPS}
 
 
-def run(model=None, budget=None, cap=None):
+def run(model=None, budget=None, cap=None, *, allowed=None, cap_settings=()):
     """Run each step that is on and has something stale, in order. Every call is capped at
     `budget`; once `cap` (USD, the whole run) is spent no new step starts, and a step's calls are
     capped at what is left. Returns {steps: {step: its run's info}, skipped: {step: why}, cost,
     warnings: [..]}. A step's failure is a warning; the next step still runs."""
-    if model is None:
-        model = _runner.resolve("medium").model
+    medium = _runner.resolve("medium", model=model)
     fns = functions()
     out = {"steps": {}, "skipped": {}, "cost": 0.0, "warnings": []}
     try:
@@ -69,6 +69,10 @@ def run(model=None, budget=None, cap=None):
             if not fns[s][0]():
                 out["skipped"][s] = "nothing stale"
                 continue
+            route = _runner.resolve("easy", model=model) if s == "restate" else medium
+            if allowed and not allowed(route):
+                out["skipped"][s] = "waiting for the provider"
+                continue
             left = None if cap is None else cap - out["cost"]
             if left is not None and left <= 0:
                 out["skipped"][s] = f"the ${cap:.2f} cap is spent"
@@ -76,7 +80,13 @@ def run(model=None, budget=None, cap=None):
             call_budget = left if budget is None else budget if left is None else min(budget, left)
             print(f"ergon prep: {s}", flush=True)
             try:
-                info = fns[s][1](model, call_budget)
+                if route.cli == "codex":
+                    names = cap_settings or (("--budget-total",) if cap is not None else ())
+                    refusal = _runner.codex_budget_failure(call_budget, names)
+                    if refusal:
+                        raise SystemExit(f"ergon {s}: {refusal}")
+                step_model = medium.model if medium.cli == route.cli == "claude" else route.model
+                info = fns[s][1](step_model, call_budget)
             except SystemExit as err:  # a step's own refusal: a warning, the next step still runs
                 info = {"ran": [], "wrote": {}, "cost": 0, "warning": str(err)}
             out["steps"][s] = info
@@ -85,7 +95,7 @@ def run(model=None, budget=None, cap=None):
                 out["warnings"].append(info["warning"])
     finally:
         if out["steps"]:
-            _history.record("prepped", None, model=model, cost=round(out["cost"], 6),
+            _history.record("prepped", None, model=medium.model, cost=round(out["cost"], 6),
                             steps={s: round(i.get("cost") or 0, 6) for s, i in out["steps"].items()})
     return out
 
@@ -101,7 +111,8 @@ def prep(args):
         if not any(plan.values()):
             print("ergon prep: nothing is stale; no call would be made")
         else:
-            print(f"ergon prep --dry-run: would ask {args.model}, in this order:")
+            model = _runner.resolve("medium", model=args.model).model
+            print(f"ergon prep --dry-run: would ask {model}, in this order:")
         for s, ids in plan.items():
             say = ("off (left out of prep in .ergon.toml)" if ids is None
                    else f"would run on {len(ids)}: {' '.join(ids)}" if ids else "nothing stale")
@@ -110,7 +121,7 @@ def prep(args):
     if not any(plan.values()):
         print("ergon prep: nothing is stale; no call made")
         return
-    got = run(args.model, args.budget, args.budget_total)
+    got = run(args.model, args.budget, args.budget_total, cap_settings=_budget.cap_settings(args))
     print("ergon prep:")
     for s in STEPS:
         if s in got["steps"]:

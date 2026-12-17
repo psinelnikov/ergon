@@ -2,6 +2,22 @@
 
 The workflow guide on this: [`SKILL.md`](../skills/ergon/SKILL.md), [`concepts.md`](../skills/ergon/concepts.md), [`serve.md`](../skills/ergon/serve.md).
 
+## Helper CLI selection
+
+Helpers use the configured `cli` and `model` for their difficulty tier. Claude is the default CLI. A command's `--model` flag overrides the model.
+
+- The easy tier runs restate, epic questions and intent checks.
+- The medium tier runs fill, grade, tag, quiz, mock, arch, diagram, learn, narrow and journal.
+- The hard tier runs breakdown, diagnose and the `finish --resolve` worker.
+
+Codex project readers require verified read-only access. The conflict resolver uses the worker protections. Ergon refuses a launch if it cannot verify the required protections.
+
+Text-only helpers use the ChatGPT sign-in for Codex CLI 0.178.0 on macOS arm64. Set the tier model to `gpt-6.2-sol`. Ergon disables tools and runs the call in an empty, read-only folder.
+
+Project readers and the conflict resolver use the Codex worker adapter, which requires Codex CLI 0.177.4 on macOS arm64.
+
+Codex calls refuse spending caps before launch. Claude plan measurements apply to Claude calls. Dispatch can retry a Codex outage without a Claude plan measurement.
+
 - A task is one change or one human action that can land on its own. An epic is a goal that takes several tasks that should land together (see [Epic or task?](../skills/ergon/SKILL.md#epic-or-task)).
 - `ergon new task` warns about likely duplicates. After the filed path, it prints `possible duplicate: T-NNN <title>` for each open task that passes two checks. Open means any status but `done` and `dropped`. The task is filed either way, and no model is called.
   - **Shared component:** a component of the new task's `--touches` is also in the other task's tags or `touches:`.

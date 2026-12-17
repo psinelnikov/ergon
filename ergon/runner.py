@@ -583,10 +583,41 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
     return result
 
 
+def _codex_reader(route, prompt, cwd, timeout, log=None):
+    from . import gitops as _gitops
+    from . import worker as _worker
+
+    cwd = Path(cwd).resolve()
+    try:
+        common = _gitops.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd)
+        _config.RUNS.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="codex-reader-", dir=_config.RUNS) as home:
+            binary, env = _codex_worker.prepare(home, cwd, _worker.worker_sandbox(), [(common, common)],
+                                                read_only=True)
+            cmd = [binary, "exec", "--json", "--ephemeral", "--strict-config", "--ignore-rules", "-C", str(cwd)]
+            if route.model:
+                cmd.extend(["--model", route.model])
+            out, err = run_proc([*cmd, "--", prompt], cwd, timeout, isolated_env=env)
+    except (_codex_worker.PolicyError, _gitops.GitError, OSError, ValueError) as error:
+        reason = f'cli = "codex" read-only helper launch refused: {error}'
+        if log:
+            log.write_text(json.dumps({"error": reason}))
+        return Result(failure=reason, invalid=True)
+    if log:
+        log.write_text(out)
+        if err.strip():
+            log.with_suffix(".err").write_text(err)
+    return _codex_worker_result(out, err, None)
+
+
 def agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings, budget,
           allow=None, deny=None, resume=None, route=None, cap_settings=(), fresh_prompt=None, on_launch=None):
     """Run a named agent. Fresh and resumed workers have identical guard and sandbox settings."""
     if route is not None and route.cli != "claude":
+        if (route.cli == "codex" and role in ("breakdown", "diagnose")
+                and not codex_budget_failure(budget, cap_settings)):
+            instructions = agents.get(name, {}).get("prompt", "")
+            return _codex_reader(route, instructions + "\n\n" + prompt, cwd, timeout, log)
         if route.cli == "codex" and role == "worker" and not codex_budget_failure(budget, cap_settings):
             if permission in ("auto", "never"):
                 instructions = agents.get(name, {}).get("prompt", "")
@@ -678,11 +709,13 @@ def helper(prompt, model, budget, timeout, *, read_only_in=None, question=False,
     """Run a helper for a selected route. Only supported read-only project calls get tools."""
     if isinstance(model, Route):
         if model.cli != "claude":
-            if read_only_in is not None or model.cli != "codex":
+            if model.cli != "codex":
                 return Result(failure=_agent_route_failure(model, "helper", budget, cap_settings), invalid=True)
             capped = codex_budget_failure(budget, cap_settings)
             if capped:
                 return Result(failure=capped, invalid=True)
+            if read_only_in is not None:
+                return _codex_reader(model, prompt, read_only_in, timeout)
             try:
                 return Result(text=_codex.text(prompt, model.model, timeout))
             except _codex.TextError as err:

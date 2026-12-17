@@ -2990,10 +2990,8 @@ def _suggestions(raw, about=""):
 
 
 def _claude_json(prompt):
-    """The JSON object one haiku call with no tools replies with, or None: claude missing, failing,
-    over EPIC_ASK_TIMEOUT, or a reply that isn't one. Runs in an empty folder (no project CLAUDE.md or
-    hooks) and in its own session, so a timeout ends whatever claude started too. Never reads stdin."""
-    result = _runner.helper(prompt, _runner.resolve("easy").model, None, EPIC_ASK_TIMEOUT, question=True)
+    """Return the easy-tier helper's JSON object, or None if the call fails."""
+    result = _runner.helper(prompt, _runner.resolve("easy"), None, EPIC_ASK_TIMEOUT, question=True)
     if result.failure:
         return None
     m = re.search(r"\{.*\}", result.text, re.S)

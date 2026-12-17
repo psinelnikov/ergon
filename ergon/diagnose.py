@@ -83,6 +83,7 @@ from pathlib import Path
 
 from . import breakdown as _breakdown
 from . import config as _config
+from . import budget as _budget
 from . import runner as _runner
 from . import found as _found
 from . import gitops as _gitops
@@ -633,7 +634,9 @@ def _run(t, row, args, log, info):
     before = tree_state(wt, pubs, branch)
     result = _runner.agent("diagnose", text, where, args.timeout * 60, log,
                            agents={AGENT: agent()}, name=AGENT, permission="dontAsk",
-                           allow=ALLOW, deny=DENY, settings=_worker.worker_settings(read_only=True), budget=args.budget)
+                           allow=ALLOW, deny=DENY, settings=_worker.worker_settings(read_only=True),
+                           budget=args.budget, route=_runner.resolve("hard"), cap_settings=_budget.cap_settings(args))
+    info.update(offline=result.offline, limited=result.limited)
     if result.killed or result.invalid:
         return result.failure
     info.update(cost=result.cost or 0, session=result.session)
@@ -956,8 +959,6 @@ def diagnose(args):
     why, row = refusal(t, args.id)
     if why:
         raise SystemExit(f"refused: {why}")
-    if not _runner.available():
-        raise SystemExit("no `claude` on PATH")
     _config.RUNS.mkdir(exist_ok=True)
     branch = _config.TASK_BRANCH + args.id
     where, wt, _ = places(t, branch)

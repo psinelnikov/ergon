@@ -2658,6 +2658,61 @@ class TestEpicConflict(DispatchProject):
         return [r for r in history(self.root) if r["epic"] == "E-001" and r["task"] is None
                 and r["event"] not in ("created", "approved", "status")]
 
+    def test_finish_resolve_refuses_a_cap_for_the_configured_codex_worker(self):
+        cfg = self.root / ".ergon.toml"
+        self.trunk_commit(".ergon.toml", cfg.read_text() + '\n[tiers.hard]\ncli = "codex"\n', "Codex resolver")
+        self.work_by_hand()
+        result = self.ergon("finish", "E-001", "--resolve", "--budget", "1", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Codex cannot enforce the spending cap set by --budget", result.stderr)
+        self.assertEqual(self.epic_status(), "open")
+        self.assertEqual(self.calls(), [])
+
+    def test_finish_resolve_launches_codex_as_a_protected_worker(self):
+        cfg = self.root / ".ergon.toml"
+        self.trunk_commit(".ergon.toml", cfg.read_text() + '\n[tiers.hard]\ncli = "codex"\n', "Codex resolver")
+        self.work_by_hand()
+        bindir = Path(self.tmp.name) / "bin"
+        (bindir / "claude").unlink()
+        binary = bindir / "codex"
+        binary.write_text(FAKE_SHEBANG + "\n" + r"""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+assert sys.argv[1] == "exec"
+assert "work on E-001" in sys.argv[-1]
+subprocess.run(["git", "merge", "--no-commit", "-X", "ours", "main"], check=True, capture_output=True)
+Path("shared.txt").write_text("epic\ntrunk\n")
+subprocess.run(["git", "commit", "-qam", "Merge main (E-001)"], check=True, capture_output=True)
+print(json.dumps({"type": "thread.started", "thread_id": "12345678-1234-1234-1234-123456789abc"}))
+print(json.dumps({"type": "item.completed",
+                  "item": {"type": "agent_message", "phase": "final_answer", "text": "RESULT: done"}}))
+print(json.dumps({"type": "turn.completed"}))
+""")
+        binary.chmod(0o755)
+        patch = """
+import shutil
+from pathlib import Path
+from ergon import codex_worker
+def prepare(home, cwd, sandbox, git_dirs):
+    assert "allowWrite" in sandbox["filesystem"]
+    assert all(Path(common) != Path(linked) for common, linked in git_dirs)
+    home.mkdir(parents=True, exist_ok=True)
+    settings, hooks = codex_worker.policy(home, cwd, sandbox, git_dirs)
+    (home / "config.toml").write_text(settings)
+    (home / "hooks.json").write_text(__import__("json").dumps(hooks))
+    return shutil.which("codex"), dict(os.environ)
+codex_worker.prepare = prepare
+"""
+        code = PATCHED_DISPATCH.format(root=str(ERGON.parent), patch=patch)
+        out = subprocess.run([sys.executable, "-c", code, "finish", "E-001", "--resolve"],
+                             cwd=self.root, env=self.env, text=True, capture_output=True, timeout=25)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.epic_status(), "done")
+        self.assertEqual((self.root / "shared.txt").read_text(), "epic\ntrunk\n")
+
     def test_finish_resolve_merges_the_trunk_in_and_closes_the_epic(self):
         out = self.work_by_hand()
         self.assertIn("E-001 is complete but not merged", out)

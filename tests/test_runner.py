@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ergon import budget as budget_rules
-from ergon import breakdown, codex, codex_worker, config, fill, found, gitops, review, runner, tasks, worker
+from ergon import breakdown, codex, codex_worker, config, fill, found, gitops, grade, review, runner, tasks, worker
 
 
 class TestRunner(unittest.TestCase):
@@ -141,17 +141,105 @@ class TestRunner(unittest.TestCase):
 
     def test_codex_project_calls_refuse_before_launch(self):
         route = runner.Route("codex", None)
+        sandbox = {"filesystem": {"allowWrite": [], "denyRead": [], "denyWrite": []}}
+        self.enterContext(patch.object(worker, "worker_sandbox", return_value=sandbox))
         with patch.object(config, "BUDGET_CAP", None), patch.object(runner, "run_proc") as run, \
-                patch.object(codex, "text") as request:
+                patch.object(gitops, "git", return_value=self.cwd / ".git"), \
+                patch.object(config, "RUNS", self.cwd / "runs", create=True), patch.object(codex, "text") as request, \
+                patch.object(codex_worker, "prepare", side_effect=codex_worker.PolicyError("untrusted hook")):
             result = runner.agent("reviewer", "prompt", self.cwd, 60, self.log, agents={}, name="reviewer",
                                   permission="never", settings="{}", budget=None, route=route)
             self.assertIn("read-only tool allowlist", result.failure)
             self.assertTrue(result.invalid)
             self.assertEqual(json.loads(self.log.read_text())["error"], result.failure)
             project = runner.helper("prompt", route, None, 60, read_only_in=self.cwd)
-            self.assertIn("read-only tool allowlist", project.failure)
+            self.assertIn("read-only helper launch refused: untrusted hook", project.failure)
         run.assert_not_called()
         request.assert_not_called()
+
+    def test_codex_reader_checks_the_profile_before_exec(self):
+        route = runner.Route("codex", "reader-model")
+        sandbox = {"filesystem": {"allowWrite": [], "denyRead": [], "denyWrite": []}}
+        self.enterContext(patch.object(worker, "worker_sandbox", return_value=sandbox))
+        with patch.object(config, "BUDGET_CAP", None), patch.object(config, "RUNS", self.cwd / "runs", create=True), \
+                patch.object(gitops, "git", return_value=self.cwd / ".git"), \
+                patch.object(codex_worker, "prepare", return_value=("codex", {})) as prepare, \
+                patch.object(runner, "run_proc", return_value=("", "")) as run:
+            runner.helper("read project", route, None, 60, read_only_in=self.cwd)
+        self.assertTrue(prepare.call_args.kwargs["read_only"])
+        self.assertEqual(run.call_args.args[0], [
+            "codex", "exec", "--json", "--ephemeral", "--strict-config", "--ignore-rules",
+            "-C", str(self.cwd.resolve()), "--model", "reader-model", "--", "read project",
+        ])
+
+    def test_project_helpers_launch_a_fake_codex_with_a_read_only_policy(self):
+        binary = self.cwd / "codex"
+        binary.write_text(f"#!{sys.executable}\n" + r"""
+import json
+import os
+from pathlib import Path
+import sys
+import tomllib
+
+home = Path(os.environ["CODEX_HOME"])
+settings = tomllib.loads((home / "config.toml").read_text())
+profile = settings["permissions"][settings["default_permissions"]]
+assert "write" not in profile["filesystem"].values()
+assert profile["network"]["enabled"] is False
+hook = json.loads((home / "hooks.json").read_text())["hooks"]["PreToolUse"][0]["hooks"][0]
+assert hook["command"].endswith(" --read-only") and hook["onFailure"] == "block"
+assert sys.argv[1] == "exec"
+print(json.dumps({"type": "thread.started", "thread_id": "12345678-1234-1234-1234-123456789abc"}))
+print(json.dumps({"type": "item.completed",
+                  "item": {"type": "agent_message", "phase": "final_answer", "text": sys.argv[-1]}}))
+print(json.dumps({"type": "turn.completed"}))
+""")
+        binary.chmod(0o755)
+        runs = self.cwd / "runs"
+        common = self.cwd / ".git"
+        tiers = {tier: {"cli": "codex", "model": "fixture"} for tier in ("medium", "hard")}
+
+        def prepare(home, cwd, sandbox, git_dirs, *, read_only):
+            settings, hooks = codex_worker.policy(home, cwd, sandbox, git_dirs, read_only=read_only)
+            home = Path(home)
+            (home / "config.toml").write_text(settings)
+            (home / "hooks.json").write_text(json.dumps(hooks))
+            return str(binary), {**os.environ, "CODEX_HOME": str(home)}
+
+        sandbox = {"filesystem": {"allowWrite": [], "denyRead": [], "denyWrite": []}}
+        self.enterContext(patch.object(worker, "worker_sandbox", return_value=sandbox))
+        with patch.dict(os.environ, {"PATH": str(self.cwd)}), patch.object(config, "TIER_SETTINGS", tiers), \
+                patch.object(config, "HOME", self.cwd, create=True), patch.object(config, "STATE", self.cwd / "tasks", create=True), \
+                patch.object(config, "BUDGET_CAP", None), patch.object(config, "RUNS", runs, create=True), \
+                patch.object(gitops, "git", return_value=common), patch.object(codex_worker, "prepare", side_effect=prepare):
+            self.assertFalse(runner.available())
+            for role in ("fill", "diagram"):
+                with self.subTest(role=role):
+                    result = grade.call(role, None, None, role, read_only_in=self.cwd)
+                    self.assertEqual(result["result"], role)
+            for role in ("breakdown", "diagnose"):
+                with self.subTest(role=role):
+                    result = runner.agent(role, role, self.cwd, 60, self.log, agents={}, name=role,
+                                          permission="dontAsk", settings="{}", budget=None, route=runner.resolve("hard"))
+                    self.assertEqual(result.text.strip(), role, result.failure)
+
+    def test_codex_reader_profile_grants_no_writes(self):
+        project = self.cwd / "project"
+        home = self.cwd / "settings"
+        common = project / ".git"
+        sandbox = {"filesystem": {"allowWrite": [str(project)], "denyWrite": [], "denyRead": []}}
+        with patch.object(config, "HOME", project, create=True), \
+                patch.object(config, "STATE", project / "tasks", create=True):
+            declared, hooks = codex_worker.policy(home, project, sandbox, [(common, common)], read_only=True)
+        active = tomllib.loads(declared)
+        codex_worker._check_settings(active, declared)
+        profile = active["permissions"][codex_worker.PROFILE]
+        self.assertNotIn("extends", profile)
+        self.assertNotIn("write", profile["filesystem"].values())
+        self.assertFalse(profile["network"]["enabled"])
+        hook = hooks["hooks"]["PreToolUse"][0]["hooks"][0]
+        self.assertTrue(hook["command"].endswith(" --read-only"))
+        self.assertEqual(hook["onFailure"], "block")
 
     def test_codex_worker_checks_the_policy_before_fresh_and_resumed_calls(self):
         session = "12345678-1234-1234-1234-123456789abc"
@@ -301,6 +389,54 @@ def cli_results(reply):
         subprocess.CompletedProcess([], 0, "", "Logged in using ChatGPT\n"),
         reply,
     ]
+
+
+class TestCodexHelperCLI(unittest.TestCase):
+    def test_text_helpers_launch_with_only_codex_on_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = Path(folder) / "codex"
+            binary.write_text(f"#!{sys.executable}\n" + r"""
+import json
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli 0.178.0")
+elif args == ["login", "status"]:
+    print("Logged in using ChatGPT")
+else:
+    assert args[0] == "exec"
+    assert not list(Path.cwd().iterdir())
+    assert args[args.index("-s") + 1] == "read-only"
+    assert "mcp_servers={}" in args
+    assert "shell_tool" in args and "web_search=\"disabled\"" in args
+    assert args[-2:] == ["--", "-"]
+    reply = {"prompt": sys.stdin.read()}
+    print(json.dumps({"type": "item.completed",
+                      "item": {"type": "agent_message", "text": json.dumps(reply)}}))
+    print(json.dumps({"type": "turn.completed"}))
+""")
+            binary.chmod(0o755)
+            tiers = {tier: {"cli": "codex", "model": codex.MODEL} for tier in ("easy", "medium")}
+            with patch.dict(os.environ, {"PATH": folder}), patch.object(config, "TIER_SETTINGS", tiers), \
+                    patch.object(config, "BUDGET_CAP", None), patch.object(codex.platform, "system", return_value="Darwin"), \
+                    patch.object(codex.platform, "machine", return_value="arm64"):
+                self.assertFalse(runner.available())
+                for name in ("grade", "tag", "quiz", "restate", "mock", "arch", "learn", "narrow", "intent"):
+                    with self.subTest(name=name):
+                        reply = grade.call(name, None, None, name)
+                        self.assertEqual(json.loads(reply["result"]), {"prompt": name})
+                self.assertEqual(tasks._claude_json("question"), {"prompt": "question"})
+                with patch.object(config, "ITEMS", Path(folder), create=True), \
+                        patch.object(config, "EPICS", Path(folder), create=True), \
+                        patch.object(tasks, "load", return_value={"E-001": {}}), \
+                        patch.object(gitops, "journal_dir", return_value=Path(folder)), \
+                        patch.object(gitops, "journal_inputs", return_value="journal fixture"), \
+                        patch("ergon.history.read", return_value=[]):
+                    journal = gitops.journal_entry("E-001")
+                body = json.loads(journal.read_text())["body"]
+                self.assertIn("journal fixture", json.loads(body)["prompt"])
 
 
 class TestCodexText(unittest.TestCase):

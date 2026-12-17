@@ -28,6 +28,7 @@ import re
 import secrets
 import time
 
+from . import budget as _budget
 from . import config as _config
 from . import runner as _runner
 from . import gitops as _gitops
@@ -336,12 +337,23 @@ def set_fields(text, fields):
 
 def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
     """Keep the result and cost fields that prep steps use."""
-    if who == "intent":
-        model = _runner.resolve("easy", fallback=model).model
-    result = _runner.helper(text, model, budget, timeout, read_only_in=read_only_in)
+    tier = "easy" if who in ("intent", "restate") else "medium"
+    route = _runner.resolve(tier, model=None if who == "intent" else model,
+                            fallback=model if who == "intent" else None)
+    dispatch = _budget.dispatch_args.get()
+    caps = _budget.cap_settings(dispatch)
+    if who == "intent" and dispatch is not None and route.cli == "claude":
+        budget = _budget.call_budget(dispatch)
+    result = _runner.helper(text, route, budget, timeout, read_only_in=read_only_in, cap_settings=caps)
     if result.failure:
         suffix = "" if result.failure.endswith("isn't on PATH") else "; nothing written"
-        raise SystemExit(f"ergon {who}: {result.failure}{suffix}")
+        status = ""
+        if result.offline:
+            status = "[Codex offline] "
+        elif result.limited:
+            reset = result.limited.get("resets_at")
+            status = f"[Codex limited {reset or 0}] "
+        raise SystemExit(f"ergon {who}: {status}{result.failure}{suffix}")
     return {"result": result.text, "total_cost_usd": result.cost}
 
 

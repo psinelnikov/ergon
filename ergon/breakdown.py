@@ -158,7 +158,8 @@ def breakdown_candidates(tasks, epics, apr=None):
     answered since a breakdown asked (rebreak)."""
     rows = {}
     for r in breakdown_rows():
-        rows.setdefault(r.get("epic"), []).append(r)
+        if not r.get("interrupted"):
+            rows.setdefault(r.get("epic"), []).append(r)
     have = {t.get("epic") for t in tasks.values()}
     return [e for _, e in sorted(epics.items()) if e.get("status") == "open" and e["id"] not in have
             and (e["id"] not in rows or rebreak(e, rows[e["id"]])) and not _tasks.epic_problem(e, apr)]
@@ -427,6 +428,8 @@ def run_breakdown(e, args, by="breakdown", gate=None, sync=None):
         extra["asked"] = info["asked"]
     if info.get("questions"):
         extra["questions"] = [{"text": q, "options": opts} for q, opts in info["questions"]]
+    if info.get("offline") or (info.get("limited") or {}).get("cli") == "codex":
+        extra["interrupted"] = True
     _history.record("breakdown", e, by=by, verdict=verdict, reason=why or None, cost=info["cost"],
                     seconds=info["seconds"], log=info["log"], session=info.get("session"),
                     filed=[i for i, _ in info["filed"]], refused=[f"block {n}: {w}" for n, _, w in info["refused"]],
@@ -444,7 +447,9 @@ def _run_breakdown(e, args, log, info, gate, sync):
     result = _runner.agent("breakdown", breakdown_prompt(e, tasks), _config.HOME, args.timeout * 60, log,
                            agents={BREAKDOWN_AGENT: agent}, name=BREAKDOWN_AGENT, permission="dontAsk",
                            allow=BREAKDOWN_ALLOW, deny=BREAKDOWN_DENY, settings=_worker.worker_settings(read_only=True),
-                           budget=_budget.call_budget(args))
+                           budget=_budget.call_budget(args), route=_runner.resolve("hard"),
+                           cap_settings=_budget.cap_settings(args))
+    info.update(offline=result.offline, limited=result.limited)
     if not (result.killed or result.invalid):
         info.update(cost=result.cost or 0, session=result.session)
     if result.failure:
@@ -545,8 +550,6 @@ def print_breakdown(info, indent="  "):
 
 def breakdown(args):
     """`ergon breakdown E-NNN`: break an approved open epic down now, whether or not it has tasks."""
-    if not _runner.available():
-        raise SystemExit("no `claude` on PATH")
     epics = _tasks.load(_config.EPICS)
     e = epics.get(args.id)
     if not e:
@@ -576,10 +579,11 @@ def print_limit(results, window):
         print(f"5-hour limit: {100 * window['before']:.0f}% → {100 * window['after']:.0f}% over this run"
               + (f" (+{moved} points, with anything else on your plan meanwhile)" if window["same"]
                  else " (the window reset during the run, so this run gives no rate)"))
-    if per is None:
+    claude = [row for row in results if row[3].get("cli", "claude") == "claude"]
+    if per is None or not claude:
         return
     print(f"each task's share at {per:.1f}% per $ (measured over {runs} run{'s' if runs != 1 else ''}):")
-    for t, verdict, _, info in sorted(results, key=lambda r: -r[3].get("cost", 0)):
+    for t, verdict, _, info in sorted(claude, key=lambda r: -r[3].get("cost", 0)):
         cost = info.get("cost", 0)
         print(f"  {t['id']}  {verdict:<8}{'$%.2f' % cost:>8}  ≈ {_limits.pct(cost, per):>6} of the 5-hour limit  {t['title']}")
 

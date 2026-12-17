@@ -759,8 +759,6 @@ def journal(args):
     if not todo:
         print("every epic's journal entry is newer than its last history row; --all writes them again")
         return
-    if not _runner.available():
-        raise SystemExit("ergon journal: `claude` isn't on PATH")
     failed = 0
     for eid in todo:
         print(f"ergon journal: asking {args.model} about {eid}", flush=True)
@@ -1127,7 +1125,7 @@ def main():
         raise SystemExit(f"ergon: {err}")
     if args.cmd == "init":
         return init(args)
-    if hasattr(args, "model"):
+    if hasattr(args, "model") and args.cmd != "prep":
         tier = "easy" if args.cmd == "restate" else "medium"
         args.model = _runner.resolve(tier, model=args.model).model
     _config.ITEMS.mkdir(parents=True, exist_ok=True)
@@ -1151,7 +1149,10 @@ def main():
                     if _config.JOURNAL:
                         print("journal entries not written: the spend cap is reached; `ergon journal` writes them")
                 else:
-                    _gitops.flush_journals(_budget.call_budget(args) if args.cmd == "dispatch" else None)
+                    if args.cmd == "dispatch":
+                        _gitops.flush_journals(_budget.call_budget(args), cap_settings=_budget.cap_settings(args))
+                    else:
+                        _gitops.flush_journals()
             except KeyboardInterrupt:
                 raise SystemExit(f"\nergon {args.cmd or 'board'}: interrupted while writing journal entries") from None
 

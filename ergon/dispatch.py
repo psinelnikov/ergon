@@ -506,6 +506,44 @@ def run_dispatch(args):
             return "limited", "held by the Claude usage limit"
         return None
 
+    def helper_ready(route, name):
+        if route.cli == "claude":
+            return outage is None and paused <= time.time()
+        if codex_attempts >= 4:
+            return False
+        if max(codex_retry, codex_reset) > time.time():
+            codex_waiting.add(name)
+            return False
+        return True
+
+    def helper_interrupted(info):
+        nonlocal codex_reset
+        offline = info.get("offline")
+        limit = info.get("limited")
+        if limit and limit.get("cli") == "codex":
+            reset = limit.get("resets_at")
+            if reset and reset > time.time():
+                codex_reset = max(codex_reset, reset)
+            else:
+                codex_backoff(limit["text"])
+            return True
+        if isinstance(offline, dict) and offline.get("cli") == "codex":
+            codex_backoff(offline["text"])
+            return True
+        if offline:
+            trip(offline.get("text") if isinstance(offline, dict) else offline)
+            return True
+        return False
+
+    def helper_warning(info, text):
+        if re.match(r"^ergon [a-z]+: \[Codex offline\] ", text):
+            info["offline"] = {"cli": "codex", "text": text}
+        elif match := re.match(r"^ergon [a-z]+: \[Codex limited (\d+(?:\.\d+)?)\] ", text):
+            info["limited"] = {"cli": "codex", "text": text, "resets_at": float(match[1])}
+        elif _limits.unreachable_text(text):
+            info["offline"] = text
+        return bool(info.get("offline") or info.get("limited"))
+
     def spent():
         return (sum(r[3].get("cost", 0) for r in results) + sum(b.get("cost", 0) for b in breaks)
                 + sum(x.get("cost", 0) for x in learns) + sum(x.get("cost", 0) for x in preps)
@@ -679,9 +717,11 @@ def run_dispatch(args):
 
     def slot(fn, *a):
         """Run one pool job; under budget_cap its thread's hold, its last call's limit, goes with it (T-509)."""
+        token = _budget.dispatch_args.set(args)
         try:
             return fn(*a)
         finally:
+            _budget.dispatch_args.reset(token)
             if args.holds:
                 args.holds.release()
     standing = getattr(args, "standing_role", None) == "loop"  # the loop a standing dispatch runs (T-332)
@@ -746,13 +786,16 @@ def run_dispatch(args):
             return info
         budget = held(budget)
         try:
-            info = _learn.run(model=_runner.resolve("medium").model, budget=budget, by="dispatch")
+            route = _runner.resolve("medium")
+            refusal = _runner.codex_budget_failure(budget, _budget.cap_settings(args)) if route.cli == "codex" else None
+            if refusal:
+                raise SystemExit(f"ergon learn: {refusal}")
+            info = _learn.run(model=route.model, budget=budget, by="dispatch")
         except SystemExit as err:  # the claude call failed: a warning, never a reason to stop
             info["warning"] = str(err)
             print(f"  warning: {err}", file=sys.stderr, flush=True)
-            if _limits.unreachable_text(err):  # an API outage: sent again once a probe answers (T-552)
+            if helper_warning(info, str(err)):
                 learn_asked.difference_update(sent)
-                info["offline"] = str(err)
             return info
         except Exception as err:  # noqa: BLE001 - learn never takes dispatch down
             info["warning"] = f"learn crashed: {err}"
@@ -847,14 +890,19 @@ def run_dispatch(args):
             return info
         budget = held(budget)
         try:
-            got = _diagnose.run(t, row, argparse.Namespace(budget=budget, timeout=args.timeout))
+            got = _diagnose.run(t, row, argparse.Namespace(
+                budget=budget, timeout=args.timeout, budget_total=args.budget_total,
+                budget_pct=args.budget_pct, watch=args.watch, standing_role=getattr(args, "standing_role", None),
+            ))
         except Exception as err:  # noqa: BLE001 - run() never raises; a diagnosis never takes dispatch down
             print(f"  warning: diagnose {t['id']} crashed: {err}", file=sys.stderr, flush=True)
             return info
         info.update(got, id=t["id"])
-        if not got["ok"] and _limits.unreachable_text(got.get("reason")):
+        if got.get("offline") or (got.get("limited") or {}).get("cli") == "codex" \
+                or _limits.unreachable_text(got.get("reason")):
             # an API outage, not a failed diagnosis: this run diagnoses the block again once a probe answers (T-552)
-            info["offline"] = got["reason"]
+            if not (got.get("offline") or got.get("limited")):
+                info["offline"] = got["reason"]
             with live_lock:
                 diag_asked.discard(diag_key(t["id"], row))
         if not got["ok"]:
@@ -908,7 +956,8 @@ def run_dispatch(args):
         print("  prep     " + prep_text(stale)
               + (f"  (capped at ${left:.2f} left of the cap)" if left is not None else ""), flush=True)
         try:
-            info = _prep.run(budget=args.budget, cap=left)
+            info = _prep.run(budget=args.budget, cap=left, allowed=lambda route: provider_hold({}, route) is None,
+                             cap_settings=_budget.cap_settings(args))
         except Exception as err:  # noqa: BLE001 - a step's SystemExit is already a warning in prep.run
             info["warnings"].append(f"prep crashed: {err}")
             print(f"  warning: prep crashed: {err}", file=sys.stderr, flush=True)
@@ -917,10 +966,10 @@ def run_dispatch(args):
             prep_asked.update(prep_keys())
         except Exception:  # noqa: BLE001 - the next scan reads it again
             pass
-        off = next((w for w in info["warnings"] if _limits.unreachable_text(w)), None)
-        if off:  # an API outage, not a failed step: asked again once a probe answers (T-552)
+        if any(helper_warning(info, warning) for warning in info["warnings"]):
             prep_asked.intersection_update(asked)
-            info["offline"] = off
+        waiting_steps = {step for step, why in info["skipped"].items() if why == "waiting for the provider"}
+        prep_asked.difference_update(key for key in set(prep_asked) - asked if key[0] in waiting_steps)
         wrote = {s: sorted(i.get("wrote") or {}) for s, i in info["steps"].items()}
         print("  prepped  " + ("; ".join(f"{s} wrote {' '.join(w) or 'nothing'}" for s, w in wrote.items())
                                or "nothing") + f"  ${info['cost']:.2f}", flush=True)
@@ -1539,7 +1588,7 @@ def run_dispatch(args):
         cur = _tasks.load(_config.EPICS).get(eid)  # it may have merged or reopened since the scan queued this
         if cur and cur["status"] == "open" and _gitops.epic_complete(eid, _tasks.load(_config.ITEMS)):
             finish_resolved(cur, info, live_key=f"finish {eid}")
-        return {"epic": eid, "cost": info.get("cost", 0)}
+        return {"epic": eid, **info}
 
     def one(t, base, wt, branch, pubs, answered=None, lim=None):
         up = first = why1 = None
@@ -1800,8 +1849,8 @@ def run_dispatch(args):
                     print(f"  proposed {hid}  (human, {t['id']} now depends on it)  {title}")
             break
         line.leave(t["id"])
-        if epic_conflict and outage is not None:  # T-552: its resolver would call the API; a later scan's finish job runs it
-            print(f"  outage   {epic_conflict['id']} is complete: its merge waits for a probe that reaches the API",
+        if epic_conflict and provider_hold({}, _runner.resolve("hard")):
+            print(f"  paused   {epic_conflict['id']} is complete: its merge waits for the resolver's provider",
                   flush=True)
             epic_conflict = None
         if epic_conflict:
@@ -1816,7 +1865,7 @@ def run_dispatch(args):
                 finally:
                     with flock:
                         factive.discard(eid)
-                if not ok:
+                if not ok and not (info.get("offline") or info.get("limited")):
                     fattempt[eid] = finish_sig(epic_conflict)  # the scan retries it once the world moves
         if claims:  # publish where it stopped (and what it filed) now, not at the next scan
             failed = _claims.sync_state()
@@ -2155,17 +2204,24 @@ def run_dispatch(args):
             stop_evt.set()
         known = _tasks.load(_config.ITEMS)
         selected = [(t, task_route(t, pending_row(t))) for t in eligible(known)]
+        helpers = {_runner.resolve("easy" if step == "restate" else "medium").cli
+                   for step, *_ in prep_keys()} if _config.PREP else set()
+        if to_break(known) or any(not row.get("_stage") for _, row in diagnose_due(known)) or finish_due(known):
+            helpers.add(_runner.resolve("hard").cli)
+        if learn_due():
+            helpers.add(_runner.resolve("medium").cli)
         known_claude = any(route.cli == "claude" or
                            (t["tier"] in _config.REVIEW and _runner.resolve(_review.reviewer_tier(t["tier"])).cli == "claude")
                            for t, route in selected)
-        codex_only = bool(selected) and not known_claude and all(
+        codex_only = bool(selected) and not known_claude and "claude" not in helpers and all(
             not args.escalate or _runner.resolve(_review.reviewer_tier(t["tier"])).cli == "codex"
             for t, _ in selected)
         if codex_only:
             why = _runner.codex_budget_failure(None, _budget.cap_settings(args))
             if why:
                 raise SystemExit(f"refused: {why}")
-        probing = not codex_only and _runner.available() and _limits.enabled()
+        probing = (not codex_only and (not helpers or known_claude or "claude" in helpers)
+                   and _runner.available() and _limits.enabled())
         before = _limits.probe() if probing else None
         st = pstate()
         if st:  # budget_cap: refused here if this run can't honour it, else said once at the start
@@ -2315,7 +2371,7 @@ def run_dispatch(args):
                             # here under the lock; a conflicted or stale-gated one claims the next free
                             # slot for finish_job before the queue's tasks take it. With conflict_rounds
                             # = 0 a conflicting branch is reported, not resolved (as at a task's landing).
-                            if not (capped or held_by_cap or unsynced or limit_wait or battery_wait or offline_wait):
+                            if not (capped or held_by_cap or unsynced or battery_wait):
                                 for e in finish_due(_tasks.load(_config.ITEMS)):
                                     eid = e["id"]
                                     with flock:
@@ -2330,6 +2386,8 @@ def run_dispatch(args):
                                             if isinstance(err, _gitops.ConflictError) and not _config.CONFLICT_ROUNDS:
                                                 fattempt[eid] = finish_sig(e)
                                                 print(f"  {eid} is complete but not merged: {err}")
+                                                continue
+                                            if not helper_ready(_runner.resolve("hard"), eid):
                                                 continue
                                             sig = finish_sig(e)
                                             fattempt[eid] = sig
@@ -2439,9 +2497,11 @@ def run_dispatch(args):
                                           + ("" if not args.watch else " (--watch has nothing else to launch)"
                                              if not running and len(new) == len(held_ids) else ""), flush=True)
                             # an approved epic with no tasks: break it down (a slot, not a launch)
-                            bq = [] if capped or held_by_cap or unsynced or limit_wait or battery_wait or offline_wait \
+                            bq = [] if capped or held_by_cap or unsynced or battery_wait \
                                 or len(running) >= args.jobs else \
                                 to_break(_tasks.load(_config.ITEMS))
+                            if bq and not helper_ready(_runner.resolve("hard"), "breakdown"):
+                                bq = []
                             while bq and len(running) < args.jobs:
                                 e = bq.pop(0)
                                 broken.add(e["id"])
@@ -2455,15 +2515,17 @@ def run_dispatch(args):
                                 print(f"  breakdown {e['id']}  read-only in {_config.HOME}  {e['title']}", flush=True)
                                 running[pool.submit(slot, break_down, e, mine)] = e["id"]
                             # --watch: new incidents become proposed harden tasks each scan (learn = true)
-                            if (args.watch and not capped and not held_by_cap and not unsynced and not limit_wait
-                                    and not battery_wait and not offline_wait
+                            if (args.watch and not capped and not held_by_cap and not unsynced and not battery_wait
                                     and len(running) < args.jobs
-                                    and "learn" not in running.values() and learn_due()):
+                                    and "learn" not in running.values() and learn_due()
+                                    and helper_ready(_runner.resolve("medium"), "learn")):
                                 running[pool.submit(slot, learn_job)] = "learn"
                             # T-337: each undiagnosed block (this run's or an earlier one's), a diagnosis in a slot
-                            dq = [] if capped or held_by_cap or unsynced or limit_wait or battery_wait or offline_wait \
+                            dq = [] if capped or held_by_cap or unsynced or battery_wait \
                                 or len(running) >= args.jobs \
                                 else diagnose_due(_tasks.load(_config.ITEMS))
+                            if dq and not helper_ready(_runner.resolve("hard"), "diagnose"):
+                                dq = [(t, row) for t, row in dq if row.get("_stage")]
                             while dq and len(running) < args.jobs:
                                 d, drow = dq.pop(0)
                                 diag_asked.add(diag_key(d["id"], drow))
@@ -2480,9 +2542,10 @@ def run_dispatch(args):
                                 print(f"  diagnose {d['id']}  read-only, the block of {drow.get('at')}", flush=True)
                                 running[pool.submit(slot, diagnose_job, d, drow, dmine)] = "diagnose " + d["id"]
                             # stale prep work (fill, grade, tag, quiz, restate, mock, arch, diagram): one prep job in a slot, every scan
-                            if (not capped and not held_by_cap and not unsynced and not limit_wait
-                                    and not battery_wait and not offline_wait and len(running) < args.jobs
-                                    and "prep" not in running.values() and prep_due()):
+                            if (not capped and not held_by_cap and not unsynced and not battery_wait
+                                    and len(running) < args.jobs and "prep" not in running.values() and prep_due()
+                                    and any(helper_ready(_runner.resolve("easy" if step == "restate" else "medium"),
+                                                         "prep") for step, *_ in prep_keys() - prep_asked)):
                                 running[pool.submit(slot, prep_job)] = "prep"
                         # while the usage limit holds, the next scan is at its reset — but a probe can
                         # clear it sooner (T-266), so with probes on it re-checks each interval
@@ -2540,23 +2603,25 @@ def run_dispatch(args):
                             res = f.result()
                             with live_lock:
                                 (learns if tid == "learn" else preps).append(res)
-                            if res.get("offline"):  # its call couldn't reach the API (T-552)
-                                trip(res["offline"])
+                            scan = helper_interrupted(res) or scan
                             continue
                         if tid.startswith("finish "):
                             res = f.result()
+                            interrupted = helper_interrupted(res)
                             with live_lock:
                                 finishes.append(res)
                                 live.pop(tid, None)
                             with flock:
                                 factive.discard(tid[7:])
+                                if interrupted:
+                                    fattempt.pop(tid[7:], None)
+                            scan = scan or interrupted
                             continue
                         if tid.startswith("diagnose "):
                             res = f.result()
                             with live_lock:
                                 diags.append(res)
-                            if res.get("offline"):  # it couldn't reach the API: diagnosed again after a probe answers (T-552)
-                                trip(res["offline"])
+                            helper_interrupted(res)
                             # one that ran may have put its task back to ready: a scan relaunches it. One the
                             # cap held waits for the interval's scan, so it can't resubmit every tick
                             scan = scan or bool(res.get("log"))
@@ -2565,7 +2630,9 @@ def run_dispatch(args):
                             res = f.result()
                             with live_lock:
                                 breaks.append(res)
-                            if res.get("verdict") != "done" and _limits.unreachable_text(res.get("reason")):
+                            if helper_interrupted(res):
+                                broken.discard(tid)
+                            elif res.get("verdict") != "done" and _limits.unreachable_text(res.get("reason")):
                                 broken.discard(tid)  # an API outage, not the epic's: this run tries again (T-552)
                                 trip(res["reason"])
                             scan = True
@@ -2575,6 +2642,10 @@ def run_dispatch(args):
                         with live_lock:  # the cost moves from live to results in one step
                             results.append(res)
                             live.pop(tid, None)
+                        if res[1] == "done":
+                            interrupted = helper_interrupted(res[3])
+                        else:
+                            interrupted = False
                         if res[1] == OFFLINE:  # T-552: back at ready; a scan after a probe that answers relaunches it
                             tried.discard(tid)
                             off = res[3].get("offline") or {}
@@ -2585,7 +2656,7 @@ def run_dispatch(args):
                                     trip(off.get("text") or res[2])
                         elif res[3].get("cost"):
                             backoff = 0.0  # its calls reached the API: the next outage's probes start at --interval
-                        if res[1] == "done" and res[3].get("cli") == "codex":
+                        if res[1] == "done" and not interrupted and res[3].get("cli") == "codex":
                             codex_attempts, codex_retry = 0, 0.0
                         if res[1] == "limited":
                             tried.discard(tid)  # its mark holds it until the reset; a scan after it resumes it
@@ -2617,8 +2688,8 @@ def run_dispatch(args):
         args.holds = None
         if before and (results or breaks or diags) and not _runner.KILL_ALL.is_set() and not outage:
             window = _limits.measure(before, _limits.probe(), spent())  # (in an outage it couldn't read the window)
-        if not stopped and not reloading and paused <= time.time() and not battery_wait and not outage \
-                and learn_due():
+        if (not stopped and not reloading and not battery_wait and learn_due()
+                and helper_ready(_runner.resolve("medium"), "learn")):
             # the run's incidents, as proposed harden tasks (learn = true); a slot of its own, held awake
             awake.want(True)
             try:

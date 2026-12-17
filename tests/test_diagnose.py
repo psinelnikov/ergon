@@ -70,6 +70,16 @@ class TestDiagnose(DispatchProject):
         m = re.search(r"^depends: \[(.*)\]$", self.task_file(tid).read_text(), re.M)
         return [x.strip() for x in m.group(1).split(",") if x.strip()] if m else []
 
+    def test_capped_codex_diagnose_does_not_launch_a_cli(self):
+        self.block()
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + '\n[tiers.hard]\ncli = "codex"\nmodel = "test-model"\n')
+        result = self.ergon("diagnose", "T-001", "--budget", "1", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Codex cannot enforce the spending cap set by --budget", result.stdout)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.rows("diagnosed"), [])
+
     def test_writes_the_diagnosis_once_per_block(self):
         self.block()
         wt = self.root / ".claude" / "worktrees" / "T-001"

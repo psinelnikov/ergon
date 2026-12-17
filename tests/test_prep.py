@@ -18,6 +18,19 @@ class TestPrepFunctions(PrepProject):
     stale, each run picks only that, returns {ran, wrote, cost, warning} and never raises on a
     failed claude call."""
 
+    def test_prep_refuses_capped_codex_steps_before_calls(self):
+        from unittest.mock import patch
+        from ergon import config, prep, runner
+
+        with patch.object(config, "PREP", ["fill", "grade", "restate"]), \
+                patch.object(config, "TIER_SETTINGS", {"medium": {"cli": "codex"}, "easy": {"cli": "codex"}}), \
+                patch.object(runner, "helper") as helper:
+            result, _ = self.quiet(prep.run, cap=1)
+        self.assertEqual(len(result["warnings"]), 3)
+        self.assertTrue(all("Codex cannot enforce the spending cap set by --budget-total" in warning
+                            for warning in result["warnings"]))
+        helper.assert_not_called()
+
     def test_grade_picks_only_stale_tasks(self):
         from ergon import grade as G
         self.assertEqual(G.due(), ["T-001", "T-002", "T-003", "T-004"])
@@ -327,6 +340,29 @@ class TestDispatchPrep(PrepProject):
     def prepped(self):
         from ergon import history as H
         return [r for r in H.read() if r.get("event") == "prepped"]
+
+    def test_codex_prep_recovers_without_a_claude_probe(self):
+        import json
+        from unittest.mock import patch
+        from ergon import codex, config, grade, limits
+
+        def reply(prompt, model, timeout):
+            if request.call_count == 1:
+                raise codex.TextError("connection failed", transport=True)
+            lines = prompt.split("Pairs (a vs b):\n", 1)[1].strip().splitlines()
+            pairs = [line.split(" vs ") for line in lines]
+            return json.dumps({"pairs": [{"a": a, "b": b, "winner": "a"} for a, b in pairs]})
+
+        with patch.object(config, "PREP", ["grade"]), \
+                patch.object(config, "TIER_SETTINGS", {"medium": {"cli": "codex", "model": "test-model"}}), \
+                patch.object(limits, "enabled", return_value=True), patch.object(limits, "probe") as measure, \
+                patch.object(limits, "reachable") as probe, patch.object(codex, "text", side_effect=reply) as request:
+            out = self.dispatch(fn=grade.call, budget=None)
+        self.assertEqual(request.call_count, 2, out)
+        self.assertIn("outage   Codex", out)
+        self.assertIn("grade wrote T-001 T-002 T-003 T-004", out)
+        measure.assert_not_called()
+        probe.assert_not_called()
 
     def test_a_plain_run_runs_one_prep_job_and_its_summary_shows_the_cost(self):
         out = self.dispatch(dry_run=True)

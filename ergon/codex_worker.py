@@ -37,22 +37,28 @@ def _quote(value):
     return json.dumps(str(value), ensure_ascii=False)
 
 
-def policy(home, cwd, sandbox, git_dirs):
+def policy(home, cwd, sandbox, git_dirs, *, read_only=False):
     """Return settings and a hook declaration owned by the dispatcher."""
     cwd, home = Path(cwd).resolve(), Path(home).resolve()
     project, state = _config.HOME.resolve(), _config.STATE.resolve()
     package = _config.PKG.resolve()
     command = shlex.join([sys.executable, "-I", str(package), "hook", "guard", "--harness", "codex",
                           "--worker", "--project", str(project)])
+    if read_only:
+        command += " --read-only"
     hook = {"type": "command", "command": command, "timeout": 10, "onFailure": "block"}
     hooks = {"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [hook]}]}}
     fs = sandbox["filesystem"]
-    permissions = {str(Path(p).expanduser().resolve()): "write" for p in fs["allowWrite"]}
+    permissions = ({":minimal": "read", str(cwd): "read"} if read_only else
+                   {str(Path(p).expanduser().resolve()): "write" for p in fs["allowWrite"]})
     permissions.update({str(project): "read", str(state): "read", str(home): "deny", str(package): "read"})
     for path in fs["denyWrite"]:
         permissions[str(Path(path).parent.resolve())] = "read"
     for common_dir, git_dir in git_dirs:
         common, linked = Path(common_dir).resolve(), Path(git_dir).resolve()
+        if read_only:
+            permissions[str(common)] = "read"
+            continue
         if common == linked or not linked.is_relative_to(common / "worktrees"):
             raise PolicyError("Codex workers require a linked Git worktree")
         permissions[str(common)] = "read"
@@ -77,10 +83,17 @@ def policy(home, cwd, sandbox, git_dirs):
     ]
     if cwd != project:
         config.extend([f'[projects.{_quote(cwd)}]', 'trust_level = "untrusted"'])
+    config.append(f"[permissions.{PROFILE}]")
+    if not read_only:
+        config.append('extends = ":workspace"')
     config.extend([
-        f"[permissions.{PROFILE}]", 'extends = ":workspace"',
         f"[permissions.{PROFILE}.filesystem]",
         *(f'{_quote(path)} = "{access}"' for path, access in permissions.items()),
+    ])
+    if read_only:
+        config.extend([f"[permissions.{PROFILE}.network]", "enabled = false"])
+        return "\n".join(config) + "\n", hooks
+    config.extend([
         f"[permissions.{PROFILE}.network]", "enabled = true", "allow_local_binding = true",
         "allow_upstream_proxy = false",
         f"[permissions.{PROFILE}.network.domains]",
@@ -181,7 +194,7 @@ def _expected_hook(listing, home, expected):
     return hook
 
 
-def prepare(home, cwd, sandbox, git_dirs):
+def prepare(home, cwd, sandbox, git_dirs, *, read_only=False):
     """Install and verify the policy before each fresh or resumed worker launch."""
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise PolicyError("the Codex worker sandbox is verified only on macOS arm64")
@@ -190,7 +203,7 @@ def prepare(home, cwd, sandbox, git_dirs):
         raise PolicyError("codex is not on PATH")
     binary = str(Path(binary).resolve())
     home, cwd = Path(home).resolve(), Path(cwd).resolve()
-    if not home.is_relative_to(_config.RUNS.resolve()) or home.is_relative_to(cwd):
+    if not home.is_relative_to(_config.RUNS.resolve()) or (not read_only and home.is_relative_to(cwd)):
         raise PolicyError("the Codex configuration must be in dispatcher state outside the worktree")
     env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG", "OPENAI_API_KEY", "CODEX_API_KEY")
            if key in os.environ}
@@ -203,7 +216,7 @@ def prepare(home, cwd, sandbox, git_dirs):
         if version.stdout.strip() != VERSION:
             raise PolicyError(f"the Codex worker policy requires {VERSION}")
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
-        config, hooks = policy(home, cwd, sandbox, git_dirs)
+        config, hooks = policy(home, cwd, sandbox, git_dirs, read_only=read_only)
         config_path = home / "config.toml"
         config_path.write_text(config)
         (home / "hooks.json").write_text(json.dumps(hooks))

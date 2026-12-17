@@ -1,10 +1,14 @@
 """budget_cap: dispatch's spend cap across runs (T-329)."""
 import threading
 import time
+from contextvars import ContextVar
 
 from . import config as _config
 from . import history as _history
 from . import limits as _limits
+
+
+dispatch_args = ContextVar("dispatch_args", default=None)
 
 
 # ---------- budget_cap: dispatch's spend cap across runs (T-329) ----------
