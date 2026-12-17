@@ -17,7 +17,7 @@ from . import config as _config
 from . import gates as _gates
 
 
-VERSION = "codex-cli 0.177.4"
+VERSION = "codex-cli 0.178.0"
 PROFILE = "ergon-worker"
 FEATURES = {
     "hooks": True, "network_proxy": True, "unified_exec": True, "unified_exec_tty": False,

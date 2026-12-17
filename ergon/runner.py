@@ -74,8 +74,8 @@ CLAUDE_EFFORT = {
                      "claude-opus-4-8", "claude-opus-4-7"), CLAUDE_LEVELS),
     **dict.fromkeys(("claude-opus-4-6", "claude-sonnet-4-6"), ("low", "medium", "high", "max")),
 }
-# T-739 captured these entries from codex debug models --bundled at 0.177.4.
-CODEX_EFFORT_VERSION = "codex-cli 0.177.4"
+# T-752 verified these entries with codex debug models --bundled on 0.178.0.
+CODEX_EFFORT_VERSION = "codex-cli 0.178.0"
 CODEX_EFFORT = {
     "gpt-6.2-sol": ("low", "medium", "high", "xhigh", "max", "ultra"),
     "gpt-5.5": ("low", "medium", "high", "xhigh"),
