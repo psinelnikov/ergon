@@ -1,10 +1,14 @@
 """budget_cap: dispatch's spend cap across runs (T-329)."""
 import threading
 import time
+from contextvars import ContextVar
 
 from . import config as _config
 from . import history as _history
 from . import limits as _limits
+
+
+dispatch_args = ContextVar("dispatch_args", default=None)
 
 
 # ---------- budget_cap: dispatch's spend cap across runs (T-329) ----------
@@ -172,3 +176,19 @@ def call_budget(args):
         left = max(int(left * 100) / 100, 0.01)
         b = left if b is None or left < b else b
     return b
+
+
+def cap_settings(args):
+    """Name the run caps before a provider reserves any of their allowance."""
+    names = []
+    if getattr(args, "budget_total", None) is not None:
+        names.append("--budget-total")
+    if getattr(args, "budget_pct", 100) != 100:
+        names.append("--budget-pct")
+    if getattr(args, "standing_role", None) == "loop":
+        names.append("[standing].budget")
+    elif getattr(args, "watch", False):
+        names.append("--watch")
+    if getattr(args, "budget", None) is not None:
+        names.append("--budget")
+    return names

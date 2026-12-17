@@ -70,6 +70,16 @@ class TestDiagnose(DispatchProject):
         m = re.search(r"^depends: \[(.*)\]$", self.task_file(tid).read_text(), re.M)
         return [x.strip() for x in m.group(1).split(",") if x.strip()] if m else []
 
+    def test_capped_codex_diagnose_does_not_launch_a_cli(self):
+        self.block()
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + '\n[tiers.hard]\ncli = "codex"\nmodel = "test-model"\n')
+        result = self.ergon("diagnose", "T-001", "--budget", "1", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Codex cannot enforce the spending cap set by --budget", result.stdout)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.rows("diagnosed"), [])
+
     def test_writes_the_diagnosis_once_per_block(self):
         self.block()
         wt = self.root / ".claude" / "worktrees" / "T-001"
@@ -209,15 +219,15 @@ class TestDiagnose(DispatchProject):
         self.assertEqual(self.rows("diagnosed", "T-002")[0]["next"], "none")
         self.env["FAKE_DIAGNOSE"] = DIAGNOSE_FIX
         out = self.ergon("diagnose", "T-003").stdout
-        self.assertIn("next: fix — Run the db tests against sqlite in memory (sonnet, bugfix; touches: "
+        self.assertIn("next: fix — Run the db tests against sqlite in memory (medium, bugfix; touches: "
                       "tests/test_db.py)", out)
         [row] = self.rows("diagnosed", "T-003")
         self.assertEqual(row["next"], "fix")
         self.assertEqual((row["task_block"]["title"], row["task_block"]["tier"], row["task_block"]["touches"],
                           row["task_block"]["done_when"]),
-                         ("Run the db tests against sqlite in memory", "sonnet", ["tests/test_db.py"],
+                         ("Run the db tests against sqlite in memory", "medium", ["tests/test_db.py"],
                           "- the db tests pass with no database server"))
-        self.assertIn("next: fix — Run the db tests against sqlite in memory (sonnet, bugfix)",
+        self.assertIn("next: fix — Run the db tests against sqlite in memory (medium, bugfix)",
                       self.task_file("T-003").read_text())
         # three tasks, the one human task their identical blocks share (T-613), and T-003's fix; next: none
         # filed nothing for T-001 or T-002
@@ -405,7 +415,7 @@ class TestDiagnose(DispatchProject):
         self.assertEqual(self.status("T-001"), "ready")
         n, got = self.retried_section()
         self.assertEqual(n, 1)
-        self.assertIn("  T-001  haiku   Make the thing", got)
+        self.assertIn("  T-001  easy    Make the thing", got)
         self.assertIn("waits on T-002", got)
         self.assertIn("question T-002: ", got)
         self.assertIn("act: ergon reject T-002 --reason R  (drops the question; T-001 runs at the next dispatch)", got)
@@ -667,13 +677,13 @@ exec "{shutil.which("git")}" "$@"
         self.block()
         before = self.front("T-001")
         self.env["FAKE_DIAGNOSE"] = ("DIAGNOSIS: the task needs the companion repo it doesn't touch\n"
-                                     "NEXT: replan — add acme/public to touches: and size it opus")
+                                     "NEXT: replan — add acme/public to touches: and size it hard")
         out = self.ergon("diagnose", "T-001").stdout
         self.assertIn("diagnosis next: replan — filed T-003 (human, proposed); T-001 now depends on it", out)
         text = self.task_file("T-003").read_text()
         self.assertIn("\ntier: human\n", text)
         self.assertIn("\nsource: T-001\n", text)
-        self.assertIn("## What\nadd acme/public to touches: and size it opus\n", text)
+        self.assertIn("## What\nadd acme/public to touches: and size it hard\n", text)
         self.assertEqual(self.status("T-003"), "proposed")
         self.assertEqual(self.depends("T-001"), ["T-002", "T-003"])
         self.assertEqual(self.status("T-001"), "blocked")
@@ -766,16 +776,16 @@ exec "{shutil.which("git")}" "$@"
 
     def test_a_replan_with_commands_files_them_whole_on_their_own_lines(self):
         self.block()
-        cmds = ["ergon set T-001 tier opus", "ergon show T-001 --long-flag-that-stays-uncut"]
-        self.env["FAKE_DIAGNOSE"] = ("DIAGNOSIS: the tier is wrong\nNEXT: replan — size it opus\n"
+        cmds = ["ergon set T-001 tier hard", "ergon show T-001 --long-flag-that-stays-uncut"]
+        self.env["FAKE_DIAGNOSE"] = ("DIAGNOSIS: the tier is wrong\nNEXT: replan — size it hard\n"
                                      + "".join(f"COMMAND: `{c}`\n" for c in cmds))
         self.ergon("diagnose", "T-001")
         text = self.task_file("T-003").read_text()
-        self.assertIn("## What\nsize it opus\n\nSuggested commands:\n" + "\n".join(cmds) + "\n", text)
+        self.assertIn("## What\nsize it hard\n\nSuggested commands:\n" + "\n".join(cmds) + "\n", text)
 
     def test_a_replan_without_commands_adds_no_command_list(self):
         self.block()
-        self.env["FAKE_DIAGNOSE"] = "DIAGNOSIS: x\nNEXT: replan — size it opus"
+        self.env["FAKE_DIAGNOSE"] = "DIAGNOSIS: x\nNEXT: replan — size it hard"
         self.ergon("diagnose", "T-001")
         self.assertNotIn("Suggested commands", self.task_file("T-003").read_text())
 
@@ -921,7 +931,7 @@ class TestFollowUpsDefaultDiagnose(DispatchProject):
             out = self.ergon("diagnose", tid).stdout
             self.assertIn("filed T-", out)
         fixes = {p.read_text() for p in (self.root / "tasks").rglob("T-*.md")
-                 if "source: T-00" in p.read_text() and "tier: sonnet" in p.read_text()}
+                 if "source: T-00" in p.read_text() and "tier: medium" in p.read_text()}
         self.assertEqual(sorted("follow_ups:" in t for t in fixes), [False, True])
         [t] = [t for t in fixes if "follow_ups:" in t]
         self.assertIn(self.LINE, t)

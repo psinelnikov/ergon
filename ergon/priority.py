@@ -1,9 +1,9 @@
 """Priority score for ordering work: no I/O. tasks maps id -> task dict."""
 from . import tasks as _tasks
 
-SIZE = {"haiku": 1, "sonnet": 3, "opus": 8, "human": 3}
+SIZE = {"easy": 1, "medium": 3, "hard": 8, "human": 3}
 NEUTRAL_COD = 50
-UNBLOCK_WEIGHT = 60  # sonnet w/ 2 dependents beats haiku while cod < 60 (covers NEUTRAL_COD)
+UNBLOCK_WEIGHT = 60  # medium w/ 2 dependents beats easy while cod < 60 (covers NEUTRAL_COD)
 CLOSED = {"done", "dropped"}
 
 

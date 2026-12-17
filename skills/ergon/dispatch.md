@@ -41,8 +41,8 @@ ergon board / ergon review               # both start with dispatch's state line
 - **`--watch`** keeps the dispatcher alive, rescanning for newly `ready` tasks every `--interval`
   seconds (default 30) until the cap is reached or Ctrl-C. It requires `--budget-total`, or
   `budget_cap` in `.ergon.toml` in its place (below), and `--max` doesn't limit it unless given.
-  Every `claude -p` call it makes passes `--max-budget-usd`: `--budget`, else `budget_call` from
-  `.ergon.toml`, never more than what's left of the cap (the 5-hour probes pass $0.25). The state
+  Every Claude Code call passes `--max-budget-usd`: `--budget`, else `budget_call` from
+  `.ergon.toml`, never more than what's left of the cap (the 5-hour probes pass $0.25). Codex refuses capped calls. The state
   lock is held only during a scan, so `approve` works between scans. Ctrl-C once: no new launches,
   running workers finish. Ctrl-C twice: workers are killed and their tasks marked `blocked`. A task
   the run already ran is picked up again, with no restart, when a scan finds it `ready` with
@@ -84,9 +84,8 @@ ergon board / ergon review               # both start with dispatch's state line
   brief is broken down again once, never in a loop; an edit that changes the brief again earns one
   more run. Not with `--ids` or `--tier`; with `--epic`, only that one. It takes a `--jobs` slot but
   isn't a launch under `--max`. Its cost counts toward `--budget-total`, and `--budget` caps the
-  call. `--dry-run` lists it as `would run  breakdown E-NNN` with its estimate. It is one `claude -p
-  --agent task-breakdown` (opus; a project's `.claude/agents/task-breakdown.md` wins) in the main
-  checkout. Its tools are Read, Grep and Glob, plus Bash for read-only commands only: the permission
+  call. `--dry-run` lists it as `would run  breakdown E-NNN` with its estimate. It runs one read-only agent call in the main checkout.
+  For Claude Code, its tools are Read, Grep and Glob, plus Bash for read-only commands only: the permission
   mode is `dontAsk` and only `git log/show/diff/grep/ls-files/blame/status`, `ergon
   show/next/check`, `ls`, `cat`, `head`, `tail`, `wc` and `grep` are allowed. The guard hook runs in
   read-only mode (`ergon hook guard --read-only`) on every tool call, so a write the allowlist lets
@@ -121,10 +120,9 @@ ergon board / ergon review               # both start with dispatch's state line
   the empty sections and the questions with their suggestions), and `ergon stats` prints their runs
   and cost on a line of their own (`--epic E` limits it to that epic).
 - **Per task:** a worktree at `<worktrees>/<ID>` on branch `task/<ID>`, cut from the epic branch
-  (created as a ref if needed, never checked out) or from the trunk. A headless `claude -p --agent
-  task-<tier>` works the task there: model = tier, permission mode `auto` by default. The worker
-  definitions are the plugin's `agents/task-<tier>.md`; a project overrides one with its own
-  `.claude/agents/task-<tier>.md`. The project's `worker_rules` file is inlined into every worker's
+  (created as a ref if needed, never checked out) or from the trunk. A headless agent works the task there. The tier selects the worker CLI and model.
+  Put project overrides in `.ergon/agents/`. Ergon falls back to `.claude/agents/`, then to the
+  bundled worker definitions. The project's `worker_rules` file is inlined into every worker's
   prompt. So is the **policies file** (`policies` in `.ergon.toml`, default `<state>/policies.md`:
   in local mode that file is yours alone, not on the trunk; in shared mode `<state>/` shares only
   `items/` and `epics/`, so set `policies` to a trunk path such as `.ergon/policies.md` and commit
@@ -328,7 +326,7 @@ ergon board / ergon review               # both start with dispatch's state line
   probes off.
 - **Spend cap across runs (`budget_cap`).** `--budget-total` lives in one process, so a dispatch
   restarted after a crash or a reboot starts it from zero. `budget_cap` in `.ergon.toml` covers
-  every `claude -p` call dispatch makes (workers and their fix rounds, reviews, epic resolvers,
+  every Claude Code call dispatch makes (workers and their fix rounds, reviews, epic resolvers,
   breakdowns, learn, prep, diagnoses) over a rolling span, and reads spend back from the `cost` of
   the history's `worker_end`, `review`, `breakdown`, `learned`, `prepped`, `diagnosed` and
   `diagnose_failed` rows, so a restarted dispatch sees what was already spent. A row whose `by`

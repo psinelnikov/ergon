@@ -27,7 +27,7 @@ class TestHistory(DispatchProject):
         self.ergon("new", "task", "Checked", "--tier", "haiku", "--source", "TODO.md:3", "--touches", "c.py")
         code, out = test_dispatch.TestAccept.human(self, "approve", "T-001", "T-002", "T-003")
         self.assertEqual(code, 0, out)
-        self.env["FAKE_RESULT_OPUS"] = "RESULT: blocked \u2014 needs the prod password"
+        self.env["FAKE_RESULT_HARD"] = "RESULT: blocked \u2014 needs the prod password"
         out = self.ergon("dispatch", "--jobs", "3").stdout
         self.assertEqual([self.status(t) for t in ("T-001", "T-002", "T-003")], ["done", "blocked", "done"], out)
         rows = history(self.root)
@@ -55,17 +55,17 @@ class TestHistory(DispatchProject):
         self.assertEqual(one("T-003", "created")["source"], "TODO.md:3")
         self.assertEqual(one("T-001", "approved")["by"], "Tester")
         d = one("T-003", "dispatched")
-        self.assertEqual((d["tier"], d["model"], d["base"], d["branch"]), ("haiku", "haiku", "main", "task/T-003"))
+        self.assertEqual((d["tier"], d["model"], d["base"], d["branch"]), ("easy", "haiku", "main", "task/T-003"))
         self.assertTrue(one("T-001", "dispatched")["base"].startswith("epic/E-001-"))
         w = one("T-003", "worker_end")
-        self.assertEqual((w["verdict"], w["session"], w["cost"], w["tier"]), ("done", "s-1", 0.01, "haiku"))
+        self.assertEqual((w["verdict"], w["session"], w["cost"], w["tier"]), ("done", "s-1", 0.01, "easy"))
         self.assertIsInstance(w["seconds"], (int, float))
         self.assertRegex(w["log"], r"^tasks/runs/T-003-\d{8}-\d{6}\.json$")
         self.assertTrue((self.root / w["log"]).exists())
         v = one("T-003", "verify")
         self.assertEqual((v["ok"], v["cmd"], v["log"]), (True, "true", None))
         rv = one("T-003", "review")
-        self.assertEqual((rv["verdict"], rv["reviewer"], rv["cost"], rv["reason"]), ("pass", "sonnet", 0.02, None))
+        self.assertEqual((rv["verdict"], rv["reviewer"], rv["cost"], rv["reason"]), ("pass", "medium", 0.02, None))
         self.assertTrue((self.root / rv["log"]).exists())
         landed = one("T-003", "landed")
         self.assertEqual(landed["base"], "main")
@@ -88,10 +88,10 @@ class TestHistory(DispatchProject):
         # stats still reads the run files, and doesn't take history.jsonl for one.
         stats = self.ergon("stats").stdout
         rows_by_tier = {l.split()[0]: l.split() for l in stats.splitlines()
-                        if l.split()[:1] in (["sonnet"], ["opus"], ["haiku"])}
-        self.assertEqual(rows_by_tier["haiku"][:4], ["haiku", "1", "1", "0"])
-        self.assertEqual(rows_by_tier["haiku"][5], "$0.03")  # the run and its review
-        self.assertEqual(rows_by_tier["opus"][:4], ["opus", "1", "0", "1"])
+                        if l.split()[:1] in (["medium"], ["hard"], ["easy"])}
+        self.assertEqual(rows_by_tier["easy"][:4], ["easy", "1", "1", "0"])
+        self.assertEqual(rows_by_tier["easy"][5], "$0.03")  # the run and its review
+        self.assertEqual(rows_by_tier["hard"][:4], ["hard", "1", "0", "1"])
         self.assertNotIn("skipped", stats)
 
     @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
@@ -163,7 +163,7 @@ class TestHistory(DispatchProject):
         stamp(self.task_file("T-001"))
         self.ergon("set", "T-001", "status=doing", env=clean_env(CLAUDECODE="1"))
         self.ergon("set", "T-001", "status=blocked")
-        self.ergon("set", "T-001", "tier=opus")  # no status change: no row
+        self.ergon("set", "T-001", "tier=hard")  # no status change: no row
         self.ergon("set", "T-001", "status=ready")
         self.assertEqual(self.ergon("set", "T-001", "status=done", check=False).returncode, 1)  # refused: no row
         moves = [(r["from"], r["to"], r["by"], r["agent"]) for r in history(self.root) if r["event"] == "status"]

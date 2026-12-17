@@ -1,14 +1,13 @@
 """Breakdown: an approved epic broken down into proposed tasks by a read-only agent."""
 import datetime
-import json
 import re
-import shutil
 import sys
 import time
 
 from . import budget as _budget
 from . import concepts as _concepts
 from . import config as _config
+from . import runner as _runner
 from . import gates as _gates
 from . import gitops as _gitops
 from . import history as _history
@@ -43,16 +42,17 @@ BREAKDOWN_MAX = 30  # TASK blocks filed per run; past that every block is refuse
 BREAKDOWN_SOURCE = "breakdown {eid}"
 BLOCK_START = re.compile(r"^\W*TASK:[ \t]*(.*?)[ \t*`]*$")
 BLOCK_END = re.compile(r"^\W*END TASK\W*$")
-BLOCK_FIELDS = ("tier", "tier_why", "category", "single", "touches", "depends")
-BLOCK_OPTIONAL = ("category", "single")  # category left out reads as a feature; single only on a one-variant feature
+BLOCK_FIELDS = ("tier", "tier_why", "effort", "category", "single", "touches", "depends")
+BLOCK_OPTIONAL = ("category", "single", "effort")
 BLOCK_SECTIONS = ("what", "done when", "options", "notes")
 BLOCK_OPTIONS = (2, 4)  # a feature block's number of options, at least and at most
 BLOCK_TITLE_MAX = 120  # a TASK block's title, in characters; agents/task-breakdown.md states it (T-308)
 
 # A TASK block as the breakdown agent writes one; the diagnosis agent (diagnose.py) writes its fix the same way.
 BLOCK_FORMAT = """TASK: <title: what changes, one line>
-tier: <haiku | sonnet | opus | human>
+tier: <easy | medium | hard | human>
 tier_why: <one line: why that tier>
+effort: <optional provider effort level for the worker>
 category: <feature | bugfix | refactor | chore; empty reads as feature>
 single: <a feature with one variant only (see below): why no second variant meets the rule; else leave the line out>
 touches: <comma-separated paths or names it changes; may be empty; a function the concept map lists can be named as <path>/::<fn>>
@@ -127,7 +127,7 @@ that favours one option in its wording (fact fields included) is refused. No opt
 option stays within the epic's Goal and Constraints. An old numbered list is refused. Blocks are numbered 1, 2, 3, … in the order you write them, and `depends` may name only an earlier
 block. Each block is checked as `ergon check` would check it. A block with a title over {title_max} characters
 an unknown, missing or repeated field, an empty tier_why (or one holding ` #`
-or wrapped in `[...]`), a tier below a `[[protect]]` minimum for a path it touches, an unknown category, a touches:
+or wrapped in `[...]`), an invalid effort level name, a tier below a `[[protect]]` minimum for a path it touches, an unknown category, a touches:
 entry holding `[`, `]` or `#`, a depends: entry that isn't an earlier block or an existing undropped T-NNN, a feature
 with neither `## Options` nor a `single:` line, one with both, a `single:` line that is empty, an `## Options` section that breaks the lens rules (or has a `Chosen:` line, a fact field
 or `Settled by:` with no text, a `Combines with:` line, or a `Precedent:`
@@ -139,12 +139,11 @@ never repaired. So is a block that depends on a refused one. At most
 
 
 def breakdown_agent():
-    """The task-breakdown definition (a project's .claude/agents/task-breakdown.md wins over the
-    plugin's). Its tools are always the read-only four, whatever an override's frontmatter says."""
-    path = next(p for p in (_config.AGENTS / f"{BREAKDOWN_AGENT}.md", _config.PLUGIN_AGENTS / f"{BREAKDOWN_AGENT}.md")
-                if p.exists())
+    """Load the task-breakdown agent. Keep its four read-only tools even with an override."""
+    path = _config.agent_file(BREAKDOWN_AGENT)
     m = _tasks.parse(path)
-    return {"description": m["description"], "model": m.get("model") or "opus", "prompt": m["_body"].strip(),
+    route = _runner.resolve("hard", fallback=m.get("model"))
+    return {"description": m["description"], "model": route.model, "prompt": m["_body"].strip(),
             "tools": ["Read", "Grep", "Glob", "Bash"]}
 
 
@@ -159,7 +158,8 @@ def breakdown_candidates(tasks, epics, apr=None):
     answered since a breakdown asked (rebreak)."""
     rows = {}
     for r in breakdown_rows():
-        rows.setdefault(r.get("epic"), []).append(r)
+        if not r.get("interrupted"):
+            rows.setdefault(r.get("epic"), []).append(r)
     have = {t.get("epic") for t in tasks.values()}
     return [e for _, e in sorted(epics.items()) if e.get("status") == "open" and e["id"] not in have
             and (e["id"] not in rows or rebreak(e, rows[e["id"]])) and not _tasks.epic_problem(e, apr)]
@@ -316,8 +316,11 @@ def check_block(n, f, tasks, ids, refused):
     for k in BLOCK_FIELDS:
         if k not in f and k not in BLOCK_OPTIONAL:
             return f"no `{k}:` line"
+    f["tier"] = _config.difficulty(f["tier"])
     if f["tier"] not in _tasks.TIERS:
         return f"tier {f['tier']!r} not in {_tasks.TIERS}"
+    if "effort" in f and not _config.effort_level(f["effort"]):
+        return "effort must be a level name"
     if not f["tier_why"]:
         return "empty tier_why"
     if re.search(r"(?:^|\s)#", f["tier_why"]) or (f["tier_why"].startswith("[") and f["tier_why"].endswith("]")):
@@ -425,6 +428,8 @@ def run_breakdown(e, args, by="breakdown", gate=None, sync=None):
         extra["asked"] = info["asked"]
     if info.get("questions"):
         extra["questions"] = [{"text": q, "options": opts} for q, opts in info["questions"]]
+    if info.get("offline") or (info.get("limited") or {}).get("cli") == "codex":
+        extra["interrupted"] = True
     _history.record("breakdown", e, by=by, verdict=verdict, reason=why or None, cost=info["cost"],
                     seconds=info["seconds"], log=info["log"], session=info.get("session"),
                     filed=[i for i, _ in info["filed"]], refused=[f"block {n}: {w}" for n, _, w in info["refused"]],
@@ -438,30 +443,18 @@ def _run_breakdown(e, args, log, info, gate, sync):
     if missing:
         info["asked"] = missing
     agent = breakdown_agent()
-    cmd = ["claude", "-p", "--agents", json.dumps({BREAKDOWN_AGENT: agent}), "--agent", BREAKDOWN_AGENT,
-           "--permission-mode", "dontAsk", "--allowedTools", ",".join(BREAKDOWN_ALLOW),
-           "--disallowedTools", ",".join(BREAKDOWN_DENY), "--settings", _worker.worker_settings(read_only=True),
-           "--output-format", "json"]
-    budget = _budget.call_budget(args)
-    if budget:
-        cmd += ["--max-budget-usd", str(budget)]
     before = checkout_state()
-    out, err = _worker.run_proc(cmd + [breakdown_prompt(e, tasks)], _config.HOME, args.timeout * 60)
-    log.write_text(out)
-    if err.strip():
-        log.with_suffix(".err").write_text(err)
-    if err.startswith(_worker.KILLED):
-        return "blocked", "killed by a second Ctrl-C"
-    try:
-        d = json.loads(out)
-        if not isinstance(d, dict):
-            raise ValueError
-    except ValueError:
-        return "blocked", "breakdown output wasn't JSON" + (f" ({err.strip().splitlines()[0]})" if err.strip() else "")
-    info.update(cost=d.get("total_cost_usd") or 0, session=d.get("session_id"))
-    text = d.get("result") or ""
-    if d.get("is_error"):
-        return "blocked", f"breakdown errored ({d.get('subtype') or d.get('terminal_reason')}): {text[:200]}"
+    result = _runner.agent("breakdown", breakdown_prompt(e, tasks), _config.HOME, args.timeout * 60, log,
+                           agents={BREAKDOWN_AGENT: agent}, name=BREAKDOWN_AGENT, permission="dontAsk",
+                           allow=BREAKDOWN_ALLOW, deny=BREAKDOWN_DENY, settings=_worker.worker_settings(read_only=True),
+                           budget=_budget.call_budget(args), route=_runner.resolve("hard"),
+                           cap_settings=_budget.cap_settings(args))
+    info.update(offline=result.offline, limited=result.limited)
+    if not (result.killed or result.invalid):
+        info.update(cost=result.cost or 0, session=result.session)
+    if result.failure:
+        return "blocked", result.failure
+    text = result.text
     try:
         changed = checkout_state() != before
     except _gitops.GitError as err:
@@ -524,6 +517,8 @@ def file_blocks(e, blocks, info):
                 "depends": f["_depends"], "touches": f["_touches"], "source": source,
                 "created": _tasks.today(), "approved": "", "tier_why": f["tier_why"],
                 "_path": e["_path"].parent / f"{tid}-{_tasks.slug(title)}.md", "_body": body}
+        if f.get("effort"):
+            meta["effort"] = f["effort"]
         if f.get("_single"):
             meta[_tasks.SINGLE_KEY] = f["_single"]
         _tasks.preset_follow_ups(meta)  # T-498: a feature block gets follow_ups_default
@@ -555,8 +550,6 @@ def print_breakdown(info, indent="  "):
 
 def breakdown(args):
     """`ergon breakdown E-NNN`: break an approved open epic down now, whether or not it has tasks."""
-    if not shutil.which("claude"):
-        raise SystemExit("no `claude` on PATH")
     epics = _tasks.load(_config.EPICS)
     e = epics.get(args.id)
     if not e:
@@ -586,10 +579,11 @@ def print_limit(results, window):
         print(f"5-hour limit: {100 * window['before']:.0f}% → {100 * window['after']:.0f}% over this run"
               + (f" (+{moved} points, with anything else on your plan meanwhile)" if window["same"]
                  else " (the window reset during the run, so this run gives no rate)"))
-    if per is None:
+    claude = [row for row in results if row[3].get("cli", "claude") == "claude"]
+    if per is None or not claude:
         return
     print(f"each task's share at {per:.1f}% per $ (measured over {runs} run{'s' if runs != 1 else ''}):")
-    for t, verdict, _, info in sorted(results, key=lambda r: -r[3].get("cost", 0)):
+    for t, verdict, _, info in sorted(claude, key=lambda r: -r[3].get("cost", 0)):
         cost = info.get("cost", 0)
         print(f"  {t['id']}  {verdict:<8}{'$%.2f' % cost:>8}  ≈ {_limits.pct(cost, per):>6} of the 5-hour limit  {t['title']}")
 

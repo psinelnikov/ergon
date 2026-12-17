@@ -999,8 +999,9 @@ def epic_page(eid, nonce, now=None):
 def run_card(label, r, where, tasks):
     """One run: tier, verdict, cost, time, reason, log, transcript usage, resume command."""
     v = str(r.get("verdict") or "")
+    cost = f'<span>{money(r["cost"])}</span>' if "cost" in r else ""
     head = (f'<div class=head><b>{esc(label)}</b><span class=tier>{esc(r.get("tier") or "?")}</span>'
-            f'<span class="v-{esc(v)}">{esc(v)}</span><span>{money(r.get("cost"))}</span>'
+            f'<span class="v-{esc(v)}">{esc(v)}</span>{cost}'
             f'<span>{esc(secs(r.get("seconds")))}</span><span class=muted>{esc(r.get("at"))}</span></div>')
     body = ""
     if r.get("reason"):
@@ -1008,7 +1009,9 @@ def run_card(label, r, where, tasks):
     if r.get("log"):
         body += f"<div>log {log_link(r['log'])}</div>"
     sid = r.get("session")
-    if sid:
+    if sid and r.get("cli") == "codex":
+        body += f'<div>Codex session {esc(sid)}</div>'
+    elif sid:
         s = summary(sid, where)
         if s:
             body += "<ul>" + "".join(f"<li>{esc(l)}</li>" for l in _transcripts.describe(s)) + "</ul>"
@@ -1044,7 +1047,7 @@ def unjournaled(tid, trail, tier=None):
         else:
             got = re.findall(r"^\W*RESULT:\s*(done|blocked)\b", text, re.M)
             verdict = got[-1] if got and not d.get("is_error") else "blocked"
-        suffix = p.stem.rsplit("-", 1)[1]
+        suffix = _config.difficulty(p.stem.rsplit("-", 1)[1])
         out.append({"kind": kind, "verdict": verdict, "cost": d.get("total_cost_usd"),
                     "tier": suffix if suffix in _config.WORKER_TIERS else None if kind.startswith("review") else tier,
                     "session": d.get("session_id") if not kind.startswith("review") else None,
@@ -1219,7 +1222,8 @@ def task_page(tid, nonce):
     reviews = [r for r in trail if r.get("event") == "review"]
     runs = [r for r in trail if r.get("event") == "worker_end"]
     old = unjournaled(tid, trail, t.get("tier"))
-    b.append(f"<h2>Runs</h2><p>{len(runs)} worker run(s), {len(reviews)} review(s), {money(cost)} in the journal"
+    total = f", {money(cost)} in the journal" if any("cost" in r for r in runs + reviews) else ""
+    b.append(f"<h2>Runs</h2><p>{len(runs)} worker run(s), {len(reviews)} review(s){total}"
              + (f'; last review <span class="v-{esc(reviews[-1].get("verdict"))}">{esc(reviews[-1].get("verdict"))}</span>'
                 f' (round {esc(reviews[-1].get("round") or 1)})' if reviews else "")
              + (f"; {len(old)} older run log(s) the journal doesn't cover" if old else "") + "</p>")
@@ -1239,8 +1243,9 @@ def task_page(tid, nonce):
                  '<th>cost</th><th class=hide-narrow>time</th><th>reason</th><th>log</th></tr></thead><tbody>')
         for r in reviews:
             v = str(r.get("verdict") or "")
+            price = money(r["cost"]) if "cost" in r else ""
             b.append(f'<tr><td class=num>{esc(r.get("round") or 1)}</td><td class="v-{esc(v)}">{esc(v)}</td>'
-                     f'<td>{esc(r.get("reviewer"))}</td><td class=num>{money(r.get("cost"))}</td>'
+                     f'<td>{esc(r.get("reviewer"))}</td><td class=num>{price}</td>'
                      f'<td class="num hide-narrow">{esc(secs(r.get("seconds")))}</td>'
                      f'<td class=why>{link_ids(esc(r.get("reason") or ""), tasks)}</td><td>{log_link(r.get("log"))}</td></tr>')
         b.append("</tbody></table></div>")
@@ -2213,7 +2218,7 @@ def review_card(t, tasks, found, mapstate=None, store=None):
 def quiz_html(tasks):
     name, data = latest_quiz()
     if data is None:
-        return ('<p class=muted>No quiz yet. Run <code>ergon quiz</code>: it asks claude (sonnet) for questions '
+        return ('<p class=muted>No quiz yet. Run <code>ergon quiz</code>: it asks the configured agent for questions '
                 'on these briefs and saves them under <code>' + esc(quiz_dir().relative_to(_config.HOME).as_posix())
                 + '/</code>. This page never runs it.</p>')
     qs, stale = current_questions(data, tasks)

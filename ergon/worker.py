@@ -6,22 +6,18 @@ import os
 import re
 import secrets
 import shutil
-import signal
-import subprocess
 import tempfile
-import threading
 import time
-import uuid
 from pathlib import Path
 
 from . import budget as _budget
 from . import config as _config
+from . import runner as _runner
 from . import found as _found
 from . import gates as _gates
 from . import gitops as _gitops
 from . import harden as _harden
 from . import history as _history
-from . import limits as _limits
 from . import nested as _nested
 from . import policies as _policies
 from . import prompts as _prompts
@@ -58,15 +54,20 @@ def put_status(tid, status, note=None, who="dispatch", drop=()):
 
 def worker_agents():
     """task-<tier> worker definitions, passed inline so a worktree cut from a base that predates
-    them still gets them. A project's own .claude/agents/task-<tier>.md (main checkout) wins over
-    the plugin's agents/task-<tier>.md."""
+    them still gets them. Project overrides take precedence over the bundled definitions."""
     out = {}
     for tier in _config.WORKER_TIERS:
-        path = next(p for p in (_config.AGENTS / f"task-{tier}.md", _config.PLUGIN_AGENTS / f"task-{tier}.md") if p.exists())
+        legacy = _config.LEGACY_TIERS[tier]
+        path = _config.agent_file(f"task-{tier}", f"task-{legacy}")
         m = _tasks.parse(path)
-        out[f"task-{tier}"] = {"description": m["description"], "model": m.get("model") or tier,
-                               "prompt": m["_body"].strip()}
+        route = _runner.resolve(tier, fallback=m.get("model"))
+        out[f"task-{tier}"] = {"description": m["description"], "model": route.model, "prompt": m["_body"].strip()}
     return out
+
+
+def worker_route(tier, agents, task=None):
+    route = _runner.resolve(tier, fallback=agents[f"task-{tier}"]["model"])
+    return _runner.worker_effort(route, task, tier) if task is not None else route
 
 
 # T-464: what a worker's sandboxed Bash may reach beyond its cwd (the task's worktree, which
@@ -273,150 +274,47 @@ def prepare(t, epics):
     return base, wt, branch, pubs
 
 
-KILLED = "ergon: killed"
-PROCS, PROCS_LOCK, KILL_ALL = set(), threading.Lock(), threading.Event()
-
-
-def kill_workers():
-    """Second Ctrl-C: kill every running worker (and its process group) and refuse new ones."""
-    KILL_ALL.set()
-    with PROCS_LOCK:
-        for p in list(PROCS):
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
-
-
-# ---------- the process groups run_proc started (T-651) ----------
-# A worker runs in a session of its own (start_new_session), so a dispatch killed with kill -9 leaves
-# it running, maybe still writing in its worktree. run_proc writes one record per process it starts,
-# <state>/runs/dispatch/procs/<pgid>.json with the group and its cwd, and removes it when the process
-# ends; only a dispatch that died mid-run leaves one behind. recover_stranded (dispatch.py) asks
-# live_procs(worktree) and leaves a task at `doing` while any group recorded in its worktree is alive.
-# Invariants:
-# - the record's `pgid` is the started process's pid, which start_new_session makes its group's id;
-#   the group stays alive while any process in it is (the agent's own children included), and
-#   os.killpg(pgid, 0) says so.
-# - a record is written right after Popen returns: a dispatch killed between the two leaves none (that
-#   window is not covered). A failure to write it only warns: it never stops a worker.
-# - a record whose group is gone is deleted by the next live_procs; a reused pgid (after a reboot) can
-#   only make recovery wait, never relaunch a task over a live worker.
-def procs_dir():
-    return _config.RUNS / "dispatch" / "procs"
-
-
-def _record_proc(pid, cwd):
-    if getattr(_config, "RUNS", None) is None:  # before configure(): the limits probe
-        return None
-    path = procs_dir() / f"{pid}.json"
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"pgid": pid, "cwd": str(Path(cwd).resolve()), "dispatch": os.getpid(),
-                                    "started": int(time.time())}) + "\n")
-    except OSError as err:
-        print(f"  warning: couldn't write {path} ({err})", flush=True)
-        return None
-    return path
-
-
-def group_alive(pgid):
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:  # it exists, as another user's
-        return True
-    except OSError:
-        return False
-    return True
-
-
-def live_procs(wt):
-    """The process groups run_proc recorded with their cwd in worktree `wt` (or below it) that are
-    still alive, oldest first; records of groups that are gone are deleted."""
-    d = procs_dir()
-    if not d.is_dir():
-        return []
-    root = Path(wt).resolve()
-    live = []
-    for path in sorted(d.glob("*.json")):
-        try:
-            rec = json.loads(path.read_text())
-            pgid, cwd = rec["pgid"], Path(rec["cwd"])
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1:
-            continue
-        if not group_alive(pgid):
-            path.unlink(missing_ok=True)
-        elif cwd == root or root in cwd.parents:
-            live.append((rec.get("started") or 0, pgid))
-    return [g for _, g in sorted(live)]
-
-
-def run_proc(cmd, cwd, timeout):
-    """Run a worker in its own session (a terminal Ctrl-C doesn't reach it) so the dispatcher
-    decides what an interrupt means. Returns (stdout, stderr); stderr starts with KILLED if
-    kill_workers() ended it. A KeyboardInterrupt (Ctrl-C outside dispatch's own SIGINT handler:
-    breakdown, finish --resolve) kills the worker's process group, so the call stops spending,
-    and is raised again for the caller (cli.main turns it into one line).
-
-    The agent's environment names this project's main checkout (config.MAIN_CHECKOUT_ENV, T-490):
-    an agent shell's `ergon set`/`new` take config and state from there, not from its worktree's
-    `.git` file, which it can rewrite."""
-    home = getattr(_config, "HOME", None)  # None before configure(): the limits probe may run first
-    env = {**os.environ, _config.MAIN_CHECKOUT_ENV: str(home)} if home else None
-    if env is not None:  # the worker guard's own worktree (gates.outside_worktree_reason, T-634)
-        env[_gates.WORKTREE_ENV] = str(Path(cwd).resolve())
-    with PROCS_LOCK:
-        if KILL_ALL.is_set():
-            return "", KILLED
-        p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, start_new_session=True, env=env)
-        PROCS.add(p)
-    rec = _record_proc(p.pid, cwd)  # T-651: outlives a dispatch killed while p runs
-    try:
-        out, err = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        out, err = p.communicate()
-        err = f"timed out after {timeout // 60} min\n{err or ''}"
-    except KeyboardInterrupt:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        p.wait()
-        raise
-    finally:
-        with PROCS_LOCK:
-            PROCS.discard(p)
-        if rec is not None:
-            rec.unlink(missing_ok=True)
-    if KILL_ALL.is_set() and p.returncode == -signal.SIGKILL and not err.startswith("timed out"):
-        return out or "", KILLED
-    return out or "", err or ""
-
-
 def run_worker(t, base, wt, branch, pubs, args, agents, settings, rnd=None, prompt=None, resume=None, veto=None, lines=None,
-               after=None, premise=False):
+               after=None, premise=False, fresh_because=None, route=None):
     """Run one headless worker and record its worker_end. Returns (verdict, reason, run info);
     never raises. A fix round (rnd, from 2) either resumes the worker's session with `prompt`, or
     starts a fresh worker whose prompt quotes the reviewer's `veto`; `after` names what sent it
     back (fix_round's kind, or "review"), for the worker_end row, and `premise` marks a round
     whose prompt carried PREMISE_SECTION (`premise: true` on that row)."""
     start = time.monotonic()
+    fresh = None
+    route = route or worker_route(t["tier"], agents, t)
     if prompt is None:
         prompt = worker_prompt(t, base, wt, branch, pubs, veto, lines)
-    verdict, why, info = _run_worker(t, wt, args, agents, settings, prompt, resume, rnd)
+    elif resume and (route.cli == "codex" or route.effort is not None):
+        fresh = worker_prompt(t, base, wt, branch, pubs, veto, lines) + "\n\n" + prompt
+    on_launch = None
+    if route.effort is not None or t.get("_dispatch"):
+        fields = t.get("_dispatch", {})
+
+        def on_launch(effective, fallback):
+            extras = {**fields, **_round(rnd)}
+            fields.clear()
+            if after:
+                extras["after"] = after
+            because = fallback or fresh_because
+            if because:
+                extras["fresh_because"] = because
+            if effective is not None:
+                extras["effective_effort"] = effective
+            _history.record("dispatched", t, tier=t["tier"], **_runner.route_fields(route),
+                            **_runner.effort_fields(route), base=base, branch=branch, worktree=wt,
+                            companions=[c["name"] for c, _ in pubs], **extras)
+
+    verdict, why, info = _run_worker(t, wt, args, agents, settings, prompt, resume, rnd, fresh_prompt=fresh,
+                                    route=route, on_launch=on_launch)
     info["seconds"] = round(time.monotonic() - start, 1)
-    _history.record("worker_end", t, tier=t["tier"], verdict=verdict, reason=why,
-                    session=info.get("session"), cost=info.get("cost", 0), seconds=info["seconds"],
-                    log=info.get("log"), **_round(rnd), **({"after": after} if after else {}),
+    metrics = {key: info[key] for key in ("model", "effort", "requested_effort", "effective_effort",
+                                         "session", "cost", "fresh_because") if key in info}
+    if info["cli"] == "claude":
+        metrics.update(session=info.get("session"), cost=info.get("cost", 0))
+    _history.record("worker_end", t, tier=t["tier"], verdict=verdict, reason=why, cli=info["cli"],
+                    seconds=info["seconds"], log=info.get("log"), **metrics, **_round(rnd), **({"after": after} if after else {}),
                     **({"premise": True} if premise else {}),
                     **({"from_transcript": info["from_transcript"]} if info.get("from_transcript") else {}))
     if info.get("decided"):  # one row per run that made choices; a run with none records nothing
@@ -506,7 +404,7 @@ def worker_prompt(t, base, wt, branch, pubs, veto=None, lines=None):
             companions += _prompts.COMPANION_NONE.format(name=c["name"], shared=c["path"])
     rules = worker_rules()
     pol = _policies.policies_text()
-    brief, notes = brief_and_notes(t["_path"].read_text())
+    brief, notes = brief_and_notes(_tasks.difficulty_text(t["_path"].read_text()))
     return _prompts.WORKER_PROMPT.format(id=t["id"], wt=wt, branch=branch, base=base, retry=retry,
                                 nested=nested, companions=companions, gates=gates_text(t),
                                 evmax=EVIDENCE_MAX // 1_000_000,
@@ -605,62 +503,50 @@ def evidence_text(tid, kept, refused=()):
     return out
 
 
-def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, logs=None):
-    # A resumed session gets the same agent, permission mode and guard hook as a fresh one.
-    cmd = ["claude", "-p", "--agents", json.dumps(agents), "--agent", f"task-{t['tier']}",
-           "--permission-mode", args.permission_mode, "--settings", settings,
-           # No MCP servers (T-634): --strict-mcp-config with no --mcp-config loads none of the
-           # user's or the repo's, so no MCP tool can write or push past the guard.
-           "--strict-mcp-config", "--output-format", "json"]
-    if resume:
-        cmd += ["--resume", resume]
-        session = resume
-    else:  # named up front, so a run that exits with empty stdout still leaves a transcript we can find (T-414)
-        session = str(uuid.uuid4())
-        cmd += ["--session-id", session]
-    budget = _budget.call_budget(args)
-    if budget:
-        cmd += ["--max-budget-usd", str(budget)]
+def call_log(folder, tid, suffix, route):
+    stamp = datetime.datetime.now()
+    path = folder / f"{tid}-{stamp:%Y%m%d-%H%M%S}{suffix}.json"
+    if route.cli == "codex":
+        while path.exists():
+            stamp += datetime.timedelta(seconds=1)
+            path = folder / f"{tid}-{stamp:%Y%m%d-%H%M%S}{suffix}.json"
+    return path
+
+
+def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, logs=None, *, fresh_prompt=None,
+                route=None, on_launch=None):
     # A fix round's log is <ID>-<time>-fix<N>.json: `stats` counts its cost, not another run.
     suffix = f"-fix{rnd}" if rnd and rnd > 1 else ("-" + t["tier"] if t.get("escalated") else "")
-    stem = f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}{suffix}"
     logs = logs or _config.RUNS  # an epic's resolver logs apart (resolve_dir()), as breakdowns do
     logs.mkdir(parents=True, exist_ok=True)
-    log = logs / f"{stem}.json"
-    out, err = run_proc(cmd + [prompt], wt, args.timeout * 60)
-    log.write_text(out)
-    if err.strip():
-        (logs / f"{stem}.err").write_text(err)
-    info = {"log": log.relative_to(_config.HOME)}
-    if err.startswith(KILLED):
-        return "blocked", "killed by a second Ctrl-C", info
-    try:
-        d = json.loads(out)
-    except ValueError:
-        d = None
-        if not err.startswith("timed out"):
-            # claude -p can exit with empty stdout after the turn ended (T-413: killing a leftover
-            # background task at exit); the transcript still holds the final message.
-            d = transcript_result(session, wt)
-        if d is None:
-            info["stopped"] = True  # --until-done may resume it
-            if err.startswith("timed out"):
-                return "blocked", err.splitlines()[0], info
-            return "blocked", "worker output wasn't JSON" + (f" ({err.strip().splitlines()[0]})" if err.strip() else ""), info
-        info["from_transcript"] = d.pop("transcript")
-    info.update(session=d.get("session_id"), cost=d.get("total_cost_usd") or 0)
-    text = d.get("result") or ""
-    lim = _limits.stop(d)
-    if lim:  # the plan's usage limit: dispatch parks the task until it resets (park_limited)
-        info["limited"] = lim
-        return "limited", f"stopped by the usage limit: {lim['text']}", info
-    off = _limits.unreachable(d)
-    if off:  # an API outage: no fault of the task's; dispatch puts it back to ready (park_offline) and pauses
-        info["offline"] = off
-        return "offline", f"couldn't reach the API: {off['text']}", info
-    if d.get("is_error"):
-        info["stopped"] = True
-        return "blocked", f"worker errored ({d.get('subtype') or d.get('terminal_reason')}): {text[:200]}", info
+    route = route or worker_route(t["tier"], agents)
+    log = call_log(logs, t["id"], suffix, route)
+    result = _runner.agent("worker", prompt, wt, args.timeout * 60, log, agents=agents, name=f"task-{t['tier']}",
+                           permission=args.permission_mode, settings=settings, resume=resume,
+                           budget=_budget.call_budget(args) if route.cli == "claude" else None,
+                           route=route, cap_settings=_budget.cap_settings(args), fresh_prompt=fresh_prompt,
+                           on_launch=on_launch)
+    info = {"log": log.relative_to(_config.HOME), **_runner.route_fields(route), **_runner.effort_fields(route),
+            **(result.metadata or {})}
+    if result.fresh_because:
+        info["fresh_because"] = result.fresh_because
+    if not (result.invalid or result.killed):
+        info["session"] = result.session
+        if route.cli == "claude" or result.cost is not None:
+            info["cost"] = result.cost or 0
+    if result.transcript:
+        info["from_transcript"] = result.transcript
+    if result.limited:
+        info["limited"] = result.limited
+        return "limited", f"stopped by the usage limit: {result.limited['text']}", info
+    if result.offline:
+        info["offline"] = result.offline
+        return "offline", f"couldn't reach the API: {result.offline['text']}", info
+    if result.failure:
+        if not result.killed:
+            info["stopped"] = True
+        return "blocked", result.failure, info
+    text = result.text
     info["found"] = [(ti, why, dict(extra, log=str(info["log"]))) for ti, why, extra in _found.parse_found(text)]
     info["policy"] = [(md_trim(m[0]), md_trim(m[1])) for m in
                       re.findall(r"^\W*POLICY:\s*(.*?)(?:\s+[—–]\s+(.*))?$", text, re.M) if md_trim(m[0])]
@@ -679,49 +565,6 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
         return "asking", f"{len(info['questions'])} question(s)", info
     info["asked"] = verdict == "blocked"  # the worker itself says what a human must do
     return verdict, why.strip(" *`") or "(no reason given)", info
-
-
-def transcript_result(session, wt):
-    """A stand-in for `claude -p`'s JSON result, read from the session's transcript under
-    transcripts.root(): {"session_id", "result", "total_cost_usd", "transcript": <path>}, or None
-    when there is no transcript or no assistant text in it. Invariants: result is the text of the
-    last main-thread (not sidechain) assistant message, its text blocks joined in order (Claude
-    Code may write one message's blocks as several rows sharing message.id); the cost is the
-    transcript's cost-state account (transcripts.read), 0 without one. Tries wt as given and its
-    realpath, as resume_choice does."""
-    from . import transcripts
-    for cwd in dict.fromkeys([str(wt), os.path.realpath(wt)]):
-        path = os.path.join(transcripts.root(), transcripts.project_name(cwd), f"{session}.jsonl")
-        try:
-            fh = open(path, "rb")
-        except OSError:
-            continue
-        last_id, parts = None, []
-        with fh:
-            for line in fh:
-                if b'"assistant"' not in line:
-                    continue
-                try:
-                    e = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(e, dict) or e.get("type") != "assistant" or e.get("isSidechain"):
-                    continue
-                msg = e.get("message") or {}
-                texts = [b.get("text") or "" for b in msg.get("content") or []
-                         if isinstance(b, dict) and b.get("type") == "text"]
-                if not any(t.strip() for t in texts):
-                    continue
-                mid = msg.get("id") or id(e)
-                if mid != last_id:
-                    last_id, parts = mid, []
-                parts += texts
-        text = "\n".join(parts).strip()
-        if not text:
-            return None
-        cost = (transcripts.read(path) or {}).get("cost") or 0
-        return {"session_id": session, "result": text, "total_cost_usd": cost, "transcript": path}
-    return None
 
 
 def drop_worktree(wt, branch, repo=None):

@@ -1,0 +1,626 @@
+"""Headless command and result contracts."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ergon import budget as budget_rules
+from ergon import breakdown, codex, codex_worker, config, fill, found, gitops, grade, review, runner, tasks, worker
+
+
+class TestRunner(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name)
+        self.log = self.cwd / "run.json"
+
+    def test_worker_effort_precedence_and_unfamiliar_models(self):
+        for cli, model in (("claude", "claude-sonnet-5-5"), ("codex", "gpt-6.2-sol")):
+            for task_level, tier_level, expected in (
+                    ("high", "medium", "high"), (None, "medium", "medium"), (None, None, None)):
+                with self.subTest(cli=cli, task=task_level, tier=tier_level), patch.object(
+                        config, "TIER_SETTINGS", {"medium": {"cli": cli, "model": model, "effort": tier_level}}):
+                    base = runner.resolve("medium")
+                    selected = runner.worker_effort(base, {"id": "T-001", "effort": task_level}, "sonnet")
+                    self.assertEqual(selected.effort, expected)
+                    self.assertIsNone(base.effort)
+            route = runner.Route(cli, "unfamiliar")
+            self.assertIsNone(runner.worker_effort(route, {}, "medium").effort)
+
+    def test_both_adapters_refuse_unknown_models_and_unsupported_levels(self):
+        for cli, known in (("claude", "claude-sonnet-4-6"), ("codex", "gpt-5.5")):
+            for model, why in (("unfamiliar", "support is unknown"), (known, "supported values")):
+                with self.subTest(cli=cli, model=model), patch.object(config, "BUDGET_CAP", None), \
+                        patch.object(runner, "run_proc") as run:
+                    route = runner.Route(cli, model, "ultra", "T-001 effort")
+                    result = runner.agent("worker", "work", self.cwd, 60, self.log, agents={}, name="worker",
+                                          permission="auto", settings="{}", budget=None, route=route)
+                    for text in (cli, model, "T-001 effort", "ultra", why):
+                        self.assertIn(text, result.failure)
+                    run.assert_not_called()
+
+    def test_claude_explicit_effort_checks_applied_settings_and_repeats_the_flags(self):
+        model = "claude-haiku-5-5"
+        route = runner.Route("claude", model, "high", "[tiers.easy].effort")
+        version = subprocess.CompletedProcess([], 0, runner.CLAUDE_EFFORT_VERSION, "")
+        agents = {"worker": {"model": model}}
+        for resume in (None, "old-session"):
+            for applied in ("high", "low"):
+                result = {"type": "control_response", "response": {
+                    "subtype": "success", "request_id": "get_settings", "response": {
+                        "served_settings_state": "ineligible",
+                        "applied": {"apiProvider": "firstParty", "model": model, "effort": applied}}}}
+                probe = subprocess.CompletedProcess([], 0, json.dumps(result), "")
+                with self.subTest(resume=resume, applied=applied), patch.dict(os.environ, {}, clear=True), \
+                        patch.object(runner.subprocess, "run", side_effect=[version, probe]) as preflight, \
+                        patch.object(runner, "run_proc", return_value=('{"result":"done"}', "")) as run:
+                    reply = runner.agent("worker", "work", self.cwd, 60, self.log, agents=agents, name="worker",
+                                         permission="auto", settings="{}", budget=None, route=route, resume=resume)
+                    requests = [json.loads(line)["request"]["subtype"]
+                                for line in preflight.call_args.kwargs["input"].splitlines()]
+                    self.assertEqual(requests, ["initialize", "get_settings"])
+                    if applied == "low":
+                        self.assertIn("applied different model or effort", reply.failure)
+                        run.assert_not_called()
+                    else:
+                        command = run.call_args.args[0]
+                        self.assertEqual(command[command.index("--effort") + 1], "high")
+                        self.assertEqual("--resume" in command, resume is not None)
+                        self.assertEqual(reply.metadata["effective_effort"], "high")
+
+    def test_codex_catalog_and_effective_effort_check(self):
+        catalog = Path(__file__).parent / "fixtures/codex/models.json"
+        levels = {model["slug"]: tuple(level["effort"] for level in model["supported_reasoning_levels"])
+                  for model in json.loads(catalog.read_text())["models"]}
+        self.assertEqual(runner.CODEX_EFFORT, levels)
+        with patch.object(codex_worker, "_inspect", return_value=({"model": "gpt-6.2-sol",
+                                                                 "model_reasoning_effort": "low"}, {})):
+            route = runner.Route("codex", "gpt-6.2-sol", "medium", "T-001 effort")
+            with self.assertRaisesRegex(codex_worker.PolicyError, "configuration overrides"):
+                codex_worker.check_effort("codex", self.cwd, {}, route.model, route.effort,
+                                          runner._codex_effort_args(route))
+
+    def test_effort_brief_and_proposal_formats(self):
+        brief = {"id": "T-001", "title": "Change a file", "tier": "easy"}
+        for version in (1, 2):
+            digest = tasks.brief_digest(brief, version)
+            self.assertEqual(tasks.brief_digest(dict(brief, effort=""), version), digest)
+            self.assertNotEqual(tasks.brief_digest(dict(brief, effort="low"), version), digest)
+        self.assertEqual(fill.clean({"tier": "easy", "tier_why": "One file", "effort": "low"}, ["tier"])["effort"],
+                         "low")
+        self.assertIn("effort", breakdown.BLOCK_OPTIONAL)
+        _, _, fields = found.parse_found("FOUND: Change a file — Improve copy\nEFFORT: low\nTIER: easy")[0]
+        self.assertEqual((fields["tier"], fields["effort"]), ("easy", "low"))
+
+    def test_worker_fresh_and_resumed(self):
+        with patch.object(config, "HOME", self.cwd, create=True), patch.object(config, "COMPANIONS", [], create=True), \
+                patch.object(worker, "_git_common_dir", return_value=self.cwd / ".git"):
+            settings = worker.worker_settings()
+            self.assertEqual(json.loads(settings)["sandbox"], worker.worker_sandbox())
+            self.assertIn("hook guard --worker", settings)
+        agents = {"task-medium": {"model": "sonnet"}}
+        out = json.dumps(dict(result="done", session_id="sid", total_cost_usd=0.25))
+        for resume, flag in ((None, "--session-id"), ("sid", "--resume")):
+            with patch.object(runner.uuid, "uuid4", return_value="sid"), \
+                    patch.object(runner, "run_proc", return_value=(out, "")) as run:
+                result = runner.agent("worker", "prompt", self.cwd, 60, self.log, agents=agents, name="task-medium",
+                                      permission="auto", settings=settings, budget=2, resume=resume)
+            run.assert_called_once_with(["claude", "-p", "--agents", json.dumps(agents), "--agent", "task-medium",
+                                         "--permission-mode", "auto", "--settings", settings, "--strict-mcp-config",
+                                         "--output-format", "json", flag, "sid", "--max-budget-usd", "2", "prompt"],
+                                        self.cwd, 60)
+            self.assertEqual((result.text, result.cost, result.session), ("done", 0.25, "sid"))
+            self.assertEqual(self.log.read_text(), out)
+
+    def test_review(self):
+        agents = {"task-review": {"model": "opus"}}
+        with patch.object(runner, "run_proc", return_value=("{}", "")) as run:
+            runner.agent("reviewer", "review", self.cwd, 120, self.log, agents=agents, name="task-review",
+                         permission="dontAsk", settings="{}", budget=1)
+        run.assert_called_once_with(["claude", "-p", "--agents", json.dumps(agents), "--agent", "task-review",
+                                     "--permission-mode", "dontAsk", "--settings", "{}", "--output-format", "json",
+                                     "--max-budget-usd", "1", "review"], self.cwd, 120)
+
+    def test_no_tools(self):
+        reply = subprocess.CompletedProcess([], 0, '{"result":"ok"}', "")
+        with patch.object(runner, "available", return_value=True), \
+                patch.object(runner.subprocess, "run", return_value=reply) as run:
+            self.assertEqual(runner.helper("prompt", "sonnet", 3, 90).text, "ok")
+        self.assertEqual(run.call_args.args[0], ["claude", "-p", "--model", "sonnet", "--tools", "",
+                                                 "--output-format", "json", "--max-budget-usd", "3"])
+        self.assertEqual(run.call_args.kwargs["input"], "prompt")
+        self.assertFalse(Path(run.call_args.kwargs["cwd"]).exists())
+
+    def test_codex_project_calls_refuse_before_launch(self):
+        route = runner.Route("codex", None)
+        sandbox = {"filesystem": {"allowWrite": [], "denyRead": [], "denyWrite": []}}
+        self.enterContext(patch.object(worker, "worker_sandbox", return_value=sandbox))
+        with patch.object(config, "BUDGET_CAP", None), patch.object(runner, "run_proc") as run, \
+                patch.object(gitops, "git", return_value=self.cwd / ".git"), \
+                patch.object(config, "RUNS", self.cwd / "runs", create=True), patch.object(codex, "text") as request, \
+                patch.object(codex_worker, "prepare", side_effect=codex_worker.PolicyError("untrusted hook")):
+            result = runner.agent("reviewer", "prompt", self.cwd, 60, self.log, agents={}, name="reviewer",
+                                  permission="never", settings="{}", budget=None, route=route)
+            self.assertIn("read-only tool allowlist", result.failure)
+            self.assertTrue(result.invalid)
+            self.assertEqual(json.loads(self.log.read_text())["error"], result.failure)
+            project = runner.helper("prompt", route, None, 60, read_only_in=self.cwd)
+            self.assertIn("read-only helper launch refused: untrusted hook", project.failure)
+        run.assert_not_called()
+        request.assert_not_called()
+
+    def test_codex_reader_checks_the_profile_before_exec(self):
+        route = runner.Route("codex", "reader-model")
+        sandbox = {"filesystem": {"allowWrite": [], "denyRead": [], "denyWrite": []}}
+        self.enterContext(patch.object(worker, "worker_sandbox", return_value=sandbox))
+        with patch.object(config, "BUDGET_CAP", None), patch.object(config, "RUNS", self.cwd / "runs", create=True), \
+                patch.object(gitops, "git", return_value=self.cwd / ".git"), \
+                patch.object(codex_worker, "prepare", return_value=("codex", {})) as prepare, \
+                patch.object(runner, "run_proc", return_value=("", "")) as run:
+            runner.helper("read project", route, None, 60, read_only_in=self.cwd)
+        self.assertTrue(prepare.call_args.kwargs["read_only"])
+        self.assertEqual(run.call_args.args[0], [
+            "codex", "exec", "--json", "--ephemeral", "--strict-config", "--ignore-rules",
+            "-C", str(self.cwd.resolve()), "--model", "reader-model", "--", "read project",
+        ])
+
+    def test_project_helpers_launch_a_fake_codex_with_a_read_only_policy(self):
+        binary = self.cwd / "codex"
+        binary.write_text(f"#!{sys.executable}\n" + r"""
+import json
+import os
+from pathlib import Path
+import sys
+import tomllib
+
+home = Path(os.environ["CODEX_HOME"])
+settings = tomllib.loads((home / "config.toml").read_text())
+profile = settings["permissions"][settings["default_permissions"]]
+assert "write" not in profile["filesystem"].values()
+assert profile["network"]["enabled"] is False
+hook = json.loads((home / "hooks.json").read_text())["hooks"]["PreToolUse"][0]["hooks"][0]
+assert hook["command"].endswith(" --read-only") and hook["onFailure"] == "block"
+assert sys.argv[1] == "exec"
+print(json.dumps({"type": "thread.started", "thread_id": "12345678-1234-1234-1234-123456789abc"}))
+print(json.dumps({"type": "item.completed",
+                  "item": {"type": "agent_message", "phase": "final_answer", "text": sys.argv[-1]}}))
+print(json.dumps({"type": "turn.completed"}))
+""")
+        binary.chmod(0o755)
+        runs = self.cwd / "runs"
+        common = self.cwd / ".git"
+        tiers = {tier: {"cli": "codex", "model": "fixture"} for tier in ("medium", "hard")}
+
+        def prepare(home, cwd, sandbox, git_dirs, *, read_only):
+            settings, hooks = codex_worker.policy(home, cwd, sandbox, git_dirs, read_only=read_only)
+            home = Path(home)
+            (home / "config.toml").write_text(settings)
+            (home / "hooks.json").write_text(json.dumps(hooks))
+            return str(binary), {**os.environ, "CODEX_HOME": str(home)}
+
+        sandbox = {"filesystem": {"allowWrite": [], "denyRead": [], "denyWrite": []}}
+        self.enterContext(patch.object(worker, "worker_sandbox", return_value=sandbox))
+        with patch.dict(os.environ, {"PATH": str(self.cwd)}), patch.object(config, "TIER_SETTINGS", tiers), \
+                patch.object(config, "HOME", self.cwd, create=True), patch.object(config, "STATE", self.cwd / "tasks", create=True), \
+                patch.object(config, "BUDGET_CAP", None), patch.object(config, "RUNS", runs, create=True), \
+                patch.object(gitops, "git", return_value=common), patch.object(codex_worker, "prepare", side_effect=prepare):
+            self.assertFalse(runner.available())
+            for role in ("fill", "diagram"):
+                with self.subTest(role=role):
+                    result = grade.call(role, None, None, role, read_only_in=self.cwd)
+                    self.assertEqual(result["result"], role)
+            for role in ("breakdown", "diagnose"):
+                with self.subTest(role=role):
+                    result = runner.agent(role, role, self.cwd, 60, self.log, agents={}, name=role,
+                                          permission="dontAsk", settings="{}", budget=None, route=runner.resolve("hard"))
+                    self.assertEqual(result.text.strip(), role, result.failure)
+
+    def test_codex_reader_profile_grants_no_writes(self):
+        project = self.cwd / "project"
+        home = self.cwd / "settings"
+        common = project / ".git"
+        sandbox = {"filesystem": {"allowWrite": [str(project)], "denyWrite": [], "denyRead": []}}
+        with patch.object(config, "HOME", project, create=True), \
+                patch.object(config, "STATE", project / "tasks", create=True):
+            declared, hooks = codex_worker.policy(home, project, sandbox, [(common, common)], read_only=True)
+        active = tomllib.loads(declared)
+        codex_worker._check_settings(active, declared)
+        profile = active["permissions"][codex_worker.PROFILE]
+        self.assertNotIn("extends", profile)
+        self.assertNotIn("write", profile["filesystem"].values())
+        self.assertFalse(profile["network"]["enabled"])
+        hook = hooks["hooks"]["PreToolUse"][0]["hooks"][0]
+        self.assertTrue(hook["command"].endswith(" --read-only"))
+        self.assertEqual(hook["onFailure"], "block")
+
+    def test_codex_worker_checks_the_policy_before_fresh_and_resumed_calls(self):
+        session = "12345678-1234-1234-1234-123456789abc"
+        events = [
+            {"type": "thread.started", "thread_id": session},
+            {"type": "item.completed", "item": {
+                "type": "agent_message", "phase": "final_answer", "text": "RESULT: done",
+            }},
+            {"type": "turn.completed"},
+        ]
+        out = "\n".join(map(json.dumps, events))
+        route = runner.Route("codex", None)
+        agent = {"worker": {"prompt": "Do the task."}}
+        env = {"AI_AGENT": "1"}
+        with patch.object(config, "BUDGET_CAP", None), patch.object(config, "RUNS", self.cwd, create=True), \
+                patch.object(config, "HOME", self.cwd, create=True), \
+                patch.object(config, "COMPANIONS", [], create=True), patch.object(gitops, "git", return_value="/lab/git"), \
+                patch.object(worker, "worker_sandbox", return_value={}), patch.object(runner, "run_proc") as run, \
+                patch.object(codex_worker, "prepare") as prepare, \
+                patch.object(codex_worker, "policy_hash", return_value="worker-policy"), \
+                patch.object(codex_worker, "session_context") as context:
+            context.return_value = {"configured_model": None, "model": "effective",
+                                    "policy_hash": "worker-policy"}
+            for resume in (None, session):
+                with self.subTest(resume=resume):
+                    prepare.side_effect = codex_worker.PolicyError("untrusted hook")
+                    result = runner.agent("worker", "prompt", self.cwd, 60, self.log, agents=agent, name="worker",
+                                          permission="never", settings="{}", budget=None, route=route,
+                                          resume=resume)
+                    self.assertIn("untrusted hook", result.failure)
+                    run.assert_not_called()
+                    prepare.side_effect = None
+                    prepare.return_value = ("/lab/codex", env)
+                    run.return_value = (out, "")
+                    result = runner.agent("worker", "prompt", self.cwd, 60, self.log, agents=agent, name="worker",
+                                          permission="never", settings="{}", budget=None, route=route,
+                                          resume=resume)
+                    cmd = run.call_args.args[0]
+                    self.assertEqual("resume" in cmd, bool(resume))
+                    if resume:
+                        self.assertEqual(cmd[cmd.index("--model") + 1], "effective")
+                    else:
+                        self.assertNotIn("--model", cmd)
+                    self.assertIn("--strict-config", cmd)
+                    self.assertIn("Tracker state is read-only", cmd[-1])
+                    self.assertIs(run.call_args.kwargs["isolated_env"], env)
+                    self.assertEqual((result.text, result.session, result.cost), ("RESULT: done", session, None))
+                    run.reset_mock()
+        self.assertEqual(prepare.call_count, 4)
+
+    def test_codex_caps_refuse_before_transport(self):
+        route = runner.Route("codex", "test-codex")
+        cases = (
+            (2, (), None, "--budget"),
+            (None, ("--budget-total", "--budget-pct"), None, "--budget-total, --budget-pct"),
+            (None, (), {"amount": 200, "unit": "usd"}, "budget_cap"),
+            (None, (), {"amount": 20, "unit": "pct"}, "budget_cap"),
+        )
+        for budget, caps, rolling, expected in cases:
+            with self.subTest(cap=expected, rolling=rolling), patch.object(config, "BUDGET_CAP", rolling), \
+                    patch.object(codex, "text") as request, patch.object(runner, "run_proc") as proc:
+                result = runner.helper("prompt", route, budget, 60, cap_settings=caps)
+                self.assertIn(expected, result.failure)
+                self.assertIsNone(result.cost)
+                result = runner.agent("worker", "prompt", self.cwd, 60, self.log, agents={}, name="worker",
+                                      permission="never", settings="{}", budget=budget, route=route,
+                                      cap_settings=caps, resume="saved-thread")
+                self.assertIn(expected, result.failure)
+                proc.assert_not_called()
+                request.assert_not_called()
+
+    def test_dispatch_cap_settings_name_watch_and_standing(self):
+        cases = (
+            ({"budget_total": 10, "budget_pct": 50}, ["--budget-total", "--budget-pct"]),
+            ({"budget_total": 10, "watch": True, "budget": 1}, ["--budget-total", "--watch", "--budget"]),
+            ({"standing_role": "loop", "watch": True}, ["[standing].budget"]),
+        )
+        for options, expected in cases:
+            with self.subTest(options=options):
+                self.assertEqual(budget_rules.cap_settings(SimpleNamespace(**options)), expected)
+
+    def test_codex_does_not_inherit_a_claude_model(self):
+        with patch.object(config, "TIER_SETTINGS", {"hard": {"cli": "codex"}}):
+            self.assertEqual(runner.resolve("hard", fallback="opus"), runner.Route("codex", None))
+            self.assertEqual(runner.resolve("hard", model="test-codex"), runner.Route("codex", "test-codex"))
+
+    def test_codex_worker_preflight_detects_an_effective_override(self):
+        root = self.cwd.resolve()
+        common = root / "repo/.git"
+        linked = common / "worktrees/worker"
+        state = root / "repo/state"
+        home = state / "runtime/codex"
+        sandbox = {"filesystem": {"allowWrite": [str(common)], "denyWrite": [str(common / "config")],
+                                  "denyRead": ["~/.ssh"]},
+                   "network": {"allowedDomains": ["pypi.org"]}}
+        with patch.object(config, "STATE", state, create=True), \
+                patch.object(config, "HOME", common.parent, create=True):
+            declared, _ = codex_worker.policy(home, self.cwd / "worker", sandbox, [(common, linked)])
+        active = tomllib.loads(declared)
+        codex_worker._check_settings(active, declared)
+        fs = active["permissions"][codex_worker.PROFILE]["filesystem"]
+        self.assertEqual(fs[str(common)], "read")
+        self.assertEqual(fs[str(linked)], "write")
+        self.assertEqual(fs[str(linked / "config.worktree")], "read")
+        self.assertEqual(fs[str(state)], "read")
+        self.assertEqual(fs[str(home)], "deny")
+        for table, key, value, message in (
+            ("features", "network_proxy", False, "network_proxy"),
+            ("shell_environment_policy", "set", {}, "agent marker"),
+            ("permissions", codex_worker.PROFILE, {**active["permissions"][codex_worker.PROFILE],
+                                                    "network": {"enabled": True}}, "filesystem and network"),
+        ):
+            with self.subTest(key=key), patch.dict(active[table], {key: value}):
+                with self.assertRaisesRegex(codex_worker.PolicyError, message):
+                    codex_worker._check_settings(active, declared)
+
+
+def codex_completed(text, item_type="agent_message"):
+    events = [
+        {"type": "thread.started"}, {"type": "turn.started"},
+        {"type": "item.completed", "item": {"type": item_type, "text": text, "phase": "final_answer"}},
+        {"type": "turn.completed"},
+    ]
+    return subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, events)), "")
+
+
+def mock_text_cli(case):
+    proc = Mock()
+    for target, key, value in (
+        (codex.platform, "system", lambda: "Darwin"),
+        (codex.platform, "machine", lambda: "arm64"),
+        (codex.shutil, "which", lambda _: "/bin/codex"),
+        (codex.subprocess, "run", proc),
+    ):
+        context = patch.object(target, key, value)
+        context.start()
+        case.addCleanup(context.stop)
+    env = patch.dict(os.environ, {"HOME": "/fixture-home"}, clear=True)
+    env.start()
+    case.addCleanup(env.stop)
+    return proc
+
+
+def cli_results(reply):
+    return [
+        subprocess.CompletedProcess([], 0, "codex-cli 0.178.0\n", ""),
+        subprocess.CompletedProcess([], 0, "", "Logged in using ChatGPT\n"),
+        reply,
+    ]
+
+
+class TestCodexHelperCLI(unittest.TestCase):
+    def test_text_helpers_launch_with_only_codex_on_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = Path(folder) / "codex"
+            binary.write_text(f"#!{sys.executable}\n" + r"""
+import json
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli 0.178.0")
+elif args == ["login", "status"]:
+    print("Logged in using ChatGPT")
+else:
+    assert args[0] == "exec"
+    assert not list(Path.cwd().iterdir())
+    assert args[args.index("-s") + 1] == "read-only"
+    assert "mcp_servers={}" in args
+    assert "shell_tool" in args and "web_search=\"disabled\"" in args
+    assert args[-2:] == ["--", "-"]
+    reply = {"prompt": sys.stdin.read()}
+    print(json.dumps({"type": "item.completed",
+                      "item": {"type": "agent_message", "text": json.dumps(reply)}}))
+    print(json.dumps({"type": "turn.completed"}))
+""")
+            binary.chmod(0o755)
+            tiers = {tier: {"cli": "codex", "model": codex.MODEL} for tier in ("easy", "medium")}
+            with patch.dict(os.environ, {"PATH": folder}), patch.object(config, "TIER_SETTINGS", tiers), \
+                    patch.object(config, "BUDGET_CAP", None), patch.object(codex.platform, "system", return_value="Darwin"), \
+                    patch.object(codex.platform, "machine", return_value="arm64"):
+                self.assertFalse(runner.available())
+                for name in ("grade", "tag", "quiz", "restate", "mock", "arch", "learn", "narrow", "intent"):
+                    with self.subTest(name=name):
+                        reply = grade.call(name, None, None, name)
+                        self.assertEqual(json.loads(reply["result"]), {"prompt": name})
+                self.assertEqual(tasks._claude_json("question"), {"prompt": "question"})
+                with patch.object(config, "ITEMS", Path(folder), create=True), \
+                        patch.object(config, "EPICS", Path(folder), create=True), \
+                        patch.object(tasks, "load", return_value={"E-001": {}}), \
+                        patch.object(gitops, "journal_dir", return_value=Path(folder)), \
+                        patch.object(gitops, "journal_inputs", return_value="journal fixture"), \
+                        patch("ergon.history.read", return_value=[]):
+                    journal = gitops.journal_entry("E-001")
+                body = json.loads(journal.read_text())["body"]
+                self.assertIn("journal fixture", json.loads(body)["prompt"])
+
+
+class TestCodexText(unittest.TestCase):
+    def setUp(self):
+        self.proc = mock_text_cli(self)
+        self.route = runner.Route("codex", "gpt-6.2-sol")
+        cap = patch.object(config, "BUDGET_CAP", None)
+        cap.start()
+        self.addCleanup(cap.stop)
+
+    def test_signed_in_helper_uses_the_proven_launch_settings(self):
+        fixture = Path(__file__).parent / "fixtures/codex/zero-tool-catalog.json"
+
+        def launch(cmd, **options):
+            if "exec" not in cmd:
+                return checks.pop(0)
+            self.assertEqual(list(options["cwd"].iterdir()), [])
+            catalog = json.loads(next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("model_catalog_json=")))
+            self.assertEqual(Path(catalog).read_bytes(), fixture.read_bytes())
+            self.assertEqual(cmd[1:cmd.index("--disable")], [
+                "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+                "--skip-git-repo-check", "-s", "read-only", "-C", str(options["cwd"]), "-m", "gpt-6.2-sol",
+                "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', "-c", "mcp_servers={}",
+                "-c", "tools.experimental_request_user_input={enabled=false}",
+                "-c", f"model_catalog_json={json.dumps(catalog)}",
+            ])
+            features = [cmd[index + 1] for index, arg in enumerate(cmd) if arg == "--disable"]
+            self.assertEqual(features, [
+                "shell_tool", "unified_exec", "hooks", "apps", "plugins", "remote_plugin",
+                "multi_agent", "multi_agent_v2", "default_mode_request_user_input", "send_async_message",
+                "tool_suggest", "image_generation", "view_image", "browser_use", "computer_use",
+                "code_mode", "code_mode_host", "js_repl", "memories", "goals",
+            ])
+            self.assertEqual(cmd[-2:], ["--", "-"])
+            self.assertEqual(options["input"], "prompt")
+            self.assertEqual(options["env"], {"HOME": "/fixture-home"})
+            return reply
+
+        *checks, reply = cli_results(codex_completed("done"))
+        self.proc.side_effect = launch
+        result = runner.helper("prompt", self.route, None, 45)
+        self.assertEqual(result.text, "done")
+        self.assertIsNone(result.session)
+
+        checks[:] = cli_results(reply)[:2]
+        with patch.dict(os.environ, dict.fromkeys(
+                ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "CODEX_BASE_URL"), "ignored")):
+            self.assertEqual(runner.helper("prompt", self.route, None, 45).text, "done")
+
+    def test_unverified_host_refuses_before_cli(self):
+        with patch.object(codex.platform, "machine", return_value="x86_64"):
+            result = runner.helper("prompt", self.route, None, 45)
+        self.assertIn("macOS arm64", result.failure)
+        self.proc.assert_not_called()
+
+    def test_unverified_version_refuses_before_exec(self):
+        self.proc.return_value = subprocess.CompletedProcess([], 0, "codex-cli 0.177.4", "")
+        result = runner.helper("prompt", self.route, None, 45)
+        self.assertIn("require codex-cli 0.178.0", result.failure)
+        self.proc.assert_called_once()
+
+    def test_unverified_catalog_refuses_before_exec(self):
+        self.proc.return_value = cli_results(None)[0]
+        with patch.object(codex, "CATALOG", b"changed"):
+            result = runner.helper("prompt", self.route, None, 45)
+        self.assertIn("catalog failed verification", result.failure)
+        self.proc.assert_called_once()
+
+    def test_unverified_model_refuses_before_cli(self):
+        result = runner.helper("prompt", runner.Route("codex", "other"), None, 45)
+        self.assertIn("explicit model gpt-6.2-sol", result.failure)
+        self.proc.assert_not_called()
+
+    def test_api_login_refuses_before_exec(self):
+        self.proc.side_effect = [cli_results(None)[0], subprocess.CompletedProcess([], 0, "", "Logged in using API key")]
+        result = runner.helper("prompt", self.route, None, 45)
+        self.assertIn("sign in to Codex with ChatGPT", result.failure)
+        self.assertEqual(self.proc.call_count, 2)
+
+    def test_tool_items_reject_the_reply(self):
+        for kind in ("command_execution", "file_change", "mcp_tool_call", "web_search", "unknown"):
+            with self.subTest(kind=kind):
+                self.proc.side_effect = cli_results(codex_completed("done", kind))
+                result = runner.helper("prompt", self.route, None, 45)
+                self.assertIn("tool call or unknown output", result.failure)
+                self.assertFalse(result.text)
+
+
+class TestCodexSnapshotReview(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name)
+        brief = self.cwd / "T-001.md"
+        brief.write_text("---\nid: T-001\ntitle: Audit a change\n---\n\n## Done when\n- The check passes.\n")
+        self.task = {"id": "T-001", "_path": brief}
+        self.log = self.cwd / "review.json"
+        self.route = runner.Route("codex", "test-codex")
+        self.companions = [({"name": "lib", "trunk": "main", "path": self.cwd / "lib"}, self.cwd / "pub")]
+        self.evidence_dir = self.cwd / "T-001-evidence"
+        self.evidence_dir.mkdir()
+        for module, key, opts in (
+            (config, "HOME", {"new": self.cwd, "create": True}),
+            (config, "RUNS", {"new": self.cwd, "create": True}),
+            (config, "BUDGET_CAP", {"new": None}),
+            (review, "tree_state", {"return_value": []}),
+            (worker, "worker_rules", {"return_value": ""}),
+            (review._policies, "policies_text", {"return_value": ""}),
+        ):
+            ctx = patch.object(module, key, **opts)
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def check_review(self, evidence=None):
+        return review._run_review(self.task, "easy", "main", self.cwd, "task/T-001", self.companions,
+                                  SimpleNamespace(timeout=1), {}, "{}", self.log, evidence=evidence,
+                                  route=self.route)
+
+    def test_signed_in_cli_returns_a_snapshot_review(self):
+        self.route = runner.Route("codex", "gpt-6.2-sol")
+        proc = mock_text_cli(self)
+        proc.side_effect = cli_results(codex_completed("REVIEW: pass"))
+        with patch.object(review._gitops, "git", return_value="test diff"):
+            self.assertIsNone(self.check_review()[0])
+        self.assertIn("test diff", proc.call_args.kwargs["input"])
+        self.assertNotIn("OPENAI_API_KEY", proc.call_args.kwargs["env"])
+
+    def test_cli_interruptions_keep_the_assigned_review_route(self):
+        self.route = runner.Route("codex", "gpt-6.2-sol")
+        proc = mock_text_cli(self)
+        for kind, message in (("limited", "You have hit your usage limit"),
+                              ("offline", "Connection failed: error sending request"),
+                              ("offline", "unexpected status 503 Service Unavailable")):
+            with self.subTest(kind=kind), patch.object(review._gitops, "git", return_value="test diff"):
+                event = {"type": "turn.failed", "error": {"message": message}}
+                proc.side_effect = cli_results(subprocess.CompletedProcess([], 1, json.dumps(event), ""))
+                _, _, _, parked, _ = self.check_review()
+                self.assertEqual(parked[kind]["cli"], "codex")
+                self.assertEqual(parked["review_route"], runner.route_fields(self.route))
+
+    def test_snapshot_contains_main_diff_companion_diff_and_full_evidence(self):
+        data = b"first line\nlast line\n"
+        (self.evidence_dir / "test.log").write_bytes(data)
+        files = [{"name": "test.log", "bytes": len(data), "caption": "Test output"}]
+        with patch.object(review._gitops, "git", side_effect=["main diff", "companion diff"]) as git, \
+                patch.object(codex, "text", return_value="REVIEW: pass") as request, \
+                patch.object(runner, "run_proc") as cli:
+            self.assertIsNone(self.check_review((files, []))[0])
+        prompt = request.call_args.args[0]
+        for expected in ("The check passes.", "main diff", "companion diff", data.decode(), review.SNAPSHOT_GUIDE):
+            self.assertIn(expected, prompt)
+        self.assertNotIn("Check it yourself", prompt)
+        for call in git.call_args_list:
+            self.assertIn("--no-ext-diff", call.args)
+            self.assertIn("--no-textconv", call.args)
+        cli.assert_not_called()
+
+    def test_snapshot_requires_an_explicit_model(self):
+        self.route = runner.Route("codex", None)
+        with patch.object(codex, "text") as request:
+            self.assertIn("[tiers.medium].model", self.check_review()[0])
+            request.assert_not_called()
+
+    def test_snapshot_refuses_invalid_context_before_cli(self):
+        cases = (
+            (["main diff", "companion diff"], ([{"name": "missing.txt", "bytes": 1, "caption": ""}], []),
+             "unavailable"),
+            (["main diff", "companion diff"], ([], ["rejected evidence"]), "could not collect"),
+            (["Binary files a/asset and b/asset differ"], None, "binary change"),
+            (["x" * (review.SNAPSHOT_MAX // 2), "y" * (review.SNAPSHOT_MAX // 2)], None, "snapshot exceeds"),
+        )
+        for diffs, evidence, expected in cases:
+            with self.subTest(reason=expected), patch.object(review._gitops, "git", side_effect=diffs), \
+                    patch.object(codex, "text") as request:
+                self.assertIn(expected, self.check_review(evidence)[0])
+                request.assert_not_called()
+
+    def test_snapshot_refusal_and_failed_review_cannot_request_a_command(self):
+        for text, expected in (("REVIEW: incomplete — need more context", "snapshot incomplete"),
+                               ("REPRO: touch fixture\nREVIEW: fail — defect", "defect")):
+            with self.subTest(text=text), patch.object(review._gitops, "git", return_value="test diff"), \
+                    patch.object(codex, "text", return_value=text), patch.object(review._repro, "parse_repro") as parse:
+                failed, _, _, fixable, spec = self.check_review()
+                self.assertIn(expected, failed)
+                self.assertFalse(fixable)
+                self.assertIsNone(spec)
+                parse.assert_not_called()

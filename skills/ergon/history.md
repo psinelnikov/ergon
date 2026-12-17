@@ -58,7 +58,12 @@ commits are).
   `--until-done` round; `answered: true` when it carries a human's answer; `beside` and
   `beside_touches` (running task ids it shares paths with, and the paths) when it launched beside
   such tasks under `overlap`; `after: "limit"` and `step` when it restarts a task the usage limit
-  stopped, or `after: "outage"` when it restarts one an API outage stopped (`offline`)
+  stopped, or `after: "outage"` when it restarts one an API outage stopped (`offline`).
+  `requested_effort` is the selected task or tier level when set. `effective_effort` is the
+  level the adapter verified before the worker call. When the provider chooses the level, it may
+  first report the value after the turn. See `worker_end` for that value.
+- **`dispatch_claimed`**: records the dispatch PID and worktree before the explicit effort
+  check. The `dispatched` row follows when the adapter verifies the launch.
 - **`resumed`**: when a fix or conflict round, a launch carrying an answer, or a restart after the
   usage limit resumes the worker's own session. Fields beyond at / task / epic: `session`, `round`
   (fix, conflict and until-done rounds), `tier`, `after`: `"answer"` (an answer), `"conflict"` (a
@@ -67,7 +72,8 @@ commits are).
 - **`worker_end`**: when a worker run ends, each run of an escalation and each fix round included,
   and an epic's resolver (`task` null, `after: "conflict"`). Fields beyond at / task / epic: `tier`,
   `verdict` (`done` / `blocked` / `asking` / `limited` / `offline`, the last when an API outage
-  stopped the run), `reason`, `session`, `cost`, `seconds`, `log`; on a fix round also `round` and
+  stopped the run), `reason`, `session`, `cost`, `seconds`, `log`, `requested_effort` when set,
+  and `effective_effort` when known. A fix round also has `round` and
   `after`: what sent it back (`review`, `verify`, `weaken`, `prove`, `harden`, `evidence`,
   `until_done`, or `limit` or `outage` for the restart after the usage limit or an API outage)
 - **`decided`**: when a worker run ended with `DECIDED:` lines (none: no row). Fields beyond at /
@@ -193,7 +199,7 @@ commits are).
 - **`tagged`**: when `ergon tag` wrote `concepts:` from the concept map (`task` is null). Fields
   beyond at / task / epic: `tasks` ({ID: [component ids written]}), `model`, `cost`, `dropped`
   (reply entries it threw away: ids not in the map, tasks it wasn't asked about, malformed answers)
-- **`learned`**: when `ergon learn` asked claude, from the CLI or dispatch (`task` is null). Fields
+- **`learned`**: when `ergon learn` asked the agent, from the CLI or dispatch (`task` is null). Fields
   beyond at / task / epic: `by`: `learn` / `dispatch`, `model`, `cost`, `ok` (the reply parsed),
   `asked` (the incident ids sent), `filed` (the IDs it proposed), `joined` (task ID → incident ids
   added to its `harden:`), `refused` and `dropped` (counts: classes refused, incident ids in the

@@ -3,6 +3,7 @@
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -18,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
 from ergon import cli  # noqa: E402
-from test_ergon import ERGON, Project, clean_env, end, git_init, sh  # noqa: E402
+from test_ergon import DispatchProject, ERGON, Project, clean_env, end, git_init, grade_bin, sh, stamp  # noqa: E402
 
 
 class TestConfig(unittest.TestCase):
@@ -115,7 +116,7 @@ class TestProtect(Project):
         self.ergon("new", "task", "D", "--tier", "sonnet", "--touches", "web/app.py")
         r = self.ergon("check", check=False)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("T-001: touches server/auth/login.py (protect server/auth/**) needs tier opus+", r.stdout)
+        self.assertIn("T-001: touches server/auth/login.py (protect server/auth/**) needs tier hard+", r.stdout)
         self.assertIn("T-003", r.stdout)
         self.assertNotIn("T-002", r.stdout)
         self.assertNotIn("T-004", r.stdout)
@@ -242,11 +243,11 @@ class TestAgentPinnedConfig(unittest.TestCase):
     def test_run_proc_names_the_main_checkout_to_agents(self):
         # T-490: every agent dispatch starts (worker, reviewer, breakdown, diagnosis) gets HOME in its
         # environment, overriding any it inherited (a dispatch run inside another worker's shell).
-        from ergon import config, worker
+        from ergon import config, runner
         (self.root / ".ergon.toml").write_text('state = "tasks"\n')
         config.configure(self.root)
         with mock.patch.dict(os.environ, {config.MAIN_CHECKOUT_ENV: "/somewhere/else"}):
-            out, err = worker.run_proc([sys.executable, "-c", f"import os; print(os.environ[{config.MAIN_CHECKOUT_ENV!r}])"],
+            out, err = runner.run_proc([sys.executable, "-c", f"import os; print(os.environ[{config.MAIN_CHECKOUT_ENV!r}])"],
                                        self.wt, 60)
         self.assertEqual(out.strip(), str(self.root), err)
 
@@ -313,3 +314,90 @@ class TestVerifyIsOneCommand(Project):
         r = self.ergon("check", check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("verify is one shell command", r.stdout + r.stderr)
+
+
+class TestTierSettings(Project):
+    def test_defaults_aliases_and_literal_models(self):
+        from ergon import config, runner
+        tables = ergon.mini_toml('[tiers.haiku]\nmodel = "opus"\n[tiers.medium]\ncli = "claude"\n[tiers.hard]\n')
+        with mock.patch.object(config, "TIER_SETTINGS", config.tier_settings(tables["tiers"])):
+            self.assertEqual(runner.resolve("easy"), runner.Route("claude", "opus"))
+            self.assertEqual(runner.resolve("medium", fallback="custom").model, "custom")
+            self.assertEqual(runner.resolve("hard").model, "opus")
+        with mock.patch.object(config, "TIER_SETTINGS", {}):
+            self.assertEqual(runner.resolve("easy"), runner.Route("claude", "haiku"))
+
+    def test_invalid_config_stops_before_launch(self):
+        for text, expected in (
+            ('[tiers.easy]\n[tiers.haiku]\n', ("tiers.easy", "tiers.haiku")),
+            ('[tiers.human]', ("easy", "medium", "hard")),
+            ('[tiers.missing]', ("easy", "medium", "hard")),
+            ('[tiers.medium]\ncli = "other"', ("other", "claude")),
+            ('[tiers.medium]\ncommand = "exec"', ("cli", "model")),
+            ('[tiers.medium]\nmodel = 1', ("model",)),
+        ):
+            (self.root / ".ergon.toml").write_text(text)
+            r = self.ergon("dispatch", "--dry-run", check=False)
+            self.assertNotEqual(r.returncode, 0)
+            for word in (".ergon.toml", *expected):
+                self.assertIn(word, r.stderr)
+
+    def test_prep_distinguishes_explicit_default_from_omitted_model(self):
+        env = clean_env(PATH=grade_bin(self.tmp.name), GRADE_TMP=self.tmp.name, GRADE_RANK="T-001,T-002")
+        (self.root / ".ergon.toml").write_text('prep = ["grade"]\n[tiers.sonnet]\nmodel = "custom"\n')
+        for title in ("A", "B"):
+            self.ergon("new", "task", title, "--tier", "easy")
+        for flags, want in (([], "custom"), (["--model", "sonnet"], "sonnet")):
+            self.ergon("prep", *flags, env=env)
+            argv = json.loads((Path(self.tmp.name) / "grade-argv.json").read_text())
+            self.assertEqual(argv[argv.index("--model") + 1], want)
+            if not flags:
+                self.ergon("set", "T-001", "title=Changed")
+
+
+class TestDispatchModels(DispatchProject):
+    def test_worker_and_reviewer_use_distinct_models(self):
+        folder = self.root / ".claude" / "agents"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "task-easy.md").write_text("---\ndescription: worker\nmodel: project\n---\nWork.")
+        cfg = self.root / ".ergon.toml"
+        original = 'review = ["easy"]\n' + cfg.read_text()
+        self.ergon("new", "task", "Sample", "--tier", "easy")
+        stamp(self.task_file("T-001"))
+        cfg.write_text(original)
+        dry = self.ergon("dispatch", "--dry-run").stdout
+        self.assertIn("worker claude project, reviewer claude sonnet", dry)
+        cfg.write_text(original + '\n[tiers.haiku]\nmodel = "first"\n[tiers.medium]\nmodel = "second"\n')
+        dry = self.ergon("dispatch", "--dry-run", "--escalate").stdout
+        self.assertIn("worker claude first, reviewer claude second", dry)
+        self.assertIn("worker claude second, reviewer claude opus", dry)
+        seen = Path(self.tmp.name) / "seen"
+        self.ergon("dispatch", env=dict(self.env, FAKE_SEEN=str(seen)))
+        self.assertEqual([json.loads(line)["model"] for line in seen.read_text().splitlines()], ["first", "second"])
+
+
+class TestProjectPaths(Project):
+    def test_new_worktree_keeps_trunk_clean(self):
+        from ergon import config
+        config.configure(self.root)
+        self.assertEqual(config.WORKTREES, self.root / ".ergon" / "worktrees")
+        self.assertEqual(config.AGENT_DIRS[0], self.root / ".ergon" / "agents")
+        wt = config.WORKTREES / "T-001"
+        sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), cwd=self.root)
+        self.assertTrue((wt / ".git").is_file())
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=self.root).stdout, "")
+
+    def test_old_worktree_path_and_override_order(self):
+        from ergon import breakdown, config, diagnose, review, worker
+        (self.root / ".ergon.toml").write_text('trunk = "main"\n')
+        config.configure(self.root)
+        self.assertEqual(config.WORKTREES, self.root / ".claude" / "worktrees")
+        names = ("task-easy", "task-breakdown", "task-diagnose", "task-review")
+        for folder, description in ((self.root / ".claude" / "agents", "legacy"),
+                                    (self.root / ".ergon" / "agents", "project")):
+            folder.mkdir(parents=True, exist_ok=True)
+            for name in names:
+                (folder / f"{name}.md").write_text(f"---\ndescription: {description}\n---\nWork.")
+            defs = (worker.worker_agents()["task-easy"], breakdown.breakdown_agent(),
+                    diagnose.agent(), review.review_agent())
+            self.assertEqual([d["description"] for d in defs], [description] * len(names))

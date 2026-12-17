@@ -72,6 +72,15 @@ def record(event, item=None, **fields):
         print(f"ergon: couldn't record {event} in {path()}: {err}", file=sys.stderr)
 
 
+def normalize_tiers(r):
+    """Read old history without changing the log or any literal model names."""
+    keys = ("from", "to") if r["event"] == "escalated" else ("tier", "reviewer")
+    for key in keys:
+        if key in r:
+            r[key] = _config.difficulty(r[key])
+    return r
+
+
 def read(p=None):
     """Every well-formed row, in order. A torn or garbled line is skipped, not fatal."""
     p = p or path()
@@ -84,7 +93,7 @@ def read(p=None):
                 except ValueError:
                     continue
                 if isinstance(r, dict) and "event" in r:
-                    out.append(r)
+                    out.append(normalize_tiers(r))
     except OSError:
         pass
     return out

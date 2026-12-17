@@ -65,7 +65,7 @@ def legacy_v1_digest(t):
             if T.normalised(T.sections(body, name)):
                 doc[name] = T.normalised(T.sections(body, name))
     else:
-        doc = {"id": t["id"], "title": title, "tier": str(t.get("tier") or ""),
+        doc = {"id": t["id"], "title": title, "tier": {"easy": "haiku", "medium": "sonnet", "hard": "opus"}.get(t["tier"], t["tier"]),
                "touches": sorted(str(x).strip("/") for x in t.get("touches") or []),
                "accept": "yes" if str(t.get("accept") or "") == "yes" else ""}
         if t.get("verify"):
@@ -298,7 +298,7 @@ class TestMerge(Shared):
         self.ergon(self.a, "set", "T-001", "title=From A")
         self.ergon(self.a, "sync")
         self.ergon(self.b, "set", "T-001", "title=From B")
-        self.ergon(self.b, "set", "T-001", "tier=sonnet")
+        self.ergon(self.b, "set", "T-001", "tier=medium")
         self.ergon(self.b, "new", "task", "Other", "--tier", "haiku")
         r = self.ergon(self.b, "sync")
         self.assertIn("merged: T-001: both sides changed title; kept", r.stdout)
@@ -306,13 +306,13 @@ class TestMerge(Shared):
         self.assertIn("pushed ergon-state", r.stdout)
         text = self.task(self.b, "T-001").read_text()
         self.assertIn("title: From A", text)
-        self.assertIn("tier: sonnet", text)
+        self.assertIn("tier: medium", text)
         # a merge commit with both sides as parents, not a rebase
         parents = sh("git", "log", "-1", "--format=%P", cwd=self.b / "tasks").stdout.split()
         self.assertEqual(len(parents), 2)
         self.assertIn("both sides changed title", sh("git", "log", "-1", "--format=%B", cwd=self.b / "tasks").stdout)
         files = self.settle()
-        self.assertIn("tier: sonnet", next(v for k, v in files.items() if "/T-001-" in k))
+        self.assertIn("tier: medium", next(v for k, v in files.items() if "/T-001-" in k))
         self.assertTrue(any("/T-002-" in k for k in files))
 
     def test_status_race_drops_the_second_claim_and_notes_it(self):
@@ -353,7 +353,7 @@ class TestMerge(Shared):
         self.assertIn("limited", shared.STATUS_BOUND)
         def doc(status, limited=None):
             mark = f"limited: {limited}\n" if limited else ""
-            return f"---\nid: T-001\ntitle: One\ntier: haiku\nstatus: {status}\n{mark}---\n\n## What\nx\n"
+            return f"---\nid: T-001\ntitle: One\ntier: easy\nstatus: {status}\n{mark}---\n\n## What\nx\n"
         base = doc("blocked", "2026-01-01T00:00:00Z")
         ours = doc("doing")  # the claim moved it and cleared the mark
         theirs = doc("blocked", "2026-02-02T00:00:00Z")  # the remote only re-marked it
@@ -370,7 +370,7 @@ class TestMerge(Shared):
         self.assertEqual(shared.DIAGNOSE_CLAIM, claims.DIAGNOSE_CLAIM)
         def doc(claim=None):
             mark = f"diagnosing: {claim}\n" if claim else ""
-            return f"---\nid: T-001\ntitle: One\ntier: haiku\nstatus: blocked\n{mark}---\n\n## What\nx\n"
+            return f"---\nid: T-001\ntitle: One\ntier: easy\nstatus: blocked\n{mark}---\n\n## What\nx\n"
         base = doc()
         ours = doc("tester@here until 2026-01-01T01:00Z (aaaa)")
         from unittest import mock
@@ -467,11 +467,11 @@ class TestMerge(Shared):
         self.edit(self.a, "T-001", "accept: yes\n", "")
         self.ergon(self.a, "set", "T-001", "title=Edited on A")
         self.ergon(self.a, "sync")
-        self.ergon(self.b, "set", "T-001", "tier=sonnet")
+        self.ergon(self.b, "set", "T-001", "tier=medium")
         self.ergon(self.b, "sync")
         text = next(v for k, v in self.settle().items() if "/T-001-" in k)
         self.assertIn("accept: yes", text)
-        self.assertIn("tier: sonnet", text)
+        self.assertIn("tier: medium", text)
         self.assertIn("title: Edited on A", text)
 
     def test_a_task_moved_into_an_epic_on_one_side_and_edited_on_the_other_is_merged(self):
@@ -480,7 +480,7 @@ class TestMerge(Shared):
         self.ergon(self.a, "set", "T-001", "epic=E-001")
         self.assertTrue((self.a / "tasks" / "epics" / "E-001-big" / "T-001-one.md").exists())
         self.ergon(self.a, "sync")
-        self.ergon(self.b, "set", "T-001", "tier=sonnet")
+        self.ergon(self.b, "set", "T-001", "tier=medium")
         self.edit(self.b, "T-001", "## What\n", "## What\nEdited on B.\n")
         r = self.ergon(self.b, "sync")
         self.assertNotIn("merged:", r.stdout)
@@ -488,7 +488,7 @@ class TestMerge(Shared):
         self.assertEqual([k for k in files if "T-001" in k], ["epics/E-001-big/T-001-one.md"])
         text = files["epics/E-001-big/T-001-one.md"]
         self.assertIn("epic: E-001", text)
-        self.assertIn("tier: sonnet", text)
+        self.assertIn("tier: medium", text)
         self.assertIn("Edited on B.", text)
 
 
@@ -1272,7 +1272,7 @@ class TestDispatchClaims(Shared):
 
 
 BREAKDOWN_ONE = """TASK: Add the schema
-tier: haiku
+tier: easy
 tier_why: the exact change is written below
 category: chore
 touches: db/schema.sql
@@ -1549,10 +1549,10 @@ class TestSignedApprovals(Shared):
         # an edit made on the other clone, merged in by sync, is caught the same way
         self.ergon(self.a, "sync")
         self.ergon(self.b, "sync")
-        self.ergon(self.b, "set", "T-001", "tier=opus")
+        self.ergon(self.b, "set", "T-001", "tier=hard")
         r = self.ergon(self.b, "sync")
         self.assertIn("restamped: T-001 approved: cleared (brief changed after approval", r.stdout)
-        self.assertIn("tier: opus", self.task(self.b, "T-001").read_text())
+        self.assertIn("tier: hard", self.task(self.b, "T-001").read_text())
         self.ergon(self.a, "sync")
         self.doesnt_count(self.a, "T-001", "brief changed after approval")
 
@@ -1835,7 +1835,7 @@ class TestSignedApprovals(Shared):
         options = ("## Notes\n", "## Options\nChosen: 1 by Tester 2026-12-03\n1. a\n2. b\n\n## Notes\n")
         for old, new in (V1_WHAT, V1_DONE, options):
             self.edit(self.a, "T-001", old, new)
-        self.edit(self.a, "T-001", "\ntier: haiku\n", "\ntier: haiku\nverify: python3 -c pass\n")
+        self.edit(self.a, "T-001", "\ntier: easy\n", "\ntier: easy\nverify: python3 -c pass\n")
         t = self.parsed(self.a, "T-001")
         self.assertEqual((t["verify"], self.digest(self.a, "T-001")), ("python3 -c pass", legacy_v1_digest(t)))
         self.signed_by_hand(self.a, "T-001", "a", f"sha256:{legacy_v1_digest(t)}")
@@ -2010,7 +2010,7 @@ class TestTwoPerson(Shared):
 
     def test_one_principal_leaves_it_proposed_and_a_second_makes_it_ready(self):
         self.start()
-        self.ergon(self.a, "set", "T-001", "tier=opus")
+        self.ergon(self.a, "set", "T-001", "tier=hard")
         r = self.ergon(self.a, "approve", "T-001", inp="y\n")
         self.assertIn("T-001: two-person rule, 1 of 2: Tester; needs another approver (not Tester); it stays proposed", r.stdout)
         self.assertIn("approved 0; 1 wait for another approver: T-001", r.stdout)
@@ -2054,9 +2054,9 @@ class TestTwoPerson(Shared):
         self.assertIn("status: ready", self.text(self.b))
         self.counts(self.b, "T-001")
         self.ergon(self.a, "sync")
-        self.ergon(self.a, "set", "T-001", "tier=opus")
+        self.ergon(self.a, "set", "T-001", "tier=hard")
         self.doesnt_count(self.a, "T-001", "brief changed after approval")
-        # B's approval of the haiku brief doesn't count as one of the two
+        # B's approval of the easy brief doesn't count as one of the two
         r = self.ergon(self.a, "approve", "T-001", inp="y\n")
         self.assertIn("(approve again: brief changed after approval", r.stdout)
         self.assertIn("1 of 2: Tester;", r.stdout)
@@ -2064,7 +2064,7 @@ class TestTwoPerson(Shared):
         self.assertEqual(self.ergon(self.a, "check", check=False).returncode, 0)
         r = self.as_b("approve", "T-001", inp="y\n")
         self.assertIn("2 of 2: Tester, Dana", r.stdout)
-        self.assertIn("tier: opus", self.text(self.b))
+        self.assertIn("tier: hard", self.text(self.b))
         self.assertIn("status: ready", self.text(self.b))
         self.counts(self.b, "T-001")
 
@@ -2091,7 +2091,7 @@ class TestTwoPerson(Shared):
         self.start()
         (self.a / ".ergon.toml").write_text((self.a / ".ergon.toml").read_text().replace(self.RULES, ""))
         self.assertNotIn("two_person", (self.a / ".ergon.toml").read_text())
-        self.ergon(self.a, "set", "T-001", "tier=opus")
+        self.ergon(self.a, "set", "T-001", "tier=hard")
         r = self.ergon(self.a, "approve", "T-001", inp="y\n")
         self.assertIn("T-001: two-person rule, 1 of 2: Tester; needs another approver (not Tester)", r.stdout)
         self.assertEqual(r.stderr.count("warning: [[two_person]] in .ergon.toml differs from main on"), 1, r.stderr)
@@ -2114,7 +2114,7 @@ class TestTrunkConfig(Shared):
         sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
         self.assertNotIn("two_person", (self.b / ".ergon.toml").read_text())
         self.ergon(self.b, "sync")  # fetches the trunk: the rule counts from the next command on
-        self.ergon(self.b, "set", "T-001", "tier=opus")
+        self.ergon(self.b, "set", "T-001", "tier=hard")
         r = self.ergon(self.b, "approve", "T-001", inp="y\n")
         self.assertEqual(r.stderr.count("warning: [[two_person]] in .ergon.toml differs from main on"), 1, r.stderr)
         self.assertIn("T-001: two-person rule, 1 of 2: Tester; needs another approver (not Tester)", r.stdout)
@@ -2215,8 +2215,8 @@ class TestTrunkConfig(Shared):
         self.assertIn("warning: [shared] and [[two_person]] in .ergon.toml differ from main on", r.stderr)
         self.assertIn("pushed ergon-state", r.stdout)  # the fetched [shared]'s branch
         self.assertEqual(sh("git", "ls-remote", "--heads", str(self.remote), "elsewhere", cwd=self.a).stdout, "")
-        # the local [[two_person]] isn't used either: one approval makes an opus task ready
-        self.ergon(self.a, "set", "T-002", "tier=opus")
+        # the local [[two_person]] isn't used either: one approval makes a hard task ready
+        self.ergon(self.a, "set", "T-002", "tier=hard")
         r = self.ergon(self.a, "approve", "T-002", inp="y\n")
         self.assertNotIn("two-person", r.stdout)
         self.assertIn("status: ready", self.task(self.a, "T-002").read_text())
@@ -2307,6 +2307,33 @@ class TestDigestVersionsSignedLocal(DispatchProject):
         self.assertIn(f"{tid}: ready, but its approval doesn't verify: {why}", r.stdout)
         self.assertIn(f"skipped  {tid}  approval doesn't verify: {why}", self.ergon("dispatch", "--dry-run").stdout)
 
+    def test_old_tier_signature_survives_rewrite(self):
+        f = self.task_file("T-001")
+        self.edit(f, "tier: easy", "tier: haiku")
+        v1 = legacy_v1_digest(dict(self.parsed(f), tier="haiku"))
+        self.sign_by_hand("T-001", f"T-001 sha256:{v1} category:feature")
+        self.counts("T-001")
+        self.assertIn("tier: haiku", f.read_text())
+        self.ergon("set", "T-001", "cod=30")
+        self.assertIn("tier: easy", f.read_text())
+        self.counts("T-001")
+
+    def test_effort_requires_a_new_signature_and_its_field_is_guarded(self):
+        f = self.task_file("T-001")
+        self.approve("T-001")
+        self.counts("T-001")
+        edit = {"tool_name": "Edit", "tool_input": {
+            "file_path": str(f), "old_string": "tier: easy", "new_string": "tier: easy\neffort: low"}}
+        result = self.ergon("hook", "guard", inp=json.dumps(edit))
+        reason = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("`effort:` is part of the ready task's approval", reason)
+        result = self.ergon("set", "T-001", "effort=low", env=dict(self.env, AI_AGENT="1"), check=False)
+        self.assertIn("`effort:` is part of the ready task's approval", result.stderr)
+        self.edit(f, "tier: easy", "tier: easy\neffort: low")
+        self.assertNotIn("  T-001  ", self.ergon("next").stdout)
+        self.approve("T-001")
+        self.counts("T-001")
+
     def test_a_v1_approval_keeps_verifying_and_a_new_section_needs_a_v2_one(self):
         f = self.task_file("T-001")
         for old, new in (V1_WHAT, V1_DONE):
@@ -2334,7 +2361,7 @@ class TestDigestVersionsSignedLocal(DispatchProject):
     def test_a_v1_approval_of_a_task_with_verify_and_options_keeps_verifying(self):
         f = self.task_file("T-001")
         options = ("## Notes\n", "## Options\nChosen: 1 by Tester 2026-12-03\n1. a\n2. b\n\n## Notes\n")
-        for old, new in (V1_WHAT, V1_DONE, options, ("\ntier: haiku\n", "\ntier: haiku\nverify: python3 -c pass\n")):
+        for old, new in (V1_WHAT, V1_DONE, options, ("\ntier: easy\n", "\ntier: easy\nverify: python3 -c pass\n")):
             self.edit(f, old, new)
         self.sign_by_hand("T-001", f"T-001 sha256:{legacy_v1_digest(self.parsed(f))} category:feature")
         self.counts("T-001")
@@ -2566,7 +2593,7 @@ class TestFollowUpsShared(Shared):
 
     counts, doesnt_count = TestSignedApprovals.counts, TestSignedApprovals.doesnt_count
 
-    def follow_up(self, tier="haiku"):
+    def follow_up(self, tier="easy"):
         """T-002, a bugfix of T-001 stamped as an auto follow-up (what dispatch files)."""
         self.ergon(self.a, "new", "task", "Fix", "--tier", tier, "--category", "bugfix", "--touches", "a.py",
                    "--source", "T-001")
@@ -2613,7 +2640,7 @@ class TestFollowUpsShared(Shared):
         sh("git", "commit", "-qam", "two-person rule", "--no-verify", cwd=self.a)
         sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
         self.ergon(self.a, "sync")
-        self.follow_up(tier="opus")
+        self.follow_up(tier="hard")
         self.doesnt_count(self.a, "T-002", "no signed approval, and its auto stamp doesn't hold by delegation: "
                                            "shared mode: it matches a [[two_person]] rule, so its own approvers sign it")
 
@@ -2741,11 +2768,11 @@ class TestFollowUpsDefault(DispatchProject):
         d.mkdir(parents=True)
         for iid in ids:
             (d / f"{iid}.json").write_text(json.dumps({"task": "T-001", "layer": "review", "reason": "bare except",
-                                                       "log": None, "base": "x", "tip": "y", "tier": "sonnet"}))
+                                                       "log": None, "base": "x", "tip": "y", "tier": "medium"}))
             (d / f"{iid}.patch").write_text("+++ b/x.py\n+try:\n+    parse()\n+except:\n+    pass\n")
         reply = {"classes": [{"title": "Lint for bare except clauses", "incidents": ids, "layer": "static",
                               "check": "a lint rule that flags `except:`", "why": "Workers swallow errors.",
-                              "task": None, "tier": "sonnet", "tier_why": "one lint rule", "touches": ["ruff.toml"],
+                              "task": None, "tier": "medium", "tier_why": "one lint rule", "touches": ["ruff.toml"],
                               "prose": None}]}
         self.bin("claude", FAKE_LEARN_CLAUDE, LEARN_TMP=self.tmp.name, LEARN_REPLY=json.dumps(reply))
         self.assertIn("proposed T-002  (learn)", self.ergon("learn").stdout)

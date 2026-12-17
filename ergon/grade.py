@@ -26,12 +26,11 @@ import math
 import random
 import re
 import secrets
-import shutil
-import subprocess
-import tempfile
 import time
 
+from . import budget as _budget
 from . import config as _config
+from . import runner as _runner
 from . import gitops as _gitops
 from . import history as _history
 from . import tasks as _tasks
@@ -43,7 +42,6 @@ WHY_KEEP = 300  # what is stored: models overrun WHY_MAX, and a why cut mid-word
 PRIOR_GAMES = 1  # virtual games, each a tie, against a fixed reference player (see fit)
 SPAN = 6.0  # log-strength spread of the 0-100 scale when anchors are held fixed (see fit)
 MIN_ANCHORS = 3  # fewer graded tasks than this and grade() falls back to a full grade
-READ_ONLY = "Read,Grep,Glob"  # call(read_only_in=...): the tools claude may use
 
 PROMPT = """You are helping order a project's backlog by cost of delay. Below are {n} task briefs, \
 then a list of pairs of them. For each pair, decide which costs more to leave undone for another \
@@ -319,7 +317,8 @@ def one_line(text):
 
 def set_fields(text, fields):
     """`text` with each frontmatter key in `fields` set (replaced where it is, else appended at
-    the end of the frontmatter). Every other byte of the file stays as it was."""
+    the end of the frontmatter). Also update legacy tier names."""
+    text = _tasks.difficulty_text(text)
     m = re.match(r"---\n(.*?)\n---\n?", text, re.S)
     if not m:
         raise ValueError("missing frontmatter")
@@ -337,35 +336,25 @@ def set_fields(text, fields):
 
 
 def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
-    """claude's JSON envelope for `text`, from one `claude -p` with no tools, run in an empty
-    folder (no project CLAUDE.md or hooks; whatever it needs is inline in `text`). SystemExit
-    (nothing written) when the call failed; `who` names the command in the message. `ergon quiz`
-    and `ergon learn` ask through here too. With `read_only_in` (a folder) it runs there instead,
-    with Read, Grep and Glob only, nothing else allowed and no MCP servers: `ergon fill` reads the
-    code that way."""
-    if not shutil.which("claude"):
-        raise SystemExit(f"ergon {who}: `claude` isn't on PATH")
-    tools = ["--tools", ""]
-    if read_only_in:
-        tools = ["--tools", READ_ONLY, "--allowedTools", READ_ONLY, "--permission-mode", "dontAsk",
-                 "--strict-mcp-config"]
-    cmd = ["claude", "-p", "--model", model, *tools, "--output-format", "json"]
-    if budget:
-        cmd += ["--max-budget-usd", str(budget)]
-    with tempfile.TemporaryDirectory() as tmp:
-        try:
-            r = subprocess.run(cmd, input=text, cwd=read_only_in or tmp, capture_output=True, text=True,
-                               timeout=timeout)
-        except subprocess.TimeoutExpired:
-            raise SystemExit(f"ergon {who}: claude took over {timeout // 60} min; nothing written")
-    try:
-        d = json.loads(r.stdout)
-    except ValueError:
-        d = None
-    if not isinstance(d, dict) or d.get("is_error"):
-        why = d.get("result") if isinstance(d, dict) else (r.stderr.strip() or r.stdout.strip())
-        raise SystemExit(f"ergon {who}: claude failed ({str(why or 'no output')[:300]}); nothing written")
-    return d
+    """Keep the result and cost fields that prep steps use."""
+    tier = "easy" if who in ("intent", "restate") else "medium"
+    route = _runner.resolve(tier, model=None if who == "intent" else model,
+                            fallback=model if who == "intent" else None)
+    dispatch = _budget.dispatch_args.get()
+    caps = _budget.cap_settings(dispatch)
+    if who == "intent" and dispatch is not None and route.cli == "claude":
+        budget = _budget.call_budget(dispatch)
+    result = _runner.helper(text, route, budget, timeout, read_only_in=read_only_in, cap_settings=caps)
+    if result.failure:
+        suffix = "" if result.failure.endswith("isn't on PATH") else "; nothing written"
+        status = ""
+        if result.offline:
+            status = "[Codex offline] "
+        elif result.limited:
+            reset = result.limited.get("resets_at")
+            status = f"[Codex limited {reset or 0}] "
+        raise SystemExit(f"ergon {who}: {status}{result.failure}{suffix}")
+    return {"result": result.text, "total_cost_usd": result.cost}
 
 
 def write_record(out, kind="grade"):

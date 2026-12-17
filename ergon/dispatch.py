@@ -4,7 +4,6 @@ import builtins
 import json
 import os
 import re
-import shutil
 import signal
 import sys
 import threading
@@ -18,6 +17,7 @@ from . import budget as _budget
 from . import claims as _claims
 from . import concepts as _concepts
 from . import config as _config
+from . import runner as _runner
 from . import conflicts as _conflicts
 from . import epic_conflict as _epic_conflict
 from . import fix_rounds as _fix_rounds
@@ -110,7 +110,7 @@ def history_since(offset):
                 except ValueError:
                     r = None
                 if isinstance(r, dict) and "event" in r:
-                    out.append((pos, r))
+                    out.append((pos, _history.normalize_tiers(r)))
                 pos += len(line)
     except OSError:
         pass
@@ -148,7 +148,7 @@ OUTAGE_LINES = ("An earlier run on this task stopped during {what} because dispa
 def offline_row(t, rows=None):
     """The `offline` history row that t's next launch restarts from, or None (see OFFLINE)."""
     for r in reversed(_history.read() if rows is None else rows):
-        if r.get("task") == t["id"] and r.get("event") in (OFFLINE, "dispatched", "approved", "status"):
+        if r.get("task") == t["id"] and r.get("event") in (OFFLINE, "dispatch_claimed", "dispatched", "approved", "status"):
             return r if r["event"] == OFFLINE else None
     return None
 
@@ -183,10 +183,11 @@ def park_offline(t, info, wt, branch, pubs, tier, escalated=None):
     _worker.add_note(cur, f"offline: dispatch couldn't reach the API during {_usage_limit.limit_step_text(step)} "
                           f"({off.get('text', '')}); back to ready, not a fault of the task: a dispatch carries it on "
                           f"once a probe reaches the API, nothing to do. {_conflicts.kept_note(wt, branch, pubs)} "
-                          f"(log {info.get('log')}" + (f", `claude --resume {session}` in {wt}" if session else "") + ")")
+                          f"(log {info.get('log')}" + (f", `claude --resume {session}` in {wt}" if session and info.get("cli") != "codex" else "") + ")")
     _tasks.dump(cur, _tasks.TASK_KEYS)
     _history.record(OFFLINE, t, step=step, session=session, log=info.get("log"), tier=tier, text=off.get("text"),
                     kind=info.get("kind"), fixing=info.get("fixing"),
+                    cli=off.get("cli", "claude"), review_route=info.get("review_route"),
                     found=[[a, b, c] for a, b, c in info.get("found") or []],
                     evidence=[list(e) for e in info.get("evidence") or []],
                     decided=[list(d) for d in info.get("decided") or []], escalated=escalated,
@@ -231,16 +232,16 @@ def stranded(tasks, rows=None):
     newest, pid = {}, {}
     for r in rows:
         tid = r.get("task")
-        if tid and r.get("event") in ("dispatched", "status", "approved"):
+        if tid and r.get("event") in ("dispatch_claimed", "dispatched", "status", "approved"):
             newest[tid] = r
-            if r["event"] != "dispatched":
+            if r["event"] not in ("dispatch_claimed", "dispatched"):
                 pid.pop(tid, None)
             elif isinstance(r.get("pid"), int) and not isinstance(r.get("pid"), bool):
                 pid[tid] = r["pid"]  # the launch's; a round's row carries none, so it keeps the launch's
     gone, unknown = [], []
     for tid, t in sorted(tasks.items(), key=lambda kv: _tasks.id_key(kv[0])):
         r = newest.get(tid)
-        if t.get("status") != "doing" or not r or r["event"] != "dispatched":
+        if t.get("status") != "doing" or not r or r["event"] not in ("dispatch_claimed", "dispatched"):
             continue
         if tid not in pid:
             unknown.append((t, "its launch predates T-650, so no dispatch process is on record for it"))
@@ -265,12 +266,12 @@ def recover_stranded():
     and a line on stdout; say why each other `doing` task this clone launched is left alone. Returns
     the IDs put back. Caller holds the state lock (in shared mode, after the scan's sync)."""
     gone, unknown = stranded(_tasks.load(_config.ITEMS))
-    rows = {r["task"]: r for r in _history.read() if r.get("event") == "dispatched" and r.get("task")}
+    rows = {r["task"]: r for r in _history.read() if r.get("event") in ("dispatch_claimed", "dispatched") and r.get("task")}
     back, busy = [], []
     for t, pid in gone:
         r = rows[t["id"]]
         wt, branch = r.get("worktree"), r.get("branch")
-        live = _worker.live_procs(_config.HOME / wt) if wt else []
+        live = _runner.live_procs(_config.HOME / wt) if wt else []
         if live:  # T-651: a worker the dead dispatch started still runs (and may write) in its worktree
             busy.append((t, pid, live))
             continue
@@ -378,8 +379,6 @@ def run_dispatch(args):
     if claims and not _shared.joined():
         raise SystemExit(f"{_config.STATE} isn't a worktree of {_shared.branch()} yet, so dispatch can't claim "
                          f"tasks: run `ergon sync --join` (or `ergon sync --init`) first")
-    if not shutil.which("claude") and not args.dry_run:
-        raise SystemExit("no `claude` on PATH")
     if not args.dry_run:
         _config.RUNS.mkdir(exist_ok=True)
         _config.WORKTREES.mkdir(parents=True, exist_ok=True)
@@ -420,7 +419,7 @@ def run_dispatch(args):
     # probe also sets: a worker's mark is on disk before its result is handled, so the probe can be first.
     # Invariant: only the result handler raises it, and a probe that finds the login free zeroes both.
     hit_said = 0.0
-    probing = not args.dry_run and _limits.enabled()  # the 5-hour window, read before and after
+    probing = not args.dry_run and _runner.available() and _limits.enabled()  # the 5-hour window, read before and after
     window = None
     # T-552: while the API can't be reached, nothing that calls it launches (see OFFLINE). `outage`:
     # {"text": what failed, "next": epoch time of the next probe}, else None; only the main loop sets
@@ -428,6 +427,37 @@ def run_dispatch(args):
     # kept past a probe that answers, so a call that still fails waits longer, and 0 again once a
     # task's call reached the API (it cost something).
     outage, backoff = None, 0.0
+
+    codex_retry, codex_reset, codex_attempts = 0.0, 0.0, 0
+    codex_waiting = set()
+
+    def pending_row(t):
+        return _usage_limit.limited_row(t) if _tasks.limited(t) else carried_row(t)
+
+    def task_route(t, row=None):
+        tier = (row or {}).get("tier")
+        if tier not in _config.WORKER_TIERS:
+            tier = t["tier"]
+        if (row or {}).get("step") == "review":
+            saved = row.get("review_route")
+            return _runner.Route(saved["cli"], saved.get("model")) if saved else _runner.resolve(_review.reviewer_tier(tier))
+        return _worker.worker_route(tier, agents)
+
+    def limited_provider(t):
+        row = _usage_limit.limited_row(t)
+        provider = (row or {}).get("cli", "claude")
+        if row and t["tier"] in _config.WORKER_TIERS and task_route(t, row).cli != provider:
+            return None
+        return provider
+
+    def codex_backoff(text):
+        nonlocal codex_retry, codex_attempts
+        if codex_retry > time.time():
+            return
+        codex_attempts += 1
+        delay = min(_limits.OUTAGE_MAX, max(args.interval, 1) * 2 ** min(codex_attempts - 1, 10))
+        codex_retry = time.time() + delay
+        print(f"  outage   Codex: {text}; retry at {_limits.clock(codex_retry)}", flush=True)
 
     def back_off():
         """The next wait before a probe: one --interval (at least 1s), then twice the last, up to OUTAGE_MAX."""
@@ -456,14 +486,63 @@ def run_dispatch(args):
             return "blocked", f"a human closed it as {now['status']}: no further round started"
         return None
 
-    def outage_hold(info):
-        """For a job thread about to call the API while the outage pause holds: (OFFLINE, why),
-        with info["offline"] set, so the step parks (park_offline) to restart later; else None."""
-        o = outage
-        if o is None:
+    def provider_hold(info, route):
+        if route.cli == "codex":
+            now = time.time()
+            if codex_reset > now:
+                info.update(limited={"cli": "codex", "held": True, "text": "Codex usage limit",
+                                     "resets_at": codex_reset}, resets_at=codex_reset)
+                return "limited", "held by the Codex usage limit"
+            if codex_retry > now or codex_attempts >= 4:
+                info["offline"] = {"cli": "codex", "text": "Codex is waiting to retry", "held": True}
+                return OFFLINE, "held by the Codex API outage"
             return None
-        info["offline"] = {"text": o["text"], "held": True}
-        return OFFLINE, f"held back: dispatch can't reach the API ({o['text']})"
+        if outage is not None:
+            info["offline"] = {"text": outage["text"], "held": True}
+            return OFFLINE, f"held back: dispatch can't reach the API ({outage['text']})"
+        if paused > time.time():
+            info.update(limited={"cli": "claude", "held": True, "text": "Claude usage limit",
+                                 "resets_at": paused}, resets_at=paused)
+            return "limited", "held by the Claude usage limit"
+        return None
+
+    def helper_ready(route, name):
+        if route.cli == "claude":
+            return outage is None and paused <= time.time()
+        if codex_attempts >= 4:
+            return False
+        if max(codex_retry, codex_reset) > time.time():
+            codex_waiting.add(name)
+            return False
+        return True
+
+    def helper_interrupted(info):
+        nonlocal codex_reset
+        offline = info.get("offline")
+        limit = info.get("limited")
+        if limit and limit.get("cli") == "codex":
+            reset = limit.get("resets_at")
+            if reset and reset > time.time():
+                codex_reset = max(codex_reset, reset)
+            else:
+                codex_backoff(limit["text"])
+            return True
+        if isinstance(offline, dict) and offline.get("cli") == "codex":
+            codex_backoff(offline["text"])
+            return True
+        if offline:
+            trip(offline.get("text") if isinstance(offline, dict) else offline)
+            return True
+        return False
+
+    def helper_warning(info, text):
+        if re.match(r"^ergon [a-z]+: \[Codex offline\] ", text):
+            info["offline"] = {"cli": "codex", "text": text}
+        elif match := re.match(r"^ergon [a-z]+: \[Codex limited (\d+(?:\.\d+)?)\] ", text):
+            info["limited"] = {"cli": "codex", "text": text, "resets_at": float(match[1])}
+        elif _limits.unreachable_text(text):
+            info["offline"] = text
+        return bool(info.get("offline") or info.get("limited"))
 
     def spent():
         return (sum(r[3].get("cost", 0) for r in results) + sum(b.get("cost", 0) for b in breaks)
@@ -501,7 +580,8 @@ def run_dispatch(args):
         """A task is parked `blocked` with a `limited:` mark whose reset is still ahead."""
         for t in _tasks.load(_config.ITEMS).values():
             lim = _tasks.limited(t)
-            if lim and lim[0] > now and not _claims.parked_elsewhere(t):  # one held elsewhere isn't ours to resume
+            if (lim and lim[0] > now and limited_provider(t) == "claude"
+                    and not _claims.parked_elsewhere(t)):  # one held elsewhere isn't ours to resume
                 return True
         return False
 
@@ -538,13 +618,18 @@ def run_dispatch(args):
                     print(f"  held     {t['id']}  {why}", flush=True)
                 skipped[t["id"]] = why  # not in limited_until: it neither keeps --drain waiting nor counts as ours
                 continue
-            if lim and lim[0] > now and not limit_free:  # limit_free: this scan's probe cleared it
-                limited_until[t["id"]] = lim[0]
-                skipped[t["id"]] = (f"limited until {_limits.clock(lim[0])}: the usage limit stopped "
-                                    f"{_usage_limit.limit_step_text(lim[1])}; a dispatch at or after then resumes it")
-                continue
+            if lim and lim[0] > now:
+                provider = limited_provider(t)
+                if provider and (not limit_free or provider != "claude"):
+                    limited_until[t["id"]] = lim[0]
+                    skipped[t["id"]] = (f"limited until {_limits.clock(lim[0])}: the usage limit stopped "
+                                        f"{_usage_limit.limit_step_text(lim[1])}; a dispatch at or after then resumes it")
+                    continue
             skipped.pop(t["id"], None)
-            if t["tier"] == "human":
+            if t.get("tier") == "human":
+                continue
+            if t.get("tier") not in _config.WORKER_TIERS:
+                skipped[t["id"]] = f"unknown worker tier {t.get('tier')!r}. Use one of {_config.WORKER_TIERS}"
                 continue
             why = apr.problem(t) if apr else None
             if why:
@@ -632,9 +717,11 @@ def run_dispatch(args):
 
     def slot(fn, *a):
         """Run one pool job; under budget_cap its thread's hold, its last call's limit, goes with it (T-509)."""
+        token = _budget.dispatch_args.set(args)
         try:
             return fn(*a)
         finally:
+            _budget.dispatch_args.reset(token)
             if args.holds:
                 args.holds.release()
     standing = getattr(args, "standing_role", None) == "loop"  # the loop a standing dispatch runs (T-332)
@@ -699,13 +786,16 @@ def run_dispatch(args):
             return info
         budget = held(budget)
         try:
-            info = _learn.run(budget=budget, by="dispatch")
+            route = _runner.resolve("medium")
+            refusal = _runner.codex_budget_failure(budget, _budget.cap_settings(args)) if route.cli == "codex" else None
+            if refusal:
+                raise SystemExit(f"ergon learn: {refusal}")
+            info = _learn.run(model=route.model, budget=budget, by="dispatch")
         except SystemExit as err:  # the claude call failed: a warning, never a reason to stop
             info["warning"] = str(err)
             print(f"  warning: {err}", file=sys.stderr, flush=True)
-            if _limits.unreachable_text(err):  # an API outage: sent again once a probe answers (T-552)
+            if helper_warning(info, str(err)):
                 learn_asked.difference_update(sent)
-                info["offline"] = str(err)
             return info
         except Exception as err:  # noqa: BLE001 - learn never takes dispatch down
             info["warning"] = f"learn crashed: {err}"
@@ -800,14 +890,19 @@ def run_dispatch(args):
             return info
         budget = held(budget)
         try:
-            got = _diagnose.run(t, row, argparse.Namespace(budget=budget, timeout=args.timeout))
+            got = _diagnose.run(t, row, argparse.Namespace(
+                budget=budget, timeout=args.timeout, budget_total=args.budget_total,
+                budget_pct=args.budget_pct, watch=args.watch, standing_role=getattr(args, "standing_role", None),
+            ))
         except Exception as err:  # noqa: BLE001 - run() never raises; a diagnosis never takes dispatch down
             print(f"  warning: diagnose {t['id']} crashed: {err}", file=sys.stderr, flush=True)
             return info
         info.update(got, id=t["id"])
-        if not got["ok"] and _limits.unreachable_text(got.get("reason")):
+        if got.get("offline") or (got.get("limited") or {}).get("cli") == "codex" \
+                or _limits.unreachable_text(got.get("reason")):
             # an API outage, not a failed diagnosis: this run diagnoses the block again once a probe answers (T-552)
-            info["offline"] = got["reason"]
+            if not (got.get("offline") or got.get("limited")):
+                info["offline"] = got["reason"]
             with live_lock:
                 diag_asked.discard(diag_key(t["id"], row))
         if not got["ok"]:
@@ -861,7 +956,8 @@ def run_dispatch(args):
         print("  prep     " + prep_text(stale)
               + (f"  (capped at ${left:.2f} left of the cap)" if left is not None else ""), flush=True)
         try:
-            info = _prep.run(budget=args.budget, cap=left)
+            info = _prep.run(budget=args.budget, cap=left, allowed=lambda route: provider_hold({}, route) is None,
+                             cap_settings=_budget.cap_settings(args))
         except Exception as err:  # noqa: BLE001 - a step's SystemExit is already a warning in prep.run
             info["warnings"].append(f"prep crashed: {err}")
             print(f"  warning: prep crashed: {err}", file=sys.stderr, flush=True)
@@ -870,10 +966,10 @@ def run_dispatch(args):
             prep_asked.update(prep_keys())
         except Exception:  # noqa: BLE001 - the next scan reads it again
             pass
-        off = next((w for w in info["warnings"] if _limits.unreachable_text(w)), None)
-        if off:  # an API outage, not a failed step: asked again once a probe answers (T-552)
+        if any(helper_warning(info, warning) for warning in info["warnings"]):
             prep_asked.intersection_update(asked)
-            info["offline"] = off
+        waiting_steps = {step for step, why in info["skipped"].items() if why == "waiting for the provider"}
+        prep_asked.difference_update(key for key in set(prep_asked) - asked if key[0] in waiting_steps)
         wrote = {s: sorted(i.get("wrote") or {}) for s, i in info["steps"].items()}
         print("  prepped  " + ("; ".join(f"{s} wrote {' '.join(w) or 'nothing'}" for s, w in wrote.items())
                                or "nothing") + f"  ${info['cost']:.2f}", flush=True)
@@ -952,7 +1048,7 @@ def run_dispatch(args):
             # where a usage-limit stop (or an API outage) would park the task, and what the round was fixing
             info.update(step=f"verify {verify[0]}" if verify else f"fix {n}", kind=kind if verify else "review",
                         fixing=failed)
-            held = outage_hold(info)
+            held = provider_hold(info, _worker.worker_route(tier, agents))
             if held:  # parks at this round, which restarts once a probe answers (T-552)
                 return held
             try:
@@ -971,7 +1067,7 @@ def run_dispatch(args):
             info.update(log=finfo["log"], session=finfo.get("session") or info.get("session"),
                         asked=finfo.get("asked"), questions=finfo.get("questions"),
                         stopped=finfo.get("stopped"), limited=finfo.get("limited"),
-                        offline=finfo.get("offline"))
+                        offline=finfo.get("offline"), cli=finfo.get("cli", "claude"))
             with live_lock:
                 live[t["id"]] = info["cost"]
             if args.until_done and v == "blocked" and finfo.get("stopped"):
@@ -988,7 +1084,8 @@ def run_dispatch(args):
                     pass
             return v, w
 
-        reviewed = bool(reviewer) and (t["tier"] in _config.REVIEW or tier in _config.REVIEW)  # gate() calls a reviewer
+        reviewed = bool(info.get("review_route")) or (
+            bool(reviewer) and (t["tier"] in _config.REVIEW or tier in _config.REVIEW))
         while True:
             if first:  # the pass on the merge already ran the gates
                 (failed, fixable), rcost, first = first, 0, None
@@ -997,9 +1094,13 @@ def run_dispatch(args):
                 closed = closed_hold(t) if vfixes > vstart or vetoes else None
                 if closed:
                     return closed
-                held = outage_hold(info) if reviewed else None
+                saved = info.get("review_route")
+                route = (_runner.Route(saved["cli"], saved.get("model")) if saved else
+                         _runner.resolve(_review.reviewer_tier(tier))) if reviewed else None
+                held = provider_hold(info, route) if route else None
                 if held:  # no reviewer during an API outage: the gate runs again from the top later (T-552)
-                    info.update(step="review", kind=None, fixing=None, vfixes=vfixes, vetoes=list(vetoes))
+                    info.update(step="review", kind=None, fixing=None, vfixes=vfixes, vetoes=list(vetoes),
+                                review_route=_runner.route_fields(route))
                     return held
                 try:
                     ev = _worker.copy_evidence(t, wt, info.get("evidence") or [], rnd) if info.get("evidence") else None
@@ -1008,7 +1109,7 @@ def run_dispatch(args):
                                                   found=info.get("found") or [],
                                                   decided=info.get("decided") or [],
                                                   waived=info.get("prove_waived"),
-                                                  others=info.get("other_side") or "")
+                                                  others=info.get("other_side") or "", review_route=route)
                 except _gitops.GitError as err:
                     failed, rcost, fixable = str(err), 0, False
             info["cost"] = info.get("cost", 0) + rcost
@@ -1017,6 +1118,10 @@ def run_dispatch(args):
             info["round_cost"] = round_cost
             with live_lock:
                 live[t["id"]] = info["cost"]
+            if isinstance(fixable, dict):
+                info["review_route"] = fixable.get("review_route") or info.get("review_route")
+            else:
+                info.pop("review_route", None)
             if isinstance(fixable, dict) and "limited" in fixable:  # the reviewer hit the usage limit: park, to review again
                 info.update(limited=fixable["limited"], step="review", kind=None, fixing=None,
                             vfixes=vfixes, vetoes=list(vetoes))
@@ -1042,7 +1147,7 @@ def run_dispatch(args):
                     layer, blog = _found.base_gate_log(t, failed, base)
                 except (_gitops.GitError, OSError):
                     layer, blog = None, None
-                if blog:  # red on the base too: a sonnet task can fix that
+                if blog:  # red on the base too: a medium task can fix that
                     info["base_red"] = (layer, base, blog)
                 elif layer:  # green there: flaky or environmental, a human gets both logs
                     info["base_green"] = f" Rerun on a clean {base}: green. Branch run: {failed}"
@@ -1123,24 +1228,28 @@ def run_dispatch(args):
         if others:  # the review after this round gets the same list
             info["other_side"] = "\n".join(x for x in (info.get("other_side"), others) if x)
         info.update(step=f"conflict {n}", kind="conflict", fixing=body)
-        held = outage_hold(info)
+        held = provider_hold(info, _worker.worker_route(tier, agents))
         if held:  # parks at this round, which restarts once a probe answers; its merge gets the checks (T-552)
             info["conflict"] = _conflicts.conflict_context(found, n, body, info["conflicts"])
             return held
-        resume, fresh_because = _fix_rounds.resume_choice(session, wt)
+        route = _worker.worker_route(tier, agents, t)
+        resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=route)
         tt = dict(t, tier=tier)
         if resume:
             _history.record("resumed", t, session=session, round=rnd, tier=tier, after="conflict")
             print(f"  conflict {t['id']}  round {n}/{rounds} ({what}): resumed {session}", flush=True)
             v, w, finfo = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd, resume=session,
-                                     prompt=_conflicts.CONFLICT_PROMPT.format(id=t["id"], n=n, rounds=rounds, body=body))
+                                     prompt=_conflicts.CONFLICT_PROMPT.format(id=t["id"], n=n, rounds=rounds, body=body),
+                                     route=route)
         else:
-            _history.record("dispatched", t, tier=tier, model=agents[f"task-{tier}"]["model"], base=base,
-                            branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
-                            round=rnd, fresh_because=fresh_because, after="conflict")
+            if route.effort is None:
+                _history.record("dispatched", t, tier=tier, **_runner.route_fields(route), base=base,
+                                branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
+                                round=rnd, fresh_because=fresh_because, after="conflict")
             print(f"  conflict {t['id']}  round {n}/{rounds} ({what}): fresh session ({fresh_because})", flush=True)
             v, w, finfo = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd,
-                                     lines=_conflicts.CONFLICT_LINES.format(n=n, rounds=rounds, body=body))
+                                     lines=_conflicts.CONFLICT_LINES.format(n=n, rounds=rounds, body=body),
+                                     after="conflict", fresh_because=fresh_because, route=route)
         info["round_cost"] = finfo.get("cost", 0)
         info["cost"] = info.get("cost", 0) + info["round_cost"]
         info["found"] = (info.get("found") or []) + (finfo.get("found") or [])
@@ -1150,7 +1259,7 @@ def run_dispatch(args):
         info.update(log=finfo["log"], session=finfo.get("session") or session,
                     asked=finfo.get("asked"), questions=finfo.get("questions"),
                     stopped=finfo.get("stopped"), limited=finfo.get("limited"),
-                    offline=finfo.get("offline"))
+                    offline=finfo.get("offline"), cli=finfo.get("cli", "claude"))
         with live_lock:
             live[t["id"]] = info["cost"]
         if args.until_done and v == "blocked" and finfo.get("stopped"):
@@ -1284,34 +1393,37 @@ def run_dispatch(args):
                                     kind="until-done"))
             if stop:
                 return "blocked", _fix_rounds.until_done_note(halts, stop)
-            held = outage_hold(info)
+            held = provider_hold(info, _worker.worker_route(tier, agents))
             if held:  # the step it stopped in restarts once a probe answers, with no round used (T-552)
                 return held
             info["rnd"] = rnd = info.get("rnd", 1) + 1
             session = info.get("session")
-            resume, fresh_because = _fix_rounds.resume_choice(session, wt)
+            route = _worker.worker_route(tier, agents, t)
+            resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=route)
             fmt = dict(id=t["id"], n=n, rounds=limit, why=why, branch=branch, wt=wt)
             tt = dict(t, tier=tier)
             if resume:
                 _history.record("resumed", t, session=session, round=rnd, tier=tier, after="until_done")
                 print(f"  until-done {t['id']}  round {n}/{limit} ({why}): resumed {session}", flush=True)
                 v, w, finfo = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd, resume=session,
-                                         prompt=_fix_rounds.UNTIL_DONE_PROMPT.format(**fmt) + extra, after="until_done")
+                                         prompt=_fix_rounds.UNTIL_DONE_PROMPT.format(**fmt) + extra, after="until_done", route=route)
             else:
-                _history.record("dispatched", t, tier=tier, model=agents[f"task-{tier}"]["model"], base=base,
-                                branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
-                                round=rnd, fresh_because=fresh_because, after="until_done")
+                if route.effort is None:
+                    _history.record("dispatched", t, tier=tier, **_runner.route_fields(route), base=base,
+                                    branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
+                                    round=rnd, fresh_because=fresh_because, after="until_done")
                 print(f"  until-done {t['id']}  round {n}/{limit} ({why}): fresh session ({fresh_because})",
                       flush=True)
                 v, w, finfo = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd,
-                                         lines=_fix_rounds.UNTIL_DONE_LINES.format(**fmt) + extra, after="until_done")
+                                         lines=_fix_rounds.UNTIL_DONE_LINES.format(**fmt) + extra, after="until_done",
+                                         fresh_because=fresh_because, route=route)
             info["round_cost"] = finfo.get("cost", 0)
             info["cost"] = info.get("cost", 0) + info["round_cost"]
             for k in ("found", "policy", "evidence", "decided"):
                 info[k] = (info.get(k) or []) + (finfo.get(k) or [])
             info.update(log=finfo["log"], session=finfo.get("session") or session, asked=finfo.get("asked"),
                         questions=finfo.get("questions"), stopped=finfo.get("stopped"), limited=finfo.get("limited"),
-                        offline=finfo.get("offline"))
+                        offline=finfo.get("offline"), cli=finfo.get("cli", "claude"))
             with live_lock:
                 live[t["id"]] = info["cost"]
             verdict, why = v, w
@@ -1346,11 +1458,12 @@ def run_dispatch(args):
             return "done", "", dict(carried, session=session, log=lim.get("log") or "(none)", cost=0,
                                     limit_restart=True, rnd=lim.get("rnd") or 1, vfixes=lim.get("vfixes") or 0,
                                     vetoes=list(lim.get("vetoes") or []),
-                                    gate_fails=dict(lim.get("gate_fails") or {})), up
+                                    gate_fails=dict(lim.get("gate_fails") or {}), review_route=lim.get("review_route")), up
         what = _usage_limit.limit_step_text(step)
         text = lim.get("text") or ("an API outage" if off else "the usage limit")
         conflict = _questions.limited_conflict(lim)
-        resume, fresh_because = _fix_rounds.resume_choice(session, wt)
+        route = _worker.worker_route(tier, agents, t)
+        resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=route)
         tt = dict(t, tier=tier, escalated=True) if up else t
         if resume:
             _history.record("resumed", t, session=session, tier=tier, after=after, step=step)
@@ -1360,13 +1473,17 @@ def run_dispatch(args):
                                            round=_usage_limit.limit_round_lines(lim)) if off else
                       _usage_limit.LIMIT_PROMPT.format(id=t["id"], what=what, text=text, branch=branch, wt=wt, tail=tail))
             v, w, info = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, prompt=prompt, resume=session,
-                                    after=after)
+                                    after=after, route=route)
         else:
             print(f"  {tag} {t['id']}  {back}: {what}, fresh session ({fresh_because})", flush=True)
             lines = (OUTAGE_LINES if off else _usage_limit.LIMIT_LINES).format(
                 what=what, text=text, round=_usage_limit.limit_round_lines(lim)) + _fix_rounds.UNTIL_DONE_TAIL
-            v, w, info = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, lines=lines, after=after)
-        info["resumed"], info["fresh_because"] = resume, fresh_because
+            v, w, info = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, lines=lines, after=after,
+                                           fresh_because=fresh_because, route=route)
+        info["fresh_because"] = info.get("fresh_because") or fresh_because
+        info["resumed"] = resume and not info["fresh_because"]
+        if info["fresh_because"]:
+            _history.record("fresh_session", t, after=after, reason=info["fresh_because"])
         for k in ("found", "evidence", "decided"):
             info[k] = carried[k] + (info.get(k) or [])
         info.update(step=step, kind=lim.get("kind"), fixing=lim.get("fixing"),
@@ -1471,7 +1588,7 @@ def run_dispatch(args):
         cur = _tasks.load(_config.EPICS).get(eid)  # it may have merged or reopened since the scan queued this
         if cur and cur["status"] == "open" and _gitops.epic_complete(eid, _tasks.load(_config.ITEMS)):
             finish_resolved(cur, info, live_key=f"finish {eid}")
-        return {"epic": eid, "cost": info.get("cost", 0)}
+        return {"epic": eid, **info}
 
     def one(t, base, wt, branch, pubs, answered=None, lim=None):
         up = first = why1 = None
@@ -1508,19 +1625,26 @@ def run_dispatch(args):
                 first, why1 = t["tier"], lim.get("escalated") or (
                     "(before an API outage stopped it)" if lim.get("event") == OFFLINE else "(before the usage limit stopped it)")
         elif answered:  # a human answered its question: resume that session, or a fresh worker
-            resume, fresh_because = _fix_rounds.resume_choice(None if answered == _questions.NO_SESSION else answered, wt)
+            route = _worker.worker_route(t["tier"], agents, t)
+            resume, fresh_because = _fix_rounds.resume_choice(
+                None if answered == _questions.NO_SESSION else answered, wt, task=t,
+                route=route)
             if resume:
                 _history.record("resumed", t, session=answered, tier=t["tier"], after="answer")
                 print(f"  answer   {t['id']}  resumed {answered}", flush=True)
                 note = _questions.ANSWER_NOTE + (_questions.ANSWER_CONFLICT.format(n=conflict.get("round")) if conflict else "")
                 prompt = _questions.ANSWER_PROMPT.format(id=t["id"], qa=_questions.qa_text(t), note=note, branch=branch, wt=wt)
                 verdict, why, info = _worker.run_worker(t, base, wt, branch, pubs, args, agents, settings,
-                                                prompt=prompt, resume=answered)
+                                                prompt=prompt, resume=answered, route=route)
             else:
                 print(f"  answer   {t['id']}  fresh session ({fresh_because})", flush=True)
                 verdict, why, info = _worker.run_worker(t, base, wt, branch, pubs, args, agents, settings,
-                                                lines=_questions.answer_lines(t, conflict))
-            info["resumed"], info["fresh_because"] = resume, fresh_because
+                                                lines=_questions.answer_lines(t, conflict), fresh_because=fresh_because,
+                                                route=route)
+            info["fresh_because"] = info.get("fresh_because") or fresh_because
+            info["resumed"] = resume and not info["fresh_because"]
+            if info["fresh_because"]:
+                _history.record("fresh_session", t, after="answer", reason=info["fresh_because"])
         else:
             verdict, why, info = _worker.run_worker(t, base, wt, branch, pubs, args, agents, settings)
         if args.until_done and not skip_gate and not regate:
@@ -1533,10 +1657,18 @@ def run_dispatch(args):
             # the worker itself reported blocked: retry once a tier up on the same branch
             up = _config.WORKER_TIERS[_config.WORKER_TIERS.index(t["tier"]) + 1]
             print(f"  escalate {t['id']}  {t['tier']}→{up}: {why}")
-            _history.record("escalated", t, **{"from": t["tier"], "to": up, "model": agents[f"task-{up}"]["model"],
+            _history.record("escalated", t, **{"from": t["tier"], "to": up, **_runner.route_fields(_worker.worker_route(up, agents)),
                                                "reason": why})
             first, why1 = t["tier"], why
-            v2, why, info2 = _worker.run_worker(dict(t, tier=up, escalated=True), base, wt, branch, pubs, args, agents, settings)
+            info2 = dict(info, step="worker", session=None)
+            held = provider_hold(info2, _worker.worker_route(up, agents))
+            if held:
+                v2, why = held
+                info2["cost"] = 0
+                for key in ("found", "policy", "decided"):
+                    info2.pop(key, None)
+            else:
+                v2, why, info2 = _worker.run_worker(dict(t, tier=up, escalated=True), base, wt, branch, pubs, args, agents, settings)
             info2["cost"] = info.get("cost", 0) + info2.get("cost", 0)
             info2["found"] = (info.get("found") or []) + (info2.get("found") or [])
             info2["policy"] = (info.get("policy") or []) + (info2.get("policy") or [])
@@ -1661,7 +1793,7 @@ def run_dispatch(args):
                             print(f"  couldn't mark policies enforced by {t['id']}: {err}")
                 else:
                     _worker.put_status(t["id"], "blocked", f"{why}{info.get('rounds', '')} (log {info['log']}"
-                               + (f", `claude --resume {info['session']}` in {wt}" if info.get("session") else "") + ")")
+                               + (f", `claude --resume {info['session']}` in {wt}" if info.get("session") and info.get("cli") != "codex" else "") + ")")
                     gate = re.search(r"verify \((\w+) gate\)", f"{why}{info.get('rounds', '')}")
                     # id: names this block for diagnose, which a second-resolution `at` can't (T-363)
                     info["block_id"] = os.urandom(6).hex()  # T-614: the base_red row names this block by it
@@ -1706,7 +1838,7 @@ def run_dispatch(args):
                 if verdict == "blocked" and info.get("base_red"):
                     layer, bbase, blog = info["base_red"]
                     hid, title, new = _found.file_gate_fix(t, layer, bbase, why, blog, epics)
-                    print(f"  proposed {hid}  ({'sonnet' if new else 'already open'}, {t['id']} now depends on it)  {title}")
+                    print(f"  proposed {hid}  ({'medium' if new else 'already open'}, {t['id']} now depends on it)  {title}")
                     if info.get("block_id"):  # T-614: the victim waits on hid, with no agent diagnosis
                         _history.record("base_red", t, block_id=info["block_id"], fix=hid, layer=layer, base=bbase)
                 elif verdict == "blocked" and info.get("asked") and _config.DIAGNOSE:
@@ -1717,8 +1849,8 @@ def run_dispatch(args):
                     print(f"  proposed {hid}  (human, {t['id']} now depends on it)  {title}")
             break
         line.leave(t["id"])
-        if epic_conflict and outage is not None:  # T-552: its resolver would call the API; a later scan's finish job runs it
-            print(f"  outage   {epic_conflict['id']} is complete: its merge waits for a probe that reaches the API",
+        if epic_conflict and provider_hold({}, _runner.resolve("hard")):
+            print(f"  paused   {epic_conflict['id']} is complete: its merge waits for the resolver's provider",
                   flush=True)
             epic_conflict = None
         if epic_conflict:
@@ -1733,7 +1865,7 @@ def run_dispatch(args):
                 finally:
                     with flock:
                         factive.discard(eid)
-                if not ok:
+                if not ok and not (info.get("offline") or info.get("limited")):
                     fattempt[eid] = finish_sig(epic_conflict)  # the scan retries it once the world moves
         if claims:  # publish where it stopped (and what it filed) now, not at the next scan
             failed = _claims.sync_state()
@@ -1863,8 +1995,22 @@ def run_dispatch(args):
             print(f"  would run  finish   {e['id']}  every task closed: merge {_gitops.epic_branch(e)} into "
                   f"{_config.MAIN} ahead of queued tasks (the resolver, or the gates on its merge with a "
                   f"moved trunk, first if it can't land as cut)  {e['title']}")
+        def routes(tier, reviewed):
+            worker = _runner.resolve(tier, model=agents[f"task-{tier}"]["model"])
+            text = f", worker {worker.cli} {worker.model}"
+            if reviewed:
+                review = _runner.resolve(_review.reviewer_tier(tier))
+                text += f", reviewer {review.cli} {review.model}"
+            return text
+
         for t in plan:
             e = epics.get(t.get("epic"))
+            tier = t["tier"]
+            reviewed = tier in _config.REVIEW
+            choices = routes(tier, reviewed)
+            if args.escalate and tier in _config.WORKER_TIERS[:-1]:
+                up = _config.WORKER_TIERS[_config.WORKER_TIERS.index(tier) + 1]
+                choices += f", if blocked at {tier}" + routes(up, reviewed or up in _config.REVIEW)
             print(f"  would run  {t['id']}  {t['tier']:<6}  on {_gitops.epic_branch(e) if e else _config.MAIN}"
                   + also(t) + (f", reviewed by {_review.reviewer_tier(t['tier'])} ({rounds})"
                                if t["tier"] in _config.REVIEW else "")
@@ -1888,7 +2034,7 @@ def run_dispatch(args):
                   + (f", restarts {_usage_limit.limit_step_text(_tasks.limited(t)[1])} (the usage limit has reset)"
                      if _tasks.limited(t) else "")
                   + (f", carries on {_usage_limit.limit_step_text(offs[t['id']]['step'])} (an API outage stopped "
-                     "it; a probe first)" if offs.get(t["id"]) else "") + f"  {t['title']}")
+                     "it; a probe first)" if offs.get(t["id"]) else "") + choices + f"  {t['title']}")
         bplan = to_break(tasks)
         bmodel = _breakdown.breakdown_agent()["model"] if bplan else ""
         for e in bplan:
@@ -2054,8 +2200,28 @@ def run_dispatch(args):
                       f"({'--stop' if standing else 'Ctrl-C'} again kills them and marks them blocked)", flush=True)
             else:
                 print("\n  interrupt: killing running workers", flush=True)
-                _worker.kill_workers()
+                _runner.kill_workers()
             stop_evt.set()
+        known = _tasks.load(_config.ITEMS)
+        selected = [(t, task_route(t, pending_row(t))) for t in eligible(known)]
+        helpers = {_runner.resolve("easy" if step == "restate" else "medium").cli
+                   for step, *_ in prep_keys()} if _config.PREP else set()
+        if to_break(known) or any(not row.get("_stage") for _, row in diagnose_due(known)) or finish_due(known):
+            helpers.add(_runner.resolve("hard").cli)
+        if learn_due():
+            helpers.add(_runner.resolve("medium").cli)
+        known_claude = any(route.cli == "claude" or
+                           (t["tier"] in _config.REVIEW and _runner.resolve(_review.reviewer_tier(t["tier"])).cli == "claude")
+                           for t, route in selected)
+        codex_only = bool(selected) and not known_claude and "claude" not in helpers and all(
+            not args.escalate or _runner.resolve(_review.reviewer_tier(t["tier"])).cli == "codex"
+            for t, _ in selected)
+        if codex_only:
+            why = _runner.codex_budget_failure(None, _budget.cap_settings(args))
+            if why:
+                raise SystemExit(f"refused: {why}")
+        probing = (not codex_only and (not helpers or known_claude or "claude" in helpers)
+                   and _runner.available() and _limits.enabled())
         before = _limits.probe() if probing else None
         st = pstate()
         if st:  # budget_cap: refused here if this run can't honour it, else said once at the start
@@ -2064,7 +2230,12 @@ def run_dispatch(args):
                 raise SystemExit(f"refused: {why}")
             if st["ok"]:  # else the first scan says it, as `capped`
                 print(_budget.cap_line(st), flush=True)
-        parked = parked_offline(_tasks.load(_config.ITEMS))
+        parked = []
+        for tid in parked_offline(known):
+            row = carried_row(known[tid])
+            if (row and row.get("cli", "claude") == "claude" and known[tid]["tier"] in _config.WORKER_TIERS
+                    and task_route(known[tid], row).cli == "claude"):
+                parked.append(tid)
         if parked:  # T-552: an earlier run's outage stopped these, so the first scan probes before any launch
             outage = {"text": f"an earlier API outage stopped {', '.join(parked)}", "next": 0.0}
             print(f"  outage   {', '.join(parked)} wait at ready after an API outage: the first scan probes the "
@@ -2177,17 +2348,30 @@ def run_dispatch(args):
                                 print(f"  capped   {_budget.cap_line(st)}", flush=True)
                             held_said = held_by_cap
                             limited_until.clear()
-                            if not (capped or held_by_cap or unsynced or limit_wait or battery_wait or offline_wait):
-                                readied(_tasks.load(_config.ITEMS))
-                            queue = [] if capped or held_by_cap or unsynced or limit_wait or battery_wait or offline_wait else \
-                                list(eligible(_tasks.load(_config.ITEMS), limit_free))
-                            if first_ready is None and not unsynced and not limit_wait and not battery_wait and not offline_wait:
+                            codex_waiting.clear()
+                            state = _tasks.load(_config.ITEMS)
+                            if not (capped or held_by_cap or unsynced or battery_wait):
+                                readied(state)
+                            queue = []
+                            if not (capped or held_by_cap or unsynced or battery_wait):
+                                for candidate in eligible(state, limit_free):
+                                    route = task_route(candidate, pending_row(candidate))
+                                    if route.cli == "claude" and (limit_wait or offline_wait):
+                                        continue
+                                    if route.cli == "codex":
+                                        if codex_attempts >= 4:
+                                            continue
+                                        if max(codex_retry, codex_reset) > time.time():
+                                            codex_waiting.add(candidate["id"])
+                                            continue
+                                    queue.append(candidate)
+                            if first_ready is None and not unsynced and not battery_wait and (queue or not (limit_wait or offline_wait)):
                                 first_ready = {t["id"] for t in queue}
                             # a complete epic merges ahead of more task launches: a clean finish lands
                             # here under the lock; a conflicted or stale-gated one claims the next free
                             # slot for finish_job before the queue's tasks take it. With conflict_rounds
                             # = 0 a conflicting branch is reported, not resolved (as at a task's landing).
-                            if not (capped or held_by_cap or unsynced or limit_wait or battery_wait or offline_wait):
+                            if not (capped or held_by_cap or unsynced or battery_wait):
                                 for e in finish_due(_tasks.load(_config.ITEMS)):
                                     eid = e["id"]
                                     with flock:
@@ -2202,6 +2386,8 @@ def run_dispatch(args):
                                             if isinstance(err, _gitops.ConflictError) and not _config.CONFLICT_ROUNDS:
                                                 fattempt[eid] = finish_sig(e)
                                                 print(f"  {eid} is complete but not merged: {err}")
+                                                continue
+                                            if not helper_ready(_runner.resolve("hard"), eid):
                                                 continue
                                             sig = finish_sig(e)
                                             fattempt[eid] = sig
@@ -2271,16 +2457,21 @@ def run_dispatch(args):
                                     continue
                                 if not claims:
                                     _worker.put_status(t["id"], "doing", drop=("answered", _usage_limit.LIMITED))
-                                _history.record("dispatched", t, tier=t["tier"], model=agents[f"task-{t['tier']}"]["model"],
-                                                base=base, branch=branch, worktree=wt, pid=os.getpid(),  # T-650: stranded()
-                                                companions=[c["name"] for c, _ in pubs],
-                                                **_weakening.approval_record(t),  # approved_touches, _harden, _suppress_ok
-                                                **({"answered": True} if answered else {}),
-                                                **({"after": "limit", "step": lim[1]} if lim else
-                                                   {"after": "outage", "step": off.get("step") or "worker"} if off else {}),
-                                                **({"beside": beside,
-                                                    "beside_touches": sorted({x for _, g in sharing for x in g})}
-                                                   if sharing else {}))
+                                route = _worker.worker_route(t["tier"], agents, t)
+                                fields = dict(pid=os.getpid(), **_weakening.approval_record(t),
+                                              **({"answered": True} if answered else {}),
+                                              **({"after": "limit", "step": lim[1]} if lim else
+                                                 {"after": "outage", "step": off.get("step") or "worker"} if off else {}),
+                                              **({"beside": beside,
+                                                  "beside_touches": sorted({x for _, g in sharing for x in g})}
+                                                 if sharing else {}))
+                                event = "dispatched"
+                                if route.effort is not None:
+                                    event = "dispatch_claimed"
+                                    t["_dispatch"] = fields
+                                _history.record(event, t, tier=t["tier"], **_runner.route_fields(route),
+                                                **_runner.effort_fields(route), base=base, branch=branch, worktree=wt,
+                                                companions=[c["name"] for c, _ in pubs], **fields)
                                 print(f"  doing    {t['id']}  {t['tier']:<6}  {branch} from {base}"
                                       + also(t) + (f"  (after the usage limit: {_usage_limit.limit_step_text(lim[1])})" if lim else "")
                                       + (f"  (after an API outage: {_usage_limit.limit_step_text(off.get('step'))})" if off else "")
@@ -2306,9 +2497,11 @@ def run_dispatch(args):
                                           + ("" if not args.watch else " (--watch has nothing else to launch)"
                                              if not running and len(new) == len(held_ids) else ""), flush=True)
                             # an approved epic with no tasks: break it down (a slot, not a launch)
-                            bq = [] if capped or held_by_cap or unsynced or limit_wait or battery_wait or offline_wait \
+                            bq = [] if capped or held_by_cap or unsynced or battery_wait \
                                 or len(running) >= args.jobs else \
                                 to_break(_tasks.load(_config.ITEMS))
+                            if bq and not helper_ready(_runner.resolve("hard"), "breakdown"):
+                                bq = []
                             while bq and len(running) < args.jobs:
                                 e = bq.pop(0)
                                 broken.add(e["id"])
@@ -2322,15 +2515,17 @@ def run_dispatch(args):
                                 print(f"  breakdown {e['id']}  read-only in {_config.HOME}  {e['title']}", flush=True)
                                 running[pool.submit(slot, break_down, e, mine)] = e["id"]
                             # --watch: new incidents become proposed harden tasks each scan (learn = true)
-                            if (args.watch and not capped and not held_by_cap and not unsynced and not limit_wait
-                                    and not battery_wait and not offline_wait
+                            if (args.watch and not capped and not held_by_cap and not unsynced and not battery_wait
                                     and len(running) < args.jobs
-                                    and "learn" not in running.values() and learn_due()):
+                                    and "learn" not in running.values() and learn_due()
+                                    and helper_ready(_runner.resolve("medium"), "learn")):
                                 running[pool.submit(slot, learn_job)] = "learn"
                             # T-337: each undiagnosed block (this run's or an earlier one's), a diagnosis in a slot
-                            dq = [] if capped or held_by_cap or unsynced or limit_wait or battery_wait or offline_wait \
+                            dq = [] if capped or held_by_cap or unsynced or battery_wait \
                                 or len(running) >= args.jobs \
                                 else diagnose_due(_tasks.load(_config.ITEMS))
+                            if dq and not helper_ready(_runner.resolve("hard"), "diagnose"):
+                                dq = [(t, row) for t, row in dq if row.get("_stage")]
                             while dq and len(running) < args.jobs:
                                 d, drow = dq.pop(0)
                                 diag_asked.add(diag_key(d["id"], drow))
@@ -2347,14 +2542,15 @@ def run_dispatch(args):
                                 print(f"  diagnose {d['id']}  read-only, the block of {drow.get('at')}", flush=True)
                                 running[pool.submit(slot, diagnose_job, d, drow, dmine)] = "diagnose " + d["id"]
                             # stale prep work (fill, grade, tag, quiz, restate, mock, arch, diagram): one prep job in a slot, every scan
-                            if (not capped and not held_by_cap and not unsynced and not limit_wait
-                                    and not battery_wait and not offline_wait and len(running) < args.jobs
-                                    and "prep" not in running.values() and prep_due()):
+                            if (not capped and not held_by_cap and not unsynced and not battery_wait
+                                    and len(running) < args.jobs and "prep" not in running.values() and prep_due()
+                                    and any(helper_ready(_runner.resolve("easy" if step == "restate" else "medium"),
+                                                         "prep") for step, *_ in prep_keys() - prep_asked)):
                                 running[pool.submit(slot, prep_job)] = "prep"
                         # while the usage limit holds, the next scan is at its reset — but a probe can
                         # clear it sooner (T-266), so with probes on it re-checks each interval
-                        next_scan = time.monotonic() + (args.interval if probing
-                                                        else max(args.interval, paused - time.time()))
+                        delay = args.interval if probing or queue or codex_waiting else max(args.interval, paused - time.time())
+                        next_scan = time.monotonic() + delay
                         last_scan = time.time()
                         if unsynced:
                             put_state("paused", why=f"sync failed: {unsynced}", until=last_scan + args.interval)
@@ -2391,7 +2587,7 @@ def run_dispatch(args):
                     over = stopping or capped or launched >= args.max or (held_by_cap and not args.watch)
                     # drain: a task held by the usage limit keeps the run alive until its reset
                     waiting = (args.drain and not stopping and not capped and not held_by_cap
-                               and (limit_wait or bool(limited_until)))
+                               and (limit_wait or bool(limited_until) or bool(codex_waiting)))
                     if not running and (not args.watch or over) and not waiting:
                         break
                     if running:
@@ -2407,23 +2603,25 @@ def run_dispatch(args):
                             res = f.result()
                             with live_lock:
                                 (learns if tid == "learn" else preps).append(res)
-                            if res.get("offline"):  # its call couldn't reach the API (T-552)
-                                trip(res["offline"])
+                            scan = helper_interrupted(res) or scan
                             continue
                         if tid.startswith("finish "):
                             res = f.result()
+                            interrupted = helper_interrupted(res)
                             with live_lock:
                                 finishes.append(res)
                                 live.pop(tid, None)
                             with flock:
                                 factive.discard(tid[7:])
+                                if interrupted:
+                                    fattempt.pop(tid[7:], None)
+                            scan = scan or interrupted
                             continue
                         if tid.startswith("diagnose "):
                             res = f.result()
                             with live_lock:
                                 diags.append(res)
-                            if res.get("offline"):  # it couldn't reach the API: diagnosed again after a probe answers (T-552)
-                                trip(res["offline"])
+                            helper_interrupted(res)
                             # one that ran may have put its task back to ready: a scan relaunches it. One the
                             # cap held waits for the interval's scan, so it can't resubmit every tick
                             scan = scan or bool(res.get("log"))
@@ -2432,7 +2630,9 @@ def run_dispatch(args):
                             res = f.result()
                             with live_lock:
                                 breaks.append(res)
-                            if res.get("verdict") != "done" and _limits.unreachable_text(res.get("reason")):
+                            if helper_interrupted(res):
+                                broken.discard(tid)
+                            elif res.get("verdict") != "done" and _limits.unreachable_text(res.get("reason")):
                                 broken.discard(tid)  # an API outage, not the epic's: this run tries again (T-552)
                                 trip(res["reason"])
                             scan = True
@@ -2442,15 +2642,28 @@ def run_dispatch(args):
                         with live_lock:  # the cost moves from live to results in one step
                             results.append(res)
                             live.pop(tid, None)
+                        if res[1] == "done":
+                            interrupted = helper_interrupted(res[3])
+                        else:
+                            interrupted = False
                         if res[1] == OFFLINE:  # T-552: back at ready; a scan after a probe that answers relaunches it
                             tried.discard(tid)
                             off = res[3].get("offline") or {}
                             if not off.get("held"):  # a step the pause held back says nothing new about the API
-                                trip(off.get("text") or res[2])
+                                if off.get("cli") == "codex":
+                                    codex_backoff(off.get("text") or res[2])
+                                else:
+                                    trip(off.get("text") or res[2])
                         elif res[3].get("cost"):
                             backoff = 0.0  # its calls reached the API: the next outage's probes start at --interval
+                        if res[1] == "done" and not interrupted and res[3].get("cli") == "codex":
+                            codex_attempts, codex_retry = 0, 0.0
                         if res[1] == "limited":
                             tried.discard(tid)  # its mark holds it until the reset; a scan after it resumes it
+                            if (res[3].get("limited") or {}).get("cli") == "codex":
+                                codex_reset = max(codex_reset, res[3]["resets_at"])
+                                scan = True
+                                continue
                             paused = max(paused, res[3].get("resets_at", 0))
                             if res[3].get("resets_at", 0) > hit_said:
                                 hit_said = res[3]["resets_at"]
@@ -2473,10 +2686,10 @@ def run_dispatch(args):
         # the pool is done, so no call runs beside the last learn job's or the journal's: each may
         # have all that's left (T-509)
         args.holds = None
-        if before and (results or breaks or diags) and not _worker.KILL_ALL.is_set() and not outage:
+        if before and (results or breaks or diags) and not _runner.KILL_ALL.is_set() and not outage:
             window = _limits.measure(before, _limits.probe(), spent())  # (in an outage it couldn't read the window)
-        if not stopped and not reloading and paused <= time.time() and not battery_wait and not outage \
-                and learn_due():
+        if (not stopped and not reloading and not battery_wait and learn_due()
+                and helper_ready(_runner.resolve("medium"), "learn")):
             # the run's incidents, as proposed harden tasks (learn = true); a slot of its own, held awake
             awake.want(True)
             try:
@@ -2551,7 +2764,7 @@ def run_dispatch(args):
                 + ([f"failed: {', '.join(failed)} (the next dispatch tries again; `ergon diagnose T-ID` now)"]
                    if failed else [])).lstrip("; ") + ". `ergon review` lists each block's next step")
     if stopped:
-        print("\ninterrupted: stopped launching" + ("; killed running workers" if _worker.KILL_ALL.is_set() else ""))
+        print("\ninterrupted: stopped launching" + ("; killed running workers" if _runner.KILL_ALL.is_set() else ""))
     if battery_wait:
         print(f"\npaused by low battery ({battery_wait[0]}%, discharging): launched nothing more. "
               "The next `ergon dispatch` once it charges or reaches "

@@ -70,10 +70,11 @@ def park_limited(t, info, wt, branch, pubs, tier, at, escalated=None):
     cur.pop("answered", None)
     _worker.add_note(cur, f"limited: the usage limit stopped {limit_step_text(step)} ({lim.get('text', '')}); dispatch "
                   f"resumes it at or after {_limits.clock(at)}, nothing to do. {_conflicts.kept_note(wt, branch, pubs)} "
-                  f"(log {info.get('log')}" + (f", `claude --resume {session}` in {wt}" if session else "") + ")")
+                  f"(log {info.get('log')}" + (f", `claude --resume {session}` in {wt}" if session and info.get("cli") != "codex" else "") + ")")
     _tasks.dump(cur, _tasks.TASK_KEYS)
     _history.record(LIMITED, t, resets_at=int(at), step=step, session=session, log=info.get("log"), tier=tier,
                     text=lim.get("text"), kind=info.get("kind"), fixing=info.get("fixing"),
+                    cli=lim.get("cli", "claude"), review_route=info.get("review_route"),
                     found=[[a, b, c] for a, b, c in info.get("found") or []],
                     evidence=[list(e) for e in info.get("evidence") or []],
                     decided=[list(d) for d in info.get("decided") or []], escalated=escalated,

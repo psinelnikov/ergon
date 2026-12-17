@@ -34,16 +34,15 @@ should outlive your machine goes in a commit message, not in a task file.
 orphan state branch (`ergon-state`) that a team keeps in step with `ergon sync`. **Never run `ergon
 sync`, and never push**; don't cite a `proposed` task's ID anywhere durable (sync can renumber it).
 With `[shared]` or `[signing]`, approvals are SSH-signed over the brief's digest, which covers the
-title, tier, touches, accept, the gate-weakening fields and the whole body except `## Notes` (any
+title, tier, effort when set, touches, accept, the gate-weakening fields and the whole body except `## Notes` (any
 section, and text above the first heading): writing `status: ready` or an `approved:` stamp yourself
 does nothing, editing an approved brief (adding a section included) un-approves it, and follow-ups
 stay `proposed`. Never touch the approvers file, `<state>/approvals/` or `[signing]`.
 `[shared]` and `[[two_person]]` are read from the fetched remote trunk, not the working tree.
 Read `shared.md` when the project has `[shared]` or `[signing]`.
 
-The project's own rules (tier signals that are specific to it, hosts that need a human, what workers
-must never touch) live in its `CLAUDE.md`/`AGENTS.md` and in `worker_rules` (`ergon rules` prints
-them). Read them before working a task.
+Read the project's `AGENTS.md` before working a task. If absent, read `CLAUDE.md`.
+Run `ergon rules` to read the project's worker rules.
 
 **A request for work is filed, not done.** In a repo with `.ergon.toml`, assume any request for work
 is to be filed in ergon — `ergon new task`, a breakdown block, a worker's FOUND line, `ergon learn`
@@ -110,7 +109,7 @@ The full rule, every case included, is in `approval.md`. In short:
 - **Agents never write `approved:`, never set `status: ready` on a proposed task, and never work a
   task that isn't `ready`.** The guard hook (`ergon hook guard`) refuses agent edits of a task
   file's `status:`, `approved:`, `asking:`, `answered:`, `pin:` or `Chosen:` line or an
-  existing Notes line, of `touches:` or `tier:` past `proposed` (a re-plan: a worker ends `RESULT: blocked — re-plan: <why>`), shell
+  existing Notes line, of `touches:`, `tier:` or `effort:` past `proposed` (a re-plan: a worker ends `RESULT: blocked — re-plan: <why>`), shell
   writes to task files, writes to `<state>/runs/`, git commands that repoint the `[shared]` remote
   or the trunk's remote (`branch.<trunk>.remote` / `merge`; `git remote set-url`, `git branch -u`, `git push -u`, `git config`, `-c`; in `approval.md`), and
   `approve`/`reject`/`close`/`accept`/`answer`/`pin`/`choose`/`review -i`. Its Stop hook runs
@@ -143,22 +142,22 @@ The full rule, every case included, is in `approval.md`. In short:
 - Pick work with `ergon next --tier <your tier>`. Take only tasks at your tier or below. To run many
   at once, see Dispatch below.
 
-## Tiers: the cheapest one that will get it right
+## Task difficulty
 
-| Tier | Give it | Signals |
+Upgrade all shared clones before writing new names. Old aliases and signed approvals still work.
+
+| Tier | Alias | Use for |
 |---|---|---|
-| `haiku` | Mechanical and fully specified | One file or a few. The exact change is already written in the task. Checking it is trivial (a grep, a lint, a doc row). No judgment about behavior |
-| `sonnet` | Scoped engineering | One app or subsystem, clear acceptance criteria, has to read code and run tests. Most bug fixes, doc-drift passes, config fixes |
-| `opus` | Cross-cutting, ambiguous, or security-sensitive | Spans subsystems or repos. Touches auth, signing, secrets or a stated invariant. Root cause unknown. Needs a design decision first |
-| `human` | Things no model should or can do | Live production changes, third-party consoles, credentials, on-chain or legal actions, risk or policy calls |
+| `easy` | `haiku` | Fully specified edits with a trivial check |
+| `medium` | `sonnet` | Scoped engineering in one subsystem with clear acceptance tests |
+| `hard` | `opus` | Cross-cutting, ambiguous or security-sensitive work, including signing and unknown causes |
+| `human` | | Production, consoles, credentials, on-chain or legal actions, policy and risk decisions |
 
-A project can pin minimums with `[[protect]]` in `.ergon.toml` (`touches = ["server/auth/**",
-"prod-db"]`, `min_tier = "opus"` or `"human"`, optional `note`). `ergon check` fails any open task
-whose `touches:` match a pattern (fnmatch, also against parent directories) but whose tier is below
-the minimum. Done and dropped tasks are ignored.
+`[[protect]]` in `.ergon.toml` sets `min_tier` for `touches` patterns, with an optional `note`.
+`ergon check` matches paths and parent directories with fnmatch. It fails open tasks below the minimum.
 
-When in doubt, go one tier up. Put the reason in `tier_why:` in one line. If a task has a human step
-and a code step, split it into two tasks and link them with `depends:`.
+When in doubt, go one tier up. Give a one-line reason in `tier_why:`.
+Split human and code steps into tasks linked by `depends:`.
 
 ## Priority: what goes first
 
@@ -170,7 +169,7 @@ and a code step, split it into two tasks and link them with `depends:`.
   counts as the neutral 50, and out-of-range values are clamped.
 - **`unblocks`**: how many open tasks depend on this one, directly or through a chain. Done and
   dropped tasks don't count.
-- **`size`**: haiku 1, sonnet 3, opus 8, human 3.
+- **`size`**: easy 1, medium 3, hard 8, human 3.
 
 Order: tasks pinned `first` go to the top, tasks pinned `last` to the bottom, and the rest sit
 between by score, highest first. Ties go to the cheaper tier, then the lower ID. `ergon next`,
@@ -178,7 +177,7 @@ between by score, highest first. Ties go to the cheaper tier, then the lower ID.
 parts.
 
 `ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget USD] [--dry-run]` sets `cod:`
-by pairwise comparison (one `claude -p`, no tools). By default only stale tasks are graded: those
+by pairwise comparison (one agent call without tools). By default only stale tasks are graded: those
 with no `graded:` stamp, or whose stamp no longer matches the brief. `--all` regrades every open
 task. Grading writes only `cod:`, `cod_why:` and `graded:`. None of them is in the brief digest, so
 grading never un-approves a task and a signed approval still holds.
@@ -197,7 +196,7 @@ writes them in the file. They are in the brief digest, so writing one un-approve
 
 `ergon fill [ID|E-ID ...] [--epic E] [--model sonnet] [--budget USD] [--dry-run]` writes the parts a
 proposed brief left blank: What, Done when, `touches:`, and `tier` with `tier_why:` when nobody
-sized it (empty, or the placeholder a FOUND line or an import leaves). It runs one `claude -p` per
+sized it (empty, or the placeholder a FOUND line or an import leaves). It runs one agent call per
 batch of up to 8 tasks in the main checkout with Read, Grep and Glob only, so it can cite
 `file:line` and name real paths. It never replaces what's written and never edits a task past
 `proposed`. It backfills lens options' `Size:` (expected; a Note says why if none is honest), `Complexity:`, `Uncertainty:`, `Reuse:` only where justified. A tier below a matching `[[protect]]` minimum is raised to it. Each filled task gets a
@@ -265,7 +264,7 @@ card already describes, add the link there.
 ---
 id: T-012
 title: Imperative, ≤70 chars
-tier: sonnet            # haiku | sonnet | opus | human
+tier: medium            # easy | medium | hard | human
 category: feature       # optional: feature | bugfix | refactor | chore (empty or unknown reads as feature)
 status: proposed        # proposed | ready | doing | review | blocked | done | dropped
 epic: E-002             # optional
@@ -382,7 +381,7 @@ them (several picks joined as above, any words of their own after them), not rew
 reading of the work (what you'll change, how you see the scope) goes in Goal, Out of scope and
 Constraints, never in Why or When it's done.
 
-A dispatched agent (headless, `claude -p`, no person to ask) never invents the answers: it files the
+A dispatched agent (headless, with no person to ask) never invents the answers: it files the
 epic with both sections empty (no `--why`, no `--when-done`; they show as `(empty)`) and says so in
 its final report, so the human can fill them in before approving the brief.
 
@@ -427,7 +426,7 @@ answers.
    for or read; in a human's terminal it asks for what the flags leave out, with up to 4 peer
    suggestions or their own words, and follows up on a vague answer until the why names a problem
    someone has today and "when it's done" names something a person could check; a haiku call drafts
-   the suggestions, fixed ones stand in without claude, and Enter leaves a section for breakdown to
+   the suggestions, fixed suggestions stand in if the agent call fails, and Enter leaves a section for breakdown to
    ask about; `ergon new task` refuses both flags), then fills in Why (why the person wants it) /
    When it's done (what they expect to be true once it's done) / Goal / Out of scope / Constraints.
    An empty Why or When it's done is fine, and shows as `(empty)`. A human approves the brief with
@@ -436,7 +435,7 @@ answers.
    AWAITING APPROVAL.
 2. Once the brief is approved, `ergon dispatch` breaks the epic down by itself if it has no tasks
    yet (see Dispatch, **Breakdown**), and `ergon breakdown E-00N [--budget USD]` does it on demand.
-   Either way, one read-only opus agent (`task-breakdown`) replies with TASK blocks, and each block
+   Either way, one read-only hard agent (`task-breakdown`) replies with TASK blocks, and each block
    that passes `check`'s rules is filed as a `proposed` task with `source: breakdown E-00N`. With
    the brief's Why or When it's done empty (no heading, or only whitespace), the agent writes no
    TASK blocks: it asks the human instead, one `QUESTION:` line per question, each with an
@@ -469,8 +468,7 @@ edits existing ones.
 ## One branch per epic
 
 - **Start.** `ergon start E-00N` cuts `epic/<epic folder name>` from the trunk (`trunk` in
-  `.ergon.toml`, default `main`) and checks it out in its own worktree, `<worktrees>/E-00N` (default
-  `.claude/worktrees`). Your checkout stays on whatever branch it's on. Moving an epic's first task
+  `.ergon.toml`, default `main`) and checks it out in its own worktree, `<worktrees>/E-00N` (new projects use `.ergon/worktrees`). Your checkout stays on whatever branch it's on. Moving an epic's first task
   to `doing` with `set` does the same, then refuses and tells you to `cd` into that worktree and run
   it again.
 - **Work.** Work an epic in the checkout that has its branch. Task files are shared by every
@@ -491,7 +489,7 @@ edits existing ones.
   conflict, merge the trunk into the epic branch), then run `ergon finish E-00N`. `set E-00N
   status=done` is refused, so an epic can't close with its branch unmerged.
 - **A conflict with the trunk, resolved by an agent.** `ergon finish E-00N --resolve [--budget USD]
-  [--timeout MIN]` hands the conflict to one `claude -p --agent task-opus` in the epic's worktree;
+  [--timeout MIN]` hands the conflict to one resolver agent call in the epic's worktree;
   dispatch runs the same resolver when a landing completes a conflicting epic. Details: `gates.md`,
   "An epic's conflict with the trunk".
 - **A clean merge into a moved trunk is gated (T-435).** With gates set and the trunk moved, `ergon
@@ -513,14 +511,14 @@ landing are in `gates.md`.
 What a dispatched worker must know:
 
 - **Per task:** a worktree at `<worktrees>/<ID>` on branch `task/<ID>`, cut from the epic branch or
-  the trunk. A headless `claude -p --agent task-<tier>` works it there. The project's `worker_rules`
+  the trunk. A headless agent works it there. The project's `worker_rules`
   and policies file are inlined into its prompt; only a human writes the policies file (propose one
   with a `POLICY: <title> — <why>` line before the RESULT line).
 - **Its Bash runs sandboxed** (Claude Code's `sandbox` settings, `worker.worker_sandbox()`: seatbelt
   on macOS, bwrap on Linux). Writes reach only its worktree (companion worktrees sit inside it),
   temp (`$TMPDIR`, `/tmp`, the dispatcher's temp dir), tool caches (`~/.cache`, `~/Library/Caches`,
   `~/.npm`, cargo, go and gradle caches), the git dirs a commit writes (never their `hooks/` or
-  `config`). `ergon set`/`new` run outside it; state (`items/`, `runs/`) is out of
+  `config`). With Claude Code, `ergon set` and `ergon new` run outside it. state (`items/`, `runs/`) is out of
   reach, and writes to `~/.zshrc` or `.git/hooks` are refused. Credentials can't be read: `~/.ssh`, `~/.aws`,
   `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh` and the registries' publish tokens
   (`~/.npmrc`, `~/.pypirc`, cargo's). The network reaches package registries (PyPI, npm, crates, Go
@@ -532,7 +530,7 @@ What a dispatched worker must know:
 - **Status is the dispatcher's.** Workers never run `ergon set` (it refuses on a `task/` branch);
   they end with `RESULT: done`, `RESULT: blocked — <why>` or `RESULT: asking`. Work they find but
   don't do goes on `FOUND: <title> — <why>` lines before the RESULT line, each followed by at least
-  one `DONE WHEN: …` line and optionally `TOUCHES: a, b`, `TIER: haiku|sonnet|opus|human — <why>`
+  one `DONE WHEN: …` line and optionally `TOUCHES: a, b`, `TIER: easy|medium|hard|human — <why>`
   and `CATEGORY: feature|bugfix|refactor|chore` lines; a feature adds a `SINGLE:` line, or `CRUX:`
   and `OPTION:` lines (the one rule). Each becomes a task after the run.
 - **Questions.** A worker that needs a decision ends with one `QUESTION: <text>` line per question,

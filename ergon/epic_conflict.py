@@ -1,10 +1,10 @@
 """An epic's conflict with the trunk: a resolver merges the trunk in."""
 import re
-import shutil
 import subprocess
 import time
 
 from . import config as _config
+from . import runner as _runner
 from . import conflicts as _conflicts
 from . import gitops as _gitops
 from . import history as _history
@@ -18,14 +18,14 @@ from . import worker as _worker
 # ---------- an epic's conflict with the trunk ----------
 # When an epic's last task lands but its branch conflicts with the trunk (finish_epic raises
 # ConflictError), a resolver merges the trunk in, in the epic's worktree: one `claude -p --agent
-# task-opus`, outside the state lock, with the conflict round's contract and checks
+# task-hard`, outside the state lock, with the conflict round's contract and checks
 # (conflict_checks), plus a merge commit that cites the epic. Then the trunk's gates run in that
 # worktree. A miss puts the epic branch back where it was, so nothing changes; a pass leaves
 # finish_epic to merge it as usual, under the lock. `ergon finish E-NNN --resolve` runs it, and
 # so does dispatch, once, when conflict_rounds is above 0. No one resumes a resolver: there's no
 # task to park, so a question or a block only says why nothing merged.
 
-EPIC_AGENT_TIER = "opus"
+EPIC_AGENT_TIER = "hard"
 
 EPIC_CONFLICT_RULES = """
 Resolve only the conflicted hunks, so that both sides' intent survives: the commits above, and the
@@ -154,12 +154,14 @@ def resolve_epic(e, args, info=None):
     try:
         verdict, why, finfo = _worker._run_worker(tt, wt, args, _worker.worker_agents(), _worker.worker_settings(), prompt, logs=resolve_dir())
     except KeyboardInterrupt:  # `finish --resolve` in a terminal (dispatch's own SIGINT handler never raises this)
-        _worker.kill_workers()  # the resolver runs in its own session, so the Ctrl-C didn't reach it
+        _runner.kill_workers()  # the resolver runs in its own session, so the Ctrl-C didn't reach it
         raise SystemExit(f"{eid} not merged: interrupted. {put_back(wt, branch, old)}")
     seconds = round(time.monotonic() - start, 1)
     _history.record("worker_end", e, tier=EPIC_AGENT_TIER, verdict=verdict, reason=why, session=finfo.get("session"),
-                    cost=finfo.get("cost", 0), seconds=seconds, log=finfo.get("log"), after="conflict")
+                    cost=finfo.get("cost"), seconds=seconds, log=finfo.get("log"), after="conflict",
+                    cli=finfo.get("cli"), model=finfo.get("model"))
     info["cost"] = info.get("cost", 0) + finfo.get("cost", 0)
+    info.update(offline=finfo.get("offline"), limited=finfo.get("limited"))
     failed = None
     if verdict == "asking":
         failed = "the resolver asked instead of merging: " + "; ".join(q for q, _ in finfo.get("questions") or [])
@@ -255,7 +257,7 @@ def gate_epic(e, args, info=None, agent=False):
             verdict, why, finfo = _worker._run_worker(tt, wt, args, _worker.worker_agents(), _worker.worker_settings(), prompt,
                                                       logs=resolve_dir())
         except KeyboardInterrupt:
-            _worker.kill_workers()
+            _runner.kill_workers()
             raise SystemExit(f"{eid} not merged: interrupted. {put_back(wt, branch, old)}")
         except Exception as err:  # noqa: BLE001
             return False, f"the fix worker crashed: {err}. {put_back(wt, branch, old)}"
@@ -263,6 +265,7 @@ def gate_epic(e, args, info=None, agent=False):
                         cost=finfo.get("cost", 0), seconds=round(time.monotonic() - start, 1), log=finfo.get("log"),
                         after="gate")
         info["cost"] = info.get("cost", 0) + finfo.get("cost", 0)
+        info.update(offline=finfo.get("offline"), limited=finfo.get("limited"))
         if verdict != "done":
             failed = f"the fix worker ended {verdict}: {why}; the gates were red: {failed}"
             break
@@ -290,8 +293,6 @@ def finish_resolve(args):
     if not _gitops.epic_complete(args.id, _tasks.load(_config.ITEMS)):
         raise SystemExit(f"{args.id} still has open tasks")
     resolve = bool(getattr(args, "resolve", False))
-    if resolve and not shutil.which("claude"):
-        raise SystemExit("no `claude` on PATH")
     args.permission_mode = getattr(args, "permission_mode", None) or "auto"
     if resolve:
         ok, why = resolve_epic(e, args)

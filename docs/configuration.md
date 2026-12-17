@@ -1,18 +1,24 @@
 # Configure: `.ergon.toml`
 
+Use `easy`, `medium`, `hard` or `human` for task difficulty.
+Ergon accepts `haiku`, `sonnet` and `opus` as aliases for the first three tiers, respectively.
+It writes the new names on the next edit and preserves existing signed approvals.
+Upgrade every clone of a shared project before writing new tier names.
+Project worker files can use either spelling. Within one folder, `task-easy.md` wins over `task-haiku.md`.
+
 This file lives in the main checkout, and every path in it is relative to that checkout. Every key is optional:
 
 ```toml
 trunk = "main"                     # epics branch from and merge back into this
 state = "tasks"                    # <state>/items, <state>/epics, <state>/runs (dispatch logs)
-worktrees = ".claude/worktrees"    # <worktrees>/E-NNN per epic, <worktrees>/T-NNN per dispatched task
+worktrees = ".ergon/worktrees"     # <worktrees>/E-NNN per epic, <worktrees>/T-NNN per dispatched task
 map = "map"                        # cards whose "→ task T-NNN" links `check` keeps honest
 log = "TODO.md"                    # the log that `source: TODO.md:<line>` cites (audit checks the line)
 retired = ".ergon/audit-retired.txt" # `term | gate | note` rows: nouns that make a task stale
 worker_rules = ".ergon/WORKER.md"  # inlined into every dispatched prompt; `ergon rules` prints it
 verify = "make test"               # run in the task worktree before landing; non-zero exit blocks (a task's `verify:` field overrides)
 verify_rounds = 2                   # a red verify goes back to the worker this many times first; 0 blocks at once
-review = ["haiku", "sonnet"]       # worker tiers whose branches a reviewer one tier up must pass before landing
+review = ["easy", "medium"]       # worker tiers whose branches a reviewer one tier up must pass before landing
 policies = ".ergon/policies.md"     # settled review findings, human-written in the interactive review (p); inlined into worker and reviewer prompts
 review_rounds = 2                  # a review fail goes back to the worker, then review again, this many times; then the task blocks (0: at once)
                                    #   a fail that claims a defect carries `REPRO: <shell command>` and `EXPECT: <what it shows when the task is
@@ -43,8 +49,8 @@ limit_probe = true                 # read the plan's 5-hour window around each d
 budget_cap = 20                    # dispatch's spend over a rolling span, from the history (a restart doesn't reset it): USD over
                                    #   the last 24 hours, "20%" = 20 points of the 5-hour window over the last 5 hours, "20%/7d" =
                                    #   20 points of the weekly window over the last 7 days (a % cap is refused on an API key)
-budget_call = 2                    # USD per claude -p call under --watch when --budget isn't given
-journal = true                     # when an epic finishes, claude writes its journal entry (shown on /e/E-NNN); false: only `ergon journal` does
+budget_call = 2                    # USD per agent call under --watch when --budget isn't given
+journal = true                     # when an epic finishes, an agent writes its journal entry (shown on /e/E-NNN); false: only `ergon journal` does
 prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram"]  # the steps `ergon prep` runs, in order; leave one out to turn it off, [] turns prep off
 diagnose = true                    # dispatch diagnoses each block in a --jobs slot (one opus call, within the caps); its
                                    #   next step replaces the human task a worker's RESULT: blocked files; false turns it off
@@ -61,18 +67,86 @@ forbid_tracker_ids = true
 policy = "docs/public-boundary.md" # cited to workers as the reason
 
 [[accept]]                         # repeatable; matching tasks stop at `review` until a human runs `ergon accept`
-tiers = ["opus"]                   # and/or touches = ["server/**"]; a task's own `accept: yes` also opts in
+tiers = ["hard"]                   # and/or touches = ["server/**"]; a task's own `accept: yes` also opts in
 
 [[protect]]                        # repeatable; `check` fails an open task below min_tier that touches these
 touches = ["server/auth/**", "prod-db"]  # fnmatch patterns against a task's touches:
-min_tier = "opus"                  # or "human"
+min_tier = "hard"                  # or "human"
 note = "signing keys live here"    # optional, shown in the error
 
 [style]                            # turns on the writing style line of `ergon check`
 max_words = 25                     # the longest sentence it lets pass; default 25
 ```
 
-To override a worker agent for one project, put your own `.claude/agents/task-<tier>.md` in the main checkout. Dispatch uses it instead of the plugin's.
+Init sets `worktrees = ".ergon/worktrees"` and adds the folder to `.gitignore`.
+Existing projects keep their configured path. A config without `worktrees` still uses `.claude/worktrees`.
+
+Put project agent overrides in `.ergon/agents/` in the main checkout.
+Ergon checks that folder first, then `.claude/agents/`, then the bundled definitions.
+This order applies to workers, review, breakdown and diagnosis.
+
+## CLI and model per tier
+
+Set the fields you need in each worker tier table. This example selects a model for each difficulty.
+
+```toml
+[tiers.easy]
+cli = "claude"
+model = "haiku"
+
+[tiers.medium]
+model = "sonnet"
+
+[tiers.hard]
+model = "opus"
+```
+
+`claude` is the default CLI. Use each difficulty once, under its name or its alias.
+For example, `[tiers.easy]` and `[tiers.haiku]` conflict even if they agree. The `human` tier has no CLI.
+
+An explicit `--model` overrides the table. Model names are literal. Ergon never translates them into difficulty names.
+Without a configured model, Claude Code workers use the project agent's model or the bundled default.
+Codex workers use the Codex CLI default.
+The reviewer uses the next tier above the worker, up to `hard`. Its default is that tier's Claude model.
+Run `ergon dispatch --dry-run` to see the worker and reviewer choices.
+
+Breakdown and diagnosis use `hard` and keep their agent defaults.
+Epic questions, intent classification, limit probes and standalone `restate` use `easy`.
+Other helpers use `medium`. A `prep` run uses one model for all steps, including `restate`.
+
+### Claude Code worker effort
+
+```toml
+[tiers.hard]
+cli = "claude"
+model = "claude-opus-5-5"
+effort = "high"
+```
+
+Set `effort: medium` in a task brief to override the active tier's effort.
+Use `ergon set T-NNN effort=medium` while the task is proposed.
+If both settings are absent, Claude Code uses its own configuration and defaults.
+Reviewers and helpers use their usual settings. A signed approval covers `effort:` when set.
+Upgrade every clone of a shared project before writing new tier names or `effort:`.
+
+| Models in Claude Code 2.1.348 | Levels |
+| --- | --- |
+| Opus, Sonnet and Haiku 5.5, Opus and Sonnet 5, Opus 4.8 and 4.7 | `low`, `medium`, `high`, `xhigh`, `max` |
+| Opus and Sonnet 4.6 | `low`, `medium`, `high`, `max` |
+
+Ergon pins the `opus`, `sonnet` and `haiku` aliases to the 5.5 model IDs for explicit effort.
+The probe checks the effective model and effort on Anthropic's first-party provider.
+Clear a conflicting `CLAUDE_CODE_EFFORT_LEVEL` or set it to the selected level.
+The probe refuses conflicting Claude Code settings, including a lower effort cap.
+
+To update the adapter, check Anthropic's [effort table](https://code.claude.com/docs/en/model-config#effort-levels)
+and [versioned release notes](https://github.com/anthropics/claude-code/releases/tag/v2.1.348).
+Run `claude --version` and check `--effort` in `claude --help`.
+Verify the `get_settings` response with the candidate CLI version before changing the evidence in `ergon/runner.py`.
+Send only the `initialize` and `get_settings` requests to the settings probe.
+Repeat the probe with a conflicting effort cap and environment setting.
+
+See the [Codex worker effort example](dispatch.md#codex-worker-effort) for Codex levels.
 
 ## The writing style check
 

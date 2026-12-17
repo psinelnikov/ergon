@@ -9,17 +9,16 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
 
 from . import config as _config
+from . import runner as _runner
 from . import harden as _harden
 from . import history as _history
 from . import shared as _shared
@@ -466,35 +465,21 @@ def journal_inputs(eid, tasks, epics, rows):
     return "\n".join(out)
 
 
-def journal_entry(eid, model="sonnet", budget=None):
-    """Ask claude for epic `eid`'s journal entry and write it. Returns the path; raises GitError."""
+def journal_entry(eid, model=None, budget=None, *, cap_settings=()):
+    """Write the medium-tier helper's journal entry for an epic. Return its path."""
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
     if eid not in epics:
         raise GitError(f"no such epic: {eid}")
-    if not shutil.which("claude"):
-        raise GitError("`claude` isn't on PATH")
+    route = _runner.resolve("medium", model=model)
+    model = route.model
     prompt = JOURNAL_PROMPT.format(inputs=journal_inputs(eid, tasks, epics, _history.read()))
-    cmd = ["claude", "-p", "--model", model, "--tools", "", "--output-format", "json"]
-    if budget:
-        cmd += ["--max-budget-usd", str(budget)]
-    with tempfile.TemporaryDirectory() as cwd:  # no project CLAUDE.md or hooks; the inputs are inline
-        try:
-            r = subprocess.run(cmd, input=prompt, cwd=cwd, capture_output=True, text=True, timeout=JOURNAL_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            raise GitError(f"claude took over {JOURNAL_TIMEOUT // 60} min")
-        except OSError as err:
-            raise GitError(f"couldn't run claude: {err}")
-    try:
-        d = json.loads(r.stdout)
-    except ValueError:
-        d = None
-    if not isinstance(d, dict) or d.get("is_error"):
-        why = (d or {}).get("result") if isinstance(d, dict) else (r.stderr.strip() or r.stdout.strip())
-        raise GitError(f"claude failed ({str(why or 'no output')[:300]})")
-    body = str(d.get("result") or "").strip()
+    result = _runner.helper(prompt, route, budget, JOURNAL_TIMEOUT, cap_settings=cap_settings)
+    if result.failure:
+        raise GitError(result.failure)
+    body = result.text.strip()
     if not body:
-        raise GitError("claude's reply was empty")
-    out = {"generated": _history.now(), "model": model, "cost": d.get("total_cost_usd"), "epic": eid, "body": body}
+        raise GitError("the journal reply was empty")
+    out = {"generated": _history.now(), "model": model, "cost": result.cost, "epic": eid, "body": body}
     folder = journal_dir()
     folder.mkdir(parents=True, exist_ok=True)
     stem = lambda: f"{eid}-{datetime.datetime.now():%Y%m%d-%H%M%S}.json"
@@ -508,7 +493,7 @@ def journal_entry(eid, model="sonnet", budget=None):
     return path
 
 
-def flush_journals(budget=None):
+def flush_journals(budget=None, *, cap_settings=()):
     """Write the entries of epics finished by this command, unless `journal = false`, each call
     capped at `budget` USD when given. Call it with no lock held. A failure prints one warning and
     never fails the command."""
@@ -517,7 +502,7 @@ def flush_journals(budget=None):
         return
     for eid in queue:
         try:
-            path = journal_entry(eid, budget=budget)
+            path = journal_entry(eid, budget=budget, cap_settings=cap_settings)
             print(f"{eid} journal entry: {path.relative_to(_config.HOME)}")
         except GitError as err:
             print(f"warning: no journal entry for {eid}: {err}", file=sys.stderr)

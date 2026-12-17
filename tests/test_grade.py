@@ -7,6 +7,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -14,6 +15,17 @@ from test_ergon import Project, clean_env, grade_bin, sh, stamp, stamped, today,
 
 
 class TestGradeUnits(unittest.TestCase):
+    def test_grade_uses_the_configured_cli_for_budget_refusal(self):
+        from ergon import codex, config, grade, runner
+
+        with patch.object(config, "TIER_SETTINGS", {"medium": {"cli": "codex", "model": "test-model"}}), \
+                patch.object(config, "BUDGET_CAP", None), patch.object(codex, "text") as request, \
+                patch.object(runner, "available") as claude:
+            with self.assertRaisesRegex(SystemExit, "Codex cannot enforce.*--budget"):
+                grade.call("Compare the tasks", "test-model", 1)
+        request.assert_not_called()
+        claude.assert_not_called()
+
     def test_pairs_are_deterministic_and_cover_each_task(self):
         from ergon.grade import pick_pairs
         ids = [f"T-{n:03d}" for n in range(1, 12)]

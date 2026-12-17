@@ -12,6 +12,7 @@ from . import prompts as _prompts
 from . import prove as _prove
 from . import repro as _repro
 from . import review as _review
+from . import runner as _runner
 from . import tasks as _tasks
 from . import weakening as _weakening
 from . import worker as _worker
@@ -55,7 +56,7 @@ def reported_without_commits(t, msgs, branch, pubs):
 
 
 def gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd=None, evidence=None, prove=True,
-         found=(), waived=None, others="", decided=()):
+         found=(), waived=None, others="", decided=(), review_route=None):
     """After a worker says done, before the merge lock: its done claim holds, verify passes,
     then the reviewer passes if `review` names the task's tier or `tier`, the one that finished
     (after --escalate the lower tier's commits are on the branch too). The reviewer is one tier
@@ -89,10 +90,10 @@ def gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd=None, ev
         refused = f" (refused: {'; '.join(evidence[1])})" if evidence and evidence[1] else ""
         return (f"worker said done but gave no EVIDENCE: file, and {t['id']} requires evidence{refused}", 0,
                 "evidence")
-    if t["tier"] not in _config.REVIEW and tier not in _config.REVIEW:
+    if review_route is None and t["tier"] not in _config.REVIEW and tier not in _config.REVIEW:
         return None, 0, False
-    failed, cost, who, fixable = _review.run_review(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd,
-                                            found, evidence, waived, others, decided)
+    failed, cost, who, fixable = _review.run_review(t, tier, base, wt, branch, pubs, args,
+                                            reviewer or _review.review_agent(), settings, rnd, found, evidence, waived, others, decided, route=review_route)
     print(f"  review   {t['id']}  {who}: " + ("pass" if not failed else "stopped by the usage limit"
                                                   if isinstance(fixable, dict) and "limited" in fixable
                                                   else "offline (couldn't reach the API)"
@@ -256,7 +257,7 @@ def verify_lines(failed):
             "change nothing and end `RESULT: blocked — outside: <why>`.\n")
 
 
-def resume_choice(session, wt):
+def resume_choice(session, wt, *, task=None, route=None):
     """Resume the worker's own session for a fix round, or start a fresh one? Resumed only while
     its prompt cache is likely alive (its last request younger than review_resume_secs) and its
     context is light (under review_resume_tokens): resumed after that, the whole context is sent
@@ -265,6 +266,22 @@ def resume_choice(session, wt):
     from . import transcripts
     if not session:
         return False, "the worker reported no session"
+    if route and task:
+        previous = next((row for row in reversed(_history.read()) if row.get("task") == task["id"]
+                         and row.get("event") == "worker_end" and row.get("session") == session), None)
+        if previous and previous.get("cli", "claude") != route.cli:
+            return False, f"the worker provider changed from {previous.get('cli', 'claude')} to {route.cli}"
+        if route.cli == "codex":
+            context = _runner.codex_session(wt, session) if previous else None
+            if not context:
+                return False, "the Codex session evidence is missing"
+            if context["configured_model"] != route.model:
+                return False, "the Codex worker model setting changed"
+            why = _runner.resume_effort_problem(route, previous, context)
+            return not why, why
+        why = _runner.resume_effort_problem(route, previous)
+        if why:
+            return False, why
     for cwd in dict.fromkeys([str(wt), os.path.realpath(wt)]):
         got = transcripts.last_request(session, cwd)
         if got:
@@ -303,7 +320,8 @@ def fix_round(t, tier, base, wt, branch, pubs, args, agents, settings, session, 
     lines = ((evidence_lines if evid else weaken_lines if weaken else harden_lines if harden else prove_lines if prove
               else verify_lines)(veto)) if verify else None
     after = kind if verify else "review"
-    resume, fresh_because = resume_choice(session, wt)
+    route = _worker.worker_route(tier, agents, t)
+    resume, fresh_because = resume_choice(session, wt, task=t, route=route)
     tt = dict(t, tier=tier)
     if resume:
         _history.record("resumed", t, session=session, round=rnd, tier=tier)
@@ -331,18 +349,22 @@ def fix_round(t, tier, base, wt, branch, pubs, args, agents, settings, session, 
             head, _, rest = prompt.partition("\n")
             prompt = f"{head}\n\n{merged.rstrip()}\n{rest}"
         verdict, why, info = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd,
-                                        prompt=prompt + premise, resume=session, after=after, premise=bool(premise))
+                                        prompt=prompt + premise, resume=session, after=after, premise=bool(premise),
+                                        route=route)
     else:
-        _history.record("dispatched", t, tier=tier, model=agents[f"task-{tier}"]["model"], base=base,
-                        branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
-                        round=rnd, fresh_because=fresh_because)
+        if route.effort is None:
+            _history.record("dispatched", t, tier=tier, **_runner.route_fields(route), base=base,
+                            branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
+                            round=rnd, fresh_because=fresh_because)
         print(f"  {what:<8} {t['id']}  round {n}/{rounds}: fresh session ({fresh_because})", flush=True)
         lines = (merged + lines) if merged and lines else lines
         if premise:
             lines = (lines or _repro.veto_lines(veto)) + premise
         verdict, why, info = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd,
-                                        veto=veto, lines=lines, after=after, premise=bool(premise))
-    info["resumed"], info["fresh_because"] = resume, fresh_because
+                                        veto=veto, lines=lines, after=after, premise=bool(premise),
+                                        fresh_because=fresh_because, route=route)
+    info["fresh_because"] = info.get("fresh_because") or fresh_because
+    info["resumed"] = resume and not info["fresh_because"]
     return verdict, why, info
 
 

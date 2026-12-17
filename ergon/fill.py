@@ -99,17 +99,18 @@ wrong, security holes included), refactor (same behaviour, better code), chore (
 tests, config, tooling). When in doubt, feature.
 - tier and tier_why: the cheapest tier that will get it right, and one line of at most 120 \
 characters on why. When in doubt, go one tier up.
-  haiku: mechanical and fully specified; one file or a few; checking it is trivial.
-  sonnet: scoped engineering in one app or subsystem with clear acceptance criteria; has to read \
+  easy: mechanical and fully specified; one file or a few; checking it is trivial.
+  medium: scoped engineering in one app or subsystem with clear acceptance criteria; has to read \
 code and run tests. Most bug fixes, doc-drift passes, config fixes.
-  opus: cross-cutting, ambiguous or security-sensitive: spans subsystems, touches auth, signing, \
+  hard: cross-cutting, ambiguous or security-sensitive: spans subsystems, touches auth, signing, \
 secrets or a stated invariant, root cause unknown, or needs a design decision first.
   human: what no model should or can do: production changes, third-party consoles, credentials, \
 on-chain or legal actions, risk or policy calls.
+- effort: an optional worker level alongside tier. Propose it only when the brief calls for a level.
 {protect}{rules}
 Reply with only a JSON object, no prose and no code fence:
-{{"tasks": {{"T-NNN": {{"what": "...", "done_when": ["..."], "touches": ["..."], "tier": "sonnet", \
-"tier_why": "...", "category": "feature", "measures": {{"<lens>": {{"size": "~120 lines — in fill.py", \
+{{"tasks": {{"T-NNN": {{"what": "...", "done_when": ["..."], "touches": ["..."], "tier": "medium", \
+"tier_why": "...", "effort": "...", "category": "feature", "measures": {{"<lens>": {{"size": "~120 lines — in fill.py", \
 "complexity": "2/5 — one parser"}}}}, "no_size": "..."}}}}}}
 Leave out a task or a part you couldn't work out from the brief and the code: a gap is better \
 than a guess.
@@ -161,7 +162,7 @@ def pick(tasks, ids=(), epic=None):
 
 
 def brief(t, fence, parts):
-    keys = ("title", "tier", "category", "epic", "depends", "touches", "source", "tier_why")
+    keys = ("title", "tier", "category", "epic", "depends", "touches", "source", "tier_why", "effort")
     head = "\n".join(f"{k}: {', '.join(t[k]) if isinstance(t.get(k), list) else t.get(k) or ''}" for k in keys)
     body = (head + "\n" + (t.get("_body") or "").strip()).replace(fence, "")
     fill = ", ".join("tier, tier_why" if p == "tier" else
@@ -227,10 +228,13 @@ def clean(got, want):
         rows = list(dict.fromkeys(r for r in rows if r))[:MAX_TOUCHES]
         if rows:
             out["touches"] = rows
-    if "tier" in want and got.get("tier") in _tasks.TIERS and isinstance(got.get("tier_why"), str):
+    tier = _config.difficulty(got.get("tier"))
+    if "tier" in want and tier in _tasks.TIERS and isinstance(got.get("tier_why"), str):
         why = _grade.one_line(got["tier_why"])
         if why:
-            out["tier"], out["tier_why"] = got["tier"], why
+            out["tier"], out["tier_why"] = tier, why
+            if tier != "human" and _config.effort_level(got.get("effort")):
+                out["effort"] = got["effort"]
     if "measures" in want and isinstance(got.get("measures"), dict):
         rows = {}
         for lens, vals in got["measures"].items():
@@ -320,6 +324,9 @@ def apply(text, got, model):
     if why is not None:
         fields["tier"], fields["tier_why"] = tier, _grade.one_line(why)
         wrote.append("tier")
+    if got.get("effort") and not meta.get("effort") and meta.get("status") == "proposed":
+        fields["effort"] = got["effort"]
+        wrote.append("effort")
     if "measures" in got or "no_size" in got:
         before = _tasks.proposed_lens_options(meta)
         body = _tasks.add_option_measures(body, got.get("measures") or {})

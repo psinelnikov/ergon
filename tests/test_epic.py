@@ -45,7 +45,7 @@ class TestEpicBranch(Project):
         stamp(self.task_file("T-001"))
         r = self.ergon("set", "T-001", "status=doing", check=False)
         self.assertNotEqual(r.returncode, 0)
-        wt = self.root / ".claude" / "worktrees" / "E-001"
+        wt = self.root / ".ergon" / "worktrees" / "E-001"
         self.assertTrue(wt.is_dir())
         self.ergon("set", "T-001", "status=doing", cwd=wt)
         (wt / "part1.txt").write_text("x\n")
@@ -70,7 +70,7 @@ class TestEpicBranch(Project):
         for t in ("T-001", "T-002"):
             stamp(self.task_file(t))
         self.ergon("set", "T-001", "status=doing", check=False)  # opens the worktree, refuses
-        self.assertTrue((self.root / ".claude" / "worktrees" / "E-001").is_dir())
+        self.assertTrue((self.root / ".ergon" / "worktrees" / "E-001").is_dir())
         r = self.ergon("set", "T-001", "status=doing", check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("cd there", r.stdout + r.stderr)
@@ -78,7 +78,7 @@ class TestEpicBranch(Project):
             self.ergon("set", "T-001", f"status={st}")
             self.assertIn(f"status: {st}", self.task_file("T-001").read_text())
         # done with no citing commit warns, from main; finishing the last open task closes the epic
-        wt = self.root / ".claude" / "worktrees" / "E-001"
+        wt = self.root / ".ergon" / "worktrees" / "E-001"
         self.ergon("set", "T-001", "status=doing", cwd=wt)
         r = self.ergon("set", "T-001", "status=done")
         self.assertIn("cites T-001", r.stdout + r.stderr)
@@ -122,7 +122,7 @@ exec "{shutil.which("git")}" "$@"
         tries = self.failing_first_add()
         self.ergon("start", "E-001")
         self.assertEqual(tries(), 2)
-        self.assertTrue((self.root / ".claude" / "worktrees" / "E-001" / ".git").is_file())
+        self.assertTrue((self.root / ".ergon" / "worktrees" / "E-001" / ".git").is_file())
 
     def test_fill_checking_out_an_epic_branch(self):
         sh("git", "branch", "epic/x", cwd=self.root)
@@ -653,7 +653,7 @@ class TestEpicApproval(Project):
             p = mock.patch.object(C, k, Path("/nonexistent") / k, create=True)
             p.start()
             self.addCleanup(p.stop)
-        t = {"id": "T-009", "tier": "sonnet", "title": "x", "status": "proposed", "touches": [],
+        t = {"id": "T-009", "tier": "medium", "title": "x", "status": "proposed", "touches": [],
              "_body": "## What\nx\n\n## Done when\ny\n\n## Approach\nDo it this way.\n\n## Notes\n- secret note\n"}
         card = serve.review_card(t, {t["id"]: t}, [])
         self.assertIn("<h3>Approach</h3>", card)
@@ -939,7 +939,7 @@ class TestBreakdown(DispatchProject):
         self.assertTrue(pidfile.exists(), "the fake claude never started")
         child = int(pidfile.read_text())
         # T-434: the fake can write its pid while ergon is still between Popen() and the try in
-        # worker.run_proc (a loaded machine preempts it there). A SIGINT in that gap leaves the child
+        # runner.run_proc (a loaded machine preempts it there). A SIGINT in that gap leaves the child
         # running with the pipes open, so communicate() hangs. Give ergon time to reach communicate().
         time.sleep(1)
         p.send_signal(signal.SIGINT)
@@ -998,10 +998,10 @@ class TestBreakdown(DispatchProject):
         self.assertEqual((agent["model"], agent["tools"]), ("opus", ["Read", "Grep", "Glob", "Bash"]))
         self.assertIn("Ship widgets end to end.", call["prompt"])  # the brief
         self.assertIn("Never touch prod.", call["prompt"])  # the worker rules
-        self.assertIn("- server/auth/**: opus+ (keys)", call["prompt"])  # [[protect]]
+        self.assertIn("- server/auth/**: hard+ (keys)", call["prompt"])  # [[protect]]
         # three good blocks, depends resolved from block numbers to the IDs they got
-        for tid, title, tier in (("T-001", "Add the schema", "haiku"), ("T-002", "Read widgets in the API", "sonnet"),
-                                 ("T-003", "Sign widget exports", "opus")):
+        for tid, title, tier in (("T-001", "Add the schema", "easy"), ("T-002", "Read widgets in the API", "medium"),
+                                 ("T-003", "Sign widget exports", "hard")):
             text = self.task_file(tid).read_text()
             self.assertIn(f"\ntitle: {title}\n", text)
             self.assertIn(f"\ntier: {tier}\n", text)
@@ -1030,7 +1030,7 @@ class TestBreakdown(DispatchProject):
         # the rest are refused with a warning, never repaired
         self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 3)
         self.assertIn("warning: breakdown E-001 block 4 refused (Rotate the signing key): touches "
-                      "server/auth/keys.py (protect server/auth/**) needs tier opus+, is sonnet", out)
+                      "server/auth/keys.py (protect server/auth/**) needs tier hard+, is medium", out)
         self.assertIn("block 5 refused (Announce the rotation): depends on block 4, which was refused", out)
         self.assertIn("block 6 refused (Something vague): empty or missing `## Done when`", out)
         self.assertIn("block 7 refused (Guess the owner): unknown field `owner:`", out)
@@ -1054,7 +1054,7 @@ class TestBreakdown(DispatchProject):
 
     def test_parse_blocks_refuses_what_it_cannot_file_as_is(self):
         from ergon import breakdown as D
-        head = "TASK: T\ntier: haiku\ntier_why: w\ntouches:\ndepends:\n"
+        head = "TASK: T\ntier: easy\ntier_why: w\ntouches:\ndepends:\n"
         got = D.parse_blocks(head + "## What\n# Big\nx\n## Done when\n- y\nEND TASK\n"
                              + head + "## What\n### fine\nx\n## Done when\n- y\nEND TASK\n"
                              + head + "## Scope\nx\nEND TASK\n"
@@ -1069,7 +1069,7 @@ class TestBreakdown(DispatchProject):
 
     def test_feature_blocks_need_a_valid_lens_section_and_a_known_category(self):
         from ergon import breakdown as D
-        head = "TASK: T\ntier: haiku\ntier_why: w\n%stouches:\ndepends:\n## What\nx\n## Done when\n- y\n"
+        head = "TASK: T\ntier: easy\ntier_why: w\n%stouches:\ndepends:\n## What\nx\n## Done when\n- y\n"
         good = LENS_OPTIONS
         swap = lambda a, b: good.replace(a, b)
         short_lens = lambda: good[:good.index("- durable")] + "- durable: x\n  Optimizes for: a\n  Gives up: b\n  Regret if: c\n"
@@ -1125,14 +1125,15 @@ class TestBreakdown(DispatchProject):
             "unknown section": "only `## What`, `## Done when`, `## Options` and `## Notes`",
             "two `## ": "each at most once",
             "a line before `## What`": "No other text sits before `## What`",
-            "unknown field": "only `tier:`, `tier_why:`, `category:`, `single:`, `touches:` and `depends:`",
+            "unknown field": "only `tier:`, `tier_why:`, `effort:`, `category:`, `single:`, `touches:` and `depends:`",
             "`{}:` given twice": "each once",
             "no title": "has a title",
             "title is": "at most 120 characters",
-            "no `{}:` line": "Every one but `category:` and `single:` must be there",
-            "tier {} not in": "one of `haiku`, `sonnet`, `opus`, `human`",
+            "no `{}:` line": "Include the required fields",
+            "tier {} not in": "one of `easy`, `medium`, `hard`, `human`",
             "empty tier_why": "`tier_why:` is not empty",
             "tier_why would not survive": "isn't wrapped in `[...]`",
+            "effort must be a level name": "a lowercase effort level name",
             "empty or missing `## What`": "both there and not empty",
             "empty or missing `## Done when`": "both there and not empty",
             "category {} not in": "one of `feature`, `bugfix`, `refactor`, `chore`",
@@ -1215,7 +1216,7 @@ class TestBreakdown(DispatchProject):
         """T-321: a block's fact fields are filed with its options; recommendation wording in one refuses the block."""
         self.new_epic()
         approve_epic(self)
-        blk = "TASK: %s\ntier: haiku\ntier_why: w\ncategory: feature\ntouches:\ndepends:\n## What\nx\n## Done when\n- y\n%sEND TASK\n"
+        blk = "TASK: %s\ntier: easy\ntier_why: w\ncategory: feature\ntouches:\ndepends:\n## What\nx\n## Done when\n- y\n%sEND TASK\n"
         facts = LENS_OPTIONS.replace("Crux: how much to build now\n",
                                      "Crux: how much to build now\n  Settled by: whether a second caller is planned\n").replace(
             "  Regret if: a second caller shows up\n",
@@ -1246,7 +1247,7 @@ class TestBreakdown(DispatchProject):
                  "docs/options.md": (ERGON.parent / "docs" / "options.md").read_text(),
                  "docs/importing.md": (ERGON.parent / "docs" / "importing.md").read_text(),
                  "new --help": self.ergon("new", "--help").stdout}
-        for a in ("haiku", "sonnet", "opus", "breakdown"):
+        for a in ("easy", "medium", "hard", "breakdown"):
             texts[a] = (ERGON.parent / "agents" / f"task-{a}.md").read_text()
         for name, text in texts.items():
             with self.subTest(name):
@@ -1257,9 +1258,9 @@ class TestBreakdown(DispatchProject):
                             "a feature needs a `CRUX", "A feature block needs an `## Options`",
                             "needs --crux and well-formed options"):
                     self.assertNotIn(old, text)
-        for name in ("FOUND_CLAUSE", "haiku", "sonnet", "opus", "SKILL.md", "docs/importing.md"):
+        for name in ("FOUND_CLAUSE", "easy", "medium", "hard", "SKILL.md", "docs/importing.md"):
             self.assertIn("SINGLE: <why no second variant meets the rule>", flat(texts[name]), name)
-        for name in ("WORKER_PROMPT", "haiku", "sonnet", "opus"):  # workers building a feature state its invariants
+        for name in ("WORKER_PROMPT", "easy", "medium", "hard"):  # workers building a feature state its invariants
             self.assertIn("state the invariants the change relies on, in the code", flat(texts[name]), name)
         self.assertIn("single:", texts["breakdown"])
         self.assertIn('"single"', texts["learn PROMPT"])
@@ -1273,7 +1274,7 @@ class TestBreakdown(DispatchProject):
         self.assertIn(", ".join(f"`{l}`" for l in labels), D.FOUND_CLAUSE)  # written out, in table order
         self.assertIn(", ".join(labels), R.REVIEW_FOUND)
         texts = {"FOUND_CLAUSE": D.FOUND_CLAUSE, "BREAKDOWN_PROMPT": B.BREAKDOWN_PROMPT, "REVIEW_FOUND": R.REVIEW_FOUND}
-        for a in ("haiku", "sonnet", "opus", "breakdown"):
+        for a in ("easy", "medium", "hard", "breakdown"):
             texts[a] = (ERGON.parent / "agents" / f"task-{a}.md").read_text()
         for name, text in texts.items():
             with self.subTest(name):
@@ -1283,7 +1284,7 @@ class TestBreakdown(DispatchProject):
                 self.assertIn("optional", text)
                 self.assertRegex(text, r"`Checked:` (?:what you ran|as a check the worker ran)")
                 self.assertNotIn("recommend", text.lower())
-        # T-398: the FOUND and breakdown prompts say how to write a Checked: (as task-sonnet.md does)
+        # T-398: the FOUND and breakdown prompts say how to write a Checked: (as task-medium.md does)
         # T-399: the breakdown agent file says it too, alongside the other agent files
         for name in ("FOUND_CLAUSE", "BREAKDOWN_PROMPT", "breakdown"):
             with self.subTest(name):
@@ -1292,7 +1293,7 @@ class TestBreakdown(DispatchProject):
     def test_breakdown_refuses_a_one_option_feature_and_files_the_rest(self):
         self.new_epic()
         approve_epic(self)
-        blk = "TASK: %s\ntier: haiku\ntier_why: w\ncategory: %s\ntouches:\ndepends:\n## What\nx\n## Done when\n- y\n%sEND TASK\n"
+        blk = "TASK: %s\ntier: easy\ntier_why: w\ncategory: %s\ntouches:\ndepends:\n## What\nx\n## Done when\n- y\n%sEND TASK\n"
         self.env["FAKE_BREAKDOWN"] = (blk % ("Two", "feature", LENS_OPTIONS) + blk % ("One", "feature", "## Options\n1. a\n")
                                       + blk % ("Plain", "chore", "") + blk % ("Odd", "wish", "") + "RESULT: done\n")
         out = self.ergon("breakdown", "E-001").stdout
@@ -1307,7 +1308,7 @@ class TestBreakdown(DispatchProject):
         """T-320: a Precedent's path:line is checked when the block is filed; the other blocks file as usual."""
         self.new_epic()
         approve_epic(self)
-        blk = "TASK: %s\ntier: haiku\ntier_why: w\ncategory: feature\ntouches:\ndepends:\n## What\nx\n## Done when\n- y\n%sEND TASK\n"
+        blk = "TASK: %s\ntier: easy\ntier_why: w\ncategory: feature\ntouches:\ndepends:\n## What\nx\n## Done when\n- y\n%sEND TASK\n"
         cite = lambda where: LENS_OPTIONS.replace("  Regret if: a second caller shows up\n",
                                                   f"  Regret if: a second caller shows up\n  Precedent: {where}\n")
         self.env["FAKE_BREAKDOWN"] = (blk % ("Made up", cite("ergon/approve.py:88")) + blk % ("Too far", cite("README.md:9"))
@@ -1500,7 +1501,7 @@ class TestBreakdown(DispatchProject):
         self.assertIn("E-001  open     0/0 done  <- needs breakdown", self.ergon("board").stdout)
         self.assertEqual(len(self.calls()), 1)
         # by hand it runs again, and again only adds
-        one = "TASK: First\ntier: haiku\ntier_why: w\ncategory: chore\ntouches: a.md\ndepends:\n## What\nx\n## Done when\n- y\nEND TASK\nRESULT: done\n"
+        one = "TASK: First\ntier: easy\ntier_why: w\ncategory: chore\ntouches: a.md\ndepends:\n## What\nx\n## Done when\n- y\nEND TASK\nRESULT: done\n"
         self.env["FAKE_BREAKDOWN"] = one
         out = self.ergon("breakdown", "E-001", "--budget", "1").stdout
         self.assertIn("proposed T-001  (breakdown E-001)  First", out)
@@ -1511,7 +1512,7 @@ class TestBreakdown(DispatchProject):
         self.assertEqual(self.task_file("T-001").read_text(), before)
         self.assertEqual(self.field("T-002", "depends"), "[T-001]")
         self.assertIn("This epic was broken down 2 time(s) before", self.calls()[-1]["prompt"])
-        self.assertIn("- T-001 [proposed, haiku, E-001] First (touches: a.md)", self.calls()[-1]["prompt"])
+        self.assertIn("- T-001 [proposed, easy, E-001] First (touches: a.md)", self.calls()[-1]["prompt"])
         rows = [r for r in history(self.root) if r["event"] == "breakdown"]
         self.assertEqual([(r["by"], r["verdict"]) for r in rows],
                          [("dispatch", "blocked"), ("breakdown", "done"), ("breakdown", "done")])

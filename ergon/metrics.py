@@ -12,7 +12,7 @@ from . import history as _history
 from . import report as _report
 from . import tasks as _tasks
 
-REBUILD_USD_PER_MTOK = {"opus": 18.75, "sonnet": 3.75, "haiku": 1.25}  # 5-minute cache write, an estimate
+REBUILD_USD_PER_MTOK = {"hard": 18.75, "medium": 3.75, "easy": 1.25}  # 5-minute cache write, an estimate
 
 
 def _day(at):

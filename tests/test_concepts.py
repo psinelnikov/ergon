@@ -1397,8 +1397,8 @@ class TestFunctionTouchDispatch(FnDispatch):
         cfg = self.root / ".ergon.toml"
         cfg.write_text(cfg.read_text() + '\n[[protect]]\ntouches = ["ergon/gates.py"]\nmin_tier = "opus"\n')
         configure(self)
-        self.assertEqual(T.protect_problems({"tier": "sonnet", "touches": ["ergon/gates.py/::hook"]}),
-                         ["touches ergon/gates.py/::hook (protect ergon/gates.py) needs tier opus+, is sonnet"])
+        self.assertEqual(T.protect_problems({"tier": "medium", "touches": ["ergon/gates.py/::hook"]}),
+                         ["touches ergon/gates.py/::hook (protect ergon/gates.py) needs tier hard+, is medium"])
 
 
 class TestFunctionTouchCheckAndSet(FnDispatch):

@@ -29,7 +29,17 @@ GUIDE = PLUGIN / "skills" / "ergon" / "SKILL.md"
 PLUGIN_AGENTS = PLUGIN / "agents"
 EPIC_FILE = "EPIC.md"
 TASK_BRANCH = "task/"
-WORKER_TIERS = ["haiku", "sonnet", "opus"]
+WORKER_TIERS = ["easy", "medium", "hard"]
+LEGACY_TIERS = {"easy": "haiku", "medium": "sonnet", "hard": "opus"}
+TIER_ALIASES = {old: tier for tier, old in LEGACY_TIERS.items()}
+TIER_SETTINGS = {}
+
+
+def difficulty(value):
+    """Translate only tier fields. Model names and unknown values keep their spelling."""
+    return TIER_ALIASES.get(value, value) if isinstance(value, str) else value
+
+
 TRACKER_ID = re.compile(r"\b[TE]-\d{3,}\b")
 PREP_STEPS = ("fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram")  # `ergon prep` runs them in this order
 
@@ -37,7 +47,7 @@ CONFIG_TEMPLATE = """\
 # ergon: https://github.com/<you>/ergon. Paths are relative to this file (the main checkout).
 trunk = "main"                  # epics branch from and merge back into this
 state = "tasks"                 # task files: <state>/items, <state>/epics, dispatch logs <state>/runs
-worktrees = ".claude/worktrees" # one per started epic and per dispatched task
+worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 # map = "map"                   # cards whose "-> task T-NNN" links `check` keeps honest
 # log = "TODO.md"               # the log a task's `source: TODO.md:<line>` cites
 # retired = ".ergon/audit-retired.txt"  # `term | gate | note` rows for `audit`
@@ -52,8 +62,8 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # verify_rounds = 2             # on a red verify, resume the worker with the output and verify again, up to
 #                               # this many times; then block (0: block at once). A worker that ends
 #                               # `RESULT: blocked — outside: <why>` costs no round: verify reruns once as is
-# review = ["haiku", "sonnet"]  # worker tiers whose branches a reviewer one tier up must pass before
-#                               # landing (opus reviews opus)
+# review = ["easy", "medium"]  # worker tiers whose branches a reviewer one tier up must pass before
+#                               # landing (hard reviews hard)
 # review_rounds = 2             # on a review fail, hand the findings back to the worker and review
 #                               # again, up to this many times; then block (0: block on the first fail)
 # conflict_rounds = 1           # a branch that conflicts with its base goes back to its worker to merge the
@@ -126,7 +136,7 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # tests = ["tests/**", "**/*_test.go"]   # the project's test files (fnmatch, like protect). A branch that adds or
 #                               # changes one must prove it: on its base with only its test files overlaid,
 #                               # runtime goes red, or the worker gets a fix round (a task's `prove: no` opts out)
-# prove_tiers = ["sonnet", "opus"]   # worker tiers whose branches get that proof (default: every worker tier)
+# prove_tiers = ["medium", "hard"]   # worker tiers whose branches get that proof (default: every worker tier)
 
 # What `ergon dispatch --standing` runs with, in place of command-line options. It also needs budget_cap.
 # [standing]
@@ -144,7 +154,7 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # A task matches a rule if its tier is in tiers (when given) and a touches: entry matches (when
 # given). A task's own `accept: yes` opts it in too. Nothing opts a task out.
 # [[accept]]
-# tiers = ["opus"]
+# tiers = ["hard"]
 # touches = ["server/**"]       # fnmatch patterns, like [[protect]]
 
 # Tasks whose done needs runtime evidence: the worker ends with `EVIDENCE: <path> — <what it shows>`
@@ -152,7 +162,7 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # task page; a done with none goes to a fix round. Matched like [[accept]]; a task's own
 # `evidence: yes` opts it in too.
 # [[evidence]]
-# tiers = ["sonnet"]
+# tiers = ["medium"]
 # touches = ["ui/**"]
 
 # A separate repo checked out inside this one that tasks may change, e.g. a public product
@@ -184,13 +194,19 @@ worktrees = ".claude/worktrees" # one per started epic and per dispatched task
 # different principals in the approvers file before it leaves `proposed`. Matched like [[accept]]:
 # its tier is in tiers (when given) and a touches: entry matches (when given).
 # [[two_person]]
-# tiers = ["opus"]
+# tiers = ["hard"]
 # touches = ["server/auth/**"]
+
+# [tiers] selects the CLI, model and worker effort for each difficulty.
+# [tiers.easy]
+# cli = "claude"
+# model = "haiku"
+# effort = "low"
 
 # Paths or nouns no task below a tier may touch; `check` fails an open task that does.
 # [[protect]]
 # touches = ["server/auth/**", "prod-db"]   # fnmatch patterns against a task's touches:
-# min_tier = "opus"             # or "human"
+# min_tier = "hard"             # or "human"
 # note = "signing keys live here"
 """
 
@@ -405,6 +421,47 @@ class NotConfigured(Exception):
     pass
 
 
+def agent_file(*names):
+    """Find the first override by directory, then by name within that directory."""
+    return next(path for folder in AGENT_DIRS for name in names
+                if (path := folder / f"{name}.md").is_file())
+
+
+def effort_level(value):
+    """Accept a level name. Each adapter checks which levels it supports."""
+    return isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", value) is not None
+
+
+def tier_settings(tables):
+    """Validate all tier tables before any call. Keep literal model names intact."""
+    if not isinstance(tables, dict):
+        raise NotConfigured(f"{CONFIG_FILE}: tiers must be a table with keys from {WORKER_TIERS}")
+    settings, keys = {}, {}
+    for key, table in tables.items():
+        tier = difficulty(key)
+        where = f"{CONFIG_FILE}: [tiers.{key}]"
+        if tier not in WORKER_TIERS:
+            raise NotConfigured(f"{where} needs a worker tier from {WORKER_TIERS}")
+        if tier in keys:
+            raise NotConfigured(f"{where} and [tiers.{keys[tier]}] both configure {tier}")
+        keys[tier] = key
+        if not isinstance(table, dict) or set(table) - {"cli", "model", "effort"}:
+            raise NotConfigured(f"{where} takes only cli, model and effort")
+        cli = table.get("cli", "claude")
+        if cli not in ("claude", "codex"):
+            raise NotConfigured(f"{where} unknown CLI {cli!r}. Use claude or codex.")
+        model = table.get("model")
+        if "model" in table and (not isinstance(model, str) or not model.strip() or model.startswith("-")
+                                 or not model.isprintable()):
+            raise NotConfigured(f"{where} model must be a nonempty model name")
+        settings[tier] = {"cli": cli, "model": model}
+        if "effort" in table:
+            if not effort_level(table["effort"]):
+                raise NotConfigured(f"{where} effort must be a level name")
+            settings[tier]["effort"] = table["effort"]
+    return settings
+
+
 def budget_cap(v):
     """budget_cap's value read: None (unset), or {"amount", "unit": "usd" | "pct", "window": "24h" |
     "5h" | "7d", "text"}. A number is USD over a rolling 24 hours: the only spelling an API key can
@@ -478,6 +535,11 @@ def mini_toml(text, name=CONFIG_FILE):
         if m := re.fullmatch(r"\[\[\s*([\w-]+)\s*\]\]", line):
             cur = {}
             out.setdefault(m.group(1), []).append(cur)
+        elif m := re.fullmatch(r"\[\s*tiers\s*\.\s*([\w-]+)\s*\]", line):
+            tables = out.setdefault("tiers", {})
+            if not isinstance(tables, dict) or m[1] in tables:
+                raise NotConfigured(f"{name}:{n}: duplicate or conflicting [tiers.{m[1]}]")
+            cur = tables[m[1]] = {}
         elif m := re.fullmatch(r"\[\s*([\w-]+)\s*\]", line):
             cur = out.setdefault(m.group(1), {})
         elif m := re.fullmatch(r"([\w-]+)\s*=\s*(.+)", line):
@@ -521,7 +583,7 @@ def git_toplevels(start):
 # shell they take config and state from pinned_home's checkout, never the cwd's (T-475).
 AGENT_PINNED = ("set", "new")
 # The main checkout, as an absolute path, in the environment of every agent dispatch starts
-# (worker.run_proc, T-490). An agent can't change it for an exempt `ergon set`/`new`: the sandbox runs
+# (runner.run_proc, T-490). An agent can't change it for an exempt `ergon set`/`new`: the sandbox runs
 # a command that sets a variable (`VAR=… ergon set`, `export …; ergon set`) sandboxed whole, and a Bash
 # call's environment doesn't carry over to the next one. It is as trusted as CLAUDECODE, which pinning
 # itself rests on (gates.in_agent_shell).
@@ -585,7 +647,7 @@ def configure(start=None, need_config=True, pin=False):
     counts, so a worktree's or a nested repo's .ergon.toml, or its `.git` file (T-490), can't send
     the command's writes elsewhere. With no config there (an epic branch still adopting ergon) it
     refuses: a human runs it."""
-    global REPO, HOME, CFG, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENTS, MAIN, MAP, LOG, \
+    global REPO, HOME, CFG, TIER_SETTINGS, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENT_DIRS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, STATE_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
         FOLLOW_UP_DEPTH, FOLLOW_UPS, FOLLOW_UPS_DEFAULT, BUDGET_CAP, BUDGET_CALL, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
@@ -611,6 +673,7 @@ def configure(start=None, need_config=True, pin=False):
         CFG = {}
     else:
         CFG = read_config(path)
+    TIER_SETTINGS = tier_settings(CFG.get("tiers", {}))
     opt = lambda k: CFG.get(k) or None
     STATE = HOME / CFG.get("state", "tasks")
     ITEMS = STATE / "items"  # tasks with no epic
@@ -625,7 +688,7 @@ def configure(start=None, need_config=True, pin=False):
     for key, p in (("state", STATE), ("worktrees", WORKTREES)):
         if not p.resolve().is_relative_to(HOME.resolve()):
             raise NotConfigured(f"{CONFIG_FILE}: {key} must be a path inside the main checkout ({HOME}), got {CFG.get(key)!r}")
-    AGENTS = HOME / ".claude" / "agents"  # project overrides of the plugin's task-<tier>.md
+    AGENT_DIRS = (HOME / ".ergon" / "agents", HOME / ".claude" / "agents", PLUGIN_AGENTS)
     MAIN = CFG.get("trunk", "main")
     MAP = REPO / opt("map") if opt("map") else None
     LOG = opt("log")  # a path relative to the repo, e.g. TODO.md
@@ -640,6 +703,8 @@ def configure(start=None, need_config=True, pin=False):
     # by default. After --escalate, either the task's own tier or the one that finished counts.
     REVIEW = CFG.get("review") or []
     REVIEW = [REVIEW] if isinstance(REVIEW, str) else REVIEW
+    if isinstance(REVIEW, list):
+        REVIEW = [difficulty(x) for x in REVIEW]
     if not isinstance(REVIEW, list) or any(x not in WORKER_TIERS for x in REVIEW):
         raise NotConfigured(f"{CONFIG_FILE}: review lists worker tiers to review, from {WORKER_TIERS}")
     # A review fail goes back to the worker this many times before the task blocks (T-026). The
@@ -678,7 +743,7 @@ def configure(start=None, need_config=True, pin=False):
     # base with only those files overlaid. Off without tests; prove_tiers narrows it (an empty list
     # turns it off for every tier).
     TESTS = list(dict.fromkeys(x.strip().strip("/") for x in GATES.get("tests") or []))
-    PROVE_TIERS = list(GATES["prove_tiers"]) if "prove_tiers" in GATES else list(WORKER_TIERS)
+    PROVE_TIERS = [difficulty(x) for x in GATES.get("prove_tiers", WORKER_TIERS)]
     if any(x not in WORKER_TIERS for x in PROVE_TIERS):
         raise NotConfigured(f"{CONFIG_FILE}: [gates] prove_tiers lists worker tiers, from {WORKER_TIERS}")
     REVIEW_ROUNDS = count("review_rounds", 2)
@@ -852,7 +917,8 @@ def configure(start=None, need_config=True, pin=False):
         GATE_FILES = list(dict.fromkeys(GATE_FILES + [path]))
     PROTECT.clear()
     for n, pr in enumerate(CFG.get("protect") or [], 1):
-        if pr.get("min_tier") not in _tasks.TIERS or not pr.get("touches"):
+        pr["min_tier"] = difficulty(pr.get("min_tier"))
+        if pr["min_tier"] not in _tasks.TIERS or not pr.get("touches"):
             raise NotConfigured(f"{CONFIG_FILE}: [[protect]] #{n} needs touches and a min_tier in {_tasks.TIERS}")
         PROTECT.append({"touches": [str(x).strip("/") for x in pr["touches"]],
                         "min_tier": pr["min_tier"], "note": pr.get("note", "")})
@@ -864,6 +930,8 @@ def configure(start=None, need_config=True, pin=False):
                 raise NotConfigured(f"{CONFIG_FILE}: {key} must be a [[{key}]] table")
             tiers, touches = rule.get("tiers") or [], rule.get("touches") or []
             tiers = [tiers] if isinstance(tiers, str) else tiers
+            if isinstance(tiers, list):
+                tiers = [difficulty(x) for x in tiers]
             touches = [touches] if isinstance(touches, str) else touches
             if (not (tiers or touches) or not isinstance(tiers, list) or not isinstance(touches, list)
                     or any(x not in allowed for x in tiers)):

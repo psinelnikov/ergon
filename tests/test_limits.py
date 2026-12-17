@@ -54,7 +54,7 @@ class TestLimits(DispatchProject):
         self.assertEqual((Path(self.tmp.name) / "probes").read_text(), "pp")  # one before, one after
         stats = self.ergon("stats").stdout
         self.assertIn("5h%", stats)
-        self.assertRegex(stats, r"sonnet .* 4\.0%\s+2\.0%")
+        self.assertRegex(stats, r"medium .* 4\.0%\s+2\.0%")
 
     def test_a_reset_window_gives_no_rate(self):
         self.ergon("new", "task", "Job", "--tier", "sonnet")
@@ -250,7 +250,7 @@ class TestBudgetCap(DispatchProject):
         self.env.update(ARGV_LOG=str(log), FAKE_HOLD=str(gate))  # each agent call waits for the gate
         workers = lambda: [a for a in (json.loads(l)["argv"] for l in (log.read_text().splitlines()
                                                                          if log.exists() else []))
-                           if "--agent" in a and a[a.index("--agent") + 1] == "task-sonnet"]
+                           if "--agent" in a and a[a.index("--agent") + 1] == "task-medium"]
         p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--jobs", "3"], stdin=subprocess.DEVNULL,
                              cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
@@ -373,7 +373,7 @@ class TestBudgetCap(DispatchProject):
         d.mkdir(parents=True, exist_ok=True)
         (d / "T-009-20261101-120000.json").write_text(json.dumps(
             {"task": "T-009", "layer": "review", "reason": "bare except", "log": None, "base": "x", "tip": "y",
-             "tier": "sonnet"}))
+             "tier": "medium"}))
         calls = lambda: [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
 
         def kind(c):
@@ -388,7 +388,7 @@ class TestBudgetCap(DispatchProject):
         p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2",
                               "--budget-total", "5", "--jobs", "4"], stdin=subprocess.DEVNULL,
                              cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        want = {"task-sonnet", "task-review", "task-breakdown", "probe", "fill", "learn"}
+        want = {"task-medium", "task-review", "task-breakdown", "probe", "fill", "learn"}
         end = time.time() + 60
         while not want <= {kind(c) for c in calls()} or self.status("T-001") != "done":
             if time.time() > end or p.poll() is not None:
@@ -541,7 +541,7 @@ class TestOutageShapes(unittest.TestCase):
                   {"is_error": True, "result": "Ran the tests.\n" + self.ENOTFOUND},
                   {"result": "I fixed the ECONNREFUSED retry.\nRESULT: done"}, {"result": None}, "not a dict"):
             self.assertIsNone(self.limits.unreachable(d), d)
-        self.assertTrue(self.limits.unreachable_text(f"review (opus) failed: reviewer errored (success): {self.ENOTFOUND}"))
+        self.assertTrue(self.limits.unreachable_text(f"review (hard) failed: reviewer errored (success): {self.ENOTFOUND}"))
         self.assertFalse(self.limits.unreachable_text("verify (runtime gate) failed: ECONNREFUSED in test_db"))
 
     def test_reachable_reads_one_probe_and_ignores_limit_probe(self):
@@ -650,7 +650,7 @@ class TestUsageLimit(DispatchProject):
         self.assertEqual([(r["verdict"], r.get("round")) for r in self.rows("worker_end")], [("limited", None)])
         self.assertEqual([r for r in self.rows("dispatched") if r.get("after")], [])  # no until-done round
         lim = self.rows("limited")
-        self.assertEqual([(r["resets_at"], r["step"], r["session"], r["tier"]) for r in lim], [(at, "worker", "s-1", "sonnet")])
+        self.assertEqual([(r["resets_at"], r["step"], r["session"], r["tier"]) for r in lim], [(at, "worker", "s-1", "medium")])
         self.assertIn("limited: the usage limit stopped its run (Claude AI usage limit reached|", self.text())
         self.assertIn("approved: Tester 2026-01-01", self.text())
         self.assertTrue((self.root / ".claude" / "worktrees" / "T-001").is_dir())
@@ -675,7 +675,7 @@ class TestUsageLimit(DispatchProject):
         self.assertIsNone(self.mark())
         self.assertIn("approved: Tester 2026-01-01", self.text())
         calls = self.calls()
-        self.assertEqual([(c["agent"], c["resume"]) for c in calls], [("SONNET", None), ("SONNET", "s-1")])
+        self.assertEqual([(c["agent"], c["resume"]) for c in calls], [("MEDIUM", None), ("MEDIUM", "s-1")])
         self.assertIn("The usage limit stopped your work on T-001 during its run", calls[1]["prompt"])
         self.assertEqual([(r["after"], r["step"]) for r in self.rows("dispatched") if r.get("after")], [("limit", "worker")])
         self.assertEqual([(r["after"], r["session"]) for r in self.rows("resumed")], [("limit", "s-1")])
@@ -699,7 +699,7 @@ class TestUsageLimit(DispatchProject):
         self.assertEqual(self.status("T-001"), "done", out)
         self.assertIsNone(self.mark())
         calls = self.calls()
-        self.assertEqual([(c["agent"], c["resume"]) for c in calls], [("SONNET", None), ("SONNET", "s-1")])
+        self.assertEqual([(c["agent"], c["resume"]) for c in calls], [("MEDIUM", None), ("MEDIUM", "s-1")])
         self.assertIn("The usage limit stopped your work on T-001 during its run", calls[1]["prompt"])
         self.assertEqual([(r["after"], r["step"]) for r in self.rows("dispatched") if r.get("after")],
                          [("limit", "worker")])
@@ -804,7 +804,7 @@ class TestUsageLimit(DispatchProject):
         next_second()  # run logs are named to the second
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.status("T-001"), "done", out)
-        self.assertEqual([c["agent"] for c in self.calls()], ["SONNET", "REVIEW", "REVIEW"])
+        self.assertEqual([c["agent"] for c in self.calls()], ["MEDIUM", "REVIEW", "REVIEW"])
         self.assertEqual([r["verdict"] for r in self.rows("review")], ["limited", "pass"])
 
     def test_reviewer_hit_carries_decided_lines(self):  # T-385
@@ -831,14 +831,14 @@ class TestUsageLimit(DispatchProject):
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.status("T-001"), "blocked", out)
         self.assertTrue(self.mark().endswith(" fix 1"), self.mark())
-        self.assertIn("review (opus) failed: name it better", self.rows("limited")[0]["fixing"])
+        self.assertIn("review (hard) failed: name it better", self.rows("limited")[0]["fixing"])
         self.reset_passes()
         next_second()  # run logs are named to the second
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         calls = self.calls()
         self.assertEqual([(c["agent"], c["resume"]) for c in calls],
-                         [("SONNET", None), ("REVIEW", None), ("SONNET", "s-1"), ("SONNET", "s-1"), ("REVIEW", None)])
+                         [("MEDIUM", None), ("REVIEW", None), ("MEDIUM", "s-1"), ("MEDIUM", "s-1"), ("REVIEW", None)])
         self.assertIn("during review fix round 1", calls[3]["prompt"])
 
     def test_restart_keeps_the_verify_fix_rounds_used(self):  # T-527
@@ -872,7 +872,7 @@ class TestUsageLimit(DispatchProject):
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertEqual(self.status("T-001"), "blocked", out)
         self.assertIn("no fix rounds left (review_rounds = 1)", self.text())
-        self.assertEqual([c["agent"] for c in self.calls()], ["SONNET", "REVIEW", "SONNET", "SONNET", "REVIEW"])
+        self.assertEqual([c["agent"] for c in self.calls()], ["MEDIUM", "REVIEW", "MEDIUM", "MEDIUM", "REVIEW"])
 
     def test_only_dispatch_writes_the_mark(self):
         self.limit_at(3600)
