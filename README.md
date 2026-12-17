@@ -18,11 +18,11 @@ It can save tokens too: an agent that starts with a full brief should need fewer
 - **Every task has a tier**, the cheapest model that can do it: `haiku`, `sonnet`, `opus` or `human`.
 - **A task goes proposed → approved (`ready`) → worked (`doing`) → `done`.** In a repo with `.ergon.toml`, a request for work is filed as a task by default, and the agent waits for approval.
 - **Agents never approve.** They can propose tasks, but only a human can approve one. The one exception is a narrow rule for [follow-ups approved by inheritance](docs/approvals.md). How strictly this holds depends on [signed approvals](docs/signed-approvals.md): without them it's a speed bump, not a security boundary.
-- **Dispatch runs approved tasks** headless and in parallel: one git worktree, one `task/<ID>` branch and one `claude -p` worker per task. It never pushes code.
+- **Dispatch runs approved tasks** headless and in parallel: one git worktree, one `task/<ID>` branch and one headless worker per task. It never pushes code.
 
 ## Install
 
-You need Python 3.9+ (standard library only) and git. Dispatch also needs the `claude` CLI, and `import` needs the GitHub CLI `gh`.
+Ergon needs Python 3.9+ and git. Dispatch needs the CLI configured for each call: Claude Code (`claude`, the default) or Codex (`codex`). Mixed configurations may need both. The `import` command needs GitHub CLI (`gh`). See [installation and upgrade instructions](docs/install.md).
 
 ```bash
 # 1. The plugin: hooks, agents, skills
@@ -60,7 +60,7 @@ ergon show T-001
 ergon approve T-001      # humans only
 ```
 
-**4. Work it or dispatch it.** In Claude Code, ask the agent to work `T-001`. Or run it headless:
+**4. Work it or dispatch it.** Ask the agent to work `T-001`. To run it headless, use:
 
 ```bash
 ergon dispatch --dry-run    # what would run

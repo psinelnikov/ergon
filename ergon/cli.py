@@ -57,7 +57,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                writes each answer word for word under ## Why / ## When it's done
                                of the brief. In a person's terminal it asks for each one not given:
                                suggestions to pick one or several of, or your own words, and follow-ups until the
-                               answer is concrete (Enter leaves it empty; claude haiku drafts the
+                               answer is concrete (Enter leaves it empty; an agent drafts the
                                suggestions, fixed ones without it). In an agent shell, or when stdin
                                isn't a terminal, it never prompts and leaves the section empty
   ergon import gh#123 [--tier T] [--epic E] [--touches a,b]
@@ -153,9 +153,8 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                --watch (needs --budget-total, or budget_cap) keeps rescanning for
                                newly ready tasks every --interval seconds (default 30) until the
                                cap is hit or Ctrl-C (stop launching, let workers finish; a second
-                               kills them). Under --watch every claude -p call passes
-                               --max-budget-usd: --budget, else budget_call in .ergon.toml, never
-                               more than what's left of the cap.
+                               kills them). Under --watch each call uses --budget or budget_call.
+                               The call cannot exceed the remaining cap. Codex refuses capped calls.
                                budget_cap in .ergon.toml caps dispatch's spend across runs, read
                                back from the history so a restart doesn't reset it, over a
                                rolling span: a number is USD over the last 24 hours, "20%" is 20
@@ -226,13 +225,13 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                a claim that can't be pushed launches nothing, and a breakdown's
                                claim comes off when it ends (or lapses after --timeout + 15 min)
   ergon breakdown E-ID [--budget USD] [--timeout MIN]
-                               one read-only `claude -p --agent task-breakdown` (opus) in the main
+                               one read-only agent call in the main
                                checkout reads the approved epic's brief, rules, policies and open
                                tasks, and replies with TASK blocks. Each block that passes check's
                                rules is filed as a proposed task in the epic (source: breakdown
                                E-ID); a malformed one is refused with a warning. Only adds tasks
   ergon diagnose T-ID [--budget USD] [--timeout MIN]
-                               one read-only `claude -p --agent task-diagnose` (opus) in the blocked
+                               one read-only agent call in the blocked
                                task's kept worktree (the main checkout if it's gone) reads the
                                block's reason, Notes, `blocked` row, run log tail, the branch's log,
                                diff and uncommitted files, and the brief, and replies DIAGNOSIS: and
@@ -273,11 +272,11 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                Any --bind other than loopback warns: there is no login.
                                /review is the page to read before approving proposed tasks
   ergon quiz [--all] [--model sonnet] [--per 2] [--budget USD]
-                               one `claude -p` (no tools) writes a multiple-choice quiz on the
+                               one agent call without tools writes a multiple-choice quiz on the
                                proposed briefs to <state>/runs/quiz/, for /review. Keeps the
                                questions still current in the newest quiz; --all asks afresh
   ergon restate [--all] [--model haiku] [--budget USD]
-                               one `claude -p` (no tools) restates each proposed brief in two or three
+                               one agent call without tools restates each proposed brief in two or three
                                plain sentences (what changes for a user, what doesn't), to
                                <state>/runs/restate/restate.json keyed by the brief's hash. `ergon
                                review` and /review show it under the brief as the agent's reading;
@@ -285,7 +284,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                (the words `## Options` refuses) is refused with a warning, not stored.
                                --all restates afresh. `ergon prep` runs it as its restate step
   ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget USD] [--dry-run]
-                               one `claude -p` (no tools) compares open tasks (proposed, ready,
+                               one agent call without tools compares open tasks (proposed, ready,
                                blocked) in pairs by cost of delay; a Bradley-Terry fit writes
                                cod: 0-100, cod_why: and graded: (nothing else; the brief digest,
                                so a signed approval, is unchanged). Record in <state>/runs/grade/.
@@ -293,13 +292,13 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                spread over the graded ones (all, with under 3 graded, or --all).
                                --dry-run lists the pairs and asks nothing
   ergon fill [ID ...] [--epic E] [--model sonnet] [--budget USD] [--dry-run]
-                               one `claude -p` per 8 tasks (Read, Grep and Glob in this checkout,
+                               one agent call per 8 tasks (Read, Grep and Glob in this checkout,
                                nothing that writes) fills the blank parts of proposed briefs: What,
                                Done when, touches:, tier and tier_why (when unsized). Never replaces
                                what's written, never edits an approved task; a Notes line says what
                                was filled. Record in <state>/runs/fill/. An epic ID means its tasks
   ergon tag [ID ...] [--all] [--model sonnet] [--budget USD] [--dry-run]
-                               with `concepts` in .ergon.toml: one `claude -p` (no tools) per 10
+                               with `concepts` in .ergon.toml: one agent call without tools per 10
                                tasks writes concepts: (component ids from the map; any other id
                                is dropped) and a tagged: stamp. No IDs: every task not dropped
                                whose tags are stale (brief changed, or a component left the map);
@@ -318,7 +317,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                paste the right ones, write introduced_by = "none" to silence a wrong
                                one. `check` warns about each suggestion until one is written
   ergon learn [--since D] [--model sonnet] [--budget USD] [--dry-run]
-                               one `claude -p` (no tools) groups the incidents no task's harden:
+                               one agent call without tools groups the incidents no task's harden:
                                cites yet into mistake classes, each with the lowest layer that
                                could catch it (constraint, static, runtime, review, human) and a
                                sketch of the check, and files each as a proposed harden task
@@ -327,21 +326,21 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                run it. Record in <state>/runs/learn/. `learn = true` in
                                .ergon.toml runs it after each dispatch run and --watch scan
   ergon journal [E-ID ...] [--all] [--model sonnet] [--budget USD]
-                               one `claude -p` (no tools) per epic writes its journal entry: what it
+                               one agent call without tools per epic writes its journal entry: what it
                                set out to do, what landed, how the work went (from its history rows
                                and commits), to <state>/runs/journal/E-NNN-<time>.json, shown on
                                /e/E-NNN. No IDs: epics with no entry or newer history rows; --all:
                                every epic; IDs always rewrite. An epic that finishes gets one too,
                                unless `journal = false` in .ergon.toml
   ergon arch E-ID [--model sonnet] [--budget USD]
-                               with `concepts`: one `claude -p` (no tools) plans the concept map as
+                               with `concepts`: one agent call without tools plans the concept map as
                                it will be once the epic lands, from the current map, the epic's brief
                                and its tasks' touches. The planned map must pass the map's checks, else
                                nothing is written and it exits non-zero. Writes <state>/runs/arch/
                                E-NNN-<time>.json with both maps (before, after) and a hash of the brief
                                and touches, so a breakdown or an edit makes it stale. Never run by serve
   ergon mock [T-ID ...] [--model sonnet] [--budget USD]
-                               one `claude -p` (no tools) per task draws a mock of its planned result
+                               one agent call without tools per task draws a mock of its planned result
                                from the brief: a layout tree of heading, text, table, list, box and
                                badge nodes holding plain text only, checked against a fixed schema
                                (no markup, no script). A reply that doesn't hold writes nothing and
@@ -351,9 +350,9 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                ergon/cli.py whose mock is missing or stale (it says which it
                                skips as current; name a task to mock it again). Never run by serve
   ergon diagram [T-ID|E-ID ...] [--model sonnet] [--budget USD]
-                               one `claude -p` per task or epic draws flowchart, state or sequence
-                               diagrams of the behaviour it changes. claude reads the code with
-                               Read, Grep and Glob only. A reply that doesn't pass the fixed schema
+                               one agent call per task or epic draws flowchart, state or sequence
+                               diagrams of the behaviour it changes. The agent has read-only access
+                               to the project. A reply that doesn't pass the fixed schema
                                writes nothing and it exits non-zero. Writes <state>/runs/diagram/
                                <ID>-<time>.json with a hash of the brief, so an edit makes it stale.
                                No IDs: every proposed task and every proposed or open epic whose
@@ -363,7 +362,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                know) that cut the map's components down to the ones the idea is
                                about, then asks the one-session question (can one worker finish
                                it in one session?) and files a proposed task (yes) or epic (no).
-                               One `claude -p` (no tools) before each question; --budget caps each.
+                               One agent call without tools before each question; --budget caps each.
   ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]
                                run every stale prep step, in order: fill, grade, tag, quiz,
                                restate, mock, arch, diagram (fill first: it edits briefs,
@@ -775,7 +774,7 @@ def journal(args):
 
 def rules(args):
     text = _worker.worker_rules()
-    print(text or f"(no worker_rules in {_config.CONFIG_FILE}: follow the project's CLAUDE.md / AGENTS.md)")
+    print(text or f"(no worker_rules in {_config.CONFIG_FILE}: follow the project's AGENTS.md, or CLAUDE.md if AGENTS.md is absent)")
 
 
 def bare_numbers(args):
@@ -888,7 +887,7 @@ def main():
     fi = sub.add_parser("finish", help="merge a complete epic's branch into the trunk and close it")
     fi.add_argument("id")
     fi.add_argument("--resolve", action="store_true",
-                    help="if the branch conflicts with the trunk, a resolver agent (claude -p, task-hard) merges the "
+                    help="if the branch conflicts with the trunk, a resolver agent (task-hard) merges the "
                          "trunk in, in the epic's worktree; its merge is checked and the trunk's gates run there "
                          "before anything merges")
     fi.add_argument("--budget", type=float, help="--resolve: max USD for the resolver's call (--max-budget-usd)")
@@ -935,30 +934,30 @@ def main():
     sv.add_argument("--port", type=int, help=f"default: the first free port from {_serve.DEFAULT_PORT} up")
     sv.add_argument("--bind", default="127.0.0.1",
                     help="address to listen on (default 127.0.0.1); anything but loopback warns: no login")
-    qz = sub.add_parser("quiz", help="write /review's comprehension quiz on the proposed tasks (runs claude -p)")
+    qz = sub.add_parser("quiz", help="write /review's comprehension quiz on the proposed tasks")
     qz.add_argument("--model", help="override the medium tier model (default sonnet)")
     qz.add_argument("--per", type=int, default=2, choices=range(1, 6), metavar="N",
                     help="questions per task (1-5, default 2)")
     qz.add_argument("--all", action="store_true", help="ask about every proposed task, not only those without current questions")
     qz.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
-    rs = sub.add_parser("restate", help="write an agent's plain restatement of each proposed brief, for review (runs claude -p)")
+    rs = sub.add_parser("restate", help="write an agent's plain restatement of each proposed brief, for review")
     rs.add_argument("--model", help="override the easy tier model (default haiku)")
     rs.add_argument("--all", action="store_true", help="restate every proposed task, not only those without a current one")
     rs.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
-    gr = sub.add_parser("grade", help="grade open tasks' cost of delay by pairwise comparison (runs claude -p)")
+    gr = sub.add_parser("grade", help="grade open tasks' cost of delay by pairwise comparison")
     gr.add_argument("--epic")
     gr.add_argument("--per", type=int, default=4, metavar="N", help="comparisons per task (default 4)")
     gr.add_argument("--model", help="override the medium tier model (default sonnet)")
     gr.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
     gr.add_argument("--all", action="store_true", help="regrade every open task, not only new and changed ones")
     gr.add_argument("--dry-run", action="store_true", help="print the pairs; ask nothing, write nothing")
-    fl = sub.add_parser("fill", help="fill the blank parts of proposed briefs from the code (runs claude -p)")
+    fl = sub.add_parser("fill", help="fill the blank parts of proposed briefs from the code")
     fl.add_argument("ids", nargs="*", metavar="ID", help="tasks, or epics meaning their tasks (default: every proposed task with a gap)")
     fl.add_argument("--epic")
     fl.add_argument("--model", help="override the medium tier model (default sonnet)")
     fl.add_argument("--budget", type=float, help="max USD per call (--max-budget-usd)")
     fl.add_argument("--dry-run", action="store_true", help="list each task's gaps; ask nothing, write nothing")
-    tg = sub.add_parser("tag", help="tag tasks with components of the concept map (runs claude -p)")
+    tg = sub.add_parser("tag", help="tag tasks with components of the concept map")
     tg.add_argument("ids", nargs="*", metavar="ID", help="tasks, or epics meaning their tasks (default: those with stale tags)")
     tg.add_argument("--all", action="store_true", help="retag every task that isn't dropped")
     tg.add_argument("--model", help="override the medium tier model (default sonnet)")
@@ -974,34 +973,34 @@ def main():
     rl.add_argument("--origins", action="store_true", help=(
         "instead of a task: suggest each component's introduced_by from the commit that first added its "
         "files, with the evidence; writes nothing, and each suggestion needs a human's judgement"))
-    ln = sub.add_parser("learn", help="propose harden tasks from recurring incidents (runs claude -p; only proposes)")
+    ln = sub.add_parser("learn", help="propose harden tasks from recurring incidents (only proposes)")
     ln.add_argument("--since", metavar="YYYY-MM-DD", help="only incidents caught on or after this day")
     ln.add_argument("--model", help="override the medium tier model (default sonnet)")
     ln.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
     ln.add_argument("--dry-run", action="store_true", help="list the incidents it would send; ask nothing, write nothing")
-    jn = sub.add_parser("journal", help="write each epic's journal entry, shown on /e/E-NNN (runs claude -p)")
+    jn = sub.add_parser("journal", help="write each epic's journal entry, shown on /e/E-NNN")
     jn.add_argument("ids", nargs="*", metavar="E-ID", help="epics to write (default: those with no entry or newer history)")
     jn.add_argument("--all", action="store_true", help="every epic, not only those with a missing or stale entry")
     jn.add_argument("--model", help="override the medium tier model (default sonnet)")
     jn.add_argument("--budget", type=float, help="max USD per epic (--max-budget-usd)")
-    ar = sub.add_parser("arch", help="write an epic's planned concept map next to the current one (runs claude -p)")
+    ar = sub.add_parser("arch", help="write an epic's planned concept map next to the current one")
     ar.add_argument("id", help="the epic, E-NNN")
     ar.add_argument("--model", help="override the medium tier model (default sonnet)")
     ar.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
-    mk = sub.add_parser("mock", help="write a script-free mock of proposed UI tasks' planned result (runs claude -p)")
+    mk = sub.add_parser("mock", help="write a script-free mock of proposed UI tasks' planned result")
     mk.add_argument("ids", nargs="*", metavar="T-ID", help="tasks to mock (default: proposed tasks that change something visible and have no current mock)")
     mk.add_argument("--model", help="override the medium tier model (default sonnet)")
     mk.add_argument("--budget", type=float, help="max USD per task (--max-budget-usd)")
-    dg = sub.add_parser("diagram", help="write diagrams of what a task or epic will change (runs claude -p)")
+    dg = sub.add_parser("diagram", help="write diagrams of what a task or epic will change")
     dg.add_argument("ids", nargs="*", metavar="ID", help="tasks or epics to draw (default: proposed tasks and proposed or open epics with no current diagram)")
     dg.add_argument("--model", help="override the medium tier model (default sonnet)")
     dg.add_argument("--budget", type=float, help="max USD per task or epic (--max-budget-usd)")
-    nr = sub.add_parser("narrow", help="ask yes/no questions until the components an idea is about are left (runs claude -p)")
+    nr = sub.add_parser("narrow", help="ask yes/no questions until the components an idea is about are left")
     nr.add_argument("idea", help="the vague request, in your own words")
     nr.add_argument("--model", help="override the medium tier model (default sonnet)")
     nr.add_argument("--budget", type=float, help="max USD per call, one call per question (--max-budget-usd)")
     nr.add_argument("--max-questions", type=int, default=12, help="default 12")
-    pp = sub.add_parser("prep", help="run every stale prep step: fill, grade, tag, quiz, restate, mock, arch, diagram (runs claude -p)",
+    pp = sub.add_parser("prep", help="run every stale prep step: fill, grade, tag, quiz, restate, mock, arch, diagram",
                         description="Run fill, grade, tag, quiz, restate, mock, arch and diagram, in that order, each only on what is "
                                     "stale and only if `prep` in .ergon.toml lists it (default: all eight; [] turns prep off).")
     pp.add_argument("--model", help="override the medium tier model (default sonnet)")
@@ -1049,7 +1048,7 @@ def main():
     d.add_argument("--permission-mode", default="auto",
                    choices=["auto", "acceptEdits", "dontAsk", "bypassPermissions"])
     d.add_argument("--timeout", type=int, default=60, help="minutes per worker (default 60)")
-    d.add_argument("--budget", type=float, help="max USD per claude -p call (--max-budget-usd); under --watch "
+    d.add_argument("--budget", type=float, help="max USD per agent call; under --watch "
                                                 "it defaults to budget_call in .ergon.toml")
     d.add_argument("--budget-total", type=float,
                    help="max USD for the whole run: stop launching once finished workers' cost reaches it")
@@ -1095,11 +1094,11 @@ def main():
     d.add_argument("--standing-role", choices=["supervisor", "loop"], help=argparse.SUPPRESS)  # --standing's own processes
     d.add_argument("--standing-lock-fd", type=int, help=argparse.SUPPRESS)  # the supervisor's inherited lock
     d.add_argument("--standing-restarts", type=int, default=0, help=argparse.SUPPRESS)  # restarts so far, for status.json
-    bd = sub.add_parser("breakdown", help="break an approved epic down into proposed tasks (runs claude -p, read-only)")
+    bd = sub.add_parser("breakdown", help="break an approved epic down into proposed tasks (uses a read-only agent)")
     bd.add_argument("id", help="the epic, E-NNN")
     bd.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
     bd.add_argument("--timeout", type=int, default=60, help="minutes for the call (default 60)")
-    dg = sub.add_parser("diagnose", help="diagnose a blocked task's newest block into its Notes (runs claude -p, read-only)")
+    dg = sub.add_parser("diagnose", help="diagnose a blocked task's newest block into its Notes (uses a read-only agent)")
     dg.add_argument("id", help="the task, T-NNN")
     dg.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
     dg.add_argument("--timeout", type=int, default=30, help="minutes for the call (default 30)")

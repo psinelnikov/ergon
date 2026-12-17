@@ -151,7 +151,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     catch in the trust pyramid, and `stats` prints the proof's runs, time and the cost of the fix
     rounds it sent back. The worker prompt says the proof will run, and `--dry-run` names it.
   - **Learn.** `ergon learn [--since YYYY-MM-DD] [--model sonnet] [--budget USD] [--dry-run]` turns
-    recurring incidents into proposed harden tasks. It sends one `claude -p` with no tools, from an
+    recurring incidents into proposed harden tasks. It sends one agent call without tools, from an
     empty folder (the same call `quiz` and `grade` make): every incident no task's `harden:` cites
     yet, newest first, at most 40 (`--since` drops older ones); the open `proposed` harden tasks;
     and the policies file and the worker rules, as prose a check could replace. A cite from a closed
@@ -228,14 +228,11 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     instead of filing another. Green there (flaky or environmental): it files a `human` task with
     the worker's reason and both logs, the way any `RESULT: blocked` does. This is sclaude's
     regression rule.
-- **Review.** Opt-in: `review = ["haiku", "sonnet"]` in `.ergon.toml` lists the worker tiers whose
+- **Review.** Opt-in: `review = ["easy", "medium"]` in `.ergon.toml` lists the worker tiers whose
   branches a reviewer has to pass before they land. No key means no review. After `--escalate`, a
   task is reviewed if either its own tier or the one that finished is listed, since the lower tier's
-  commits are still on the branch. The reviewer is one tier above the tier that finished, capped at
-  opus: haiku→sonnet, sonnet→opus, opus→opus. It runs after verify and before any merge: `claude -p
-  --agent task-review` in the task worktree, read-only (the plugin's `agents/task-review.md`; a
-  project's `.claude/agents/task-review.md` overrides it, and dispatch always sets the model). Its
-  prompt holds the task file, the worker rules, and `git diff <base>...task/<ID>` plus each
+  commits are still on the branch. The reviewer is one tier above the tier that finished, capped at `hard`. It runs after verify and before any merge. Claude Code runs a read-only
+  reviewer in the task worktree. Codex reviews a snapshot without tools. Its prompt holds the task file, the worker rules, and `git diff <base>...task/<ID>` plus each
   companion's diff (only the `--stat` past 100k characters).
   - Only a last line of `REVIEW: pass` lets the task land. Anything malformed blocks it at once: no
     such last line, output that isn't JSON, an error, a timeout or kill, or a reviewer that moved
@@ -285,7 +282,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     blocks like a green one, so a fix round never chases the sandbox; a test that writes a cache
     under `$HOME` goes the same way. With no sandbox tool, or one that won't start (a probe runs
     `exit 0` under it first), the REPRO never runs: the task blocks as for a command that can't
-    run. A project's own `.claude/agents/task-review.md`
+    run. A project's own `.ergon/agents/task-review.md`
     should ask for the same lines (the review prompt reminds the reviewer too); without them every
     fail blocks for a human.
   - **Fix rounds.** A `REVIEW: fail — <why>` whose REPRO holds (above) goes back to the worker,
@@ -298,7 +295,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     the vetoes it fixed. `review_rounds = 0` blocks on the first fail. The premise round (under
     **Verify rounds**) applies here too: with the default `review_rounds = 2`, fix round 2 after a
     second review fail gets the premise section.
-  - **Resume or fresh.** A fix round resumes the worker's own session (`claude -p --resume
+  - **Resume or fresh.** For Claude Code, a fix round resumes the worker's own session (`claude -p --resume
     <session>`, same agent, permission mode and guard hook) only while its prompt cache is likely
     alive and its context is light: its transcript's last request is younger than
     `review_resume_secs` (default 3300, the hour's cache TTL less a margin) and held fewer than
@@ -420,9 +417,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
   stay. Fix it (or merge by hand and set it `done`), or move it back to `ready`; the next dispatch
   reuses the branches and tells the worker an earlier attempt exists. If a companion merge landed
   but a later merge failed, the note says which landed.
-  - **Diagnose.** `ergon diagnose T-NNN [--budget USD] [--timeout MIN]` asks one read-only `claude
-    -p --agent task-diagnose` (opus; a project's `.claude/agents/task-diagnose.md` wins) why the
-    task blocked. It runs in the task's kept worktree at `<worktrees>/<ID>`, where `task/<ID>` sits
+  - **Diagnose.** `ergon diagnose T-NNN [--budget USD] [--timeout MIN]` asks a read-only agent why the task blocked. It runs in the task's kept worktree at `<worktrees>/<ID>`, where `task/<ID>` sits
     as the worker left it, uncommitted files included; if that worktree is gone it runs in the main
     checkout and reads the branch through `git show`/`git diff`. It is read-only the way the
     breakdown agent is (see **Breakdown**): Read, Grep and Glob, Bash under `dontAsk` for `git
@@ -518,7 +513,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
 From "One branch per epic" in `SKILL.md`:
 
 - **A conflict with the trunk, resolved by an agent.** `ergon finish E-00N --resolve [--budget USD]
-  [--timeout MIN]` hands the conflict to a resolver: one `claude -p --agent task-opus` in the epic's
+  [--timeout MIN]` hands the conflict to a resolver: one agent call in the epic's
   worktree (`start`'s, made if there is none) on `epic/<name>`, run outside the state lock. Its
   prompt names the trunk, the conflicted files, the trunk's commits since the fork (`git log
   --oneline <fork>..<trunk>`), the epic's Goal and Constraints and each done task's title, so it
@@ -544,8 +539,7 @@ From "One branch per epic" in `SKILL.md`:
   epic's worktree (a commit citing the epic) and runs the trunk's gates there, outside the lock; a
   pass leaves a `verify` row with `merged: true`, and the finish then lands as usual. A red puts the
   branch back where it was and stops with the gate output, nothing merges. With `--resolve`, or in
-  dispatch with `conflict_rounds` above 0, a red first goes to a fix worker (`claude -p --agent
-  task-opus` in the epic's worktree, `worker_end` row `after: "gate"`) for up to `conflict_rounds`
+  dispatch with `conflict_rounds` above 0, a red first goes to a fix worker in the epic's worktree for up to `conflict_rounds`
   rounds, its fix checked by the weakening check and the gates rerun. A trunk that hasn't moved
   lands with no extra gate run, and with no gates set nothing changes.
 - **In dispatch**, when a task's landing completes its epic and the epic's branch conflicts with the

@@ -2218,7 +2218,7 @@ def review_card(t, tasks, found, mapstate=None, store=None):
 def quiz_html(tasks):
     name, data = latest_quiz()
     if data is None:
-        return ('<p class=muted>No quiz yet. Run <code>ergon quiz</code>: it asks claude (sonnet) for questions '
+        return ('<p class=muted>No quiz yet. Run <code>ergon quiz</code>: it asks the configured agent for questions '
                 'on these briefs and saves them under <code>' + esc(quiz_dir().relative_to(_config.HOME).as_posix())
                 + '/</code>. This page never runs it.</p>')
     qs, stale = current_questions(data, tasks)

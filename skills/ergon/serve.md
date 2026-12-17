@@ -18,7 +18,7 @@ command to copy; the page approves nothing), `/metrics` (stats, review, latency,
 tokens; `?epic=&since=&until=`), `/e/E-NNN` (one epic; see below),
 `/t/T-NNN` (a task's brief, history, runs and `claude --resume` commands, and with a concept map the
 tasks it relates to), `/runs/NAME` (one raw file from `<state>/runs/`). It only answers GET and
-HEAD, writes nothing, runs no git and launches no claude. Task text is escaped; the Host header must
+HEAD, writes nothing, runs no git and launches no agent. Task text is escaped; the Host header must
 be `localhost` or an IP literal.
 
 The change picture on a `/review` card shows where a task's `touches:` fall in the concept map.
@@ -54,14 +54,14 @@ with who and when), with an `ergon choose T-NNN <lens>` command per lens while n
 and lists "awaiting choice". Serve takes no input.
 
 The quiz comes from `ergon quiz [--all] [--per 2] [--model sonnet] [--budget USD]`, since serve
-can't launch claude. It runs one `claude -p` with no tools over the proposed briefs and writes
+can't launch an agent. It runs one agent call with no tools over the proposed briefs and writes
 `<state>/runs/quiz/quiz-<time>.json`. Each question carries its task ID and a hash of that task's
 brief, and `/review` hides it once the task changes or stops being `proposed`. A second run keeps
 the questions that are still current and asks only about tasks without one. It's safe for agents to
 run (it writes only that file), but it costs a sonnet call.
 
 An agent's reading of each proposed brief comes from `ergon restate [--all] [--model haiku]
-[--budget USD]`. It runs one `claude -p` with no tools (haiku by default) that restates each brief
+[--budget USD]`. It runs one agent call with no tools (haiku by default) that restates each brief
 in two or three plain sentences, saying what will change for a user and what won't. Each restatement
 goes in `<state>/runs/restate/restate.json`, keyed by the hash of the brief it read. `ergon review`,
 the interactive review and `/review` show it under the brief, marked as the agent's reading, and
@@ -91,8 +91,8 @@ with `concepts`, `concepts.arch_due`; diagram: a proposed task or a proposed or 
 missing or stale diagram, `diagram.due`), and a run function (`fill.run`, `grade.run`,
 `concepts.run`, `cli.quiz_run`, `cli.restate_run`, `mock.run`, `concepts.arch_run`, `diagram.run`)
 shaped like `learn.run`: it
-takes a model and a per-call budget, asks claude only about what is due, and returns `{ran, wrote,
-cost, warning}`. A failed claude call or an unreadable reply is the warning, not an exit. The
+takes a model and a per-call budget, asks the agent only about what is due, and returns `{ran, wrote,
+cost, warning}`. A failed agent call or an unreadable reply is the warning, not an exit. The
 commands wrap these functions; their output and exit codes are as before.
 
 `ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]` runs those steps in
@@ -112,13 +112,13 @@ its brief changes, so a step whose reply keeps failing isn't asked every scan. `
 as `would run  prep` with each step's stale items, and the run summary prints prep's cost.
 
 The epic journal comes from `ergon journal [E-NNN ...] [--all] [--model sonnet] [--budget USD]`, for
-the same reason. One `claude -p` per epic (no tools, empty folder) gets the epic's Why / When it's
+the same reason. One agent call per epic (no tools, empty folder) gets the epic's Why / When it's
 done (if filled) / Goal / Out of scope / Constraints, its tasks, its history rows and the commits
 citing them, and writes `<state>/runs/journal/E-NNN-<time>.json` (`{generated, model, cost, epic,
 body}`; the newest wins, older ones stay). No IDs: epics with no entry or newer history rows;
 `--all`: every epic. `/e/E-NNN` shows the newest entry (escaped) above the timeline, or `no journal
 entry yet: ergon journal E-NNN`. Finishing an epic writes its entry too, after the state lock is
-released, unless `journal = false` in `.ergon.toml`; a failing `claude` only warns.
+released, unless `journal = false` in `.ergon.toml`; a failed agent call only warns.
 
 **There is no login.** It listens on loopback by default. Any other `--bind` prints a warning:
 anyone who can reach that address reads every task brief, run log, cost and session ID. Bind only an

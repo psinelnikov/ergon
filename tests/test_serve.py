@@ -1030,6 +1030,7 @@ class TestReview(ServeFixture):
     def test_quiz(self):
         page = self.req("GET", "/review")[2]
         self.assertIn("No quiz yet. Run <code>ergon quiz</code>", page)
+        self.assertIn("it asks the configured agent for questions", page)
         self.assertNotIn("<div id=quiz", page)
 
         env = self.fake_claude()

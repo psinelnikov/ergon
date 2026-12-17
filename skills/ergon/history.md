@@ -199,7 +199,7 @@ commits are).
 - **`tagged`**: when `ergon tag` wrote `concepts:` from the concept map (`task` is null). Fields
   beyond at / task / epic: `tasks` ({ID: [component ids written]}), `model`, `cost`, `dropped`
   (reply entries it threw away: ids not in the map, tasks it wasn't asked about, malformed answers)
-- **`learned`**: when `ergon learn` asked claude, from the CLI or dispatch (`task` is null). Fields
+- **`learned`**: when `ergon learn` asked the agent, from the CLI or dispatch (`task` is null). Fields
   beyond at / task / epic: `by`: `learn` / `dispatch`, `model`, `cost`, `ok` (the reply parsed),
   `asked` (the incident ids sent), `filed` (the IDs it proposed), `joined` (task ID → incident ids
   added to its `harden:`), `refused` and `dropped` (counts: classes refused, incident ids in the

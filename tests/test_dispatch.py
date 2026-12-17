@@ -28,7 +28,13 @@ from test_ergon import DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_CLAUDE, FAKE_D
 
 class TestDispatchHelp(Project):
     def test_help_mentions_conflict_rounds(self):
-        self.assertIn("conflict_rounds", self.ergon("dispatch", "--help").stdout)
+        help_text = self.ergon("dispatch", "--help").stdout
+        self.assertIn("conflict_rounds", help_text)
+        self.assertIn("per agent call", help_text)
+
+    def test_rules_names_agents_md_first(self):
+        rules = self.ergon("rules").stdout
+        self.assertIn("AGENTS.md, or CLAUDE.md if AGENTS.md is absent", rules)
 
 
 class TestForkCli(Project):

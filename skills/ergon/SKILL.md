@@ -41,9 +41,8 @@ stay `proposed`. Never touch the approvers file, `<state>/approvals/` or `[signi
 `[shared]` and `[[two_person]]` are read from the fetched remote trunk, not the working tree.
 Read `shared.md` when the project has `[shared]` or `[signing]`.
 
-The project's own rules (tier signals that are specific to it, hosts that need a human, what workers
-must never touch) live in its `CLAUDE.md`/`AGENTS.md` and in `worker_rules` (`ergon rules` prints
-them). Read them before working a task.
+Read the project's `AGENTS.md` before working a task. If absent, read `CLAUDE.md`.
+Run `ergon rules` to read the project's worker rules.
 
 **A request for work is filed, not done.** In a repo with `.ergon.toml`, assume any request for work
 is to be filed in ergon — `ergon new task`, a breakdown block, a worker's FOUND line, `ergon learn`
@@ -178,7 +177,7 @@ between by score, highest first. Ties go to the cheaper tier, then the lower ID.
 parts.
 
 `ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget USD] [--dry-run]` sets `cod:`
-by pairwise comparison (one `claude -p`, no tools). By default only stale tasks are graded: those
+by pairwise comparison (one agent call without tools). By default only stale tasks are graded: those
 with no `graded:` stamp, or whose stamp no longer matches the brief. `--all` regrades every open
 task. Grading writes only `cod:`, `cod_why:` and `graded:`. None of them is in the brief digest, so
 grading never un-approves a task and a signed approval still holds.
@@ -197,7 +196,7 @@ writes them in the file. They are in the brief digest, so writing one un-approve
 
 `ergon fill [ID|E-ID ...] [--epic E] [--model sonnet] [--budget USD] [--dry-run]` writes the parts a
 proposed brief left blank: What, Done when, `touches:`, and `tier` with `tier_why:` when nobody
-sized it (empty, or the placeholder a FOUND line or an import leaves). It runs one `claude -p` per
+sized it (empty, or the placeholder a FOUND line or an import leaves). It runs one agent call per
 batch of up to 8 tasks in the main checkout with Read, Grep and Glob only, so it can cite
 `file:line` and name real paths. It never replaces what's written and never edits a task past
 `proposed`. It backfills lens options' `Size:` (expected; a Note says why if none is honest), `Complexity:`, `Uncertainty:`, `Reuse:` only where justified. A tier below a matching `[[protect]]` minimum is raised to it. Each filled task gets a
@@ -382,7 +381,7 @@ them (several picks joined as above, any words of their own after them), not rew
 reading of the work (what you'll change, how you see the scope) goes in Goal, Out of scope and
 Constraints, never in Why or When it's done.
 
-A dispatched agent (headless, `claude -p`, no person to ask) never invents the answers: it files the
+A dispatched agent (headless, with no person to ask) never invents the answers: it files the
 epic with both sections empty (no `--why`, no `--when-done`; they show as `(empty)`) and says so in
 its final report, so the human can fill them in before approving the brief.
 
@@ -427,7 +426,7 @@ answers.
    for or read; in a human's terminal it asks for what the flags leave out, with up to 4 peer
    suggestions or their own words, and follows up on a vague answer until the why names a problem
    someone has today and "when it's done" names something a person could check; a haiku call drafts
-   the suggestions, fixed ones stand in without claude, and Enter leaves a section for breakdown to
+   the suggestions, fixed suggestions stand in if the agent call fails, and Enter leaves a section for breakdown to
    ask about; `ergon new task` refuses both flags), then fills in Why (why the person wants it) /
    When it's done (what they expect to be true once it's done) / Goal / Out of scope / Constraints.
    An empty Why or When it's done is fine, and shows as `(empty)`. A human approves the brief with
@@ -469,8 +468,7 @@ edits existing ones.
 ## One branch per epic
 
 - **Start.** `ergon start E-00N` cuts `epic/<epic folder name>` from the trunk (`trunk` in
-  `.ergon.toml`, default `main`) and checks it out in its own worktree, `<worktrees>/E-00N` (default
-  `.claude/worktrees`). Your checkout stays on whatever branch it's on. Moving an epic's first task
+  `.ergon.toml`, default `main`) and checks it out in its own worktree, `<worktrees>/E-00N` (new projects use `.ergon/worktrees`). Your checkout stays on whatever branch it's on. Moving an epic's first task
   to `doing` with `set` does the same, then refuses and tells you to `cd` into that worktree and run
   it again.
 - **Work.** Work an epic in the checkout that has its branch. Task files are shared by every
@@ -491,7 +489,7 @@ edits existing ones.
   conflict, merge the trunk into the epic branch), then run `ergon finish E-00N`. `set E-00N
   status=done` is refused, so an epic can't close with its branch unmerged.
 - **A conflict with the trunk, resolved by an agent.** `ergon finish E-00N --resolve [--budget USD]
-  [--timeout MIN]` hands the conflict to one `claude -p --agent task-hard` in the epic's worktree;
+  [--timeout MIN]` hands the conflict to one resolver agent call in the epic's worktree;
   dispatch runs the same resolver when a landing completes a conflicting epic. Details: `gates.md`,
   "An epic's conflict with the trunk".
 - **A clean merge into a moved trunk is gated (T-435).** With gates set and the trunk moved, `ergon
@@ -513,14 +511,14 @@ landing are in `gates.md`.
 What a dispatched worker must know:
 
 - **Per task:** a worktree at `<worktrees>/<ID>` on branch `task/<ID>`, cut from the epic branch or
-  the trunk. A headless `claude -p --agent task-<tier>` works it there. The project's `worker_rules`
+  the trunk. A headless agent works it there. The project's `worker_rules`
   and policies file are inlined into its prompt; only a human writes the policies file (propose one
   with a `POLICY: <title> — <why>` line before the RESULT line).
 - **Its Bash runs sandboxed** (Claude Code's `sandbox` settings, `worker.worker_sandbox()`: seatbelt
   on macOS, bwrap on Linux). Writes reach only its worktree (companion worktrees sit inside it),
   temp (`$TMPDIR`, `/tmp`, the dispatcher's temp dir), tool caches (`~/.cache`, `~/Library/Caches`,
   `~/.npm`, cargo, go and gradle caches), the git dirs a commit writes (never their `hooks/` or
-  `config`). `ergon set`/`new` run outside it; state (`items/`, `runs/`) is out of
+  `config`). With Claude Code, `ergon set` and `ergon new` run outside it. state (`items/`, `runs/`) is out of
   reach, and writes to `~/.zshrc` or `.git/hooks` are refused. Credentials can't be read: `~/.ssh`, `~/.aws`,
   `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh` and the registries' publish tokens
   (`~/.npmrc`, `~/.pypirc`, cargo's). The network reaches package registries (PyPI, npm, crates, Go
