@@ -22,10 +22,12 @@ HEAD, writes nothing, runs no git and launches no agent. Task text is escaped; t
 be `localhost` or an IP literal.
 
 The change picture on a `/review` card shows where a task's `touches:` fall in the concept map.
-The architecture picture shows the epic's planned map before and after. In both, an arrow goes from
-a component to each drawn one it `uses`. The change picture also draws, faded, the components that
-use the changed ones, directly or through others. The architecture picture marks an arrow added or
-removed.
+In it, an arrow goes from a component to each drawn one it `uses`. It also draws,
+faded, the components that use the changed ones, directly or through others.
+
+The architecture picture shows the epic's planned map before and after. It draws an arrow only for
+an added or removed `uses` link. Each added, removed or changed component with users says
+"used by N". Hover a component to see its unchanged uses.
 
 `/t/T-NNN`, `/e/E-NNN` and `/review` draw the newest `ergon diagram` file, marked stale after
 the brief changes. With no file, a proposed task or a proposed or open epic names the command.

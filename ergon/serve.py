@@ -49,6 +49,7 @@ The read-only guarantee:
 One process serves one project, the one around PATH (default: the cwd). With no --port it takes
 the first free port from 4300 up, so several projects' boards run side by side.
 """
+import collections
 import datetime
 import errno
 import hashlib
@@ -1745,8 +1746,9 @@ def arch_svg(raw, marks, side, eid):
     component boxes under their concern. marks maps ("concern"|"component", id) to added,
     removed or changed: a marked entry gets its sign and class, and a marked component lists its
     files; an unmarked one is its id only, so the change stands out in a big map.
-    An arrow goes from each component to each one it uses. marks holds an arrow's mark under
-    the key "uses" and the pair of ids."""
+    marks holds a uses link's mark under the key "uses" and the pair of ids. Only a marked link
+    gets an arrow. A component's hover title lists its unmarked uses, and a marked component
+    says how many components of this side use it."""
     cmap = _concepts.check_map(raw)[0]
     comps = list(cmap["components"].values())
     concerns = list(cmap["concerns"].values())
@@ -1755,7 +1757,12 @@ def arch_svg(raw, marks, side, eid):
         m = marks.get((kind, i))
         return (m, f"{AR_MARK[m]} ") if m else (None, "")
 
-    texts = [f"~ {c['id']} \u00b7 {c['label']}" for c in comps] + ["   " + f for c in comps for f in c["files"]] \
+    # check_map's uses name only other components of this map, each once, so both ends are drawn.
+    links = use_links(cmap)
+    users = collections.Counter(b for _, b in links)
+    used = {i: f" \u00b7 used by {n}" for i, n in users.items() if sign("component", i)[0]}
+    texts = [f"~ {c['id']} \u00b7 {c['label']}{used.get(c['id'], '')}" for c in comps] \
+        + ["   " + f for c in comps for f in c["files"]] \
         + [f"~ {k['id']} \u00b7 {k['label']}" for k in concerns] + [f"{side} (no component)"]
     width = round(TM_PAD * 2 + TM_IN * 2 + 8 + max(len(s) for s in texts) * TM_CH)
     o, y, tops = [], TM_PAD, {}
@@ -1769,13 +1776,16 @@ def arch_svg(raw, marks, side, eid):
             files = c["files"] if m else []
             h = 20 + TM_LINE * len(files) + (4 if files else 0)
             x, w = TM_PAD + TM_IN, width - 2 * (TM_PAD + TM_IN)
+            same = [u for u in c["uses"] if ("uses", (c["id"], u)) not in marks]
             title = " \u00b7 ".join([c["id"]] + ([c["label"]] if c["label"] else []) + ([m] if m else [])
-                                    + ([", ".join(c["files"])] if c["files"] else []))
+                                    + ([", ".join(c["files"])] if c["files"] else [])
+                                    + (["uses: " + ", ".join(same)] if same else []))
             parts.append(f'<g class="comp{" ch-" + m if m else ""}"><title>{esc(title)}</title>'
                          f'<rect x={x} y={y} width={w} height={h} rx=5 />'
                          f'<text class=cid x={x + 8} y={y + 14}>'
                          + (f'<tspan class=mk>{esc(mk)}</tspan>' if mk else "") + esc(c["id"])
-                         + (f' <tspan class=clabel>\u00b7 {esc(c["label"])}</tspan>' if c["label"] else "") + "</text>"
+                         + (f' <tspan class=clabel>\u00b7 {esc(c["label"])}</tspan>' if c["label"] else "")
+                         + (f'<tspan class=clabel>{used[c["id"]]}</tspan>' if c["id"] in used else "") + "</text>"
                          + "".join(f'<text class=entry x={x + 8} y={y + 20 + n * TM_LINE + 11}>{esc(f)}</text>'
                                    for n, f in enumerate(files)) + "</g>")
             y += h + 4
@@ -1791,7 +1801,8 @@ def arch_svg(raw, marks, side, eid):
         o.append(f'<text class=clabel x={TM_PAD} y={y + 12}>{esc(side)} (no component)</text>')
         y += 24
     height = y - 8 + TM_PAD
-    arrows, room = use_arrows(use_links(cmap), tops, width - TM_PAD - TM_IN, width - TM_PAD, marks)
+    drawn = {x for x in links if ("uses", x) in marks}
+    arrows, room = use_arrows(drawn, tops, width - TM_PAD - TM_IN, width - TM_PAD, marks)
     o.append(arrows)
     width += room
     return (f'<svg class=archmap viewBox="0 0 {width} {height}" width="{width}" height="{height}" role=img '
@@ -1821,12 +1832,16 @@ def arch_block(eid, e, tasks):
     before = {k: m for k, m in marks.items() if m != "added"}
     after = {k: m for k, m in marks.items() if m != "removed"}
     ign = diff.get("ignore")
+    same = len(old & new)  # in both maps, so each side hides the same number
     out.append('<div class=archpair>'
                f'<figure><figcaption>before</figcaption>{arch_svg(d.get("before"), before, "before", eid)}</figure>'
                f'<figure><figcaption>after</figcaption>{arch_svg(d["after"], after, "after", eid)}</figure></div>'
                '<p class=legend><b>+</b> added <b>\u2212</b> removed <b>~</b> changed; a marked component lists its '
                'files, hover any for its label and files'
-               + ("; an arrow points from a component to one it uses" if old | new else "")
+               + ("; an arrow points from a component to one it uses, and shows only an added or removed link"
+                  if old ^ new else "")
+               + (f". Each side hides {same} unchanged uses link{'' if same == 1 else 's'}; "
+                  "hover a component to see them" if same else "")
                + (". [[ignore]] entries " + esc("; ".join(f"{m} {', '.join(ids)}" for m, ids in ign.items() if ids))
                   if ign else "")
                + (f". {when}" if not stale else "") + ".</p>")

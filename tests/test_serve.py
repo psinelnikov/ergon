@@ -1579,12 +1579,37 @@ class TestArch(unittest.TestCase):
         h = self.block()
         old, new = re.findall(r"<svg class=archmap.*?</svg>", h, re.S)
         arrows = lambda s: re.findall(r'<g class="(uses[^"]*)"><title>([^<]*)</title>', s)
-        self.assertCountEqual(arrows(old), [("uses", "ui.board uses plan.tags"),
-                                            ("uses ch-removed", "ui.board uses ui.old · removed")])
-        self.assertCountEqual(arrows(new), [("uses", "ui.board uses plan.tags"),
-                                            ("uses ch-added", "ui.arch uses ui.board · added")])
+        # the unchanged ui.board -> plan.tags draws no arrow
+        self.assertEqual(arrows(old), [("uses ch-removed", "ui.board uses ui.old · removed")])
+        self.assertEqual(arrows(new), [("uses ch-added", "ui.arch uses ui.board · added")])
         self.assertIn("an arrow points from a component to one it uses", h)
         self.assertEqual(h, self.block())
+
+    def used_and_hidden(self):
+        """Two sides of one map: ui.board (changed) and ui.arch (added) use plan.tags (unmarked)."""
+        before, after = json.loads(json.dumps(ARCH_BEFORE)), json.loads(json.dumps(ARCH_AFTER))
+        before["component"][0]["uses"] = ["plan.tags", "ui.old"]  # ui.board
+        after["component"][0]["uses"] = ["plan.tags"]
+        after["component"][1]["uses"] = ["ui.board", "plan.tags"]  # ui.arch
+        self.write(before, after)
+        h = self.block()
+        return (h, *re.findall(r"<svg class=archmap.*?</svg>", h, re.S))
+
+    def test_used_by_tag_on_marked_components(self):
+        _, old, new = self.used_and_hidden()
+        tags = lambda s: {i: n for i, n in re.findall(
+            r'<text class=cid [^>]*>(?:<tspan class=mk>[^<]*</tspan>)?([\w.]+)(?:(?!</text>).)*?used by (\d+)', s)}
+        # before: ui.old is marked with one user; unmarked plan.tags has one, ui.board has none
+        self.assertEqual(tags(old), {"ui.old": "1"})
+        # after: ui.board is marked with one user; unmarked plan.tags has two, ui.arch has none
+        self.assertEqual(tags(new), {"ui.board": "1"})
+
+    def test_hidden_uses_in_hover_title_and_legend(self):
+        h, old, new = self.used_and_hidden()
+        self.assertRegex(new, r"<title>ui\.arch [^<]*ergon/arch\.py</title>")  # both its uses are added
+        for side in (old, new):
+            self.assertRegex(side, r"<title>ui\.board [^<]* \u00b7 uses: plan\.tags</title>")
+        self.assertIn("Each side hides 1 unchanged uses link; hover a component to see them", h)
 
     def test_missing_file(self):
         h = self.block()
