@@ -2,6 +2,7 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import json
 import os
 import signal
 import sys
@@ -95,6 +96,19 @@ class TestPrepFunctions(PrepProject):
         with self.patched():
             info, _ = self.quiet(cli.quiz_run)
         self.assertEqual((info["ran"], list(info["wrote"]), info["kept"]), (["T-001"], ["T-001"], 2))
+
+    def test_quiz_skips_a_question_whose_correct_option_stands_out_by_length(self):
+        from ergon import cli
+
+        def reply(text, model, budget, who="grade", **kw):
+            qs = [{"task": "T-001", "question": "Even", "options": ["The board", "The pages"], "answer": 0},
+                  {"task": "T-002", "question": "Long", "answer": 0,
+                   "options": ["The task model and every command that reads it", "The board"]}]
+            return {"result": json.dumps(qs), "total_cost_usd": 0.25}
+        with self.patched(reply):
+            info, _ = self.quiet(cli.quiz_run)
+        self.assertEqual([q["question"] for q in json.loads(info["path"].read_text())["questions"]], ["Even"])
+        self.assertEqual((info["dropped"], info["missed"]), (1, ["T-002", "T-003", "T-004"]))
 
     def test_restate_picks_only_proposed_tasks_with_a_missing_or_stale_restatement(self):
         from ergon import cli

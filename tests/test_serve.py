@@ -1205,6 +1205,19 @@ class TestServeUnits(unittest.TestCase):
         self.assertIsNone(cli.quiz_items("no json here"))
         self.assertIsNone(cli.quiz_items('{"task": "T-001"}'))
 
+    def test_valid_question_rejects_a_far_longer_correct_option(self):
+        q = {"task": "T-001", "question": "What changes?", "answer": 1,
+             "options": ["The board", "The board, and every page that links to it", "Nothing"]}
+        self.assertIsNone(S.valid_question(q))
+        self.assertIsNotNone(S.valid_question(dict(q, answer=0)))  # a long wrong option is fine
+
+    def test_valid_question_keeps_options_of_similar_length(self):
+        for options in (["The board page", "The task page only", "Nothing at all"],
+                        ["No", "Yes, both sides"],  # short: over the ratio, under the floor
+                        ["a" * 80, "b" * 100]):  # long: over the floor, under the ratio
+            q = {"task": "T-001", "question": "What changes?", "options": options, "answer": 1}
+            self.assertIsNotNone(S.valid_question(q), options)
+
     def test_loopback(self):
         for host in ("127.0.0.1", "127.1.2.3", "::1", "[::1]", "localhost"):
             self.assertTrue(S.is_loopback(host), host)

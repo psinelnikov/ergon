@@ -1387,8 +1387,14 @@ def findings(t, tasks):
     return out
 
 
+# A correct option is "far longer" when it passes the longest wrong one by both margins. The ratio
+# leaves near-equal options alone. The character floor does the same for very short ones.
+QUIZ_LONG_RATIO, QUIZ_LONG_CHARS = 1.5, 15
+
+
 def valid_question(q):
-    """A quiz question as `ergon quiz` writes it, or None if anything is off."""
+    """A quiz question as `ergon quiz` writes it, or None if anything is off. That includes a
+    correct option far longer than every wrong one, which a reader could guess by its length."""
     if not isinstance(q, dict):
         return None
     opts = q.get("options")
@@ -1398,6 +1404,11 @@ def valid_question(q):
             and isinstance(opts, list) and 2 <= len(opts) <= 6
             and all(isinstance(o, str) and o.strip() for o in opts)
             and isinstance(ans, int) and not isinstance(ans, bool) and 0 <= ans < len(opts)):
+        return None
+    lengths = [len(o.strip()) for o in opts]
+    right = lengths.pop(ans)
+    wrong = max(lengths)
+    if right > wrong * QUIZ_LONG_RATIO and right - wrong > QUIZ_LONG_CHARS:
         return None
     return {"task": q["task"], "hash": str(q.get("hash") or ""), "question": q["question"].strip(),
             "options": [o.strip() for o in opts], "answer": ans,
