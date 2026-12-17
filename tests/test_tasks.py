@@ -830,6 +830,33 @@ class TestBasics(Project):
             self.assertIn("can't read this codex hook payload", out, bad)
         self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"codex"})
 
+    def test_default_guard_routes_codex_task_patch(self):
+        self.ergon("new", "task", "Fix it", "--tier", "haiku")
+        rel = self.task_file("T-001").relative_to(self.root)
+        brief = (f"*** Update File: {rel}\n@@\n ## What\n+Fix the hook.\n"
+                 "@@\n ## Done when\n+The hook allows the edit.\n")
+        status = f"*** Update File: {rel}\n@@\n-status: proposed\n+status: ready\n"
+        approval = f"*** Update File: {rel}\n@@\n-approved:\n+approved: Fake\n"
+
+        def call(body, *args, cwd=True):
+            event = {"tool_name": "apply_patch",
+                     "tool_input": {"command": f"*** Begin Patch\n{body}*** End Patch"}}
+            if cwd:
+                event["cwd"] = str(self.root)
+            out = self.ergon("hook", "guard", *args, inp=json.dumps(event)).stdout
+            if not out:
+                return None
+            return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
+
+        self.assertIsNone(call(brief))
+        self.assertIn("change status", call(status))
+        self.assertIn("`approved:` is written by a human only", call(approval))
+        self.assertIn("`approved:` is written by a human only", call(
+            brief + f"*** Add File: notes.txt\n+hello\n" + approval))
+        self.assertIn("can't map codex tool", call(brief + "*** Not a file\n"))
+        self.assertIn("can't read this codex hook payload", call(brief, cwd=False))
+        self.assertIn("can't map claude tool", call(brief, "--harness", "claude"))
+
     def test_guard_cursor_edge(self):
         """T-421: Cursor preToolUse payloads (Shell, Write, Delete, Read) are judged by the same rule and
         refused in Cursor's {permission: deny} format; a read passes; a payload it can't read is refused."""
