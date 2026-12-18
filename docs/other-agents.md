@@ -9,6 +9,8 @@ why it starts fresh. Connection failures and usage limits pause the affected pro
 
 Codex workers require the verified CLI and host. Codex snapshot reviews and text-only helpers
 use Codex CLI 0.178.0 on macOS arm64 with a ChatGPT login and an explicit `gpt-6.2-sol` model.
+Dispatch links only `auth.json` into each isolated worker or helper home.
+Worker shells cannot read the linked sign-in data or the original Codex home.
 Dispatch refuses capped Codex calls, including watch and
 standing calls. [Configuration and recovery](dispatch.md#codex-workers-and-reviews)
 

@@ -1,6 +1,8 @@
 """Headless command and result contracts."""
 import json
 import os
+import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -290,6 +292,20 @@ print(json.dumps({"type": "turn.completed"}))
                     run.reset_mock()
         self.assertEqual(prepare.call_count, 4)
 
+    def test_codex_missing_login_refuses_before_worker_launch(self):
+        route = runner.Route("codex", None)
+        refusal = "Codex ChatGPT login missing: run `codex login`"
+        with patch.object(config, "BUDGET_CAP", None), patch.object(config, "RUNS", self.cwd, create=True), \
+                patch.object(config, "HOME", self.cwd, create=True), \
+                patch.object(config, "COMPANIONS", [], create=True), patch.object(gitops, "git", return_value="/lab/git"), \
+                patch.object(worker, "worker_sandbox", return_value={}), patch.object(runner, "run_proc") as run, \
+                patch.object(codex_worker, "prepare", side_effect=codex_worker.PolicyError(refusal)):
+            result = runner.agent("worker", "prompt", self.cwd, 60, self.log, agents={}, name="worker",
+                                  permission="never", settings="{}", budget=None, route=route)
+        self.assertIn(refusal, result.failure)
+        self.assertNotIn("output was not JSONL", result.failure)
+        run.assert_not_called()
+
     def test_codex_caps_refuse_before_transport(self):
         route = runner.Route("codex", "test-codex")
         cases = (
@@ -325,6 +341,160 @@ print(json.dumps({"type": "turn.completed"}))
         with patch.object(config, "TIER_SETTINGS", {"hard": {"cli": "codex"}}):
             self.assertEqual(runner.resolve("hard", fallback="opus"), runner.Route("codex", None))
             self.assertEqual(runner.resolve("hard", model="test-codex"), runner.Route("codex", "test-codex"))
+
+    def prepare_codex_worker(self, *, auth=True, login="Logged in using ChatGPT", read_only=False, hardlink=False):
+        project = self.cwd / "project"
+        project.mkdir()
+        state = project / "tasks"
+        runs = self.cwd / "runs"
+        home = runs / "worker"
+        host = self.cwd / "host-codex"
+        host.mkdir()
+        if auth:
+            (host / "auth.json").write_text("synthetic credential")
+            if hardlink:
+                os.link(host / "auth.json", self.cwd / "auth-copy")
+        cwd = self.cwd / "worker"
+        common = project / ".git"
+        linked = common / "worktrees" / "worker"
+        sandbox = {"filesystem": {"allowWrite": [str(cwd)], "denyWrite": [], "denyRead": []},
+                   "network": {"allowedDomains": []}}
+        binary = self.cwd / "codex"
+        binary.write_text("")
+        hook = {"trustStatus": "trusted", "currentHash": "sha256:test", "key": "hook-key"}
+
+        def run(cmd, **kwargs):
+            if cmd[1:] == ["--version"]:
+                return subprocess.CompletedProcess(cmd, 0, codex_worker.VERSION + "\n", "")
+            if cmd[1:] == ["login", "status"]:
+                ok = login == "Logged in using ChatGPT"
+                return subprocess.CompletedProcess(cmd, 0 if ok else 1, "", login)
+            raise AssertionError(cmd)
+
+        env = {"CODEX_HOME": str(host), "OPENAI_API_KEY": "synthetic", "CODEX_API_KEY": "synthetic"}
+        with patch.dict(os.environ, env), \
+                patch.object(config, "HOME", project, create=True), patch.object(config, "STATE", state, create=True), \
+                patch.object(config, "RUNS", runs, create=True), \
+                patch.object(codex_worker.platform, "system", return_value="Darwin"), \
+                patch.object(codex_worker.platform, "machine", return_value="arm64"), \
+                patch.object(codex_worker.shutil, "which", return_value=str(binary)), \
+                patch.object(codex_worker.subprocess, "run", side_effect=run) as proc, \
+                patch.object(codex_worker, "_inspect", return_value=({}, {})), \
+                patch.object(codex_worker, "_check_settings"), \
+                patch.object(codex_worker, "_expected_hook", return_value=hook):
+            try:
+                result = codex_worker.prepare(home, cwd, sandbox, [(common, linked)], read_only=read_only)
+                error = None
+            except codex_worker.PolicyError as caught:
+                result, error = None, caught
+        return result, error, home, host, proc
+
+    def test_codex_worker_prepare_links_chatgpt_login_and_hides_credentials(self):
+        prepared, error, home, host, proc = self.prepare_codex_worker()
+        self.assertIsNone(error)
+        binary, env = prepared
+        source = host / "auth.json"
+        target = home / "auth.json"
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(target.resolve(), source.resolve())
+        self.assertEqual((home / "auth.json").resolve(), source.resolve())
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("CODEX_API_KEY", env)
+        self.assertEqual(env["CODEX_HOME"], str(home.resolve()))
+        login = [call.args[0] for call in proc.call_args_list if call.args[0][1:] == ["login", "status"]]
+        self.assertEqual(len(login), 1)
+        config_text = tomllib.loads((home / "config.toml").read_text())
+        filesystem = config_text["permissions"][codex_worker.PROFILE]["filesystem"]
+        self.assertEqual(filesystem[str(host.resolve())], "deny")
+        self.assertEqual(filesystem[str((host / "auth.json").resolve())], "deny")
+        self.assertEqual(filesystem[str(home.resolve())], "deny")
+
+    def test_codex_worker_sandbox_denies_the_linked_login(self):
+        if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+            self.skipTest("the Codex worker policy requires macOS arm64")
+        binary = shutil.which("codex")
+        if not binary:
+            self.skipTest("Codex CLI is not installed")
+        version = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5)
+        if version.stdout.strip() != codex_worker.VERSION:
+            self.skipTest(f"the Codex worker policy requires {codex_worker.VERSION}")
+
+        root = self.cwd.resolve()
+        project, worker_dir = root / "project", root / "worker"
+        home, host, vault = root / "isolated", root / "host-codex", root / "vault"
+        for path in (project, worker_dir, home, host, vault):
+            path.mkdir()
+        secret = "synthetic credential material"
+        credential = vault / "auth-target"
+        credential.write_text(secret)
+        (host / "auth.json").symlink_to(credential)
+        (home / "auth.json").symlink_to(host / "auth.json")
+        common, linked = root / "repo/.git", root / "repo/.git/worktrees/worker"
+        sandbox = {"filesystem": {"allowWrite": [str(worker_dir)], "denyWrite": [], "denyRead": []},
+                   "network": {"allowedDomains": []}}
+        with patch.dict(os.environ, {"CODEX_HOME": str(host)}), \
+                patch.object(config, "HOME", project, create=True), \
+                patch.object(config, "STATE", project / "tasks", create=True):
+            settings, _ = codex_worker.policy(home, worker_dir, sandbox, [(common, linked)])
+        (home / "config.toml").write_text(settings)
+
+        command = f'cat "{host}/auth.json"; cat "{home}/auth.json"; cat "{credential}"; echo readable'
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": str(root), "TMPDIR": tempfile.gettempdir(),
+               "CODEX_HOME": str(home)}
+        probe = subprocess.run([binary, "sandbox", "-P", codex_worker.PROFILE, "--", "/bin/sh", "-c", command],
+                               cwd=worker_dir, env=env, capture_output=True, text=True, timeout=20)
+        output = probe.stdout + probe.stderr
+        self.assertIn("readable", probe.stdout)
+        self.assertIn(str(host / "auth.json"), probe.stderr)
+        self.assertIn(str(home / "auth.json"), probe.stderr)
+        self.assertIn(str(credential.resolve()), probe.stderr)
+        self.assertNotIn(secret, output)
+
+    def test_codex_reader_prepare_uses_the_same_login_bootstrap(self):
+        prepared, error, home, host, proc = self.prepare_codex_worker(read_only=True)
+        self.assertIsNone(error)
+        self.assertTrue((home / "auth.json").is_symlink())
+        self.assertEqual((home / "auth.json").resolve(), (host / "auth.json").resolve())
+        config_text = tomllib.loads((home / "config.toml").read_text())
+        filesystem = config_text["permissions"][codex_worker.PROFILE]["filesystem"]
+        self.assertNotIn("write", filesystem.values())
+        self.assertEqual(filesystem[str(host.resolve())], "deny")
+
+    def test_codex_worker_prepare_refuses_a_missing_login_before_launch(self):
+        prepared, error, home, host, proc = self.prepare_codex_worker(auth=False)
+        self.assertIsNone(prepared)
+        self.assertIn("Codex ChatGPT login missing: run `codex login`", str(error))
+        self.assertFalse((home / "auth.json").exists())
+        self.assertFalse((home / "auth.json").is_symlink())
+
+    def test_codex_worker_prepare_refuses_a_login_that_is_not_chatgpt(self):
+        prepared, error, home, host, proc = self.prepare_codex_worker(login="Not logged in")
+        self.assertIsNone(prepared)
+        self.assertIn("Codex ChatGPT login missing: run `codex login`", str(error))
+
+    def test_codex_worker_prepare_refuses_a_hard_linked_login(self):
+        prepared, error, home, host, proc = self.prepare_codex_worker(hardlink=True)
+        self.assertIsNone(prepared)
+        self.assertIn("the Codex auth file must not be hard-linked", str(error))
+        self.assertFalse((home / "auth.json").exists())
+        self.assertFalse((home / "auth.json").is_symlink())
+
+    def test_codex_worker_policy_refuses_an_auth_target_inside_the_project(self):
+        project = self.cwd / "project"
+        host = self.cwd / "host-codex"
+        for path in (project, host):
+            path.mkdir()
+        target = project / "auth-target"
+        target.write_text("synthetic credential")
+        (host / "auth.json").symlink_to(target)
+        sandbox = {"filesystem": {"allowWrite": [], "denyWrite": [], "denyRead": []},
+                   "network": {"allowedDomains": []}}
+        with patch.dict(os.environ, {"CODEX_HOME": str(host)}), \
+                patch.object(config, "HOME", project, create=True), \
+                patch.object(config, "STATE", project / "tasks", create=True), \
+                self.assertRaisesRegex(codex_worker.PolicyError, "auth file must stay outside the project"):
+            codex_worker.policy(self.cwd / "isolated", self.cwd / "worker", sandbox,
+                                [(project / ".git", project / ".git/worktrees/worker")])
 
     def test_codex_worker_preflight_detects_an_effective_override(self):
         root = self.cwd.resolve()
