@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ergon import budget as budget_rules
 from ergon import breakdown, codex, codex_worker, config, fill, found, gitops, grade, review, runner, tasks, worker
+from test_ergon import has_repro_sandbox  # noqa: E402
 
 
 def windows():
@@ -437,6 +438,9 @@ print(json.dumps({"type": "turn.completed"}))
         version = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5)
         if version.stdout.strip() != codex_worker.VERSION:
             self.skipTest(f"the Codex worker policy requires {codex_worker.VERSION}")
+        if not has_repro_sandbox():
+            self.skipTest("a seatbelt sandbox can't start here: it can't nest in a dispatched worker's (T-464). "
+                          "The dispatcher's gates run outside that sandbox and still run this test")
 
         root = self.cwd.resolve()
         project, worker_dir = root / "project", root / "worker"
