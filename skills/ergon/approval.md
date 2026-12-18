@@ -197,3 +197,132 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   only, like `approve`.
 - Pick work with `ergon next --tier <your tier>`. Take only tasks at your tier or below. To run many
   at once, see Dispatch below.
+
+## Signed inheritance decisions
+
+For signed approvals, an agent call classifies the intent relation of a follow-up.
+Deviation, expansion and weakening never inherit approval.
+The `follow_ups:` mandate covers completion, correction, containment, preservation, hardening and maintenance.
+A signed bugfix, refactor or chore covers its own correction and containment.
+Only such a chain passes on after an auto hop. No current relation grants no approval (T-642).
+
+`tasks.decide_inheritance` decides inheritance in this order: structure, hard exclusions, authority and intent.
+Authority includes mandate and depth. Intent includes category and relation.
+`needs_human` means the task waits at `proposed`. The worker's category is input to this decision.
+
+## Priority: what goes first
+
+`ergon/priority.py` orders the open work. For each task:
+
+`score = (cod + 60 × unblocks) / size`
+
+- **`cod`**: cost of delay, 0-100, from the task's `cod:` field. A missing or unparseable value
+  counts as the neutral 50, and out-of-range values are clamped.
+- **`unblocks`**: how many open tasks depend on this one, directly or through a chain. Done and
+  dropped tasks don't count.
+- **`size`**: easy 1, medium 3, hard 8, human 3.
+
+Order: tasks pinned `first` go to the top, tasks pinned `last` to the bottom, and the rest sit
+between by score, highest first. Ties go to the cheaper tier, then the lower ID. `ergon next`,
+`dispatch` and the `ergon serve` board all use this order. `ergon show` prints the score and its
+parts.
+
+`ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget PCT] [--dry-run]` sets `cod:`
+by pairwise comparison (one agent call without tools). By default only stale tasks are graded: those
+with no `graded:` stamp, or whose stamp no longer matches the brief. `--all` regrades every open
+task. Grading writes only `cod:`, `cod_why:` and `graded:`. None of them is in the brief digest, so
+grading never un-approves a task and a signed approval still holds.
+
+## Filling in thin briefs
+
+Every task has a `category:` (feature, bugfix, refactor or chore; `ergon new --category`, `ergon set
+T-NNN category=…` while proposed). A signed approval records it (`category:<cat>` after the
+digest, T-649): a relabel un-approves; a line without it grants nothing. Past proposed, `set`, the
+guard and `fill` leave it. `ergon stats` counts done tasks per category.
+
+Some fields weaken a gate: `verify:`, `prove: no`, `harden:`, `harden_layer:`, `suppress_ok:`. `ergon
+set` refuses them, the guard hook refuses an agent's file edit that touches them, and a human
+writes them in the file. They are in the brief digest, so writing one un-approves the task. Details:
+`shared.md`, "Fields that weaken a gate".
+
+`ergon fill [ID|E-ID ...] [--epic E] [--model sonnet] [--budget PCT] [--dry-run]` writes the parts a
+proposed brief left blank: What, Done when, `touches:`, and `tier` with `tier_why:` when nobody
+sized it (empty, or the placeholder a FOUND line or an import leaves). It runs one agent call per
+batch of up to 8 tasks in the main checkout with Read, Grep and Glob only, so it can cite
+`file:line` and name real paths. It never replaces what's written and never edits a task past
+`proposed`. It backfills lens options' `Size:` (expected; a Note says why if none is honest), `Complexity:`, `Uncertainty:`, `Reuse:` only where justified. A tier below a matching `[[protect]]` minimum is raised to it. Each filled task gets a
+Notes line naming what was machine-written: read it before approving. Agents may run it.
+
+
+## Task file
+
+```yaml
+---
+id: T-012
+title: Imperative, ≤70 chars
+tier: medium            # easy | medium | hard | human
+category: feature       # optional: feature | bugfix | refactor | chore (empty or unknown reads as feature)
+status: proposed        # proposed | ready | doing | review | blocked | done | dropped
+epic: E-002             # optional
+depends: [T-010]        # must be done before this is pickable
+touches: [server/auth, prod-db]   # paths, hosts, nouns, companion repo names
+source: TODO.md:1425    # where it came from (the `log` file, gh#123, a doc)
+created: 2026-10-04
+approved:               # "<name> <date>", written by a human only
+tier_why: one line
+single: one caller, so one helper is the only variant   # optional, a feature with no ## Options: why no second variant meets the smallest-thing rule; the filing agent writes it (never beside ## Options)
+accept: yes             # optional: dispatch holds the finished branch at `review` for a human
+harden: [T-050-20261101-120000]   # optional: a harden task; incident ids (stems in <state>/runs/incidents); `learn` or a human writes it
+harden_layer: static    # optional, with harden: the gate the proof runs (static, the default, or runtime); `learn` or a human writes it
+suppress_ok: [pkg/__init__.py]   # optional: files this task may add a suppression marker to (a re-export's `# noqa: F401`); a human writes it
+verify: make test       # optional: replaces the runtime gate's command for this task; a human writes it
+report_only: yes  # optional: may end done, no commit
+prove: no               # optional: skip the red-on-base proof (mechanical tasks); a human writes it
+cod: 60                 # optional, 0-100 cost of delay: written by `ergon grade` (absent counts as 50)
+cod_why: one line       # optional, why that grade: written by `ergon grade`
+graded: 2026-11-17 3f9a0c1d2e4b   # optional, `ergon grade` stamp: day and brief-hash prefix; stale once the brief changes
+concepts: [approval.guard]   # optional, component ids from the concept map: written by `ergon tag`
+tagged: 2026-11-18 3f9a0c1d2e4b   # optional, `ergon tag` stamp: day and brief-hash prefix; stale once the brief changes
+pin: first              # optional, HUMAN ONLY (`ergon pin ID first|last|clear`): first or last in the order
+---
+## What
+## Done when
+## Options
+Chosen: 1 by Pavel Sinelnikov 2026-11-19
+1. Keep it in memory, an LRU of 1000 entries
+2. Put it in redis
+## Notes
+```
+
+`## Options` is optional: an agent's feature has one only when two or more variants meet the
+smallest-thing rule; else it has a `single:` frontmatter line instead. It is either a numbered list
+of 2 to 4 ways to build the task (`1. <approach>`), or the lens format: one `Crux:` line saying what
+the choice turns on, then one `- <lens>: <approach>` bullet per lens with indented `Optimizes for:`,
+`Gives up:` and `Regret if:` lines, in lens order (`minimal`, `durable`, `operator`, `risk`,
+`defer`), none recommended:
+
+```
+## Options
+Crux: whether lookups must be fast now or can wait
+- minimal: an in-memory LRU in each worker, sized by config
+  Optimizes for: the least code and no new service
+  Gives up: one cache shared across workers
+  Regret if: we scale out and the hit rate collapses
+- defer: build nothing now; look again past a million rows
+  Optimizes for: no work today
+  Gives up: faster lookups for today's users
+  Regret if: the slow page drives users away first
+```
+
+Only `ergon choose` writes the `Chosen:` line above the options. A worker builds the chosen option:
+the line is part of its brief. An older line naming several lenses: build what its ` — ` text says.
+`Size:` is expected on every lens option (prep backfills it); the other fact fields (`Complexity:`, `Checked:` …) stay optional,
+`Settled by:` and what `check` fails are in `options.md`.
+
+Frontmatter is a small YAML subset: `key: value` lines, quoted scalars (`status: "ready"` reads as
+`ready`), and lists in either style: flow (`depends: [T-010]`) or block (`depends:` then `- T-010`
+lines, as Obsidian's Properties editor writes them). Ergon reads both and always writes flow lists
+and bare scalars. No nested maps, no multi-line strings. `ergon check` fails a line it can't read,
+naming the file and line.
+
+The body sections stay short. Cite `file:line`. Don't restate the spec.

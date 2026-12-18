@@ -37,10 +37,27 @@ def _quote(value):
     return json.dumps(str(value), ensure_ascii=False)
 
 
+def host_codex_home():
+    """The signed-in Codex home, before prepare() points the CLI at an isolated one."""
+    configured = os.environ.get("CODEX_HOME")
+    return (Path(configured).expanduser() if configured else Path.home() / ".codex").resolve()
+
+
+def host_auth_file():
+    """The credential target after any sign-in file links."""
+    return (host_codex_home() / "auth.json").resolve()
+
+
 def policy(home, cwd, sandbox, git_dirs, *, read_only=False):
     """Return settings and a hook declaration owned by the dispatcher."""
     cwd, home = Path(cwd).resolve(), Path(home).resolve()
     project, state = _config.HOME.resolve(), _config.STATE.resolve()
+    auth_home = host_codex_home()
+    auth_file = host_auth_file()
+    if auth_home == project or auth_home.is_relative_to(project) or project.is_relative_to(auth_home):
+        raise PolicyError("the signed-in Codex home must stay outside the project")
+    if auth_file == project or auth_file.is_relative_to(project) or project.is_relative_to(auth_file):
+        raise PolicyError("the Codex auth file must stay outside the project")
     package = _config.PKG.resolve()
     command = shlex.join([sys.executable, "-I", str(package), "hook", "guard", "--harness", "codex",
                           "--worker", "--project", str(project)])
@@ -68,7 +85,8 @@ def policy(home, cwd, sandbox, git_dirs, *, read_only=False):
         permissions.update({str(linked / name): "read" for name in ("config", "config.worktree", "hooks")})
     permissions.update({str(Path(p).expanduser().resolve()): "read" for p in fs["denyWrite"]})
     permissions.update({str(Path(p).expanduser().resolve()): "deny" for p in fs["denyRead"]})
-    permissions[str(Path.home().resolve() / ".codex")] = "deny"
+    permissions[str(auth_home)] = "deny"
+    permissions[str(auth_file)] = "deny"
     config = [
         'approval_policy = "never"', f'default_permissions = "{PROFILE}"', 'web_search = "disabled"',
         'allow_login_shell = false', 'check_for_update_on_startup = false',
@@ -201,6 +219,40 @@ def _expected_hook(listing, home, expected):
     return hook
 
 
+def _link_login(home):
+    """Link the signed-in auth file without copying credential material into state."""
+    source = host_codex_home() / "auth.json"
+    if not source.is_file():
+        raise PolicyError("Codex ChatGPT login missing: run `codex login`")
+    try:
+        links = source.stat().st_nlink
+    except OSError:
+        raise PolicyError("Codex ChatGPT login missing: run `codex login`") from None
+    if links != 1:
+        raise PolicyError("the Codex auth file must not be hard-linked")
+    target = home / "auth.json"
+    try:
+        if target.is_symlink() and target.resolve() == source.resolve():
+            return
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        target.symlink_to(source)
+    except OSError:
+        raise PolicyError("could not link the Codex ChatGPT login into the worker home") from None
+
+
+def _check_login(binary, cwd, env):
+    """Require the isolated home to report the same login kind as the zero-tool path."""
+    try:
+        login = subprocess.run([binary, "login", "status"], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        raise PolicyError("could not verify the Codex ChatGPT login") from None
+    lines = (login.stdout + login.stderr).splitlines()
+    if login.returncode or "Logged in using ChatGPT" not in (line.strip() for line in lines):
+        raise PolicyError("Codex ChatGPT login missing: run `codex login`")
+
+
 def prepare(home, cwd, sandbox, git_dirs, *, read_only=False):
     """Install and verify the policy before each fresh or resumed worker launch."""
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
@@ -212,7 +264,7 @@ def prepare(home, cwd, sandbox, git_dirs, *, read_only=False):
     home, cwd = Path(home).resolve(), Path(cwd).resolve()
     if not home.is_relative_to(_config.RUNS.resolve()) or (not read_only and home.is_relative_to(cwd)):
         raise PolicyError("the Codex configuration must be in dispatcher state outside the worktree")
-    env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG", "OPENAI_API_KEY", "CODEX_API_KEY")
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG")
            if key in os.environ}
     env.update(CODEX_HOME=str(home))
     env[_config.MAIN_CHECKOUT_ENV] = str(_config.HOME.resolve())
@@ -224,6 +276,8 @@ def prepare(home, cwd, sandbox, git_dirs, *, read_only=False):
             raise PolicyError(f"the Codex worker policy requires {VERSION}")
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
         config, hooks = policy(home, cwd, sandbox, git_dirs, read_only=read_only)
+        _link_login(home)
+        _check_login(binary, cwd, env)
         config_path = home / "config.toml"
         config_path.write_text(config)
         (home / "hooks.json").write_text(json.dumps(hooks))

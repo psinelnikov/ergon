@@ -2680,6 +2680,10 @@ class TestEpicConflict(DispatchProject):
         cfg = self.root / ".ergon.toml"
         self.trunk_commit(".ergon.toml", cfg.read_text() + '\n[tiers.hard]\ncli = "codex"\n', "Codex resolver")
         self.work_by_hand()
+        # A codex of the wrong version is refused, so the test never reaches the host's Codex account.
+        fake = Path(self.tmp.name) / "bin" / "codex"
+        fake.write_text("#!/bin/sh\necho codex-cli 0.0.0\n")
+        fake.chmod(0o755)
         result = self.ergon("finish", "E-001", "--resolve", "--budget", "1%", check=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("resolver ended blocked", result.stderr)

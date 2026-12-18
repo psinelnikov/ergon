@@ -18,7 +18,7 @@ Project readers and the conflict resolver use the Codex worker adapter, which re
 
 Codex calls refuse spending caps before launch. Claude plan measurements apply to Claude calls. Dispatch can retry a Codex outage without a Claude plan measurement.
 
-- A task is one change or one human action that can land on its own. An epic is a goal that takes several tasks that should land together (see [Epic or task?](../skills/ergon/SKILL.md#epic-or-task)).
+- A task is one change or one human action that can land on its own. An epic is a goal that takes several tasks that should land together (see [Epic or task?](../skills/ergon/dispatch.md#epic-or-task)).
 - `ergon new task` warns about likely duplicates. After the filed path, it prints `possible duplicate: T-NNN <title>` for each open task that passes two checks. Open means any status but `done` and `dropped`. The task is filed either way, and no model is called.
   - **Shared component:** a component of the new task's `--touches` is also in the other task's tags or `touches:`.
   - **Similar title:** the two titles share at least 35% of their words. Common words and words under three letters don't count.

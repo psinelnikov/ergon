@@ -93,7 +93,7 @@ The guide to the workflow, schema and rules is [`skills/ergon/SKILL.md`](skills/
 
 - [Filing, approval and inheritance](docs/approvals.md); guide: [approval](skills/ergon/approval.md)
 - [Choosing how a feature is built](docs/options.md); guide: [options](skills/ergon/options.md)
-- [Epic or task?](skills/ergon/SKILL.md#epic-or-task)
+- [Epic or task?](skills/ergon/dispatch.md#epic-or-task)
 - [Tasks, epics and commands](docs/commands.md): priority, prep, journals, mocks, the [concept map](skills/ergon/concepts.md)
 
 **Running agents**

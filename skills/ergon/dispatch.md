@@ -400,3 +400,209 @@ ergon board / ergon review               # both start with dispatch's state line
     map that doesn't hold.
 - Dependencies chain within one run: when a task lands, anything that was waiting on it gets picked
   up.
+
+## Epic or task?
+
+**A task is one change or one human action.** It has one tier, one Done when that can be checked,
+and a branch that can land by itself: dispatch merges each task branch into its base as soon as
+verify and review pass. If a piece of work needs two tiers (a human step and a code step, say), it
+is two tasks linked with `depends:`. If one worker can't finish it in one session, or its Done when
+lists unrelated outcomes, split it.
+
+**An epic is a goal that takes several tasks that should land together.** Its tasks merge into the
+epic branch, and that branch reaches the trunk only when every task is done or dropped. Make an epic
+when:
+- a half-done state shouldn't reach the trunk (a schema change and the code that reads it, a feature
+  that is useless until its last piece lands), or
+- the work needs a Goal, Out of scope or Constraints that every task's worker should respect, or
+- you want to approve, track and later read about the work as one thing (`ergon approve E-NNN`, the
+  merge message, the journal entry).
+
+**A task with no epic** (in `items/`) is a change that makes sense on the trunk by itself: a bug
+fix, a doc-drift pass, a config fix. Several such tasks that only share a theme don't need an epic.
+Grouping them would hold every fix back until the last one lands.
+
+The quick test: if the work fits one tier and one Done when, and could merge to the trunk alone,
+it's a task. If it takes several of those that only make sense together, it's an epic. Its Goal and
+scope are the human's call, so an agent may propose one but never opens it: an agent that finds work
+too big for one task first asks the person the two questions below, then runs `ergon new epic
+"Title" --why "…" --when-done "…"` (it starts `proposed`), fills in Goal / Out of scope /
+Constraints, files the tasks it can see under it with `--epic`, and tells the human. Nothing in the
+epic runs until a human approves its brief with `ergon approve E-NNN`.
+
+### Before `ergon new epic`: ask why, and what done looks like
+
+Follow the [questions and worked example](SKILL.md#before-ergon-new-epic-ask-why-and-what-done-looks-like) in the main skill.
+
+## Epics → tasks
+
+1. A human or an agent writes the epic (an agent asks the person both questions first, or files them
+   empty when dispatched: see above): `ergon new epic "Title" --why "<text>" --when-done "<text>"`
+   (it starts `proposed`; each flag's text goes word for word under its heading, in an agent shell,
+   or when stdin isn't a terminal, a flag left out leaves its section empty and nothing is prompted
+   for or read; in a human's terminal it asks for what the flags leave out, with up to 4 peer
+   suggestions or their own words, and follows up on a vague answer until the why names a problem
+   someone has today and "when it's done" names something a person could check; a haiku call drafts
+   the suggestions, fixed suggestions stand in if the agent call fails, and Enter leaves a section for breakdown to
+   ask about; `ergon new task` refuses both flags), then fills in Why (why the person wants it) /
+   When it's done (what they expect to be true once it's done) / Goal / Out of scope / Constraints.
+   An empty Why or When it's done is fine, and shows as `(empty)`. A human approves the brief with
+   `ergon approve E-00N`, which covers all five sections and opens the epic. `ergon reject E-00N
+   --reason R` drops an unwanted brief instead. `ergon review` lists proposed epics under EPICS
+   AWAITING APPROVAL.
+2. Once the brief is approved, `ergon dispatch` breaks the epic down by itself if it has no tasks
+   yet (see Dispatch, **Breakdown**), and `ergon breakdown E-00N [--budget PCT]` does it on demand.
+   Either way, one read-only hard agent (`task-breakdown`) replies with TASK blocks, and each block
+   that passes `check`'s rules is filed as a `proposed` task with `source: breakdown E-00N`. With
+   the brief's Why or When it's done empty (no heading, or only whitespace), the agent writes no
+   TASK blocks: it asks the human instead, one `QUESTION:` line per question, each with an
+   `OPTIONS:` line of at most 4 peer suggestions drawn from the brief and the code (the human may
+   answer in their own words), and ends `RESULT: asking`. Dispatch files nothing on such an epic
+   even on `RESULT: done`; the run is `blocked`, its reason names the empty sections, and the
+   `breakdown` history row records `asked` (the empty sections) and `questions` (`[{text,
+   options}]`). `ergon breakdown` prints each question with its suggestions, and `ergon serve`'s
+   epic page lists them under the run. With both filled it plans tasks that together make every
+   "When it's done" item true. An interactive agent asked to "break down E-00N" checks those two
+   sections first: if either is empty it asks the human for them (up to 4 peer suggestions each, or
+   their own words) instead of creating tasks. In shared mode, filling them changes what the
+   approval covers, so the brief is un-approved until a human approves it again with `ergon approve
+   E-00N`; then dispatch breaks it down again by itself, once per answered brief (see Dispatch,
+   **Breakdown**), or `ergon breakdown E-00N` does it now. `ergon board` marks an open epic with no
+   tasks and an empty Why or When it's done `<- breakdown waiting on Why / When it's done`. With
+   both filled it does the same as the agent by hand. It reads the epic and the source, creates
+   tasks with `ergon new task … --epic E-00N` (a feature with 2 to 4 `--option`s, see the one rule),
+   one change or one human action each, fills in What / Done when /
+   `tier`/`tier_why`/`depends`/`touches` and **stops**. It doesn't start any of them.
+3. The human runs `ergon review`, edits or rejects what's wrong, and runs `ergon approve E-00N` to
+   approve the rest at once. On an epic that is still `proposed`, that first approves only the
+   brief; running it again approves the tasks.
+4. When every task is done or dropped, the epic closes and its branch merges into the trunk (see
+   below).
+
+Re-breaking an epic later (`ergon breakdown E-00N` again) only adds new `proposed` tasks. It never
+edits existing ones.
+
+## One branch per epic
+
+- **Start.** `ergon start E-00N` cuts `epic/<epic folder name>` from the trunk (`trunk` in
+  `.ergon.toml`, default `main`) and checks it out in its own worktree, `<worktrees>/E-00N` (new projects use `.ergon/worktrees`). Your checkout stays on whatever branch it's on. Moving an epic's first task
+  to `doing` with `set` does the same, then refuses and tells you to `cd` into that worktree and run
+  it again.
+- **Work.** Work an epic in the checkout that has its branch. Task files are shared by every
+  worktree (they live in the main checkout). Every commit for the epic's tasks goes on that branch,
+  including nested-repo gitlink bumps, and cites the task ID. Once the branch exists, `set
+  status=doing` on the epic's tasks is refused from any other branch (it names where the branch is
+  checked out); other status moves (`ready`, `blocked`, `done`, `dropped`) work from any checkout.
+- **Several epics at once.** One worktree per epic, one session (or dispatch run) per worktree.
+  `new`, `set`, `start`, `finish` and each dispatch step lock `<state>/items/.lock`. `dispatch
+  --dry-run` lists tasks whose `touches:` overlap (epics touching the same files conflict on merge).
+- **Finish.** When `set` marks the epic's last open task `done` or `dropped`, it merges the epic
+  branch into the trunk with `--no-ff` without switching any checkout. The merge message is `Merge
+  E-00N: <title>`, followed by the epic's Goal and each task with the commits that cite it. Then it
+  removes the epic's worktree (or detaches it if you're inside it or it holds untracked files),
+  deletes the branch, and sets the epic `done`. It **never pushes**.
+- **If the merge can't run** (uncommitted changes in the epic's checkout, a conflict, or local
+  changes where the trunk is checked out), nothing changes and `set` says why. Fix it (for a
+  conflict, merge the trunk into the epic branch), then run `ergon finish E-00N`. `set E-00N
+  status=done` is refused, so an epic can't close with its branch unmerged.
+- **A conflict with the trunk, resolved by an agent.** `ergon finish E-00N --resolve [--budget PCT]
+  [--timeout MIN]` hands the conflict to one resolver agent call in the epic's worktree;
+  dispatch runs the same resolver when a landing completes a conflicting epic. Details: `gates.md`,
+  "An epic's conflict with the trunk".
+- **A clean merge into a moved trunk is gated (T-435).** With gates set and the trunk moved, `ergon
+  finish` runs the trunk's gates on the merged result first; a red stops the finish. Details:
+  `gates.md`, "A clean merge into a moved trunk".
+- Nested repos (gitlinks) aren't branched. Their commits land on their own default branch; the epic
+  branch only carries the bumps.
+- **Dispatch needs only the branch, not the worktree.** It cuts the epic's branch as a ref and never
+  checks it out. Once a worktree holds the branch, task landings merge inside it, so uncommitted
+  edits there can block a landing: commit or discard them.
+
+
+## Worker rules and reports
+
+`ergon dispatch` runs `ready`, unblocked tasks without anyone watching. Run it from the main
+checkout. `ergon dispatch --dry-run` shows what would run; `--standing`, `--stop` and `--unit …
+--write` are human only. Everything else about running it is in `dispatch.md`; verify, review and
+landing are in `gates.md`.
+
+What a dispatched worker must know:
+
+- **Per task:** a worktree at `<worktrees>/<ID>` on branch `task/<ID>`, cut from the epic branch or
+  the trunk. A headless agent works it there. The project's `worker_rules`
+  and policies file are inlined into its prompt; only a human writes the policies file (propose one
+  with a `POLICY: <title> — <why>` line before the RESULT line).
+- **Its Bash runs sandboxed** (Claude Code's `sandbox` settings, `worker.worker_sandbox()`: seatbelt
+  on macOS, bwrap on Linux). Writes reach only its worktree (companion worktrees sit inside it),
+  temp (`$TMPDIR`, `/tmp`, the dispatcher's temp dir), tool caches (`~/.cache`, `~/Library/Caches`,
+  `~/.npm`, cargo, go and gradle caches), the git dirs a commit writes (never their `hooks/` or
+  `config`). With Claude Code, `ergon set` and `ergon new` run outside it. state (`items/`, `runs/`) is out of
+  reach, and writes to `~/.zshrc` or `.git/hooks` are refused. Credentials can't be read: `~/.ssh`, `~/.aws`,
+  `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh` and the registries' publish tokens
+  (`~/.npmrc`, `~/.pypirc`, cargo's). The network reaches package registries (PyPI, npm, crates, Go
+  proxy) and loopback only; no forge, so no push. It fails closed: no sandbox on the host (no
+  bwrap) and the worker's session won't start, and no command retries outside it. It confines Bash
+  only: Edit and Write are left to the guard hook. A suite that opens a pty or nests its own
+  sandbox can't run those tests in there; the dispatcher's gates run outside it.
+  `tests/sandbox_check.py` checks it live.
+- **Status is the dispatcher's.** Workers never run `ergon set` (it refuses on a `task/` branch);
+  they end with `RESULT: done`, `RESULT: blocked — <why>` or `RESULT: asking`. Work they find but
+  don't do goes on `FOUND: <title> — <why>` lines before the RESULT line, each followed by at least
+  one `DONE WHEN: …` line and optionally `TOUCHES: a, b`, `TIER: easy|medium|hard|human — <why>`
+  and `CATEGORY: feature|bugfix|refactor|chore` lines; a feature adds a `SINGLE:` line, or `CRUX:`
+  and `OPTION:` lines (the one rule). Each becomes a task after the run.
+- **Questions.** A worker that needs a decision ends with one `QUESTION: <text>` line per question,
+  each optionally followed by `OPTIONS: a | b | c` (`<lens>: <approach> — gives up <cost>` entries),
+  then `RESULT: asking`. The task parks `blocked` until a human's `ergon answer`; the next dispatch
+  resumes the worker's session with the answer.
+- **Done** means the worker said so, left no uncommitted changes, a commit on `task/<ID>` cites the
+  ID, and verify (`[gates]` static then runtime, or `verify`) and review (where set) passed; then
+  the branch merges into its base. A red gate or a review `fail` goes back to the worker in a fix
+  round. A worker that finds a failure isn't caused by its branch changes nothing and ends `RESULT:
+  blocked — outside: <why>`. Changing a gate file is vetoed unless the task's touches name it.
+  Anything else is `blocked`, with the reason in `## Notes`.
+- A worker may end with `DECIDED: <what> — <why> — <evidence>` lines for choices the brief left open
+  and `EVIDENCE: <path in worktree> — <what it shows>` lines for runtime artifacts (`gates.md`).
+- **Overlap.** A task whose `touches:` share a path with a running one is held until that one lands
+  or blocks; an empty `touches:` overlaps everything.
+- Dispatch also breaks down approved epics with no tasks, runs prep (`fill`, `grade`, `tag`, `quiz`,
+  `restate`, `mock`, `arch`, `diagram`) in a free slot, and honours `budget_cap` and the plan's usage limit
+  (`dispatch.md`). In an API outage it pauses every launch and probes until the API answers
+  (see [Lifecycle](#lifecycle)).
+
+
+## Lifecycle
+
+```
+proposed --(human approve)--> ready --> doing ------> done <--(human accept)--.
+    \--(human reject)--> dropped ^ ^     |  \-> blocked -/                    |
+                                 | |     |--(dispatch, if marked)--------> review
+                                 | \-----|-------------(human reject)--------/
+                                 |       |--(worker or reviewer stopped by the usage limit)--> blocked, limited: <reset> <step>
+                                 |       |<-(first dispatch scan after the reset; no human)-------------/
+                                 |<------|--(a call can't reach the API: outage; branch kept, carried on once a probe answers)
+                                 |       \--(worker: RESULT: asking)--> blocked, asking: <session>
+                                 \-----(human answer; next dispatch resumes that session)----/
+```
+
+Agents move tasks through `ready → doing → done|blocked` with `ergon set T-012 status=doing`. Only
+dispatch moves a task into `review`, and only a human's `accept` or `reject` moves it out (`ergon
+review`: AWAITING ACCEPTANCE). A dispatched worker that needs a decision ends with `QUESTION:`
+lines and `RESULT: asking`. Dispatch parks the task `blocked` with an `asking:` mark (`ergon
+review`: AWAITING ANSWER) until a human's `ergon answer` moves it back to `ready` (see Dispatch). A
+proposed task with an `## Options` section waits for a human's `ergon choose`, which approves it
+once the choice is confirmed (`ergon review`: AWAITING A CHOICE). A worker or reviewer that the
+plan's usage limit stops parks its task `blocked` with a `limited:` mark: dispatch resumes it at the reset, a human's `ergon set
+T-NNN status=ready` un-parks it sooner. Approval stays. A worker or reviewer whose call can't reach the
+API at all (an outage: no network, DNS down) is neither: its task goes back to `ready` with an
+`offline:` Notes line, branch and worktree kept, no diagnosis, no human task, no round used. The run
+then launches nothing that calls the API (workers, reviews, diagnoses, prep, breakdowns) until a
+probe gets an answer, probing with a doubling wait; `dispatch --status` says `paused (API
+unreachable)`. Then the task carries on from the step it stopped at. A standing dispatch that slept (a scan gap over 2x `--interval`) prints `slept HH:MM→HH:MM (Nh)`, writes a `slept` history row, and scans at once, so a reset inside the sleep resumes on the first wake and the log says how late. A finished task's commit says what
+changed and cites its ID. `## Notes` is context, not instructions, to a worker (vetoes come from
+history; docs/shared-state.md); agents only append `- <date> <own name>: …` (not
+`dispatch`, `answer by …`). For a `human` task with no code change, record the evidence in the
+epic's next commit or in the project's log.
+
+`ergon close ID --as done|dropped --reason R` (human only) closes an approved task whose work landed
+elsewhere or that no longer applies.

@@ -20,9 +20,18 @@ model = "gpt-6.2-sol"
 
 A Codex worker with no `model` uses the Codex CLI default. Snapshot reviewers and text-only
 helpers require an explicit `model = "gpt-6.2-sol"` and Codex CLI 0.178.0 on macOS arm64.
-Sign in to the CLI with ChatGPT. Ergon removes API keys from the launch environment.
-Codex workers and zero-tool calls currently require different CLI versions.
-The example uses Claude for the worker so the reviewer can use Codex CLI 0.178.0.
+
+Sign in once with `codex login` in the Codex home your account uses.
+Before each launch, dispatch links only `auth.json` into the isolated home.
+The link does not copy the sign-in data.
+Worker shells cannot read the isolated home or the signed-in home.
+Codex CLI 0.178.0 resolves the link before token replacement, so refreshes update the original login.
+
+A custom `CODEX_HOME` must stay outside the project.
+The `auth.json` target must also stay outside the project.
+`auth.json` must not be hard-linked.
+Dispatch refuses the launch when the login is missing or is not a ChatGPT login.
+Ergon removes API keys from the launch environment.
 [Zero-tool launch evidence](../tests/fixtures/codex/zero-tool-live.md)
 
 ### Spending caps
