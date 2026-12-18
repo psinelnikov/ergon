@@ -409,9 +409,10 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
   records what the run would have done, and dispatch prints `closed T-NNN`.
 - **Anything else is `blocked`,** with a line in `## Notes` giving the reason, the log in
   `<state>/runs/`, and the `claude --resume <session>` to inspect it. The worktrees and branches
-  stay. Fix it (or merge by hand and set it `done`), or move it back to `ready`; the next dispatch
-  reuses the branches and tells the worker an earlier attempt exists. If a companion merge landed
-  but a later merge failed, the note says which landed.
+  stay. Fix it, merge by hand, or move it back to `ready`; the next dispatch reuses the branches and
+  tells the worker an earlier attempt exists. To merge by hand, run `ergon set T-NNN status=doing`,
+  then `ergon set T-NNN status=done`. A task parked by the usage limit takes the same two steps, run
+  by a human. If a companion merge landed but a later merge failed, the note says which landed.
   - **Diagnose.** `ergon diagnose T-NNN [--budget PCT] [--timeout MIN]` asks a read-only agent why the task blocked. It runs in the task's kept worktree at `<worktrees>/<ID>`, where `task/<ID>` sits
     as the worker left it, uncommitted files included; if that worktree is gone it runs in the main
     checkout and reads the branch through `git show`/`git diff`. It is read-only the way the
