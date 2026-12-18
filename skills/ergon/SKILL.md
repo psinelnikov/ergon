@@ -56,91 +56,37 @@ This file is what every session needs. The rest is in files next to it (`skills/
 only when the work calls for it:
 
 - `approval.md`: the one rule in full (approval by inheritance's six conditions, the guard's list,
-  accept, answer, `choose` and `review -i`). Read it before you rely on an edge of the rule below.
+  accept, answer, `choose` and `review -i`). Read it before you rely on an edge of the rule below. [Open approval.md](approval.md).
 - `shared.md`: shared mode and signed approvals. Read it when `.ergon.toml` has `[shared]` or
-  `[signing]`.
+  `[signing]`. [Open shared.md](shared.md).
 - `options.md`: the `## Options` section in full (lens format, fact fields, what `check` fails).
-  Read it when you write or check options.
+  Read it when you write or check options. [Open options.md](options.md).
 - `dispatch.md`: dispatch in full (modes, standing runs, breakdown, per-task worktrees, policies,
   FOUND filing, until-done, usage limits, questions, accept, budget caps, nested repos, overlap).
-  Read it when you run or debug `ergon dispatch`.
+  Read it when you run or debug `ergon dispatch`. [Open dispatch.md](dispatch.md).
 - `gates.md`: what happens after a worker ends (verify and `[gates]`, decisions, evidence, the
   weakening check, incidents, harden tasks, red-on-base proof, `learn`, review and REPRO, fix
   rounds, merge passes, conflict rounds, blocks, `diagnose`, `finish --resolve`). Read it when a
-  gate, review or landing is in question.
+  gate, review or landing is in question. [Open gates.md](gates.md).
 - `history.md`: `<state>/runs/history.jsonl`, every event and its fields. Read it when you read
-  history rows or change code that writes them.
+  history rows or change code that writes them. [Open history.md](history.md).
 - `concepts.md`: the concept map, `ergon tag`, `ergon related`, function-level touches. Read it when
-  `.ergon.toml` sets `concepts`.
+  `.ergon.toml` sets `concepts`. [Open concepts.md](concepts.md).
 - `serve.md`: the web board (`ergon serve`) and the prep steps (`quiz`, `restate`, `mock`, `prep`,
-  `journal`). Read it when you work on the board or prep.
+  `journal`). Read it when you work on the board or prep. [Open serve.md](serve.md).
 - `import.md`: `ergon import gh#N` and `ergon obsidian`. Read it when you import issues or vault
-  checkboxes.
+  checkboxes. [Open import.md](import.md).
 
 ## The one rule: humans approve, agents execute
 
-The full rule, every case included, is in `approval.md`. In short:
-
-- Every task an agent creates starts `status: proposed`. That includes tasks from breaking down an
-  epic.
-- **Epics are gated the same way.** `ergon new epic` writes `status: proposed`; only a human's
-  `ergon approve E-NNN` approves the brief (Why / When it's done / Goal / Out of scope /
-  Constraints) and opens the epic. Until then nothing runs its tasks, even approved ones. Run again
-  on an open epic, `approve` approves its proposed tasks. `ergon reject E-NNN --reason R` drops a
-  proposed brief. The guard refuses agent edits of an epic file's `status:` or `approved:`, and a
-  new `EPIC.md` that isn't `proposed`.
-- Only a human moves a task to `ready`: `ergon approve <ID|E-ID>` from their own terminal (it
-  refuses inside agent shells), or by hand-editing `status: ready` + `approved: <name> <date>`
-  (which counts for nothing in shared mode or with `[signing]`).
-- **One exception: follow-ups that aren't features.** A dispatched worker's FOUND line is filed
-  straight to `ready`, approved by inheritance (`approved: auto …`), only if it is a `bugfix`,
-  `refactor` or `chore`, not `human`, has non-empty `touches:` outside every `[[protect]]` rule, is
-  within `follow_up_depth` (default 3), approvals are unsigned or the signed mandate covers it, its
-  `## Done when` isn't empty, and the run that found it finished `done`. Signed, a haiku call
-  classifies its intent relation (`intent:`, dispatch's only): `deviation`, `expansion`,
-  `weakening` never inherit; `follow_ups:` covers `completion`, `correction`, `containment`,
-  `preservation`, `hardening`, `maintenance`; a signed bugfix, refactor or chore covers its own
-  correction and containment (approving prints this `mandate:`); past an auto hop only such a
-  chain passes on; no current relation approves nothing (T-642). `check` holds `auto` stamps to
-  this. `follow_ups_default` presets `follow_ups:` on new features. Details: `approval.md`.
-  `tasks.decide_inheritance` decides it everywhere, deterministically: structure, hard
-  exclusions, authority (mandate, depth), then intent (category, relation); `needs_human` means it
-  waits at `proposed`. Your `CATEGORY:` is input, never authority.
-- **Agents never write `approved:`, never set `status: ready` on a proposed task, and never work a
-  task that isn't `ready`.** The guard hook (`ergon hook guard`) refuses agent edits of a task
-  file's `status:`, `approved:`, `asking:`, `answered:`, `pin:` or `Chosen:` line or an
-  existing Notes line, of `touches:`, `tier:` or `effort:` past `proposed` (a re-plan: a worker ends `RESULT: blocked — re-plan: <why>`), shell
-  writes to task files, writes to `<state>/runs/`, git commands that repoint the `[shared]` remote
-  or the trunk's remote (`branch.<trunk>.remote` / `merge`; `git remote set-url`, `git branch -u`, `git push -u`, `git config`, `-c`; in `approval.md`), and
-  `approve`/`reject`/`close`/`accept`/`answer`/`pin`/`choose`/`review -i`. Its Stop hook runs
-  `check`. All of it is a speed bump, not security. Bypassing it breaks this rule.
-- **An agent never edits code outside an approved task's worktree.** File it with `ergon new task`,
-  wait for approval, and it is worked in its own worktree (dispatch makes one per task, `ergon
-  start` one per epic). In the trunk's checkout the guard refuses the edit even when the human asked
-  for it directly: file the task, or ask them to make the change themselves. Task files under
-  `<state>/`, `.claude/` scratch, new untracked files and reads stay allowed.
-- **Pins, acceptance, answers and choices are a human's too.** `ergon pin`, `ergon accept`, `ergon
-  reject <ID>` on a task in `review`, `ergon answer` and `ergon choose` refuse inside agent shells
-  and the guard refuses them from a tool call. **Agents never move a task out of `review`, never
-  take `accept:` off a task, and never run `accept`.** An answer or a choice only steers: it never
-  changes `approved:`, tier, `touches:` or `accept:`.
-- **Features: options only when there is a choice.** Every feature an agent proposes (category
-  `feature`, or empty) is judged by the smallest-thing rule: "Build the smallest thing that meets
-  the real requirements, and make its invariants explicit so it can be hardened or replaced later."
-  If one variant meets it, file that one approach with a `single:` line saying why no second variant
-  meets the rule (`ergon new task … --single "<why>"`). Only when two or more variants meet it and
-  the pick is a genuine human decision, give a crux and 2 to 4 peer options, none recommended, one
-  per lens (minimal, durable, operator, risk, defer; most real choices are minimal vs durable):
-  `ergon new task … --crux "<what the choice turns on>" --option "<lens>: <approach> | <optimizes
-  for> | <gives up> | <regret if>" --option "…"`. A worker's FOUND line does the same with `SINGLE:
-  <why no second variant meets the rule>`, or `CRUX:` and `OPTION:` lines. A bugfix, refactor or
-  chore needs none. A worker building a feature states the invariants its change relies on, in the
-  code or its tests. A human picks with `ergon choose`, which also approves the task; `approve`
-  refuses a task whose options have no `Chosen:` line.
-- Reviewing a long queue: `ergon review` lists what waits on a human; `ergon review -i [--epic
-  E-00N] [--tier T]` walks it one item at a time (human only).
-- Pick work with `ergon next --tier <your tier>`. Take only tasks at your tier or below. To run many
-  at once, see Dispatch below.
+- File every new task and epic as `proposed`. Only a human approves them. Tasks in a proposed epic cannot run.
+- Never write approval stamps or move proposed tasks to ready. Only dispatch can grant inheritance for qualifying non-feature follow-ups. Read [approval.md](approval.md) for its conditions.
+- Never bypass the guard. Never run `approve`, `reject`, `close`, `accept`, `answer`, `pin`, `choose` or `review -i`.
+- Never change approved scope, tier, effort, touches, acceptance or gate exceptions. Ask for a re-plan if needed.
+- Work only approved ready tasks at your tier or below. Use `ergon next --tier <your tier>`. Resume doing tasks only when assigned.
+- Work in the assigned worktree. For a direct change requested by a human, create a worktree first. Never edit trunk-tracked files in the trunk checkout. Never push.
+- For features, build the smallest thing that meets the real requirements. State its invariants in code or tests. File a single approach with `--single` when only one meets the rule. For genuine human choices, read [options.md](options.md) and file peer options. Build the human's chosen option. If several lenses are chosen, build the combination described after the dash.
+- Never move a task out of review or remove its acceptance requirement. Answers and choices steer the work within its approved scope.
 
 ## Task difficulty
 
@@ -159,48 +105,9 @@ Upgrade all shared clones before writing new names. Old aliases and signed appro
 When in doubt, go one tier up. Give a one-line reason in `tier_why:`.
 Split human and code steps into tasks linked by `depends:`.
 
-## Priority: what goes first
+## Priority and filling briefs
 
-`ergon/priority.py` orders the open work. For each task:
-
-`score = (cod + 60 × unblocks) / size`
-
-- **`cod`**: cost of delay, 0-100, from the task's `cod:` field. A missing or unparseable value
-  counts as the neutral 50, and out-of-range values are clamped.
-- **`unblocks`**: how many open tasks depend on this one, directly or through a chain. Done and
-  dropped tasks don't count.
-- **`size`**: easy 1, medium 3, hard 8, human 3.
-
-Order: tasks pinned `first` go to the top, tasks pinned `last` to the bottom, and the rest sit
-between by score, highest first. Ties go to the cheaper tier, then the lower ID. `ergon next`,
-`dispatch` and the `ergon serve` board all use this order. `ergon show` prints the score and its
-parts.
-
-`ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget USD] [--dry-run]` sets `cod:`
-by pairwise comparison (one agent call without tools). By default only stale tasks are graded: those
-with no `graded:` stamp, or whose stamp no longer matches the brief. `--all` regrades every open
-task. Grading writes only `cod:`, `cod_why:` and `graded:`. None of them is in the brief digest, so
-grading never un-approves a task and a signed approval still holds.
-
-## Filling in thin briefs
-
-Every task has a `category:` (feature, bugfix, refactor or chore; `ergon new --category`, `ergon set
-T-NNN category=…` while proposed). A signed approval records it (`category:<cat>` after the
-digest, T-649): a relabel un-approves; a line without it grants nothing. Past proposed, `set`, the
-guard and `fill` leave it. `ergon stats` counts done tasks per category.
-
-Some fields weaken a gate: `verify:`, `prove: no`, `harden:`, `harden_layer:`, `suppress_ok:`. `ergon
-set` refuses them, the guard hook refuses an agent's file edit that touches them, and a human
-writes them in the file. They are in the brief digest, so writing one un-approves the task. Details:
-`shared.md`, "Fields that weaken a gate".
-
-`ergon fill [ID|E-ID ...] [--epic E] [--model sonnet] [--budget USD] [--dry-run]` writes the parts a
-proposed brief left blank: What, Done when, `touches:`, and `tier` with `tier_why:` when nobody
-sized it (empty, or the placeholder a FOUND line or an import leaves). It runs one agent call per
-batch of up to 8 tasks in the main checkout with Read, Grep and Glob only, so it can cite
-`file:line` and name real paths. It never replaces what's written and never edits a task past
-`proposed`. It backfills lens options' `Size:` (expected; a Note says why if none is honest), `Complexity:`, `Uncertainty:`, `Reuse:` only where justified. A tier below a matching `[[protect]]` minimum is raised to it. Each filled task gets a
-Notes line naming what was machine-written: read it before approving. Agents may run it.
+Read [approval.md](approval.md#priority-what-goes-first) before grading or filling briefs.
 
 ## Concept map (optional)
 
@@ -211,39 +118,11 @@ function-level touches (`<path>/::<fn>`).
 
 ## Lifecycle
 
-```
-proposed --(human approve)--> ready --> doing ------> done <--(human accept)--.
-    \--(human reject)--> dropped ^ ^     |  \-> blocked -/                    |
-                                 | |     |--(dispatch, if marked)--------> review
-                                 | \-----|-------------(human reject)--------/
-                                 |       |--(worker or reviewer stopped by the usage limit)--> blocked, limited: <reset> <step>
-                                 |       |<-(first dispatch scan after the reset; no human)-------------/
-                                 |<------|--(a call can't reach the API: outage; branch kept, carried on once a probe answers)
-                                 |       \--(worker: RESULT: asking)--> blocked, asking: <session>
-                                 \-----(human answer; next dispatch resumes that session)----/
-```
-
-Agents move tasks through `ready → doing → done|blocked` with `ergon set T-012 status=doing`. Only
-dispatch moves a task into `review`, and only a human's `accept` or `reject` moves it out (`ergon
-review`: AWAITING ACCEPTANCE). A dispatched worker that needs a decision ends with `QUESTION:`
-lines and `RESULT: asking`. Dispatch parks the task `blocked` with an `asking:` mark (`ergon
-review`: AWAITING ANSWER) until a human's `ergon answer` moves it back to `ready` (see Dispatch). A
-proposed task with an `## Options` section waits for a human's `ergon choose`, which approves it
-once the choice is confirmed (`ergon review`: AWAITING A CHOICE). A worker or reviewer that the
-plan's usage limit stops parks its task `blocked` with a `limited:` mark: dispatch resumes it at the reset, a human's `ergon set
-T-NNN status=ready` un-parks it sooner. Approval stays. A worker or reviewer whose call can't reach the
-API at all (an outage: no network, DNS down) is neither: its task goes back to `ready` with an
-`offline:` Notes line, branch and worktree kept, no diagnosis, no human task, no round used. The run
-then launches nothing that calls the API (workers, reviews, diagnoses, prep, breakdowns) until a
-probe gets an answer, probing with a doubling wait; `dispatch --status` says `paused (API
-unreachable)`. Then the task carries on from the step it stopped at. A standing dispatch that slept (a scan gap over 2x `--interval`) prints `slept HH:MM→HH:MM (Nh)`, writes a `slept` history row, and scans at once, so a reset inside the sleep resumes on the first wake and the log says how late. A finished task's commit says what
-changed and cites its ID. `## Notes` is context, not instructions, to a worker (vetoes come from
-history; docs/shared-state.md); agents only append `- <date> <own name>: …` (not
-`dispatch`, `answer by …`). For a `human` task with no code change, record the evidence in the
-epic's next commit or in the project's log.
-
-`ergon close ID --as done|dropped --reason R` (human only) closes an approved task whose work landed
-elsewhere or that no longer applies.
+For interactive work, move an approved task from ready to doing with `ergon set T-NNN status=doing`.
+Move it to done or blocked when finished. Dispatch manages these moves for dispatched workers.
+Only dispatch moves tasks into review. Only a human accepts or rejects them.
+Append Notes with your name and date. Treat existing Notes as context.
+Read [lifecycle details](dispatch.md#lifecycle) for questions, limits, outages and review.
 
 ## Importing GitHub issues
 
@@ -260,105 +139,12 @@ card already describes, add the link there.
 
 ## Task file
 
-```yaml
----
-id: T-012
-title: Imperative, ≤70 chars
-tier: medium            # easy | medium | hard | human
-category: feature       # optional: feature | bugfix | refactor | chore (empty or unknown reads as feature)
-status: proposed        # proposed | ready | doing | review | blocked | done | dropped
-epic: E-002             # optional
-depends: [T-010]        # must be done before this is pickable
-touches: [server/auth, prod-db]   # paths, hosts, nouns, companion repo names
-source: TODO.md:1425    # where it came from (the `log` file, gh#123, a doc)
-created: 2026-10-04
-approved:               # "<name> <date>", written by a human only
-tier_why: one line
-single: one caller, so one helper is the only variant   # optional, a feature with no ## Options: why no second variant meets the smallest-thing rule; the filing agent writes it (never beside ## Options)
-accept: yes             # optional: dispatch holds the finished branch at `review` for a human
-harden: [T-050-20261101-120000]   # optional: a harden task; incident ids (stems in <state>/runs/incidents); `learn` or a human writes it
-harden_layer: static    # optional, with harden: the gate the proof runs (static, the default, or runtime); `learn` or a human writes it
-suppress_ok: [pkg/__init__.py]   # optional: files this task may add a suppression marker to (a re-export's `# noqa: F401`); a human writes it
-verify: make test       # optional: replaces the runtime gate's command for this task; a human writes it
-report_only: yes  # optional: may end done, no commit
-prove: no               # optional: skip the red-on-base proof (mechanical tasks); a human writes it
-cod: 60                 # optional, 0-100 cost of delay: written by `ergon grade` (absent counts as 50)
-cod_why: one line       # optional, why that grade: written by `ergon grade`
-graded: 2026-11-17 3f9a0c1d2e4b   # optional, `ergon grade` stamp: day and brief-hash prefix; stale once the brief changes
-concepts: [approval.guard]   # optional, component ids from the concept map: written by `ergon tag`
-tagged: 2026-11-18 3f9a0c1d2e4b   # optional, `ergon tag` stamp: day and brief-hash prefix; stale once the brief changes
-pin: first              # optional, HUMAN ONLY (`ergon pin ID first|last|clear`): first or last in the order
----
-## What
-## Done when
-## Options
-Chosen: 1 by Pavel Sinelnikov 2026-11-19
-1. Keep it in memory, an LRU of 1000 entries
-2. Put it in redis
-## Notes
-```
-
-`## Options` is optional: an agent's feature has one only when two or more variants meet the
-smallest-thing rule; else it has a `single:` frontmatter line instead. It is either a numbered list
-of 2 to 4 ways to build the task (`1. <approach>`), or the lens format: one `Crux:` line saying what
-the choice turns on, then one `- <lens>: <approach>` bullet per lens with indented `Optimizes for:`,
-`Gives up:` and `Regret if:` lines, in lens order (`minimal`, `durable`, `operator`, `risk`,
-`defer`), none recommended:
-
-```
-## Options
-Crux: whether lookups must be fast now or can wait
-- minimal: an in-memory LRU in each worker, sized by config
-  Optimizes for: the least code and no new service
-  Gives up: one cache shared across workers
-  Regret if: we scale out and the hit rate collapses
-- defer: build nothing now; look again past a million rows
-  Optimizes for: no work today
-  Gives up: faster lookups for today's users
-  Regret if: the slow page drives users away first
-```
-
-Only `ergon choose` writes the `Chosen:` line above the options. A worker builds the chosen option:
-the line is part of its brief. An older line naming several lenses: build what its ` — ` text says.
-`Size:` is expected on every lens option (prep backfills it); the other fact fields (`Complexity:`, `Checked:` …) stay optional,
-`Settled by:` and what `check` fails are in `options.md`.
-
-Frontmatter is a small YAML subset: `key: value` lines, quoted scalars (`status: "ready"` reads as
-`ready`), and lists in either style: flow (`depends: [T-010]`) or block (`depends:` then `- T-010`
-lines, as Obsidian's Properties editor writes them). Ergon reads both and always writes flow lists
-and bare scalars. No nested maps, no multi-line strings. `ergon check` fails a line it can't read,
-naming the file and line.
-
-The body sections stay short. Cite `file:line`. Don't restate the spec.
+Read the [task schema](approval.md#task-file) before filing or editing a brief.
 
 ## Epic or task?
 
-**A task is one change or one human action.** It has one tier, one Done when that can be checked,
-and a branch that can land by itself: dispatch merges each task branch into its base as soon as
-verify and review pass. If a piece of work needs two tiers (a human step and a code step, say), it
-is two tasks linked with `depends:`. If one worker can't finish it in one session, or its Done when
-lists unrelated outcomes, split it.
-
-**An epic is a goal that takes several tasks that should land together.** Its tasks merge into the
-epic branch, and that branch reaches the trunk only when every task is done or dropped. Make an epic
-when:
-- a half-done state shouldn't reach the trunk (a schema change and the code that reads it, a feature
-  that is useless until its last piece lands), or
-- the work needs a Goal, Out of scope or Constraints that every task's worker should respect, or
-- you want to approve, track and later read about the work as one thing (`ergon approve E-NNN`, the
-  merge message, the journal entry).
-
-**A task with no epic** (in `items/`) is a change that makes sense on the trunk by itself: a bug
-fix, a doc-drift pass, a config fix. Several such tasks that only share a theme don't need an epic.
-Grouping them would hold every fix back until the last one lands.
-
-The quick test: if the work fits one tier and one Done when, and could merge to the trunk alone,
-it's a task. If it takes several of those that only make sense together, it's an epic. Its Goal and
-scope are the human's call, so an agent may propose one but never opens it: an agent that finds work
-too big for one task first asks the person the two questions below, then runs `ergon new epic
-"Title" --why "…" --when-done "…"` (it starts `proposed`), fills in Goal / Out of scope /
-Constraints, files the tasks it can see under it with `--epic`, and tells the human. Nothing in the
-epic runs until a human approves its brief with `ergon approve E-NNN`.
+A task can land alone. An epic groups tasks that must land together.
+Read [epic procedures](dispatch.md#epic-or-task) before proposing, breaking down or working an epic.
 
 ### Before `ergon new epic`: ask why, and what done looks like
 
@@ -417,140 +203,27 @@ ergon new epic "Surface proposed tasks" \
 The example's topic is only an illustration: build each epic's suggestions from its own title and
 answers.
 
+
 ## Epics → tasks
 
-1. A human or an agent writes the epic (an agent asks the person both questions first, or files them
-   empty when dispatched: see above): `ergon new epic "Title" --why "<text>" --when-done "<text>"`
-   (it starts `proposed`; each flag's text goes word for word under its heading, in an agent shell,
-   or when stdin isn't a terminal, a flag left out leaves its section empty and nothing is prompted
-   for or read; in a human's terminal it asks for what the flags leave out, with up to 4 peer
-   suggestions or their own words, and follows up on a vague answer until the why names a problem
-   someone has today and "when it's done" names something a person could check; a haiku call drafts
-   the suggestions, fixed suggestions stand in if the agent call fails, and Enter leaves a section for breakdown to
-   ask about; `ergon new task` refuses both flags), then fills in Why (why the person wants it) /
-   When it's done (what they expect to be true once it's done) / Goal / Out of scope / Constraints.
-   An empty Why or When it's done is fine, and shows as `(empty)`. A human approves the brief with
-   `ergon approve E-00N`, which covers all five sections and opens the epic. `ergon reject E-00N
-   --reason R` drops an unwanted brief instead. `ergon review` lists proposed epics under EPICS
-   AWAITING APPROVAL.
-2. Once the brief is approved, `ergon dispatch` breaks the epic down by itself if it has no tasks
-   yet (see Dispatch, **Breakdown**), and `ergon breakdown E-00N [--budget USD]` does it on demand.
-   Either way, one read-only hard agent (`task-breakdown`) replies with TASK blocks, and each block
-   that passes `check`'s rules is filed as a `proposed` task with `source: breakdown E-00N`. With
-   the brief's Why or When it's done empty (no heading, or only whitespace), the agent writes no
-   TASK blocks: it asks the human instead, one `QUESTION:` line per question, each with an
-   `OPTIONS:` line of at most 4 peer suggestions drawn from the brief and the code (the human may
-   answer in their own words), and ends `RESULT: asking`. Dispatch files nothing on such an epic
-   even on `RESULT: done`; the run is `blocked`, its reason names the empty sections, and the
-   `breakdown` history row records `asked` (the empty sections) and `questions` (`[{text,
-   options}]`). `ergon breakdown` prints each question with its suggestions, and `ergon serve`'s
-   epic page lists them under the run. With both filled it plans tasks that together make every
-   "When it's done" item true. An interactive agent asked to "break down E-00N" checks those two
-   sections first: if either is empty it asks the human for them (up to 4 peer suggestions each, or
-   their own words) instead of creating tasks. In shared mode, filling them changes what the
-   approval covers, so the brief is un-approved until a human approves it again with `ergon approve
-   E-00N`; then dispatch breaks it down again by itself, once per answered brief (see Dispatch,
-   **Breakdown**), or `ergon breakdown E-00N` does it now. `ergon board` marks an open epic with no
-   tasks and an empty Why or When it's done `<- breakdown waiting on Why / When it's done`. With
-   both filled it does the same as the agent by hand. It reads the epic and the source, creates
-   tasks with `ergon new task … --epic E-00N` (a feature with 2 to 4 `--option`s, see the one rule),
-   one change or one human action each, fills in What / Done when /
-   `tier`/`tier_why`/`depends`/`touches` and **stops**. It doesn't start any of them.
-3. The human runs `ergon review`, edits or rejects what's wrong, and runs `ergon approve E-00N` to
-   approve the rest at once. On an epic that is still `proposed`, that first approves only the
-   brief; running it again approves the tasks.
-4. When every task is done or dropped, the epic closes and its branch merges into the trunk (see
-   below).
-
-Re-breaking an epic later (`ergon breakdown E-00N` again) only adds new `proposed` tasks. It never
-edits existing ones.
+Read [the breakdown procedure](dispatch.md#epics--tasks) before breaking down an epic.
 
 ## One branch per epic
 
-- **Start.** `ergon start E-00N` cuts `epic/<epic folder name>` from the trunk (`trunk` in
-  `.ergon.toml`, default `main`) and checks it out in its own worktree, `<worktrees>/E-00N` (new projects use `.ergon/worktrees`). Your checkout stays on whatever branch it's on. Moving an epic's first task
-  to `doing` with `set` does the same, then refuses and tells you to `cd` into that worktree and run
-  it again.
-- **Work.** Work an epic in the checkout that has its branch. Task files are shared by every
-  worktree (they live in the main checkout). Every commit for the epic's tasks goes on that branch,
-  including nested-repo gitlink bumps, and cites the task ID. Once the branch exists, `set
-  status=doing` on the epic's tasks is refused from any other branch (it names where the branch is
-  checked out); other status moves (`ready`, `blocked`, `done`, `dropped`) work from any checkout.
-- **Several epics at once.** One worktree per epic, one session (or dispatch run) per worktree.
-  `new`, `set`, `start`, `finish` and each dispatch step lock `<state>/items/.lock`. `dispatch
-  --dry-run` lists tasks whose `touches:` overlap (epics touching the same files conflict on merge).
-- **Finish.** When `set` marks the epic's last open task `done` or `dropped`, it merges the epic
-  branch into the trunk with `--no-ff` without switching any checkout. The merge message is `Merge
-  E-00N: <title>`, followed by the epic's Goal and each task with the commits that cite it. Then it
-  removes the epic's worktree (or detaches it if you're inside it or it holds untracked files),
-  deletes the branch, and sets the epic `done`. It **never pushes**.
-- **If the merge can't run** (uncommitted changes in the epic's checkout, a conflict, or local
-  changes where the trunk is checked out), nothing changes and `set` says why. Fix it (for a
-  conflict, merge the trunk into the epic branch), then run `ergon finish E-00N`. `set E-00N
-  status=done` is refused, so an epic can't close with its branch unmerged.
-- **A conflict with the trunk, resolved by an agent.** `ergon finish E-00N --resolve [--budget USD]
-  [--timeout MIN]` hands the conflict to one resolver agent call in the epic's worktree;
-  dispatch runs the same resolver when a landing completes a conflicting epic. Details: `gates.md`,
-  "An epic's conflict with the trunk".
-- **A clean merge into a moved trunk is gated (T-435).** With gates set and the trunk moved, `ergon
-  finish` runs the trunk's gates on the merged result first; a red stops the finish. Details:
-  `gates.md`, "A clean merge into a moved trunk".
-- Nested repos (gitlinks) aren't branched. Their commits land on their own default branch; the epic
-  branch only carries the bumps.
-- **Dispatch needs only the branch, not the worktree.** It cuts the epic's branch as a ref and never
-  checks it out. Once a worktree holds the branch, task landings merge inside it, so uncommitted
-  edits there can block a landing: commit or discard them.
+Use `ergon start E-NNN` for interactive epic work. Work in its checkout and cite the task ID in each commit.
+Read [worktree and finish rules](dispatch.md#one-branch-per-epic) before starting or finishing an epic.
 
 ## Dispatch: headless workers, one worktree each
 
-`ergon dispatch` runs `ready`, unblocked tasks without anyone watching. Run it from the main
-checkout. `ergon dispatch --dry-run` shows what would run; `--standing`, `--stop` and `--unit …
---write` are human only. Everything else about running it is in `dispatch.md`; verify, review and
-landing are in `gates.md`.
+Run dispatch from the main checkout. Read [dispatch.md](dispatch.md) before running or debugging it.
 
-What a dispatched worker must know:
-
-- **Per task:** a worktree at `<worktrees>/<ID>` on branch `task/<ID>`, cut from the epic branch or
-  the trunk. A headless agent works it there. The project's `worker_rules`
-  and policies file are inlined into its prompt; only a human writes the policies file (propose one
-  with a `POLICY: <title> — <why>` line before the RESULT line).
-- **Its Bash runs sandboxed** (Claude Code's `sandbox` settings, `worker.worker_sandbox()`: seatbelt
-  on macOS, bwrap on Linux). Writes reach only its worktree (companion worktrees sit inside it),
-  temp (`$TMPDIR`, `/tmp`, the dispatcher's temp dir), tool caches (`~/.cache`, `~/Library/Caches`,
-  `~/.npm`, cargo, go and gradle caches), the git dirs a commit writes (never their `hooks/` or
-  `config`). With Claude Code, `ergon set` and `ergon new` run outside it. state (`items/`, `runs/`) is out of
-  reach, and writes to `~/.zshrc` or `.git/hooks` are refused. Credentials can't be read: `~/.ssh`, `~/.aws`,
-  `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh` and the registries' publish tokens
-  (`~/.npmrc`, `~/.pypirc`, cargo's). The network reaches package registries (PyPI, npm, crates, Go
-  proxy) and loopback only; no forge, so no push. It fails closed: no sandbox on the host (no
-  bwrap) and the worker's session won't start, and no command retries outside it. It confines Bash
-  only: Edit and Write are left to the guard hook. A suite that opens a pty or nests its own
-  sandbox can't run those tests in there; the dispatcher's gates run outside it.
-  `tests/sandbox_check.py` checks it live.
-- **Status is the dispatcher's.** Workers never run `ergon set` (it refuses on a `task/` branch);
-  they end with `RESULT: done`, `RESULT: blocked — <why>` or `RESULT: asking`. Work they find but
-  don't do goes on `FOUND: <title> — <why>` lines before the RESULT line, each followed by at least
-  one `DONE WHEN: …` line and optionally `TOUCHES: a, b`, `TIER: easy|medium|hard|human — <why>`
-  and `CATEGORY: feature|bugfix|refactor|chore` lines; a feature adds a `SINGLE:` line, or `CRUX:`
-  and `OPTION:` lines (the one rule). Each becomes a task after the run.
-- **Questions.** A worker that needs a decision ends with one `QUESTION: <text>` line per question,
-  each optionally followed by `OPTIONS: a | b | c` (`<lens>: <approach> — gives up <cost>` entries),
-  then `RESULT: asking`. The task parks `blocked` until a human's `ergon answer`; the next dispatch
-  resumes the worker's session with the answer.
-- **Done** means the worker said so, left no uncommitted changes, a commit on `task/<ID>` cites the
-  ID, and verify (`[gates]` static then runtime, or `verify`) and review (where set) passed; then
-  the branch merges into its base. A red gate or a review `fail` goes back to the worker in a fix
-  round. A worker that finds a failure isn't caused by its branch changes nothing and ends `RESULT:
-  blocked — outside: <why>`. Changing a gate file is vetoed unless the task's touches name it.
-  Anything else is `blocked`, with the reason in `## Notes`.
-- A worker may end with `DECIDED: <what> — <why> — <evidence>` lines for choices the brief left open
-  and `EVIDENCE: <path in worktree> — <what it shows>` lines for runtime artifacts (`gates.md`).
-- **Overlap.** A task whose `touches:` share a path with a running one is held until that one lands
-  or blocks; an empty `touches:` overlaps everything.
-- Dispatch also breaks down approved epics with no tasks, runs prep (`fill`, `grade`, `tag`, `quiz`,
-  `restate`, `mock`, `arch`, `diagram`) in a free slot, and honours `budget_cap` and the plan's usage limit
-  (`dispatch.md`). In an API outage it pauses every launch and probes until the API answers
-  (Lifecycle, above).
+- Workers use the assigned `task/<ID>` branch and worktree. Follow the worker rules and policies in the prompt.
+- Dispatch owns status. Never run `ergon set` or edit tracker state as a dispatched worker.
+- Commit with the task ID and run the required gates. End with `RESULT: done`, `RESULT: blocked — <why>` or `RESULT: asking`.
+- Report follow-ups with FOUND and DONE WHEN lines. Report decisions needed from the human with QUESTION lines and end with `RESULT: asking`.
+- If a verify failure is outside your change, change nothing and end with `RESULT: blocked — outside: <why>`.
+- If approval needs a change, end with `RESULT: blocked — re-plan: <why>`.
+- Read [worker rules and reports](dispatch.md#worker-rules-and-reports) for sandbox boundaries and follow-up filing. Read [gates.md](gates.md) for verification and landing.
 
 ## Web board: `ergon serve`
 
