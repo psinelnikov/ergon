@@ -90,7 +90,8 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 #                               # each only when something is stale; leave one out to turn it off, [] turns prep off
 # limit_probe = true            # required for Claude's usage window readings
 # budget_cap = "20%"            # rolling points of each provider window, from history (default 20%)
-#                               # Each call reserves the remaining points. Calls can exceed the cap.
+#                               # Each call reserves the remaining points. A Codex worker call
+#                               # stops when it has used them. Claude calls can exceed the cap.
 # budget_call = "20%"           # legacy alias for the rolling cap; explicit percentages only
 # follow_up_depth = 3           # a worker's FOUND follow-up that is a bugfix, refactor or chore, not
 #                               # tier human, with touches: none under [[protect]], goes straight to

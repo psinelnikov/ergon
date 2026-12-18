@@ -332,6 +332,92 @@ print(json.dumps({"type": "turn.completed"}))
         self.assertNotIn("output was not JSONL", result.failure)
         run.assert_not_called()
 
+    def cap_watch(self, shares=None):
+        """A CapWatch on a fresh rollout, the function that adds an event to it, and the warnings."""
+        rollout = self.cwd / "sessions/2026/12/18/rollout-x.jsonl"
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+
+        def turn(primary, secondary=3, reset=18000, end="\n"):
+            limits = primary and {
+                "limit_id": "codex",
+                "primary": {"used_percent": primary, "window_minutes": 300, "resets_at": reset},
+                "secondary": {"used_percent": secondary, "window_minutes": 10080, "resets_at": 600000}}
+            with rollout.open("a") as stream:
+                stream.write(json.dumps({"type": "event_msg", "payload": {
+                    "type": "token_count", "rate_limits": limits}}) + end)
+
+        turn(1)  # an event of an earlier call in the same session: the watch must skip it
+        warnings = []
+        return codex_worker.CapWatch(self.cwd, shares or {"5h": 20, "7d": 20}, warnings.append), turn, warnings
+
+    def test_cap_watch_counts_from_the_first_turn_of_the_call(self):
+        watch, turn, warnings = self.cap_watch()
+        self.assertFalse(watch.check())
+        turn(19)
+        turn(38)
+        self.assertFalse(watch.check())
+        turn(39, end="")  # a line that Codex has not finished
+        self.assertFalse(watch.check())
+        with next(self.cwd.glob("sessions/*/*/*/*.jsonl")).open("a") as stream:
+            stream.write("\n")
+        self.assertTrue(watch.check())
+        self.assertEqual(watch.stop, {"window": "5h", "used": 20, "share": 20})
+        self.assertEqual(warnings, [])
+
+    def test_cap_watch_stops_on_either_window_and_counts_across_a_reset(self):
+        watch, turn, _ = self.cap_watch({"5h": 20, "7d": 2})
+        turn(19, secondary=3)
+        turn(20, secondary=5)
+        self.assertTrue(watch.check())
+        self.assertEqual(watch.stop["window"], "7d")
+        watch, turn, _ = self.cap_watch()
+        turn(85)
+        turn(95)
+        turn(94, reset=18002)  # the same window: its reset time moves by a second or two
+        turn(4, reset=36000)
+        self.assertFalse(watch.check())
+        turn(10, reset=36000)
+        self.assertTrue(watch.check())
+        self.assertEqual(watch.stop["used"], 20)
+
+    def test_cap_watch_warns_once_and_never_stops_without_readings(self):
+        for primary in (None, float("nan"), "high"):
+            with self.subTest(primary=primary):
+                watch, turn, warnings = self.cap_watch()
+                turn(primary)
+                turn(19)
+                turn(99)
+                self.assertFalse(watch.check())
+                watch.finish()
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("the mid-call stop is off for this call", warnings[0])
+        watch, _, warnings = self.cap_watch()
+        watch.finish()
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("no token_count event", warnings[0])
+
+    def test_run_proc_kills_the_worker_when_its_watch_says_so(self):
+        with patch.object(runner, "WATCH_SECONDS", 0.2), patch.object(config, "HOME", self.cwd, create=True):
+            start = time.monotonic()
+            out, _ = runner.run_proc([sys.executable, "-c", "import time; print('hi', flush=True); time.sleep(30)"],
+                                     self.cwd, 60, watch=lambda: time.monotonic() - start > 2)
+            self.assertLess(time.monotonic() - start, 20)
+            self.assertEqual(out, "hi\n")
+            _, err = runner.run_proc([sys.executable, "-c", "import time; time.sleep(30)"], self.cwd, 1,
+                                     watch=lambda: False)
+            self.assertTrue(err.startswith("timed out"))
+
+    def test_cap_stop_waits_until_the_cap_has_room(self):
+        now = time.time()
+        points = {"5h": 21, "7d": 2}
+        budget_rules.record("stopped", provider="codex", ended=now, points=points)
+        # Another dispatch started a call since then. Its reservation must not move the restart.
+        budget_rules.record("later", provider="codex", pid=1, deadline=now + 60, points=points)
+        result = runner._cap_stopped(runner.Result(session="s", failure="cut", invalid=True),
+                                     {"window": "5h", "used": 20, "share": 20}, 20, None)
+        self.assertEqual((result.session, result.invalid), ("s", False))
+        self.assertAlmostEqual(result.limited["resets_at"], now + 5 * 3600, delta=1)
+
     def test_caps_refuse_missing_windows_before_transport(self):
         for provider in ("claude", "codex", "future"):
             route = runner.Route(provider, "model")

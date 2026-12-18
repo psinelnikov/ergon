@@ -55,7 +55,17 @@ Independent providers and local work can run side by side. Calls record observed
 A missing or reset reading after a call charges the window conservatively. A reset time that moves by up to a minute counts as the same window.
 One exception: a call that starts an idle window pays what it used. The before-reading has 0 used and a reset within a minute of the read time plus the window's span. The reset then moves later by less than the span minus a minute.
 A crash, such as `kill -9` or a power loss, leaves its reservation in history with no end. It holds all points it reserved until its deadline plus the window's span, which is up to 7 days for the 7-day window.
-The cap acts between calls. No provider in scope guarantees an exact stop inside one call.
+The cap acts between calls for Claude: a running Claude call does not stop at its share, and it can exceed the cap.
+
+Codex worker calls stop in mid-call at their share. The share is the points that the call reserved in each window.
+Codex writes the used percentage of both windows to its session file after each model turn. The first reading is the start of the call.
+When the points used since then reach the share of a window, dispatch kills the worker. One turn can still go past the share.
+
+The task parks as after a usage limit, with its branch, worktree and session, until the cap has room again.
+Its Notes line and the `limited` history row name the points used and the cap. The `worker_end` row holds them in `cap_stop`.
+If a turn reports no usable limits, or no reading comes, the call runs on. Dispatch prints one warning that the mid-call stop is off for that call.
+
+Read-only Codex helper calls keep no session file, so they do not stop in mid-call.
 Claude's readings themselves need small calls, and other account activity can affect the measured changes.
 Old USD history remains available as cost telemetry. Only recorded window points count toward the rolling cap.
 

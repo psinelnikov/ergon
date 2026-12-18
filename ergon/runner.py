@@ -286,12 +286,37 @@ def live_procs(wt):
     return [g for _, g in sorted(live)]
 
 
-def run_proc(cmd, cwd, timeout, *, isolated_env=None):
+WATCH_SECONDS = 1  # how often run_proc asks its `watch` whether to stop the worker
+
+
+def _communicate(p, timeout, watch):
+    """p.communicate(timeout), but kill p's process group as soon as watch() is true."""
+    if watch is None:
+        return p.communicate(timeout=timeout)
+    end = time.monotonic() + timeout
+    while True:
+        left = end - time.monotonic()
+        try:
+            return p.communicate(timeout=max(0, min(left, WATCH_SECONDS)))
+        except subprocess.TimeoutExpired:
+            if watch():
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                return p.communicate()
+            if left <= WATCH_SECONDS:
+                raise
+
+
+def run_proc(cmd, cwd, timeout, *, isolated_env=None, watch=None):
     """Run a worker in its own session (a terminal Ctrl-C doesn't reach it) so the dispatcher
     decides what an interrupt means. Returns (stdout, stderr); stderr starts with KILLED if
     kill_workers() ended it. A KeyboardInterrupt (Ctrl-C outside dispatch's own SIGINT handler:
     breakdown, finish --resolve) kills the worker's process group, so the call stops spending,
     and is raised again for the caller (cli.main turns it into one line).
+    `watch` is called each WATCH_SECONDS while the worker runs. A true answer kills the process
+    group; the caller knows that from its own watch.
 
     The agent's environment names this project's main checkout (config.MAIN_CHECKOUT_ENV, T-490):
     an agent shell's `ergon set`/`new` take config and state from there, not from its worktree's
@@ -310,7 +335,7 @@ def run_proc(cmd, cwd, timeout, *, isolated_env=None):
         PROCS.add(p)
     rec = _record_proc(p.pid, cwd)  # T-651: outlives a dispatch killed while p runs
     try:
-        out, err = p.communicate(timeout=timeout)
+        out, err = _communicate(p, timeout, watch)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(p.pid, signal.SIGKILL)
@@ -545,6 +570,19 @@ def _codex_worker_result(out, err, resume):
     return Result(text=final, session=session)
 
 
+def _cap_stopped(result, stop, cap, budget):
+    """Make `result` a usage-limit stop (T-766). The share of the call in one window is used up."""
+    from . import budget as caps
+    from . import history as _history
+    # Only ended calls count here: a call that another dispatch started since then holds points too.
+    ended = [row for row in _history.read() if row.get("ended")]
+    text = (f"Codex call stopped after {stop['used']:g} points of the {stop['window']} window; "
+            f"its share was {stop['share']:g} of budget_cap {cap:g}%")
+    return replace(result, failure=text, invalid=False, offline=None, limited={
+        "cli": "codex", "text": text, "resets_at": caps.cap_state("codex", budget, ended)["frees"],
+        "cap_stop": {**stop, "cap": cap}})
+
+
 def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fresh_prompt, on_launch, budget):
     from . import budget as caps
     from . import worker as _worker
@@ -591,9 +629,15 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
         text = ("Tracker state is read-only. Send FOUND and QUESTION lines to the dispatcher.\n\n"
                 + instructions + "\n\n" + prompt)
         with caps.reserve("codex", budget, timeout, binary=binary, env=env):
+            held = caps.cap_state("codex", budget)  # "held" is what reserve() just took for this call
+            watch = _codex_worker.CapWatch(
+                home, {name: w["held"] for name, w in held["windows"].items()},
+                lambda why: _worker.print(f"  warning: {cwd.name}  {why}", flush=True))
             if on_launch:
                 on_launch(route.effort, fallback)
-            out, err = run_proc([*cmd, "--", text], cwd, timeout, isolated_env=env)
+            out, err = run_proc([*cmd, "--", text], cwd, timeout, isolated_env=env, watch=watch.check)
+            stop = watch.stop
+            watch.finish()
     except (_codex_worker.PolicyError, _gitops.GitError, OSError, ValueError) as error:
         if route.effort is not None and not isinstance(error, EffortError):
             values = ", ".join(CODEX_EFFORT[route.model])
@@ -604,7 +648,11 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
     log.write_text(out)
     if err.strip():
         log.with_suffix(".err").write_text(err)
+    if stop and not out.endswith("\n"):
+        out = out[:out.rfind("\n") + 1]  # the kill can cut the last event
     result = _codex_worker_result(out, err, resume)
+    if stop and result.failure and not result.killed:  # a call that finished first keeps its answer
+        result = _cap_stopped(result, stop, held["cap"], budget)
     result.fresh_because = fallback
     if result.session:
         try:

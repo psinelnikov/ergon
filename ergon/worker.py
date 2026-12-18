@@ -316,6 +316,7 @@ def run_worker(t, base, wt, branch, pubs, args, agents, settings, rnd=None, prom
     _history.record("worker_end", t, tier=t["tier"], verdict=verdict, reason=why, cli=info["cli"],
                     seconds=info["seconds"], log=info.get("log"), **metrics, **_round(rnd), **({"after": after} if after else {}),
                     **({"premise": True} if premise else {}),
+                    **({"cap_stop": info["limited"]["cap_stop"]} if (info.get("limited") or {}).get("cap_stop") else {}),
                     **({"from_transcript": info["from_transcript"]} if info.get("from_transcript") else {}))
     if info.get("decided"):  # one row per run that made choices; a run with none records nothing
         _history.record("decided", t, decisions=[{"what": w, "why": y, "evidence": e} for w, y, e in info["decided"]],

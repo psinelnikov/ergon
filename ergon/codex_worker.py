@@ -1,6 +1,7 @@
 """Prepare the isolated Codex configuration for a dispatched worker."""
 import hashlib
 import json
+import math
 import os
 import platform
 import select
@@ -363,6 +364,88 @@ def last_request(home, session):
         return got
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         return None
+
+
+class CapWatch:
+    """Watch the usage windows of one worker call and say when the call must stop (T-766).
+
+    runner.run_proc calls check() while the worker runs. Codex adds a `token_count` event to the
+    rollout after each model turn. Invariants:
+    - `shares` holds the points that the call's reservation holds in each window (budget.reserve).
+    - One worker at a time runs in `home`. Each line added after __init__ belongs to this call.
+    - The first event is the start of the call. The points of the first turn are not counted.
+    - A reading that check() cannot use turns the watch off. It never stops the worker.
+    - `warn` gets at most one line for each call.
+    """
+
+    def __init__(self, home, shares, warn):
+        self.sessions, self.shares, self.warn = home / "sessions", shares, warn
+        self.last, self.used = {}, dict.fromkeys(shares, 0.0)
+        self.off, self.stop = False, None
+        # A resumed session adds to its old rollout. Skip the events that are already there.
+        self.read_to = {path: path.stat().st_size for path in self._rollouts()}
+
+    def _rollouts(self):
+        return sorted(self.sessions.glob("*/*/*/rollout-*.jsonl"))
+
+    def _new_lines(self):
+        for path in self._rollouts():
+            with path.open("rb") as rollout:
+                rollout.seek(self.read_to.get(path, 0))
+                data = rollout.read()
+            whole = data[:data.rfind(b"\n") + 1]  # Codex can be in the middle of the last line
+            self.read_to[path] = self.read_to.get(path, 0) + len(whole)
+            yield from whole.split(b"\n")
+
+    def _turn_off(self, why):
+        self.off = True
+        self.warn(f"the mid-call stop is off for this call: {why}")
+
+    def check(self):
+        """Read the new events. Return True when the call has used its share of a window."""
+        from . import runner as _runner
+        if self.off or self.stop:
+            return bool(self.stop)
+        try:
+            for line in self._new_lines():
+                if b'"token_count"' not in line:
+                    continue
+                event = json.loads(line)
+                payload = event.get("payload")
+                if (event.get("type") != "event_msg" or not isinstance(payload, dict)
+                        or payload.get("type") != "token_count"):
+                    continue
+                windows = _runner.codex_windows(payload.get("rate_limits"))
+                if not windows or any(type(v) not in (int, float) or not math.isfinite(v)
+                                      for w in windows.values() for v in w.values()):
+                    self._turn_off("a Codex turn reported no usable rate_limits")
+                    return False
+                if self._count(windows):
+                    return True
+        except (OSError, ValueError, AttributeError, RecursionError) as error:
+            self._turn_off(f"the Codex session file is not readable ({error})")
+        return False
+
+    def _count(self, windows):
+        from .budget import RESET_JITTER
+        for name, now in windows.items():
+            last = self.last.setdefault(name, now)
+            # After a reset, the window starts again at 0.
+            reset = abs(now["reset"] - last["reset"]) > RESET_JITTER
+            if not reset and now["used"] < last["used"]:
+                continue
+            self.used[name] += now["used"] - (0 if reset else last["used"])
+            self.last[name] = now
+            if self.used[name] >= self.shares[name]:
+                self.stop = {"window": name, "used": round(self.used[name], 8), "share": round(self.shares[name], 8)}
+                return True
+        return False
+
+    def finish(self):
+        """Read the last events of a call that ended. Warn if it had no `token_count` event."""
+        self.check()
+        if not self.last and not self.off:
+            self._turn_off("its Codex session file has no token_count event")
 
 
 def session_context(home, cwd, session):
