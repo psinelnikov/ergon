@@ -127,7 +127,7 @@ If both settings are absent, Claude Code uses its own configuration and defaults
 Reviewers and helpers use their usual settings. A signed approval covers `effort:` when set.
 Upgrade every clone of a shared project before writing new tier names or `effort:`.
 
-| Models in Claude Code 2.1.348 | Levels |
+| Models in Claude Code 2.1.352 | Levels |
 | --- | --- |
 | Opus, Sonnet and Haiku 5.5, Opus and Sonnet 5, Opus 4.8 and 4.7 | `low`, `medium`, `high`, `xhigh`, `max` |
 | Opus and Sonnet 4.6 | `low`, `medium`, `high`, `max` |
@@ -138,7 +138,7 @@ Clear a conflicting `CLAUDE_CODE_EFFORT_LEVEL` or set it to the selected level.
 The probe refuses conflicting Claude Code settings, including a lower effort cap.
 
 To update the adapter, check Anthropic's [effort table](https://code.claude.com/docs/en/model-config#effort-levels)
-and [versioned release notes](https://github.com/anthropics/claude-code/releases/tag/v2.1.348).
+and [versioned release notes](https://github.com/anthropics/claude-code/releases/tag/v2.1.352).
 Run `claude --version` and check `--effort` in `claude --help`.
 Verify the `get_settings` response with the candidate CLI version before changing the evidence in `ergon/runner.py`.
 Send only the `initialize` and `get_settings` requests to the settings probe.

@@ -67,7 +67,7 @@ def effort_fields(route):
 
 
 # Keep the evidence and update instructions in docs/configuration.md.
-CLAUDE_EFFORT_VERSION = "2.1.348 (Claude Code)"
+CLAUDE_EFFORT_VERSION = "2.1.352 (Claude Code)"
 CLAUDE_LEVELS = ("low", "medium", "high", "xhigh", "max")
 CLAUDE_ALIASES = {name: f"claude-{name}-5-5" for name in ("opus", "sonnet", "haiku")}
 CLAUDE_EFFORT = {
