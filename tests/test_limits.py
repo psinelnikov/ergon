@@ -181,6 +181,15 @@ class TestBudgetCap(DispatchProject):
         after = {"5h": {"used": 2, "reset": 200}}
         self.assertEqual(budget.consumption(before, after), {"5h": 100, "7d": 100})
 
+    def test_reset_jitter_within_one_window_charges_what_was_used(self):
+        # Codex 0.178.0 rollouts carry resets_at 1797969576, ...577 and ...578 in one 7d window.
+        from ergon import budget
+        before = {"5h": {"used": 2.0, "reset": 1797382777}, "7d": {"used": 10.0, "reset": 1797969576}}
+        after = {"5h": {"used": 3.0, "reset": 1797382776}, "7d": {"used": 11.0, "reset": 1797969578}}
+        self.assertEqual(budget.consumption(before, after), {"5h": 1.0, "7d": 1.0})
+        moved = {"5h": {"used": 3.0, "reset": 1797382777 + budget.RESET_JITTER + 1}, "7d": after["7d"]}
+        self.assertEqual(budget.consumption(before, moved), {"5h": 100, "7d": 1.0})
+
     def test_restart_counts_unfinished_reservation_and_refuses_low_headroom(self):
         from unittest.mock import patch
         from ergon import budget, config, runner

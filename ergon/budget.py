@@ -97,12 +97,16 @@ def verify(provider, snapshot, st):
             raise Refused(f"{provider} has less than one point left in its {name} window", win["reset"])
 
 
+RESET_JITTER = 60  # seconds: Codex 0.178.0 moves one window's resets_at by a second or two
+
+
 def consumption(before, after):
-    """Missing data or a reset charges the worst case for that window."""
+    """Missing data or a reset charges the worst case for that window. A reset time that moved by
+    up to RESET_JITTER seconds is the same window; a real reset moves it by minutes or more."""
     points = {}
     for name, old in before.items():
         new = (after or {}).get(name)
-        if new is None or new["reset"] != old["reset"] or new["used"] < old["used"]:
+        if new is None or abs(new["reset"] - old["reset"]) > RESET_JITTER or new["used"] < old["used"]:
             points[name] = 100.0
         else:
             points[name] = round(new["used"] - old["used"], 8)
