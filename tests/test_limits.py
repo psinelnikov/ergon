@@ -788,6 +788,35 @@ class TestResetTimeClock(unittest.TestCase):
         now = self.at(2026, 11, 18, 22, 10)
         self.assertEqual(self.rt("resets 9:30pm", now), self.at(2026, 11, 18, 21, 30))
 
+    def test_codex_try_again_at(self):  # T-771
+        msg = "You've hit your usage limit. Upgrade to Pro, or try again at 12:51 PM."
+        self.assertEqual(self.rt(msg, self.at(2026, 12, 18, 10, 35)), self.at(2026, 12, 18, 12, 51))
+        self.assertEqual(self.rt("try again at 12:51 AM", self.at(2026, 12, 18, 23, 0)), self.at(2026, 12, 19, 0, 51))
+        self.assertEqual(self.rt("try again at 14:05", self.at(2026, 12, 18, 10, 35)), self.at(2026, 12, 18, 14, 5))
+
+    def test_codex_interruption_reads_the_time(self):
+        from ergon import runner
+        msg = "You've hit your usage limit. try again at 12:51 PM."
+        got = runner.codex_interruption(msg)["limited"]["resets_at"]
+        self.assertEqual(got, self.limits.reset_time(msg))
+        self.assertIsNotNone(got)
+        self.assertEqual(runner.codex_interruption(msg, retry_after=77)["limited"]["resets_at"], 77)
+        self.assertIsNone(runner.codex_interruption("You've hit your usage limit.")["limited"]["resets_at"])
+
+    def test_codex_without_a_time_uses_the_full_window(self):
+        from ergon import runner
+        orig = runner.usage_windows
+        lim = {"cli": "codex", "resets_at": None}
+        try:
+            runner.usage_windows = lambda p: {"5h": {"used": 40, "reset": 2000}, "7d": {"used": 99.5, "reset": 5000}}
+            self.assertEqual(self.limits.resets_at(lim, now=1000), 5000)
+            runner.usage_windows = lambda p: {"5h": {"used": 40, "reset": 2000}}
+            self.assertEqual(self.limits.resets_at(lim, now=1000), 1000 + 30 * 60)
+            runner.usage_windows = lambda p: None
+            self.assertEqual(self.limits.resets_at(lim, now=1000), 1000 + 30 * 60)
+        finally:
+            runner.usage_windows = orig
+
     def test_past_the_hour_slack_is_tomorrow(self):
         now = self.at(2026, 11, 18, 22, 40)
         self.assertEqual(self.rt("resets 9:30pm", now), self.at(2026, 11, 19, 21, 30))

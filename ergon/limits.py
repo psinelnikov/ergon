@@ -100,7 +100,7 @@ RETRY_MINUTES = 30  # no reset in the message and none from probe(): try again t
 _EPOCH = re.compile(r"^Claude AI usage limit reached\|(\d{9,11})\s*$")
 _LIMIT = re.compile(r"(?i)^(?:you(?:'|’)ve hit|you have hit|you(?:'|’)ve reached|you have reached)\s+your\s+"
                     r"(?:[\w-]+\s+){0,3}limit\b|^(?:[\w-]+\s+){0,3}limit reached\b|^claude ai usage limit reached\b")
-_RESETS = re.compile(r"(?i)\bresets\s+(?:at\s+)?(?:(?P<mon>[A-Z][a-z]{2,8})\.?\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?"
+_RESETS = re.compile(r"(?i)\b(?:resets|try again at)\s+(?:at\s+)?(?:(?P<mon>[A-Z][a-z]{2,8})\.?\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?"
                      r"(?P<h>\d{1,2})(?::(?P<m>\d\d))?\s*(?P<ap>am|pm)?\b(?:\s*\((?P<tz>[\w/+-]+)\))?")
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
@@ -175,6 +175,9 @@ def reset_time(text, now=None):
     return int(best)
 
 
+CODEX_FULL = 95  # percent: a Codex window this full counts as the one that stopped the worker
+
+
 def resets_at(lim, now=None):
     """When to try again after limit stop `lim` (stop()'s): the reset its message names, else the
     one probe() reads, else RETRY_MINUTES from now; a reset that isn't ahead counts as none (the
@@ -182,8 +185,13 @@ def resets_at(lim, now=None):
     now = time.time() if now is None else now
     if isinstance(lim.get("resets_at"), (int, float)) and lim["resets_at"] > now:
         return int(lim["resets_at"])
-    win = probe() if lim.get("cli") != "codex" else None
-    at = (win or {}).get("resets_at")
+    if lim.get("cli") == "codex":
+        # Invariant: only a window at or near 100 percent can be the one that stopped the worker.
+        wins = _runner.usage_windows("codex") or {}
+        full = [w["reset"] for w in wins.values() if w["used"] >= CODEX_FULL]
+        at = max(full, default=None)
+    else:
+        at = (probe() or {}).get("resets_at")
     if isinstance(at, (int, float)) and at > now:
         return int(at)
     return int(now + RETRY_MINUTES * 60)

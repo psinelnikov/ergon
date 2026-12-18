@@ -196,7 +196,8 @@ def codex_interruption(text, status=None, retry_after=None):
     if status is None and code:
         status = int(code[1])
     if status == 429 or re.search(r"usage[ _]limit|rate[ _]limit|too many requests", text, re.I):
-        return {"limited": {"cli": "codex", "text": text[:200], "resets_at": retry_after}}
+        return {"limited": {"cli": "codex", "text": text[:200],
+                              "resets_at": retry_after or _limits.reset_time(text)}}
     if (status is not None and 500 <= status <= 599) or (status is None and re.search(
             r"waiting for network|connection failed|error sending request|network is unreachable", text, re.I)):
         return {"offline": {"cli": "codex", "text": text[:200]}}
