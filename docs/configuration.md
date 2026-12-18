@@ -124,6 +124,11 @@ effort = "high"
 Set `effort: medium` in a task brief to override the active tier's effort.
 Use `ergon set T-NNN effort=medium` while the task is proposed.
 If both settings are absent, Claude Code uses its own configuration and defaults.
+`ergon fill` treats a proposed AI task with no `effort:` as a gap, even when its tier is complete.
+It asks for a higher level when the task is complex or uncertain.
+Fill writes the level only if the final tier's worker model supports it. The final tier includes a `[[protect]]` raise.
+Fill never changes an explicit `effort:`, an approved task or a human task.
+An unsupported or unknown level stays a gap, and a tier default still applies when the task has no `effort:`.
 Reviewers and helpers use their usual settings. A signed approval covers `effort:` when set.
 Upgrade every clone of a shared project before writing new tier names or `effort:`.
 

@@ -106,7 +106,7 @@ class TestRunner(unittest.TestCase):
             digest = tasks.brief_digest(brief, version)
             self.assertEqual(tasks.brief_digest(dict(brief, effort=""), version), digest)
             self.assertNotEqual(tasks.brief_digest(dict(brief, effort="low"), version), digest)
-        self.assertEqual(fill.clean({"tier": "easy", "tier_why": "One file", "effort": "low"}, ["tier"])["effort"],
+        self.assertEqual(fill.clean({"tier": "easy", "tier_why": "One file", "effort": "low"}, ["tier", "effort"])["effort"],
                          "low")
         self.assertIn("effort", breakdown.BLOCK_OPTIONAL)
         _, _, fields = found.parse_found("FOUND: Change a file — Improve copy\nEFFORT: low\nTIER: easy")[0]

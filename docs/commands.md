@@ -63,7 +63,7 @@ ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget PCT] [--dry-
                         # Only stale tasks (new, or brief changed) unless --all
 ergon fill [ID ...] [--epic E] [--model sonnet] [--dry-run]
                         # the agent reads this checkout and fills the blank What, Done when,
-                        # touches: and tier of proposed briefs, and backfills measured `Size:` (and,
+                        # touches: and tier of proposed briefs, picks `effort:` for a proposed AI task that has none, and backfills measured `Size:` (and,
                         # where justified, Complexity/Uncertainty/Reuse) on lens options; never
                         # replaces what's written
 ergon pin ID first|last|clear   # HUMAN ONLY: pin a task first or last in the order, or clear the pin
