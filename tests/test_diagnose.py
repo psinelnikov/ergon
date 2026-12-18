@@ -677,6 +677,17 @@ exec "{shutil.which("git")}" "$@"
         self.assertIn("\ntitle: Pick the db the tests run against\n", text)
         self.assertIn(f"## What\n{note}\n", text)
 
+    def test_a_sandbox_only_block_is_a_retry_and_files_no_human_task(self):
+        """T-761: the agent file tells diagnose that the gates run outside the worker's sandbox."""
+        agent = (Path(__file__).resolve().parent.parent / "agents" / "task-diagnose.md").read_text()
+        self.assertRegex(agent, r"(?s)caused only by the worker's sandbox.*gates run outside that sandbox.*NEXT: retry")
+        self.block()
+        self.env["FAKE_DIAGNOSE"] = ("DIAGNOSIS: tests opening /dev/tty failed in the worker's sandbox\n"
+                                     "NEXT: retry — the gates run outside the sandbox")
+        self.ergon("diagnose", "T-001")
+        self.assertEqual(list((self.root / "tasks").rglob("T-003-*.md")), [])
+        self.assertEqual([r["next"] for r in self.rows("diagnosed")], ["retry"])
+
     def test_a_replan_files_a_human_task_the_blocked_task_depends_on(self):
         self.block()
         before = self.front("T-001")

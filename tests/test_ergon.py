@@ -817,13 +817,18 @@ def has_pty():
     try:
         pid, fd = pty.fork()
         if pid == 0:
+            try:  # T-761: the Codex worker sandbox allows a pty but refuses /dev/tty, which gates.ask opens
+                open("/dev/tty", "r").close()
+                open("/dev/tty", "w").close()
+            except OSError:
+                os._exit(1)
             os._exit(0)
         deadline = time.monotonic() + 5
         while True:
-            done, _ = os.waitpid(pid, os.WNOHANG)
+            done, status = os.waitpid(pid, os.WNOHANG)
             if done:
                 pid = None
-                return True
+                return os.waitstatus_to_exitcode(status) == 0
             if time.monotonic() > deadline:
                 return False
             time.sleep(0.01)
