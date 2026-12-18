@@ -100,13 +100,26 @@ def verify(provider, snapshot, st):
 RESET_JITTER = 60  # seconds: Codex 0.178.0 moves one window's resets_at by a second or two
 
 
-def consumption(before, after):
+def _started_idle_window(name, old, new, read_at):
+    """An idle window reports 0 used and a reset one span after the read. The call that starts it
+    moves that reset later, by less than a span. A later move of a full span is a second window."""
+    span = SPANS[name]
+    return (read_at is not None and old["used"] == 0
+            and abs(old["reset"] - (read_at + span)) <= RESET_JITTER
+            and 0 < new["reset"] - old["reset"] < span - RESET_JITTER)
+
+
+def consumption(before, after, read_at=None):
     """Missing data or a reset charges the worst case for that window. A reset time that moved by
-    up to RESET_JITTER seconds is the same window; a real reset moves it by minutes or more."""
+    up to RESET_JITTER seconds is the same window; a real reset moves it by minutes or more.
+    One exception: a call that starts an idle window (see _started_idle_window) pays what it used.
+    read_at is the epoch time of the before-reading."""
     points = {}
     for name, old in before.items():
         new = (after or {}).get(name)
-        if new is None or abs(new["reset"] - old["reset"]) > RESET_JITTER or new["used"] < old["used"]:
+        if new is None or new["used"] < old["used"]:
+            points[name] = 100.0
+        elif abs(new["reset"] - old["reset"]) > RESET_JITTER and not _started_idle_window(name, old, new, read_at):
             points[name] = 100.0
         else:
             points[name] = round(new["used"] - old["used"], 8)
@@ -144,6 +157,7 @@ def reserve(provider, budget, timeout, **snapshot_options):
         st = cap_state(provider, budget)
         if not st["ok"]:
             raise Refused(cap_line(st), st["frees"])
+        read_at = time.time()
         before = _runner.usage_windows(provider, timeout=timeout, **snapshot_options)
         verify(provider, before, st)
         call = uuid4().hex
@@ -153,4 +167,4 @@ def reserve(provider, budget, timeout, **snapshot_options):
             yield
         finally:
             after = _runner.usage_windows(provider, timeout=timeout, **snapshot_options)
-            record(call, provider=provider, ended=time.time(), before=before, after=after, points=consumption(before, after))
+            record(call, provider=provider, ended=time.time(), before=before, after=after, points=consumption(before, after, read_at))

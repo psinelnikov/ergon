@@ -53,6 +53,7 @@ See the [Codex evidence](../tests/fixtures/codex/README.md#9-usage-limits-and-re
 Each running call reserves all remaining points of its provider. Calls to the same provider wait for that reservation, including across dispatch processes in one checkout.
 Independent providers and local work can run side by side. Calls record observed changes in both windows.
 A missing or reset reading after a call charges the window conservatively. A reset time that moves by up to a minute counts as the same window.
+One exception: a call that starts an idle window pays what it used. The before-reading has 0 used and a reset within a minute of the read time plus the window's span. The reset then moves later by less than the span minus a minute.
 A crash, such as `kill -9` or a power loss, leaves its reservation in history with no end. It holds all points it reserved until its deadline plus the window's span, which is up to 7 days for the 7-day window.
 The cap acts between calls. No provider in scope guarantees an exact stop inside one call.
 Claude's readings themselves need small calls, and other account activity can affect the measured changes.

@@ -197,7 +197,11 @@ The primary fell from 52% to 6% when its reset changed from 1797475398 to 179749
 
 The secondary reported 57% at 2026-12-17T18:15Z, with reset 1797969576.
 At 2026-12-18T01:28Z it reported 0% with reset 1798162092, before the previous reset time.
-A new window can lack a reset until a call starts it.
+A read of `codex.rate_limits()` at 14:30:06 EST on 2026-12-18 (epoch 1797622206) found the 5-hour window idle.
+It had `usedPercent` 0, `windowDurationMins` 300 and `resetsAt` 1797640206, which is the read time plus 18000 seconds.
+The 7-day window had `usedPercent` 16 and `resetsAt` 1798162092.
+So an idle window has a reset, and no call must start it first.
+That the reset of an idle window moves with the clock until a call starts it is an inference from this one read.
 69 Desktop sessions on 0.178.0-alpha.5 reported null rate limits.
 One TUI session without a model turn had no `token_count` event.
 

@@ -127,7 +127,7 @@ commits are).
   `task` and `epic` null. Fields: `call` (one id for both rows), `provider`, `before` (each window's
   `used` and `reset`), `points` (per window: held at launch, used at the end). The first row also
   has `pid` and `deadline`. The second has `ended` and `after`. A missing or reset window counts as
-  100 points. A restarted dispatch reads these rows to keep the rolling cap.
+  100 points. The exception is a call that starts an idle window: it pays what it used. A restarted dispatch reads these rows to keep the rolling cap.
 - **`offline`**: when an API outage stopped a worker, fix or conflict round, or reviewer: dispatch
   couldn't reach the API (or held the step back during the outage pause). The task goes back to
   `ready` with no fault, no human task and no round used; its worktree, branch and `approved:`

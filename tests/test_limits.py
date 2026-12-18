@@ -190,6 +190,27 @@ class TestBudgetCap(DispatchProject):
         moved = {"5h": {"used": 3.0, "reset": 1797382777 + budget.RESET_JITTER + 1}, "7d": after["7d"]}
         self.assertEqual(budget.consumption(before, moved), {"5h": 100, "7d": 1.0})
 
+    def test_call_that_starts_an_idle_window_pays_what_it_used(self):
+        from ergon import budget
+        span, now = budget.SPANS["5h"], 1_800_000_000
+        before = {"5h": {"used": 0, "reset": now + span}}
+        def after(used, shift):
+            return {"5h": {"used": used, "reset": now + span + shift}}
+        self.assertEqual(budget.consumption(before, after(3, 90), now), {"5h": 3})
+        self.assertEqual(budget.consumption(before, after(0, 90), now), {"5h": 0})
+        self.assertEqual(budget.consumption(before, after(3, span), now), {"5h": 100})
+        self.assertEqual(budget.consumption(before, after(3, span + 5), now), {"5h": 100})
+        self.assertEqual(budget.consumption(before, after(3, 90)), {"5h": 100})
+
+    def test_idle_window_exception_needs_idle_reading_one_span_ahead(self):
+        from ergon import budget
+        span, now = budget.SPANS["5h"], 1_800_000_000
+        after = {"5h": {"used": 5, "reset": now + span + 90}}
+        busy = {"5h": {"used": 1, "reset": now + span}}
+        self.assertEqual(budget.consumption(busy, after, now), {"5h": 100})
+        far = {"5h": {"used": 0, "reset": now + span // 2}}
+        self.assertEqual(budget.consumption(far, after, now), {"5h": 100})
+
     def test_restart_counts_unfinished_reservation_and_refuses_low_headroom(self):
         from unittest.mock import patch
         from ergon import budget, config, runner
