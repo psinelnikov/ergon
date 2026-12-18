@@ -219,3 +219,16 @@ Use a verified reset when available.
 Without a reset, retry a permitted provider check with bounded exponential backoff.
 Keep the provider paused if the retry bound expires. Continue independent work on healthy providers.
 Never infer available budget from a missing reset.
+
+## Context compaction setting (T-769)
+
+**Supported in 0.178.0.** The setting is `model_auto_compact_token_limit`, a whole number of tokens.
+Codex compacts the thread context when it reaches this many tokens.
+The Codex default depends on the model's context window. T-757 ran a 475k window and never compacted at 300k.
+
+On 2026-12-18 I checked this in two steps.
+The 0.178.0 binary contains the key and the related `model_auto_compact_token_limit_scope`.
+Then I wrote `model_auto_compact_token_limit = 150000` in a `config.toml` in a temporary `CODEX_HOME`.
+App-server `config/read` returned `model_auto_compact_token_limit: 150000`.
+I ran no live model turn, so I did not observe a compaction.
+Ergon sets the key in the worker `config.toml` from `codex_compact_tokens`, and `_check_settings` compares the `config/read` value.

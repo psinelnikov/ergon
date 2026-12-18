@@ -90,6 +90,7 @@ def policy(home, cwd, sandbox, git_dirs, *, read_only=False):
     config = [
         'approval_policy = "never"', f'default_permissions = "{PROFILE}"', 'web_search = "disabled"',
         'allow_login_shell = false', 'check_for_update_on_startup = false',
+        *([f"model_auto_compact_token_limit = {_config.CODEX_COMPACT_TOKENS}"] if _config.CODEX_COMPACT_TOKENS else []),
         "[features]",
         *(f"{key} = {str(value).lower()}" for key, value in FEATURES.items()),
         "[agents]", "enabled = false",
@@ -183,6 +184,8 @@ def _check_settings(active, config):
     for key in ("approval_policy", "default_permissions", "allow_login_shell", "web_search", "projects"):
         if active.get(key) != expected[key]:
             raise PolicyError(f"Codex did not apply the worker setting {key}")
+    if active.get("model_auto_compact_token_limit") != expected.get("model_auto_compact_token_limit"):
+        raise PolicyError("Codex did not apply the worker setting model_auto_compact_token_limit")
     for key in ("sandbox_mode", "sandbox_workspace_write", "mcp_servers", "notify", "profile"):
         if active.get(key):
             raise PolicyError(f"unexpected Codex worker setting {key}")

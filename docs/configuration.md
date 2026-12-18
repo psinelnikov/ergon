@@ -45,6 +45,7 @@ remerge_rounds = 3                 # a finished branch whose base moved but merg
                                    #   the same for a task held at review, and sends it back to ready on a red
 review_resume_secs = 3300          # a fix round resumes the worker's session only if its last request is younger than this
 review_resume_tokens = 80000       # and its context smaller than this; otherwise a fresh worker on the same branch
+codex_compact_tokens = 150000      # a Codex worker compacts its context at this many tokens; 0 keeps the Codex default
 limit_probe = true                 # required for Claude's window readings
 budget_cap = "20%"                 # rolling allowance of each provider window, default 20%
 budget_call = "20%"                # legacy alias for the same rolling cap

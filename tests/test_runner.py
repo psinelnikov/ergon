@@ -235,6 +235,22 @@ print(json.dumps({"type": "turn.completed"}))
                                           permission="dontAsk", settings="{}", budget=None, route=runner.resolve("hard"))
                     self.assertEqual(result.text.strip(), role, result.failure)
 
+    def test_codex_worker_config_holds_the_compaction_threshold(self):
+        project = self.cwd / "project"
+        common = project / ".git"
+        sandbox = {"filesystem": {"allowWrite": [str(project)], "denyWrite": [], "denyRead": []}}
+        with patch.object(config, "HOME", project, create=True), patch.object(config, "STATE", project / "tasks", create=True):
+            for value, expected in ((None, 150000), (90000, 90000), (0, None)):
+                with self.subTest(value=value), patch.object(config, "CODEX_COMPACT_TOKENS", value or (0 if value == 0 else 150000)):
+                    declared, _ = codex_worker.policy(self.cwd / "settings", project, sandbox, [(common, common)], read_only=True)
+                    active = tomllib.loads(declared)
+                    self.assertEqual(active.get("model_auto_compact_token_limit"), expected)
+                    codex_worker._check_settings(active, declared)
+                    if expected:
+                        active["model_auto_compact_token_limit"] = 1
+                        with self.assertRaisesRegex(codex_worker.PolicyError, "model_auto_compact_token_limit"):
+                            codex_worker._check_settings(active, declared)
+
     def test_codex_reader_profile_grants_no_writes(self):
         project = self.cwd / "project"
         home = self.cwd / "settings"
