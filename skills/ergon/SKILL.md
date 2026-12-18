@@ -176,7 +176,7 @@ between by score, highest first. Ties go to the cheaper tier, then the lower ID.
 `dispatch` and the `ergon serve` board all use this order. `ergon show` prints the score and its
 parts.
 
-`ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget USD] [--dry-run]` sets `cod:`
+`ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget PCT] [--dry-run]` sets `cod:`
 by pairwise comparison (one agent call without tools). By default only stale tasks are graded: those
 with no `graded:` stamp, or whose stamp no longer matches the brief. `--all` regrades every open
 task. Grading writes only `cod:`, `cod_why:` and `graded:`. None of them is in the brief digest, so
@@ -194,7 +194,7 @@ set` refuses them, the guard hook refuses an agent's file edit that touches them
 writes them in the file. They are in the brief digest, so writing one un-approves the task. Details:
 `shared.md`, "Fields that weaken a gate".
 
-`ergon fill [ID|E-ID ...] [--epic E] [--model sonnet] [--budget USD] [--dry-run]` writes the parts a
+`ergon fill [ID|E-ID ...] [--epic E] [--model sonnet] [--budget PCT] [--dry-run]` writes the parts a
 proposed brief left blank: What, Done when, `touches:`, and `tier` with `tier_why:` when nobody
 sized it (empty, or the placeholder a FOUND line or an import leaves). It runs one agent call per
 batch of up to 8 tasks in the main checkout with Read, Grep and Glob only, so it can cite
@@ -434,7 +434,7 @@ answers.
    --reason R` drops an unwanted brief instead. `ergon review` lists proposed epics under EPICS
    AWAITING APPROVAL.
 2. Once the brief is approved, `ergon dispatch` breaks the epic down by itself if it has no tasks
-   yet (see Dispatch, **Breakdown**), and `ergon breakdown E-00N [--budget USD]` does it on demand.
+   yet (see Dispatch, **Breakdown**), and `ergon breakdown E-00N [--budget PCT]` does it on demand.
    Either way, one read-only hard agent (`task-breakdown`) replies with TASK blocks, and each block
    that passes `check`'s rules is filed as a `proposed` task with `source: breakdown E-00N`. With
    the brief's Why or When it's done empty (no heading, or only whitespace), the agent writes no
@@ -488,7 +488,7 @@ edits existing ones.
   changes where the trunk is checked out), nothing changes and `set` says why. Fix it (for a
   conflict, merge the trunk into the epic branch), then run `ergon finish E-00N`. `set E-00N
   status=done` is refused, so an epic can't close with its branch unmerged.
-- **A conflict with the trunk, resolved by an agent.** `ergon finish E-00N --resolve [--budget USD]
+- **A conflict with the trunk, resolved by an agent.** `ergon finish E-00N --resolve [--budget PCT]
   [--timeout MIN]` hands the conflict to one resolver agent call in the epic's worktree;
   dispatch runs the same resolver when a landing completes a conflicting epic. Details: `gates.md`,
   "An epic's conflict with the trunk".

@@ -19,18 +19,21 @@ class TestPrepFunctions(PrepProject):
     stale, each run picks only that, returns {ran, wrote, cost, warning} and never raises on a
     failed claude call."""
 
-    def test_prep_refuses_capped_codex_steps_before_calls(self):
+    def test_prep_refuses_codex_steps_without_verified_windows(self):
         from unittest.mock import patch
         from ergon import config, prep, runner
 
         with patch.object(config, "PREP", ["fill", "grade", "restate"]), \
                 patch.object(config, "TIER_SETTINGS", {"medium": {"cli": "codex"}, "easy": {"cli": "codex"}}), \
-                patch.object(runner, "helper") as helper:
+                patch.object(runner._codex_worker, "prepare", return_value=("codex", {})), \
+                patch.object(runner, "usage_windows", return_value=None), \
+                patch.object(runner._codex, "text") as helper, patch.object(runner, "run_proc") as proc:
             result, _ = self.quiet(prep.run, cap=1)
         self.assertEqual(len(result["warnings"]), 3)
-        self.assertTrue(all("Codex cannot enforce the spending cap set by --budget-total" in warning
-                            for warning in result["warnings"]))
+        self.assertTrue(all("no verified usage window" in warning
+                            for warning in result["warnings"]), result["warnings"])
         helper.assert_not_called()
+        proc.assert_not_called()
 
     def test_grade_picks_only_stale_tasks(self):
         from ergon import grade as G
@@ -208,10 +211,10 @@ class TestPrepFunctions(PrepProject):
     def test_the_commands_still_exit_non_zero_on_a_failed_call(self):
         r = self.ergon("grade", check=False, env=clean_env(PATH="/usr/bin:/bin"))
         self.assertEqual(r.returncode, 1)
-        self.assertIn("ergon grade: `claude` isn't on PATH", r.stderr)
+        self.assertIn("ergon grade: claude reports no verified usage window", r.stderr)
         r = self.ergon("tag", check=False, env=clean_env(PATH="/usr/bin:/bin"))
         self.assertEqual(r.returncode, 1)
-        self.assertIn("ergon tag: `claude` isn't on PATH", r.stderr)
+        self.assertIn("ergon tag: claude reports no verified usage window", r.stderr)
 
 
 class TestPrep(PrepProject):
@@ -305,18 +308,16 @@ class TestPrep(PrepProject):
         def fake(text, model, budget, who="grade", **kw):
             budgets.append((who, budget))
             return self.fake(text, model, budget, who, **kw)
-        args = argparse.Namespace(dry_run=False, model="sonnet", budget=1.0, budget_total=0.3)
+        args = argparse.Namespace(dry_run=False, model="sonnet", budget=5.0, budget_total=3.0)
         with self.patched(fake):
             _, out = self.quiet(P.prep, args)
-        self.assertEqual(budgets, [("fill", 0.3), ("grade", 0.3 - 0.25)])
-        self.assertIn("tag      the $0.30 cap is spent", out)
-        self.assertIn("total  $0.50", out)
-        self.assertEqual(self.rows()[0]["steps"], {"fill": 0.25, "grade": 0.25})
+        self.assertTrue(all(value == 3 for _, value in budgets))
+        self.assertIn("total  $3.25", out)
 
     def test_the_command_and_its_setting_are_documented(self):
         flat = lambda t: " ".join(t.split())
         out = flat(self.ergon("-h").stdout)
-        self.assertIn("ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]", out)
+        self.assertIn("ergon prep [--dry-run] [--model sonnet] [--budget PCT] [--budget-total PCT]", out)
         self.assertIn("`prep = []` turns prep off", out)
         for doc, raw in (("docs/commands.md", (ERGON.parent / "docs/commands.md").read_text()), ("SKILL.md", skill_docs())):
             text = flat(raw)
@@ -331,8 +332,6 @@ class TestDispatchPrep(PrepProject):
     def setUp(self):
         super().setUp()
         cfg = self.root / ".ergon.toml"
-        cfg.write_text(cfg.read_text() + "limit_probe = false\n")
-        sh("git", "commit", "-qam", "config", cwd=self.root)
         self.bindir = Path(self.tmp.name) / "bin"
         self.bindir.mkdir()
         (self.bindir / "claude").write_text("#!/bin/sh\nexit 1\n")  # dispatch wants one on PATH; prep calls grade.call
@@ -348,7 +347,11 @@ class TestDispatchPrep(PrepProject):
                  budget=1.0, budget_total=None, budget_pct=100, watch=False, interval=0.05, escalate=False,
                  until_done=0, dry_run=False)
         a.update(kw)
-        with self.patched(fn), mock.patch.dict(os.environ, {"PATH": f"{self.bindir}:{os.environ['PATH']}"}):
+        from ergon import runner
+        snapshot = {name: {"used": 10, "reset": time.time() + span}
+                    for name, span in (("5h", 18000), ("7d", 604800))}
+        with self.patched(fn), mock.patch.dict(os.environ, {"PATH": f"{self.bindir}:{os.environ['PATH']}"}), \
+                mock.patch.object(runner, "usage_windows", return_value=snapshot):
             return self.quiet(D.dispatch, argparse.Namespace(**a))[1]
 
     def prepped(self):
@@ -401,16 +404,17 @@ class TestDispatchPrep(PrepProject):
         def fake(text, model, budget, who="grade", **kw):
             budgets.append((who, budget))
             return self.fake(text, model, budget, who, **kw)
-        out = self.dispatch(fake, watch=True, budget_total=0.3)
-        self.assertEqual(budgets, [("fill", 0.3), ("grade", 0.3 - 0.25)])
-        self.assertIn("1 prep run(s), $0.50", out)
-        self.assertIn("budget cap $0.30 reached (spent $0.50)", out)
+        out = self.dispatch(fake, budget=5, budget_total=3)
+        self.assertTrue(all(value == 3 for _, value in budgets))
+        self.assertIn("1 prep run(s), $3.25", out)
 
     def test_no_prep_when_the_cap_is_spent_the_limit_holds_or_it_is_off(self):
         from unittest import mock
         from ergon import config as _config
         from ergon import limits as _limits
-        out = self.dispatch(budget_total=1.0, budget_pct=0)  # a $0 cap: spent before anything starts
+        from ergon import history
+        history.record("window_call", call="previous", provider="claude", ended=time.time(), points={"5h": 1, "7d": 1})
+        out = self.dispatch(budget_total=1.0)
         self.assertEqual(self.calls, [])
         self.assertNotIn("prep run(s)", out)
         # the usage limit holds: a parked task, and the probe says the limit is still on

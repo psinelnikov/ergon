@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
 from test_concepts import set_field  # noqa: E402
-from test_ergon import ERGON, FAKE_LEARN_CLAUDE, Project, clean_env, hist_row, history, sh, stamp, stamped, today  # noqa: E402
+from test_ergon import fake_claude, ERGON, FAKE_LEARN_CLAUDE, Project, clean_env, hist_row, history, sh, stamp, stamped, today  # noqa: E402
 
 
 class TestTitlesKeepHashAndBracket(Project):
@@ -37,7 +37,6 @@ class LearnProject(Project):
     """A project with three tasks, three incidents and a stub claude."""
     config = """
         trunk = "main"
-        limit_probe = false
     """
     A, B, C = (f"T-00{n}-2026110{n}-120000" for n in (1, 2, 3))
     D = "T-001-20261109-090000"
@@ -46,7 +45,7 @@ class LearnProject(Project):
         super().setUp()
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_LEARN_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(fake_claude(FAKE_LEARN_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}")))
         (bindir / "claude").chmod(0o755)
         self.env = clean_env(PATH=f"{bindir}:{os.environ['PATH']}", LEARN_TMP=self.tmp.name)
         for title in ("Parse dates", "Parse times", "Parse zones"):
@@ -352,12 +351,12 @@ class TestLearn(LearnProject):
         out = self.ergon("dispatch", "--dry-run", env=env).stdout
         self.assertIn("would run  learn on 3 uncited incident(s) (3 new)", out)
         self.assertEqual(self.prompts(), [])
-        out = self.ergon("dispatch", "--watch", "--budget-total", "0.04", "--interval", "0.2", env=env).stdout
+        out = self.ergon("dispatch", "--budget-total", "4%", "--interval", "0.2", env=env).stdout
         self.assertIn("proposed T-004  (learn)  Lint for bare except clauses", out)
         self.assertEqual(len(self.prompts()), 1)
         [row] = self.events("learned")
         self.assertEqual((row["by"], row["cost"]), ("dispatch", 0.04))
-        self.assertIn("budget cap $0.04 reached (spent $0.04)", out)
+        self.assertIn("budget_cap 4%", out)
         self.ergon("dispatch", env=env)  # nothing new: no call
         self.assertEqual(len(self.prompts()), 1)
         self.incident(self.D, "runtime", "again")

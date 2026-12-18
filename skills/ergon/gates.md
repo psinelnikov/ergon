@@ -150,7 +150,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     row and writes `<state>/runs/<ID>-<time>-prove.log`; a green-on-base run counts as a `prove`
     catch in the trust pyramid, and `stats` prints the proof's runs, time and the cost of the fix
     rounds it sent back. The worker prompt says the proof will run, and `--dry-run` names it.
-  - **Learn.** `ergon learn [--since YYYY-MM-DD] [--model sonnet] [--budget USD] [--dry-run]` turns
+  - **Learn.** `ergon learn [--since YYYY-MM-DD] [--model sonnet] [--budget PCT] [--dry-run]` turns
     recurring incidents into proposed harden tasks. It sends one agent call without tools, from an
     empty folder (the same call `quiz` and `grade` make): every incident no task's `harden:` cites
     yet, newest first, at most 40 (`--since` drops older ones); the open `proposed` harden tasks;
@@ -192,8 +192,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     successful run asked about, so a rerun costs nothing until something new is caught. It only
     proposes, so agents may run it. With `learn = true` in `.ergon.toml`, dispatch runs it when the
     run ends (not after a Ctrl-C), and with `--watch` from each scan that finds a new incident (in a
-    `--jobs` slot, one at a time). Its cost counts toward `--budget-total`, the call is capped at
-    what's left of that (and at `--budget`), a failure only warns, and `--dry-run` lists it as
+    `--jobs` slot, one at a time). The call counts toward the rolling provider cap. A failure only warns, and `--dry-run` lists it as
     `would run  learn`.
 
     With a concept map (`concepts` in `.ergon.toml`), learn also groups incidents by component. An
@@ -310,19 +309,15 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     round's reason. The worktree and branch stay, no human task is filed, and `--escalate` doesn't
     retry it. To retry, move it back to `ready`. The new worker's prompt quotes the last veto and
     points at its review log, and the rounds start over.
-  - Each review and each fix round's worker counts toward `--budget` (per call), `--budget-total`,
-    the run summary (`$X (reviews $Y of it)`) and the spend in `stats` and `report`, under the
-    task's tier. Neither is counted as a run (a fix round's log is `<ID>-<time>-fix<N>.json`). With
-    `--budget-total`, no fix round starts once what's spent (finished tasks plus every running
-    task's calls so far) plus the cost of the round just finished would cross the cap. `--dry-run`
-    marks a reviewed task `reviewed by <tier> (up to N fix rounds)`, and its `--budget-total`
-    estimate counts each task at `--budget` times every call it may make: its worker, for a reviewed
+  - Each review and each fix round's worker counts toward the rolling provider cap. Cost telemetry
+    remains in the run summary, `stats` and `report`. Neither is counted as a run.
+    `--dry-run` marks a reviewed task `reviewed by <tier> (up to N fix rounds)` and counts every call it may make: its worker, for a reviewed
     tier the review and two calls (a fix and a review) per fix round, one fix per verify fix round
     (`verify_rounds`), with or without a verify (a weakening veto or failed harden proof takes one
     too), with `--escalate` a second worker a tier up (counting the review if that tier is
     reviewed), and per conflict round (`conflict_rounds`) a worker plus the verify fix rounds and
-    the review (with its fix rounds) that rerun after it. It sums the `--max` costliest planned
-    tasks, so it is an upper bound whichever launch.
+    the review (with its fix rounds) that rerun after it. It sums the `--max` planned tasks with the most calls,
+    so it is an upper bound whichever launch.
   - The reviewer is a second opinion, not a security boundary: it reads text the worker wrote, so a
     worker can try to talk it into a pass. Verify is the mechanical check.
   - The done checks, verify and review touch only the task's own worktree and branch, so they run
@@ -417,7 +412,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
   stay. Fix it (or merge by hand and set it `done`), or move it back to `ready`; the next dispatch
   reuses the branches and tells the worker an earlier attempt exists. If a companion merge landed
   but a later merge failed, the note says which landed.
-  - **Diagnose.** `ergon diagnose T-NNN [--budget USD] [--timeout MIN]` asks a read-only agent why the task blocked. It runs in the task's kept worktree at `<worktrees>/<ID>`, where `task/<ID>` sits
+  - **Diagnose.** `ergon diagnose T-NNN [--budget PCT] [--timeout MIN]` asks a read-only agent why the task blocked. It runs in the task's kept worktree at `<worktrees>/<ID>`, where `task/<ID>` sits
     as the worker left it, uncommitted files included; if that worktree is gone it runs in the main
     checkout and reads the branch through `git show`/`git diff`. It is read-only the way the
     breakdown agent is (see **Breakdown**): Read, Grep and Glob, Bash under `dontAsk` for `git
@@ -512,7 +507,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
 
 From "One branch per epic" in `SKILL.md`:
 
-- **A conflict with the trunk, resolved by an agent.** `ergon finish E-00N --resolve [--budget USD]
+- **A conflict with the trunk, resolved by an agent.** `ergon finish E-00N --resolve [--budget PCT]
   [--timeout MIN]` hands the conflict to a resolver: one agent call in the epic's
   worktree (`start`'s, made if there is none) on `epic/<name>`, run outside the state lock. Its
   prompt names the trunk, the conflicted files, the trunk's commits since the fork (`git log

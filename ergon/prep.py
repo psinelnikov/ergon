@@ -3,8 +3,7 @@
 The steps are the functions T-326 made of the prep commands, plus restate (T-394): fill, grade,
 tag, quiz, restate, mock, arch and diagram, in that order. Fill goes first because it edits briefs, which makes the later
 steps' work stale. Each step's due() says what is stale by the step's own check; a step with nothing stale
-makes no call. Each call gets the per-call budget; with a total cap, no new step starts once the
-cap is spent, and each step's calls are capped at what is left of it.
+makes no call. Each call uses the rolling cap for its provider.
 
 `prep` in .ergon.toml lists the steps that run (default: all eight); leaving one out turns it off,
 and an empty list turns prep off. Each run that runs a step writes one `prepped` history row
@@ -53,10 +52,9 @@ def due():
     return {s: (list(fns[s][0]()) if s in _config.PREP else None) for s in STEPS}
 
 
-def run(model=None, budget=None, cap=None, *, allowed=None, cap_settings=()):
-    """Run each step that is on and has something stale, in order. Every call is capped at
-    `budget`; once `cap` (USD, the whole run) is spent no new step starts, and a step's calls are
-    capped at what is left. Returns {steps: {step: its run's info}, skipped: {step: why}, cost,
+def run(model=None, budget=None, cap=None, *, allowed=None):
+    """Run each step that is on and has something stale, in order. `budget` and `cap` are
+    percentage overrides of the rolling cap. Returns {steps: {step: its run's info}, skipped: {step: why}, cost,
     warnings: [..]}. A step's failure is a warning; the next step still runs."""
     medium = _runner.resolve("medium", model=model)
     fns = functions()
@@ -73,18 +71,13 @@ def run(model=None, budget=None, cap=None, *, allowed=None, cap_settings=()):
             if allowed and not allowed(route):
                 out["skipped"][s] = "waiting for the provider"
                 continue
-            left = None if cap is None else cap - out["cost"]
-            if left is not None and left <= 0:
-                out["skipped"][s] = f"the ${cap:.2f} cap is spent"
+            call_budget = min((v for v in (budget, cap) if v is not None), default=None)
+            state = _budget.cap_state(route.cli, call_budget)
+            if not state["ok"]:
+                out["skipped"][s] = _budget.cap_line(state)
                 continue
-            call_budget = left if budget is None else budget if left is None else min(budget, left)
             print(f"ergon prep: {s}", flush=True)
             try:
-                if route.cli == "codex":
-                    names = cap_settings or (("--budget-total",) if cap is not None else ())
-                    refusal = _runner.codex_budget_failure(call_budget, names)
-                    if refusal:
-                        raise SystemExit(f"ergon {s}: {refusal}")
                 step_model = medium.model if medium.cli == route.cli == "claude" else route.model
                 info = fns[s][1](step_model, call_budget)
             except SystemExit as err:  # a step's own refusal: a warning, the next step still runs
@@ -101,7 +94,7 @@ def run(model=None, budget=None, cap=None, *, allowed=None, cap_settings=()):
 
 
 def prep(args):
-    """`ergon prep [--dry-run] [--budget USD] [--budget-total USD] [--model M]`."""
+    """`ergon prep [--dry-run] [--budget PCT] [--budget-total PCT] [--model M]`."""
     if not _config.PREP:
         print("ergon prep: off (prep = [] in .ergon.toml)")
         return
@@ -121,7 +114,7 @@ def prep(args):
     if not any(plan.values()):
         print("ergon prep: nothing is stale; no call made")
         return
-    got = run(args.model, args.budget, args.budget_total, cap_settings=_budget.cap_settings(args))
+    got = run(args.model, args.budget, args.budget_total)
     print("ergon prep:")
     for s in STEPS:
         if s in got["steps"]:

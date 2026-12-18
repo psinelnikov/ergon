@@ -102,14 +102,13 @@ def policy(home, cwd, sandbox, git_dirs, *, read_only=False):
     return "\n".join(config) + "\n", hooks
 
 
-def _inspect(binary, cwd, env, args=()):
-    """Read the effective configuration and hooks without starting a model turn."""
+def _request(binary, cwd, env, requests, args=()):
+    """Read app-server data without starting a model turn."""
     requests = (
         {"id": 1, "method": "initialize", "params": {
             "clientInfo": {"name": "ergon", "version": "1"}, "capabilities": {"experimentalApi": True},
         }},
-        {"id": 2, "method": "config/read", "params": {"cwd": str(cwd)}},
-        {"id": 3, "method": "hooks/list", "params": {"cwds": [str(cwd)]}},
+        *requests,
     )
     results = []
     with subprocess.Popen([binary, *args, "app-server"], cwd=cwd, env=env, bufsize=0,
@@ -126,7 +125,7 @@ def _inspect(binary, cwd, env, args=()):
                     if b"\n" in buffer:
                         line, _, buffer = buffer.partition(b"\n")
                         reply = json.loads(line)
-                        if reply.get("id") == request["id"]:
+                        if isinstance(reply, dict) and reply.get("id") == request["id"]:
                             break
                         continue
                     if not select.select([server.stdout], [], [], left)[0]:
@@ -140,7 +139,15 @@ def _inspect(binary, cwd, env, args=()):
                 results.append(reply["result"])
         finally:
             server.kill()
-    return results[1]["config"], results[2]
+    return results[1:]
+
+
+def _inspect(binary, cwd, env, args=()):
+    config, listing = _request(binary, cwd, env, (
+        {"id": 2, "method": "config/read", "params": {"cwd": str(cwd)}},
+        {"id": 3, "method": "hooks/list", "params": {"cwds": [str(cwd)]}},
+    ), args)
+    return config["config"], listing
 
 
 def check_effort(binary, cwd, env, model, effort, effort_args):

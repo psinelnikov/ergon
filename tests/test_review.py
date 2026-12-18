@@ -42,15 +42,15 @@ class TestReview(DispatchProject):
         # T-001: its worker + 2 verify fixes = 3; T-002 (opus): worker + review + 2 verify fixes
         # (a weakening veto needs no gate command) = 4; each + 1 conflict round, which is a worker
         # and then those verify fixes and that review again (T-111): 3 + 3 and 4 + 4.
-        dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100", "--budget", "1").stdout
-        self.assertIn("estimated at most $14.00 for 2 task(s)", dry)
+        dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%").stdout
+        self.assertIn("estimated at most 14 calls for 2 task(s)", dry)
         self.assertIn("plus the review and no fix rounds for a reviewed tier, "
                       "plus up to 2 verify fix rounds (a fix each) (with or without a verify: a weakening veto or failed harden proof takes one too)", dry)
         # --escalate: T-001 may finish as opus, which is reviewed: 2 workers + review + 2 verify fixes
         # + 1 conflict round (worker + review + 2 verify fixes) = 9. T-002 (opus: 8) is already opus,
         # so nothing escalates it.
-        dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100", "--budget", "1", "--escalate").stdout
-        self.assertIn("estimated at most $17.00 for 2 task(s)", dry)
+        dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%", "--escalate").stdout
+        self.assertIn("estimated at most 17 calls for 2 task(s)", dry)
         self.assertEqual(self.calls(), [])
 
     def test_dry_run_estimate_counts_verify_fix_rounds_without_a_gate(self):
@@ -58,10 +58,10 @@ class TestReview(DispatchProject):
         (self.root / ".ergon.toml").write_text("verify_rounds = 2\nconflict_rounds = 0\n" + (self.root / ".ergon.toml").read_text())
         self.ergon("new", "task", "Plain", "--tier", "sonnet")
         stamp(self.task_file("T-001"))
-        dry = self.ergon("dispatch", "--dry-run", "--budget", "1", "--budget-total", "50").stdout
+        dry = self.ergon("dispatch", "--dry-run", "--budget", "1%", "--budget-total", "50%").stdout
         self.assertIn("up to 2 verify fix rounds", dry)
         self.assertIn("no gate command set", dry)
-        self.assertIn("estimated at most $3.00 for 1 task(s)", dry)
+        self.assertIn("estimated at most 3 calls for 1 task(s)", dry)
         self.assertIn("up to 2 verify fix rounds (a fix each)", dry)
 
     def test_review_prompt_keeps_notes_out_of_the_task_part(self):
@@ -255,20 +255,20 @@ class TestReviewRounds(DispatchProject):
         toml.write_text("remerge_rounds = 0\n" + toml.read_text())  # T-231 counts merge passes apart
         self.ergon("new", "task", "Unreviewed", "--tier", "sonnet")
         stamp(self.task_file("T-002"))
-        dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100", "--budget", "1").stdout
+        dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%").stdout
         self.assertIn(", reviewed by medium (up to 2 fix rounds)", [l for l in dry.splitlines() if "T-001" in l][0])
         self.assertNotIn("reviewed by", [l for l in dry.splitlines() if "T-002" in l][0])
         # verify = "true": T-001: worker + review + 2 x (fix + review) + 2 verify fixes = 8, and 1
         # conflict round = its worker and those 7 again = 16 calls; T-002: its worker + 2 verify
         # fixes = 3, and 1 conflict round = its worker and the 2 verify fixes again = 6.
-        self.assertIn("estimated at most $22.00 for 2 task(s) at --budget $1 per call, counting a task as its "
+        self.assertIn("estimated at most 22 calls for 2 task(s), counting a task as its "
                       "worker plus the review and up to 2 fix rounds (a fix and a review each) for a reviewed tier, "
                       "plus up to 2 verify fix rounds (a fix each) (with or without a verify: a weakening veto or failed harden proof takes one too)", dry)
-        dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100", "--budget", "1", "--max", "1").stdout
-        self.assertIn("estimated at most $16.00 for 1 task(s)", dry)  # the costliest one
+        dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%", "--max", "1").stdout
+        self.assertIn("estimated at most 16 calls for 1 task(s)", dry)  # the costliest one
         # --escalate adds a second worker a tier up: T-001 17 calls, T-002 (sonnet → opus, unreviewed) 7.
-        dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100", "--budget", "1", "--escalate").stdout
-        self.assertIn("estimated at most $24.00 for 2 task(s) at --budget $1 per call, counting a task as its "
+        dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%", "--escalate").stdout
+        self.assertIn("estimated at most 24 calls for 2 task(s), counting a task as its "
                       "worker plus a second worker if --escalate retries it a tier up, plus the review", dry)
         self.assertEqual(self.calls(), [])  # a dry run runs nothing
 
@@ -277,13 +277,13 @@ class TestReviewRounds(DispatchProject):
         # its fix rounds (and verify fix rounds) may all run again. verify_rounds = 0 keeps only the review.
         toml = self.root / ".ergon.toml"
         toml.write_text("remerge_rounds = 0\nverify_rounds = 0\nconflict_rounds = 1\n" + toml.read_text())
-        est = lambda: float(re.search(r"estimated at most \$([\d.]+)",
-                                      self.ergon("dispatch", "--dry-run", "--budget-total", "100",
-                                                 "--budget", "1").stdout)[1])
+        est = lambda: float(re.search(r"estimated at most (\d+) calls",
+                                      self.ergon("dispatch", "--dry-run", "--budget-total", "100%",
+                                                 "--budget", "1%").stdout)[1])
         # T-001 (haiku, reviewed): worker + review + 2 x (fix + review) = 6, then the conflict round's
         # worker + review + 2 x (fix + review) = 6 more: 12, where it was 7 before T-111.
         self.assertEqual(est(), 12.0)
-        dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100", "--budget", "1").stdout
+        dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%").stdout
         self.assertIn("plus up to 1 conflict round (a worker each, then the review and its fix rounds again) "
                       "if the branch conflicts", dry)
         self.ergon("new", "task", "Unreviewed", "--tier", "sonnet")
@@ -294,7 +294,7 @@ class TestReviewRounds(DispatchProject):
         toml.write_text(toml.read_text().replace("verify_rounds = 0", "verify_rounds = 2", 1))
         self.assertEqual(est(), 22.0)
         self.assertIn("(a worker each, then the verify fix rounds and the review and its fix rounds again)",
-                      self.ergon("dispatch", "--dry-run", "--budget-total", "100", "--budget", "1").stdout)
+                      self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%").stdout)
         self.assertEqual(self.calls(), [])
 
     def test_dry_run_estimate_counts_the_review_that_reruns_after_a_remerge_pass(self):
@@ -302,8 +302,8 @@ class TestReviewRounds(DispatchProject):
         # rounds restart at zero, so each pass may rerun the review and its fix rounds.
         toml = self.root / ".ergon.toml"
         toml.write_text("verify_rounds = 0\nconflict_rounds = 0\nremerge_rounds = 2\n" + toml.read_text())
-        dry = lambda: self.ergon("dispatch", "--dry-run", "--budget-total", "100", "--budget", "1").stdout
-        est = lambda: float(re.search(r"estimated at most \$([\d.]+)", dry())[1])
+        dry = lambda: self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%").stdout
+        est = lambda: float(re.search(r"estimated at most (\d+) calls", dry())[1])
         # T-001 (haiku, reviewed): worker + review + 2 x (fix + review) = 6, plus 2 passes x 5 = 16.
         self.assertEqual(est(), 16.0)
         self.assertIn("up to 2 merge passes (the review and its fix rounds each, if the merge goes red; "
@@ -388,20 +388,20 @@ class TestReviewRounds(DispatchProject):
 
     @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_budget_cap_stops_the_loop(self):
-        # A round costs $0.03 (worker $0.01, review $0.02). After round 2: $0.06 spent, and a
-        # third round would take it to $0.09, past $0.07.
+        # A round uses three measured points. The cap stops the next round after two rounds.
         self.env["FAKE_REVIEWS"] = "REPRO: false\nREVIEW: fail — gap"
-        out = self.ergon("dispatch", "--budget-total", "0.07").stdout
+        self.env["FAKE_WINDOW_STEP"] = "0.01"
+        out = self.ergon("dispatch", "--budget-total", "6%").stdout
         self.assertEqual(self.status("T-001"), "blocked", out)
         self.assertEqual([c["agent"] for c in self.calls()], ["EASY", "REVIEW"] * 2)
-        self.assertIn("(round 2, after 1 fix round(s)); no fix round 2: $0.06 spent and a round costs about "
-                      "$0.03, past the $0.07 cap", self.task_file("T-001").read_text())
+        self.assertIn("(round 2, after 1 fix round(s)); no fix round 2: budget_cap 6%", self.task_file("T-001").read_text())
         self.setUp()
         self.env["FAKE_REVIEWS"] = "REPRO: false\nREVIEW: fail — gap"
-        out = self.ergon("dispatch", "--budget-total", "0.05").stdout
+        self.env["FAKE_WINDOW_STEP"] = "0.01"
+        out = self.ergon("dispatch", "--budget-total", "3%").stdout
         self.assertEqual([c["agent"] for c in self.calls()], ["EASY", "REVIEW"])
         self.assertIn("gap (review log", self.task_file("T-001").read_text())
-        self.assertIn("; no fix round 1: $0.03 spent", self.task_file("T-001").read_text())
+        self.assertIn("; no fix round 1: budget_cap 3%", self.task_file("T-001").read_text())
 
     @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_relocated_config_dir_is_read(self):

@@ -1,18 +1,8 @@
-"""What a dispatch run costs as a share of the plan's 5-hour limit.
+"""Claude usage window readings and provider limit recovery.
 
-Claude Code reports a subscription's 5-hour window on the stream-json `rate_limit_event`
-message: its utilization (0..1, in steps of 0.01) and when it resets. It comes once per
-session, from response headers, so it can't be read per task: workers run side by side and
-share the window. Instead dispatch reads it before launching and after the last worker ends,
-with one tiny haiku call each (probe()), and records the pair with the run's cost as a `window`
-history row. Every measurement in the same window gives a rate, percentage points per dollar
-of the cost `claude -p` reports; rate() pools the recent ones (sum of points over sum of dollars),
-so whole-percent steps and small runs average out. A task's share is then its cost times the
-rate. The window also counts anything else using the plan meanwhile (an interactive session),
-so the rate is an upper bound, never an exact split.
-
-On an API key there is no window: probe() returns None and nothing is shown. `limit_probe =
-false` in .ergon.toml turns the probes off.
+The runner reads the subscription windows before and after each call.
+The probe uses a small internal dollar limit. It reports no window on an API key.
+Historical window rows remain readable for reports that estimate past costs as window shares.
 """
 import re
 import time
@@ -37,23 +27,23 @@ def parse(out):
     return _runner.window(out)
 
 
-def _probe_out(always=False):
+def _probe_out(always=False, timeout=PROBE_TIMEOUT):
     """The probe call's stream-json output, or None: probes off (unless `always`), `claude` failed
     or timed out. Never raises."""
     try:
         if not always and not enabled():
             return None
-        return _runner.probe("haiku", PROBE_BUDGET, PROBE_TIMEOUT)
+        return _runner.probe("haiku", PROBE_BUDGET, timeout)
     except _config.NotConfigured:
         raise
     except Exception:  # noqa: BLE001 - a probe is a nicety, never a reason to stop
         return None
 
 
-def probe():
+def probe(timeout=PROBE_TIMEOUT):
     """Read the 5-hour window with one minimal haiku call (about $0.003), or None: no
     subscription window, `claude` failed, a second Ctrl-C, or probes are off. Never raises."""
-    out = _probe_out()
+    out = _probe_out(timeout=timeout)
     return parse(out) if out is not None else None
 
 
@@ -70,21 +60,6 @@ def active(now=None):
     return {"limited": s} if s else {"free": True}
 
 
-def measure(before, after, cost):
-    """Record the run's `window` row and return it (None without both readings). `cost`: what
-    the run's workers and reviewers cost; the probes' own cost is added. `same` is false when
-    the window reset in between, and such a row gives no rate."""
-    if not (before and after):
-        return None
-    same = before.get("resets_at") == after.get("resets_at") and after["utilization"] >= before["utilization"]
-    row = {"before": before["utilization"], "after": after["utilization"], "resets_at": after.get("resets_at"),
-           "cost": round(cost + before.get("cost", 0) + after.get("cost", 0), 6), "same": same}
-    wb, wa = before.get("seven_day"), after.get("seven_day")
-    if wb and wa:  # the weekly window too, the same way: rate(window="7d") pools these
-        row.update(week_before=wb["utilization"], week_after=wa["utilization"], week_resets_at=wa.get("resets_at"),
-                   week_same=wb.get("resets_at") == wa.get("resets_at") and wa["utilization"] >= wb["utilization"])
-    _history.record("window", **row)
-    return row
 
 
 def rate(rows=None, window="5h"):

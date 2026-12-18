@@ -189,7 +189,7 @@ def unit_revive(args):
 # invocation a custom run, which goes in the foreground rather than through the login service.
 _RUN_SHAPING = {"tier": None, "epic": None, "ids": None, "max": None, "jobs": None,
                 "permission_mode": "auto", "timeout": 60, "budget": None, "budget_total": None,
-                "budget_pct": 100, "watch": False, "interval": None, "escalate": False,
+                "budget_pct": None, "watch": False, "interval": None, "escalate": False,
                 "until_done": 0, "dry_run": False}
 
 

@@ -60,7 +60,7 @@ and warns about a missing target, an unused link and a direct use that the links
 that `check` can't confirm counts as a link to the whole component, so a stale map lists more users.
 
 A task's `concepts:` lists component ids. `ergon tag [ID|E-ID ...] [--all] [--model sonnet]
-[--budget USD] [--dry-run]` writes it: one agent call with no tools per batch of up to 10 tasks
+[--budget PCT] [--dry-run]` writes it: one agent call with no tools per batch of up to 10 tasks
 picks from the map's ids, and any other id in the reply is dropped. A `tagged:` stamp (day and
 brief-hash prefix, like `graded:`) makes the tags stale once the brief changes or once they name a
 component the map no longer has. With no IDs, `tag` retags only stale tasks (any status but dropped,

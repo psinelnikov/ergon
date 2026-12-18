@@ -2112,7 +2112,7 @@ class TestAutoApprove(DispatchProject):
         self.env.update(FAKE_FOUND="A — a\nTOUCHES: a.py\nDONE WHEN: ok\nCATEGORY: bugfix")
         out = self.ergon("dispatch").stdout
         self.assertEqual([self.status(t) for t in ("T-001", "T-002", "T-003", "T-004")], ["done"] * 4, out)
-        self.assertIn("spend is uncapped", out)
+        self.assertIn("budget_cap 20%", out)
         self.assertIn("4/4 done", out)
         self.assertNotIn("capped  ", out)
         self.assertIn("mode       drain", self.ergon("dispatch", "--dry-run").stdout)
@@ -2121,9 +2121,10 @@ class TestAutoApprove(DispatchProject):
         self.ergon("new", "task", "Source", "--tier", "sonnet")
         stamp(self.task_file("T-001"))
         self.env.update(FAKE_FOUND="A — a\nTOUCHES: a.py\nDONE WHEN: ok\nCATEGORY: bugfix")
-        out = self.ergon("dispatch", "--budget-total", "0.01").stdout
+        self.env["FAKE_WINDOW_STEP"] = "0.01"
+        out = self.ergon("dispatch", "--budget-total", "1%").stdout
         self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "ready"], out)
-        self.assertIn("budget cap", out)
+        self.assertIn("budget_cap", out)
         self.assertNotIn("spend is uncapped", out)
 
     def test_capped_tasks_are_named_once(self):
@@ -2189,14 +2190,15 @@ class TestAutoApprove(DispatchProject):
         self.ergon("new", "task", "Source", "--tier", "sonnet")
         stamp(self.task_file("T-001"))
         self.env.update(FAKE_FOUND="A — a\nTOUCHES: a.py\nDONE WHEN: ok\nCATEGORY: bugfix")
-        out = self.ergon("dispatch", "--max", "1", "--budget-total", "0.01", "--budget-pct", "100").stdout
+        self.env["FAKE_WINDOW_STEP"] = "0.01"
+        out = self.ergon("dispatch", "--max", "1", "--budget-total", "1%").stdout
         self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "ready"], out)
-        self.assertIn("budget cap", out)
+        self.assertIn("budget_cap", out)
 
     def test_dry_run_and_proposed_group(self):
         self.ergon("new", "task", "Source", "--tier", "sonnet")
         stamp(self.task_file("T-001"))
-        out = self.ergon("dispatch", "--dry-run", "--max", "6", "--budget", "1", "--budget-total", "5").stdout
+        out = self.ergon("dispatch", "--dry-run", "--max", "6", "--budget", "1%", "--budget-total", "5%").stdout
         self.assertIn("auto-approved follow-ups", out)
         self.assertIn("up to 10 (follow_ups), depth 3 (follow_up_depth)", out)
         self.assertIn("not counting auto-approved follow-ups", out)

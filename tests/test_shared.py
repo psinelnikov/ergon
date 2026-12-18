@@ -814,7 +814,7 @@ class TestDispatchClaims(Shared):
 
     def test_watch_picks_up_a_teammates_approval_after_a_sync(self):
         self.start()
-        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--budget-total", "5",
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--budget-total", "5%",
                               "--interval", "0.5", "--max", "1"], cwd=self.a, env=self.env_a,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
@@ -1025,7 +1025,8 @@ class TestDispatchClaims(Shared):
         seen = Path(self.tmp.name) / "diagnose.jsonl"
         env = dict(self.env_a, FAKE_RESULT="RESULT: blocked — the test db is down", FAKE_DIAGNOSE_SEEN=str(seen),
                    FAKE_DIAGNOSE="DIAGNOSIS: the test db was down\nNEXT: replan — a human picks a db")
-        self.ergon(self.a, "dispatch", "--budget-total", "0.01", env=env)  # the worker's $0.01 holds the diagnosis
+        env.update(FAKE_WINDOW_STEP="0.01", FAKE_WINDOW_COUNT=str(Path(self.tmp.name) / "window-count"))
+        self.ergon(self.a, "dispatch", "--budget-total", "1%", env=env)  # the worker's $0.01 holds the diagnosis
         self.assertEqual(self.status(self.a, "T-001"), "blocked")
         self.assertFalse(seen.exists())
         path = self.task(self.a, "T-001").relative_to(self.a / "tasks").as_posix()
@@ -1080,7 +1081,8 @@ class TestDispatchClaims(Shared):
         self.start()
         self.ergon(self.a, "approve", "T-001", inp="y\n")
         env = dict(self.env_a, FAKE_RESULT="RESULT: blocked — the trunk is red")
-        self.ergon(self.a, "dispatch", "--budget-total", "0.01", env=env)  # the cap holds any diagnosis
+        env.update(FAKE_WINDOW_STEP="0.01", FAKE_WINDOW_COUNT=str(Path(self.tmp.name) / "window-count"))
+        self.ergon(self.a, "dispatch", "--budget-total", "1%", env=env)  # the cap holds any diagnosis
         self.assertEqual(self.status(self.a, "T-001"), "blocked")
         history = self.a / "tasks" / "runs" / "history.jsonl"
         rows = lambda p, event: [r for r in map(json.loads, p.read_text().splitlines()) if r["event"] == event]
@@ -1127,7 +1129,8 @@ class TestDispatchClaims(Shared):
         self.start()
         self.ergon(self.a, "approve", "T-001", inp="y\n")
         env = dict(self.env_a, FAKE_RESULT="RESULT: blocked — the trunk is red")
-        self.ergon(self.a, "dispatch", "--budget-total", "0.01", env=env)  # the cap holds any diagnosis
+        env.update(FAKE_WINDOW_STEP="0.01", FAKE_WINDOW_COUNT=str(Path(self.tmp.name) / "window-count"))
+        self.ergon(self.a, "dispatch", "--budget-total", "1%", env=env)  # the cap holds any diagnosis
         self.assertEqual(self.status(self.a, "T-001"), "blocked")
         history = self.a / "tasks" / "runs" / "history.jsonl"
         rows = lambda p, event: [r for r in map(json.loads, p.read_text().splitlines()) if r["event"] == event]
@@ -2651,7 +2654,7 @@ class TestFollowUpsDefault(DispatchProject):
     switch to signing; a bugfix, refactor or chore never gets it, nor `new task --no-follow-ups`."""
     config = '''
         follow_ups_default = ["chore", "bugfix"]
-        limit_probe = false''' + DispatchProject.config
+        ''' + DispatchProject.config
     LINE = "\nfollow_ups: [chore, bugfix]\n"
 
     def text(self, tid):
@@ -2661,8 +2664,9 @@ class TestFollowUpsDefault(DispatchProject):
         """`name` on PATH ahead of the fake claude, running `script`; env added to self.env."""
         d = Path(self.tmp.name) / f"bin-{name}"
         d.mkdir()
-        (d / name).write_text(script.replace("#!PYTHON", f"#!{sys.executable}")
-                              .replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+        from test_ergon import fake_claude
+        script = script.replace("#!PYTHON", f"#!{sys.executable}").replace("#!/usr/bin/env python3", f"#!{sys.executable}")
+        (d / name).write_text(fake_claude(script) if name == "claude" else script)
         (d / name).chmod(0o755)
         self.env.update(PATH=f"{d}:{self.env['PATH']}", **env)
 

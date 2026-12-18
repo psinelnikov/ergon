@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import Project, approve_epic, clean_env, stamp  # noqa: E402
+from test_ergon import fake_claude, Project, approve_epic, clean_env, stamp  # noqa: E402
 
 FAKE_FILL_CLAUDE = r'''#!PYTHON
 """Stands in for `claude -p` under `ergon fill`: replies with $FILL_REPLY (a JSON object for the
@@ -32,7 +32,7 @@ print(json.dumps({"type": "result", "is_error": False, "total_cost_usd": 0.05, "
 def fill_bin(tmp):
     bindir = Path(tmp) / "bin"
     bindir.mkdir()
-    (bindir / "claude").write_text(FAKE_FILL_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+    (bindir / "claude").write_text(fake_claude(FAKE_FILL_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}")))
     (bindir / "claude").chmod(0o755)
     return f"{bindir}:{os.environ['PATH']}"
 

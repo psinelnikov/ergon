@@ -292,7 +292,9 @@ class TestCommand(Project):
         tasks, items = self.items()
         from ergon import runner
         with mock.patch.object(runner.shutil, "which", return_value="/bin/claude"), \
-                mock.patch.object(runner.subprocess, "run", fake_run):
+                mock.patch.object(runner.subprocess, "run", fake_run), \
+                mock.patch.object(runner, "usage_windows", return_value={
+                    "5h": {"used": 10, "reset": 2000000000}, "7d": {"used": 10, "reset": 2000000000}}):
             D.diagram_item(items["T-001"], tasks)
         [(cmd, cwd)] = seen
         self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Grep,Glob")

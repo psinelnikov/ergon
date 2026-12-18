@@ -135,6 +135,33 @@ def _reply(result):
     return final
 
 
+def rate_limits(binary=None, env=None):
+    """Read the signed-in account's current windows without a model turn."""
+    from . import codex_worker
+
+    binary = binary or shutil.which("codex")
+    if env is None:
+        env = {key: os.environ[key] for key in ("PATH", "HOME", "CODEX_HOME", "TMPDIR", "LANG")
+               if key in os.environ}
+    if not binary or any(env.get(k) for k in ("OPENAI_API_KEY", "CODEX_API_KEY")):
+        return None
+    try:
+        with tempfile.TemporaryDirectory() as cwd:
+            opts = dict(cwd=cwd, env=env, capture_output=True, text=True, timeout=5)
+            version = subprocess.run([binary, "--version"], **opts)
+            if version.returncode or version.stdout.strip() != VERSION:
+                return None
+            login = subprocess.run([binary, "login", "status"], **opts)
+            if login.returncode or (login.stdout + login.stderr).strip() != "Logged in using ChatGPT":
+                return None
+            reply, = codex_worker._request(binary, cwd, env, (
+                {"id": 2, "method": "account/rateLimits/read"},
+            ))
+            return reply.get("rateLimits") if isinstance(reply, dict) else None
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, codex_worker.PolicyError):
+        return None
+
+
 def text(prompt, model, timeout):
     """Run a single text-only turn with the settings verified in T-750."""
     if model != MODEL:

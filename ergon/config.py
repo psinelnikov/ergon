@@ -86,16 +86,10 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 #                               # next step replaces the human task a worker's RESULT: blocked files; false: neither
 # prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram"]  # the steps `ergon prep` runs, in this order,
 #                               # each only when something is stale; leave one out to turn it off, [] turns prep off
-# limit_probe = true            # read the plan's 5-hour window before and after each dispatch (two
-#                               # tiny haiku calls) to show each task's cost as a % of the limit
-# budget_cap = 20               # what dispatch may spend on claude -p calls, counted from the history so a
-#                               # restart doesn't reset it: USD over the last 24 hours (rolling), or
-#                               # "20%" = 20 points of the plan's 5-hour window over the last 5 hours,
-#                               # "20%/7d" = 20 points of the weekly window over the last 7 days (a
-#                               # subscription only: an API key has no window, and a % cap is refused).
-#                               # No launch or job starts once it would cross it; --watch runs on it alone
-# budget_call = 2               # USD per claude -p call under --watch when --budget isn't given (without
-#                               # either, each call is capped at what's left of the cap)
+# limit_probe = true            # required for Claude's usage window readings
+# budget_cap = "20%"            # rolling points of each provider window, from history (default 20%)
+#                               # Each call reserves the remaining points. Calls can exceed the cap.
+# budget_call = "20%"           # legacy alias for the rolling cap; explicit percentages only
 # follow_up_depth = 3           # a worker's FOUND follow-up that is a bugfix, refactor or chore, not
 #                               # tier human, with touches: none under [[protect]], goes straight to
 #                               # ready, approved by inheritance from the task that found it, up to
@@ -138,11 +132,11 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 #                               # runtime goes red, or the worker gets a fix round (a task's `prove: no` opts out)
 # prove_tiers = ["medium", "hard"]   # worker tiers whose branches get that proof (default: every worker tier)
 
-# What `ergon dispatch --standing` runs with, in place of command-line options. It also needs budget_cap.
+# What `ergon dispatch --standing` runs with, in place of command-line options.
 # [standing]
 # jobs = 3                      # tasks worked at once
 # interval = 30                 # seconds between scans
-# budget = 2                    # USD per claude -p call (default: budget_call)
+# budget = "20%"                # rolling cap for standing calls (default: budget_cap)
 # restarts = 5                  # crashes in a row after which it stays stopped (0: never restart)
 # backoff = 10                  # seconds before the first restart, doubling each time
 
@@ -239,12 +233,10 @@ TWO_PERSON = []  # [[two_person]] rules: {tiers, touches}; shared mode only
 FOLLOW_UP_DEPTH = 3  # follow_up_depth: see tasks.decide_inheritance
 FOLLOW_UPS = 10  # follow_ups: auto-approved follow-ups one dispatch run works
 FOLLOW_UPS_DEFAULT = []  # follow_ups_default: the `follow_ups:` a new feature task is filed with (T-498)
-BUDGET_CAP = None  # budget_cap, as budget_cap() reads it: dispatch's spend cap across runs (T-329)
-BUDGET_CALL = None  # budget_call: USD per claude -p call under --watch when --budget isn't given
+BUDGET_CAP = 20.0  # percentage points of each provider window
+BUDGET_CALL = None  # legacy spelling for the rolling cap
+BUDGET_ERROR = None  # migration error; spending calls refuse until the setting is fixed
 STANDING = None  # [standing], as standing() reads it: what `ergon dispatch --standing` runs with (T-332)
-# The span of history a budget_cap counts, by its window: a USD cap counts the last 24 hours, a %
-# cap the span of the plan window it is a share of. Rolling, so no edge refills it all at once.
-CAP_SPANS = {"24h": 24 * 3600, "5h": 5 * 3600, "7d": 7 * 24 * 3600}
 
 
 def signed():
@@ -462,47 +454,34 @@ def tier_settings(tables):
     return settings
 
 
-def budget_cap(v):
-    """budget_cap's value read: None (unset), or {"amount", "unit": "usd" | "pct", "window": "24h" |
-    "5h" | "7d", "text"}. A number is USD over a rolling 24 hours: the only spelling an API key can
-    honour. "N%" (or "N%/5h") is N points of the plan's 5-hour window, "N%/7d" N points of the
-    weekly one, each over that window's span. Anything else, or an amount of 0 or less (or a %
-    above 100), raises NotConfigured."""
+def budget_cap(v, name="budget_cap"):
+    """Read explicit percentage points. Old dollar amounts need an explicit migration."""
     if v is None:
-        return None
-    bad = NotConfigured(f'{CONFIG_FILE}: budget_cap is USD (a number, like 20), or a share of the plan\'s '
-                        f'window: "20%" (the 5-hour one) or "20%/7d" (the weekly one)')
-    if isinstance(v, bool):
+        return 20.0
+    bad = NotConfigured(f'{CONFIG_FILE}: {name} needs an explicit percentage, like "20%", for each provider window')
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*%\s*", v) if isinstance(v, str) else None
+    if not m or not 1 <= float(m[1]) <= 100:
         raise bad
-    if isinstance(v, (int, float)):
-        if v <= 0:
-            raise bad
-        return {"amount": float(v), "unit": "usd", "window": "24h", "text": f"${float(v):.2f}"}
-    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*%\s*(?:/\s*(5h|7d))?\s*", v) if isinstance(v, str) else None
-    if not m or not 0 < float(m[1]) <= 100:
-        raise bad
-    return {"amount": float(m[1]), "unit": "pct", "window": m[2] or "5h", "text": f"{float(m[1]):g}%"
-            + ("/7d" if m[2] == "7d" else "")}
+    return float(m[1])
 
 
 def standing(v):
     """[standing] read, defaults filled in: {"jobs", "interval", "budget", "restarts", "backoff"}.
-    jobs and interval are what `dispatch --jobs/--interval` take; budget is USD per claude -p call
-    (None: budget_call, as under --watch). restarts is how many crashes in a row the standing
+    jobs and interval are what `dispatch --jobs/--interval` take; budget is a rolling percentage.
+    restarts is how many crashes in a row the standing
     dispatch restarts its loop after (0: none), backoff the seconds before the first restart (each
     next one waits twice as long). Anything else raises NotConfigured."""
     v = {} if v is None else v
     num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
     bad = NotConfigured(f"{CONFIG_FILE}: [standing] takes jobs (a whole number, 1 or more), interval and backoff "
-                        f"(seconds above 0), budget (USD per call, above 0) and restarts (a whole number, 0 or more)")
+                        f"(seconds above 0), budget (percentage) and restarts (a whole number, 0 or more)")
     if not isinstance(v, dict) or any(k not in ("jobs", "interval", "budget", "restarts", "backoff") for k in v):
         raise bad
     out = {"jobs": v.get("jobs", 3), "interval": v.get("interval", 30), "budget": v.get("budget"),
            "restarts": v.get("restarts", 5), "backoff": v.get("backoff", 10)}
     if (not num(out["jobs"]) or out["jobs"] != int(out["jobs"]) or out["jobs"] < 1
             or not num(out["restarts"]) or out["restarts"] != int(out["restarts"]) or out["restarts"] < 0
-            or not num(out["interval"]) or out["interval"] <= 0 or not num(out["backoff"]) or out["backoff"] <= 0
-            or (out["budget"] is not None and (not num(out["budget"]) or out["budget"] <= 0))):
+            or not num(out["interval"]) or out["interval"] <= 0 or not num(out["backoff"]) or out["backoff"] <= 0):
         raise bad
     out["jobs"], out["restarts"] = int(out["jobs"]), int(out["restarts"])
     return out
@@ -650,7 +629,7 @@ def configure(start=None, need_config=True, pin=False):
     global REPO, HOME, CFG, TIER_SETTINGS, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENT_DIRS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, STATE_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
-        FOLLOW_UP_DEPTH, FOLLOW_UPS, FOLLOW_UPS_DEFAULT, BUDGET_CAP, BUDGET_CALL, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
+        FOLLOW_UP_DEPTH, FOLLOW_UPS, FOLLOW_UPS_DEFAULT, BUDGET_CAP, BUDGET_CALL, BUDGET_ERROR, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
     start = Path(start or os.getcwd()).resolve()
     REPO, HOME = git_toplevels(start)
     if pin:
@@ -791,12 +770,19 @@ def configure(start=None, need_config=True, pin=False):
     PREP = CFG.get("prep", list(PREP_STEPS))  # the steps `ergon prep` runs (T-327); [] turns it off
     if not isinstance(PREP, list) or any(x not in PREP_STEPS for x in PREP):
         raise NotConfigured(f"{CONFIG_FILE}: prep is a list of steps from {list(PREP_STEPS)}")
-    BUDGET_CAP = budget_cap(CFG.get("budget_cap"))  # dispatch's spend cap across runs (T-329)
-    BUDGET_CALL = CFG.get("budget_call")
-    if BUDGET_CALL is not None and (isinstance(BUDGET_CALL, bool) or not isinstance(BUDGET_CALL, (int, float))
-                                    or BUDGET_CALL <= 0):
-        raise NotConfigured(f"{CONFIG_FILE}: budget_call is USD per call, a number above 0")
-    STANDING = standing(CFG.get("standing"))  # `ergon dispatch --standing`'s jobs, interval, budget (T-332)
+    BUDGET_ERROR = None
+    STANDING = standing(CFG.get("standing"))
+    try:
+        if STANDING["budget"] is not None:
+            STANDING["budget"] = budget_cap(STANDING["budget"], "[standing].budget")
+        BUDGET_CAP = budget_cap(CFG.get("budget_cap"))
+        BUDGET_CALL = budget_cap(CFG["budget_call"], "budget_call") if "budget_call" in CFG else None
+        if BUDGET_CALL is not None:
+            BUDGET_CAP = min(BUDGET_CAP, BUDGET_CALL) if "budget_cap" in CFG else BUDGET_CALL
+    except NotConfigured as err:
+        BUDGET_ERROR = str(err)
+        BUDGET_CAP, BUDGET_CALL = 0.0, None
+        STANDING["budget"] = None
     COMPANIONS = []
     for c in CFG.get("companion") or []:
         if not c.get("path"):

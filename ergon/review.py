@@ -247,15 +247,14 @@ def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, fou
         reason = str(err) if isinstance(err, SnapshotError) else "the complete review snapshot could not be read"
         log.write_text(json.dumps({"error": reason}))
         return fail(reason)
-    caps = _budget.cap_settings(args)
     if snapshot:
-        result = _runner.helper(prompt, route, None, args.timeout * 60, cap_settings=caps)
+        result = _runner.helper(prompt, route, _budget.call_budget(args), args.timeout * 60)
         log.write_text(json.dumps({"error": result.failure} if result.failure else {"result": result.text}))
     else:
         result = _runner.agent("reviewer", prompt, wt, args.timeout * 60, log, name="task-review",
                                agents={"task-review": dict(agent, model=route.model)},
                                permission=args.permission_mode, settings=settings,
-                               budget=_budget.call_budget(args), route=route, cap_settings=caps)
+                               budget=_budget.call_budget(args), route=route)
     if result.killed or result.invalid:
         return fail(result.failure)
     cost = result.cost or 0

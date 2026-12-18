@@ -40,48 +40,6 @@ class TestLimits(DispatchProject):
         self.assertAlmostEqual(per, 12 / 2.5)  # (10 + 2) points over $2.50; the reset run gives no rate
         self.assertEqual(n, 2)
 
-    def test_dispatch_prints_each_tasks_share_of_the_window(self):
-        for n in "AB":
-            self.ergon("new", "task", f"Job {n}", "--tier", "sonnet")
-            stamp(self.task_file("T-001" if n == "A" else "T-002"))
-        self.env.update(FAKE_FIVE_HOUR="0.10|0.14", FAKE_PROBES=str(Path(self.tmp.name) / "probes"))
-        out = self.ergon("dispatch").stdout
-        self.assertIn("5-hour limit: 10% → 14% over this run (+4 points", out)
-        self.assertIn("200.0% per $ (measured over 1 run)", out)  # 4 points over 2 x $0.01
-        self.assertRegex(out, r"T-001  done\s+\$0\.01  ≈   2\.0% of the 5-hour limit  Job A")
-        rows = [r for r in history(self.root) if r["event"] == "window"]
-        self.assertEqual([(r["before"], r["after"], r["cost"], r["same"]) for r in rows], [(0.10, 0.14, 0.02, True)])
-        self.assertEqual((Path(self.tmp.name) / "probes").read_text(), "pp")  # one before, one after
-        stats = self.ergon("stats").stdout
-        self.assertIn("5h%", stats)
-        self.assertRegex(stats, r"medium .* 4\.0%\s+2\.0%")
-
-    def test_a_reset_window_gives_no_rate(self):
-        self.ergon("new", "task", "Job", "--tier", "sonnet")
-        stamp(self.task_file("T-001"))
-        self.env.update(FAKE_FIVE_HOUR="0.90|0.02", FAKE_RESETS_1="1794953400",
-                        FAKE_PROBES=str(Path(self.tmp.name) / "probes"))
-        out = self.ergon("dispatch").stdout
-        self.assertIn("the window reset during the run", out)
-        self.assertNotIn("per $", out)
-
-    def test_no_window_or_probes_off_prints_nothing(self):
-        self.ergon("new", "task", "Job", "--tier", "sonnet")
-        stamp(self.task_file("T-001"))
-        probes = Path(self.tmp.name) / "probes"
-        self.env.update(FAKE_PROBES=str(probes))
-        out = self.ergon("dispatch").stdout  # no FAKE_FIVE_HOUR: an API key
-        self.assertNotIn("5-hour", out)
-        self.assertEqual(probes.read_text(), "p")  # no window before, so no probe after
-        cfg = self.root / ".ergon.toml"  # top level: appended, it would land in [[companion]]
-        cfg.write_text("limit_probe = false\n" + cfg.read_text())
-        self.ergon("new", "task", "Job 2", "--tier", "sonnet")
-        stamp(self.task_file("T-002"))
-        self.env.update(FAKE_FIVE_HOUR="0.10|0.14")
-        out = self.ergon("dispatch").stdout
-        self.assertEqual(self.status("T-002"), "done", out)
-        self.assertNotIn("5-hour", out)
-        self.assertEqual(probes.read_text(), "p")
 
 
 class TestBudgetCap(DispatchProject):
@@ -115,18 +73,16 @@ class TestBudgetCap(DispatchProject):
 
     def test_budget_cap_reads(self):
         from ergon import config as C
-        self.assertEqual(C.budget_cap(20), {"amount": 20.0, "unit": "usd", "window": "24h", "text": "$20.00"})
-        self.assertEqual(C.budget_cap("20%")["window"], "5h")
-        self.assertEqual(C.budget_cap("12.5% / 5h")["amount"], 12.5)
-        self.assertEqual((C.budget_cap("20%/7d")["unit"], C.budget_cap("20%/7d")["window"]), ("pct", "7d"))
-        self.assertIsNone(C.budget_cap(None))
-        for bad in (0, -1, True, "20", "$20", "120%", "0%", "20%/1d", "abc"):
+        self.assertEqual(C.budget_cap("20%"), 20)
+        self.assertEqual(C.budget_cap("12.5%"), 12.5)
+        self.assertEqual(C.budget_cap(None), 20)
+        for bad in (20, 0, -1, True, "20", "$20", "120%", "0%", "20%/7d", "abc"):
             with self.assertRaises(C.NotConfigured, msg=bad):
                 C.budget_cap(bad)
         self.cfg('budget_cap = "lots"')
         r = self.ergon("dispatch", "--dry-run", check=False)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("budget_cap is USD", r.stdout + r.stderr)
+        self.assertIn("explicit percentage", r.stdout + r.stderr)
 
     def test_spend_counts_dispatchs_calls_once(self):
         from ergon import history as H
@@ -140,285 +96,107 @@ class TestBudgetCap(DispatchProject):
         since = H.epoch("2026-11-30T10:00:00+00:00")
         self.assertEqual(sum(c for _, c in H.spend(rows, since)), 7.0)
 
-    def test_a_restarted_dispatch_launches_nothing_past_the_cap(self):
-        self.cfg("budget_cap = 1")
-        self.tasks(3)
-        # what an earlier dispatch spent, an hour or two ago, before it crashed
-        self.rows((1, "worker_end", {"cost": 0.6}), (1.5, "review", {"cost": 0.35}),
-                  (2, "learned", {"by": "learn", "cost": 5.0}),  # `ergon learn` by hand: not dispatch's
-                  (30, "worker_end", {"cost": 9.0}))  # out of the 24 hours
-        dry = self.ergon("dispatch", "--dry-run", "--budget", "0.1").stdout
-        self.assertIn("budget_cap $1.00 (no % figure: no measured rate of the 5-hour window yet), counted over "
-                      "the last 24 hours (rolling, from the history): spent $0.95, left $0.05; nothing launches "
-                      "until about ", dry)
-        out = self.ergon("dispatch", "--budget", "0.1").stdout  # $0.05 left: one call's $0.10 could cross it
-        self.assertEqual(self.statuses(3), ["ready"] * 3, out)
-        self.assertIn("capped   budget_cap $1.00", out)
-        self.assertIn("Not launched: T-001, T-002, T-003", out)
-        self.assertNotIn("dispatched", [r["event"] for r in history(self.root)])
-        # no --budget: it launches while anything is left; each worker costs $0.01
-        self.rows((1, "worker_end", {"cost": 0.035}))  # $0.985 spent
-        out = self.ergon("dispatch", "--jobs", "1").stdout
-        self.assertEqual(self.statuses(3), ["done", "done", "ready"], out)  # $0.995, then $1.005: stop
-        self.assertIn("spent $1.00, left $0.00", out)
-
-    def test_reaching_the_cap_is_in_the_status_file(self):  # T-330
-        self.cfg("budget_cap = 1")
-        self.tasks(1)
-        self.rows((23.99, "worker_end", {"cost": 0.99}))  # frees in about 36 seconds
-        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2",
-                              "--budget", "0.1"], cwd=self.root, env=self.env, text=True,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        try:
-            rec = wait_dispatch_json(self.root, lambda r: r["state"] == "paused", p)
-        finally:
-            p.send_signal(signal.SIGINT)
-        out = p.communicate(timeout=30)[0]
-        self.assertEqual(rec["why"], "cap", out)
-        self.assertAlmostEqual(rec["until"], time.time() + 36, delta=15)
-        self.assertAlmostEqual(rec["cap_left"], 0.01)
-        self.ergon("dispatch", "--budget", "0.1")
-        rec = dispatch_json(self.root)
-        self.assertEqual((rec["state"], rec["why"]), ("stopped", "cap"))
-
-    def test_old_spend_leaves_the_span(self):
-        self.cfg("budget_cap = 1")
-        self.rows((23.99, "worker_end", {"cost": 0.99}))
-        from ergon import budget as D, config as C
-        C.configure(self.root)
-        st = D.cap_state(need=0.1)
-        self.assertFalse(st["ok"])
-        self.assertAlmostEqual(st["frees"], time.time() + 36, delta=10)  # when that row is 24 hours old
-        self.assertTrue(D.cap_state(need=0.1, now=time.time() + 60)["ok"])
-
-    def test_running_calls_hold_their_limits(self):
-        """T-509: jobs 3, cap 100, 95 spent: the three calls running at once get $5 between them,
-        not $5 (with a per-call budget) or $100 (without) each. A call's cost reaches the history
-        only as it ends, so meanwhile its limit counts as held."""
-        import argparse
-        import threading
-        from ergon import budget as D, config as C
-        self.cfg("budget_cap = 100")
-        self.rows((1, "worker_end", {"cost": 95.0}))
-        C.configure(self.root)
-        for per_call in (None, 5):
-            holds = D.Holds(3)
-            state = lambda: D.cap_state(need=per_call or 0, held=holds.total())
-            args = argparse.Namespace(budget=per_call, holds=holds, left=lambda: state()["left"])
-            self.assertTrue(state()["ok"])  # one scan launches all three
-            got, together = [], threading.Barrier(3)
-
-            def call():
-                got.append(D.call_budget(args))
-                together.wait(timeout=10)  # all three hold at once, as three running workers do
-            threads = [threading.Thread(target=call) for _ in range(3)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
-            self.assertEqual(len(got), 3, per_call)
-            self.assertTrue(all(g >= 0.01 for g in got), got)
-            self.assertLessEqual(sum(got), 5.0 + 1e-9, (per_call, got))
-            self.assertAlmostEqual(holds.total(), sum(got))
-            st = state()
-            self.assertFalse(st["ok"])  # nothing more launches while they run
-            line = D.cap_line(st)  # the $95 row leaves the span in 23 hours; a call ending frees sooner
-            self.assertIn(f"spent $95.00, held ${sum(got):.2f} by running calls, left $0.00; nothing launches "
-                          "until about ", line)
-            self.assertTrue(line.endswith(", as old spend leaves the span, or a running call ends"), line)
-        # held alone covers the cap: no spend can age out, so only a call ending frees any
-        self.assertTrue(D.cap_line(D.cap_state(held=100, rows=[])).endswith(
-            "spent $0.00, held $100.00 by running calls, left $0.00; nothing launches until a running call ends"))
-        holds = D.Holds(3)
-        args = argparse.Namespace(budget=None, holds=holds, left=lambda: D.cap_state(held=holds.total())["left"])
-        self.assertEqual(D.call_budget(args), 1.66)  # a third of $5
-        self.assertEqual(D.call_budget(args), 1.66)  # the same thread's next call: its last one has ended
-        holds.release()  # its job ended
-        self.assertEqual(holds.total(), 0)
-
-    def test_jobs_share_what_budget_cap_has_left(self):
-        """T-509: a dispatch with jobs 3, cap 100 and 95 spent launches three workers, and the
-        --max-budget-usd of the three, running at once, adds up to no more than the $5 left."""
-        self.cfg("budget_cap = 100")
-        self.tasks(3)
-        self.rows((1, "worker_end", {"cost": 95.0}))
-        bindir = Path(self.tmp.name) / "bin"
-        (bindir / "claude").rename(bindir / "claude-fake")
-        (bindir / "claude").write_text(ARGV_LOG_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
-        (bindir / "claude").chmod(0o755)
-        log, gate = Path(self.tmp.name) / "argv.jsonl", Path(self.tmp.name) / "go"
-        self.env.update(ARGV_LOG=str(log), FAKE_HOLD=str(gate))  # each agent call waits for the gate
-        workers = lambda: [a for a in (json.loads(l)["argv"] for l in (log.read_text().splitlines()
-                                                                         if log.exists() else []))
-                           if "--agent" in a and a[a.index("--agent") + 1] == "task-medium"]
-        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--jobs", "3"], stdin=subprocess.DEVNULL,
-                             cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        try:
-            end = time.time() + 60
-            while len(workers()) < 3:  # all three running at once
-                if time.time() > end or p.poll() is not None:
-                    p.kill()
-                    self.fail(f"saw {len(workers())} workers: {p.communicate()[0]}")
-                time.sleep(0.1)
-            running = workers()
-        finally:
-            gate.touch()
-        out = p.communicate(timeout=60)[0]
-        for a in running:
-            self.assertIn("--max-budget-usd", a, out)
-        limits = [float(a[a.index("--max-budget-usd") + 1]) for a in running]
-        self.assertLessEqual(sum(limits), 5.0, (limits, out))
-        self.assertEqual(self.statuses(3), ["done"] * 3, out)
-
-    def window(self, before, after, cost, week=None):
-        fields = {"before": before, "after": after, "resets_at": 1, "cost": cost, "same": True}
-        if week:
-            fields.update(week_before=week[0], week_after=week[1], week_resets_at=2, week_same=True)
-        return (10, "window", fields)
-
-    def test_a_percent_cap_stops_at_its_share_of_the_window(self):
-        self.cfg('budget_cap = "10%"')
-        self.tasks(3)
-        # measured: 20 points of the 5-hour window per $, so 10% is $0.50
-        self.rows(self.window(0.10, 0.30, 1.0), (4, "worker_end", {"cost": 0.484}),
-                  (6, "worker_end", {"cost": 3.0}))  # out of the 5 hours
-        dry = self.ergon("dispatch", "--dry-run").stdout
-        self.assertIn("budget_cap 10% of the 5-hour window (≈ $0.50 at 20.0% per $), counted over the last 5 hours "
-                      "(rolling, from the history): spent $0.48 (≈ 9.7%), left $0.02 (≈ 0.3%)", dry)
-        self.env.update(FAKE_FIVE_HOUR="0.5")
-        out = self.ergon("dispatch", "--jobs", "1").stdout
-        self.assertEqual(self.statuses(3), ["done", "done", "ready"], out)  # $0.494 < $0.50, then $0.504: stop
-
-    def test_a_weekly_percent_cap(self):
-        self.cfg('budget_cap = "2%/7d"')
+    def test_rolling_default_persists_across_dispatches(self):
         self.tasks(2)
-        # the weekly window: 5 points per $, so 2% is $0.40
-        self.rows(self.window(0.10, 0.30, 1.0, week=(0.10, 0.15)), (72, "worker_end", {"cost": 0.34}),
-                  (24 * 8, "worker_end", {"cost": 3.0}))  # out of the 7 days
-        dry = self.ergon("dispatch", "--dry-run", "--budget", "0.1").stdout
-        self.assertIn("budget_cap 2% of the weekly window (≈ $0.40 at 5.0% per $), counted over the last 7 days", dry)
-        self.assertIn("spent $0.34 (≈ 1.7%), left $0.06 (≈ 0.3%); nothing launches", dry)
-        self.env.update(FAKE_FIVE_HOUR="0.5")
-        r = self.ergon("dispatch", "--budget", "0.1", check=False)  # the login reports no weekly window
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn('budget_cap = "2%/7d" is a share of the weekly window of your plan, but this login reports '
-                      'no such window', r.stdout + r.stderr)
-        self.env.update(FAKE_SEVEN_DAY="0.2")
-        out = self.ergon("dispatch", "--budget", "0.1").stdout
-        self.assertEqual(self.statuses(2), ["ready", "ready"], out)
-        self.assertIn("capped   budget_cap 2% of the weekly window", out)
-        cfg = self.root / ".ergon.toml"
-        cfg.write_text(cfg.read_text().replace('"2%/7d"', '"3%/7d"'))  # $0.60: room for both
-        out = self.ergon("dispatch", "--budget", "0.1", "--jobs", "1").stdout
-        self.assertEqual(self.statuses(2), ["done", "done"], out)
-        row = [r for r in history(self.root) if r["event"] == "window"][-1]  # this run's, the weekly window too
-        self.assertEqual((row["week_before"], row["week_after"], row["week_same"]), (0.2, 0.2, True))
+        self.env.update(FAKE_FIVE_HOUR="0.1|0.1|0.3", FAKE_PROBES=str(Path(self.tmp.name) / "probes"))
+        self.ergon("dispatch", "--max", "1")
+        self.assertEqual(self.statuses(2), ["done", "ready"])
+        calls = [r for r in history(self.root) if r["event"] == "window_call" and "ended" in r]
+        self.assertEqual(calls[0]["points"], {"5h": 20, "7d": 0})
+        out = self.ergon("dispatch").stdout
+        self.assertIn("budget_cap 20% per window", out)
+        self.assertEqual(self.statuses(2), ["done", "ready"])
 
-    def test_a_percent_cap_on_an_api_key_is_refused(self):
-        self.cfg('budget_cap = "20%"')
+    def test_configured_weekly_cap_ages_independently(self):
+        from ergon import budget, config
+        from unittest.mock import patch
+        now = time.time()
+        rows = [{"event": "window_call", "provider": "claude", "call": "a",
+                 "ended": now - 6 * 3600, "points": {"5h": 15, "7d": 12}}]
+        with patch.object(config, "BUDGET_CAP", 12):
+            state = budget.cap_state(rows=rows, now=now)
+            self.assertEqual(state["windows"]["5h"]["left"], 12)
+            self.assertFalse(state["ok"])
+            self.assertTrue(budget.cap_state("codex", rows=rows, now=now)["ok"])
+            self.assertTrue(budget.cap_state(rows=rows, now=now + 7 * 86400)["ok"])
+
+    def test_refuses_missing_either_window_and_disabled_probes(self):
         self.tasks(1)
-        r = self.ergon("dispatch", check=False)  # no FAKE_FIVE_HOUR: no window, as on an API key
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("this login reports no such window (an API key has none, so a % cap means nothing there)",
-                      r.stdout + r.stderr)
-        self.assertEqual(self.status("T-001"), "ready")
-        self.env.update(FAKE_FIVE_HOUR="0.5")  # a window, but no run has measured a rate yet
-        r = self.ergon("dispatch", check=False)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("no run has measured what a dollar is in it yet", r.stdout + r.stderr)
-        cfg = self.root / ".ergon.toml"
-        cfg.write_text("limit_probe = false\n" + cfg.read_text())
-        r = self.ergon("dispatch", check=False)
-        self.assertIn("limit_probe = false turns off the reading that measures it", r.stdout + r.stderr)
-        self.assertEqual(self.status("T-001"), "ready")
+        for key in ("FAKE_FIVE_HOUR", "FAKE_SEVEN_DAY"):
+            with self.subTest(key=key):
+                self.env[key] = ""
+                result = self.ergon("dispatch", check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("no verified usage window", result.stderr)
+                self.assertEqual(self.status("T-001"), "ready")
+                del self.env[key]
+        self.cfg("limit_probe = false")
+        self.assertIn("no verified usage window", self.ergon("dispatch", check=False).stderr)
 
-    def test_watch_runs_on_budget_cap_alone_and_waits_when_it_is_spent(self):
-        import signal
-        r = self.ergon("dispatch", "--watch", check=False)  # no cap at all: refused as before
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("--budget-total", r.stdout + r.stderr)
-        self.cfg("budget_cap = 0.025")
-        self.tasks(4)
-        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2", "--jobs", "1"],
-                             cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        test_dispatch.TestDispatch.wait_status(self, "T-003", "done", p)
-        time.sleep(1.5)  # several scans: $0.03 is spent, so T-004 waits, and the watch doesn't end
-        self.assertIsNone(p.poll())
-        self.assertEqual(self.status("T-004"), "ready")
-        p.send_signal(signal.SIGINT)
-        out = p.communicate(timeout=30)[0]
-        self.assertIn("capped   budget_cap $0.03", out)
-        self.assertIn("left $0.00; nothing launches until about ", out)
+    def test_numeric_dollar_settings_need_migration(self):
+        self.tasks(1)
+        for flag in ("--budget", "--budget-total"):
+            result = self.ergon("dispatch", flag, "5", check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("explicit percentage", result.stderr)
+        self.cfg("budget_call = 5")
+        self.assertIn("explicit percentage", self.ergon("dispatch", check=False).stderr)
 
-    def test_every_call_under_watch_passes_a_budget(self):
-        import signal
-        self.cfg("budget_call = 0.5", 'review = ["sonnet"]', "learn = true", "journal = true", 'prep = ["fill"]')
-        cfg = self.root / ".ergon.toml"
-        cfg.write_text(cfg.read_text().replace("journal = false\n", "").replace("prep = []\n", ""))
-        bindir = Path(self.tmp.name) / "bin"
-        (bindir / "claude").rename(bindir / "claude-fake")
-        (bindir / "claude").write_text(ARGV_LOG_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
-        (bindir / "claude").chmod(0o755)
-        log = Path(self.tmp.name) / "argv.jsonl"
-        self.env.update(ARGV_LOG=str(log), FAKE_FIVE_HOUR="0.1|0.2")
-        sh("git", "commit", "-qam", "config", cwd=self.root)
-        self.ergon("new", "epic", "Ship")  # E-001: its last task lands, so it finishes and gets a journal entry
-        approve_epic(self)
-        self.ergon("new", "task", "Thing", "--tier", "sonnet", "--epic", "E-001", "--touches", "a.txt")
-        stamp(self.task_file("T-001"))
-        self.ergon("new", "epic", "Later")  # E-002: approved, no tasks: a breakdown
-        approve_epic(self, "E-002")
-        self.ergon("new", "task", "Vague", "--tier", "sonnet")  # T-002: proposed with blank parts: prep's fill
-        d = self.root / "tasks" / "runs" / "incidents"  # an uncited incident: learn
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "T-009-20261101-120000.json").write_text(json.dumps(
-            {"task": "T-009", "layer": "review", "reason": "bare except", "log": None, "base": "x", "tip": "y",
-             "tier": "medium"}))
-        calls = lambda: [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+    def test_running_calls_reserve_before_launch_and_reconcile_before_release(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import patch
+        from ergon import budget, config, runner
+        before = {name: {"used": 10, "reset": time.time() + span} for name, span in budget.SPANS.items()}
+        after = {name: dict(win, used=30) for name, win in before.items()}
+        running, release, second = Event(), Event(), Event()
 
-        def kind(c):
-            a = c["argv"]
-            if "--agent" in a:
-                return a[a.index("--agent") + 1]
-            if "--max-turns" in a:
-                return "probe"
-            if "--strict-mcp-config" in a:
-                return "fill"
-            return "journal" if "journal entry" in c["stdin"] else "learn" if "incident" in c["stdin"] else "other"
-        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2",
-                              "--budget-total", "5", "--jobs", "4"], stdin=subprocess.DEVNULL,
-                             cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        want = {"task-medium", "task-review", "task-breakdown", "probe", "fill", "learn"}
-        end = time.time() + 60
-        while not want <= {kind(c) for c in calls()} or self.status("T-001") != "done":
-            if time.time() > end or p.poll() is not None:
-                p.kill()
-                self.fail(f"saw {sorted({kind(c) for c in calls()})}: {p.communicate()[0]}")
-            time.sleep(0.1)
-        time.sleep(0.5)
-        p.send_signal(signal.SIGINT)
-        out = p.communicate(timeout=60)[0]
-        self.assertEqual(p.returncode, 0, out)
-        seen = {}
-        for c in calls():
-            a = c["argv"]
-            self.assertIn("--max-budget-usd", a, (kind(c), a))
-            seen.setdefault(kind(c), set()).add(a[a.index("--max-budget-usd") + 1])
-        self.assertTrue(want | {"journal"} <= set(seen), (sorted(seen), out))
-        self.assertEqual(seen["probe"], {"0.25"})
-        for k in want | {"journal"}:
-            if k != "probe":
-                self.assertEqual(seen[k], {"0.5"}, k)  # budget_call, as no --budget was given
+        def first():
+            with budget.reserve("claude", None, 60):
+                running.set()
+                self.assertTrue(release.wait(5))
 
-    def test_docs_and_help_name_budget_cap(self):
-        flat = lambda t: " ".join(t.split())
-        for doc, raw in (("docs/dispatch.md", (ERGON.parent / "docs/dispatch.md").read_text()), ("SKILL.md", skill_docs())):
-            text = flat(raw)
-            for word in ("budget_cap", "budget_call", '"20%/7d"', "rolling"):
-                self.assertIn(word, text, (doc, word))
-        helptext = flat(self.ergon("-h").stdout)
-        self.assertIn("budget_cap", helptext)
-        self.assertIn("budget_call", helptext)
+        def next_call():
+            second.set()
+            with self.assertRaises(budget.Refused):
+                with budget.reserve("claude", None, 60):
+                    self.fail("second call started past the cap")
+
+        with patch.object(config, "RUNS", self.hist.parent, create=True), patch.object(config, "BUDGET_CAP", 20), \
+                patch.object(runner, "usage_windows", side_effect=[before, after]), ThreadPoolExecutor(2) as pool:
+            one = pool.submit(first)
+            self.assertTrue(running.wait(5))
+            self.assertFalse(budget.cap_state()["ok"])
+            two = pool.submit(next_call)
+            self.assertTrue(second.wait(5))
+            self.assertFalse(two.done())
+            release.set()
+            one.result(5)
+            two.result(5)
+            self.assertFalse(budget.cap_state()["ok"])
+
+    def test_missing_after_or_reset_charges_conservatively(self):
+        from ergon import budget
+        before = {name: {"used": 10, "reset": 100} for name in budget.SPANS}
+        after = {"5h": {"used": 2, "reset": 200}}
+        self.assertEqual(budget.consumption(before, after), {"5h": 100, "7d": 100})
+
+    def test_restart_counts_unfinished_reservation_and_refuses_low_headroom(self):
+        from unittest.mock import patch
+        from ergon import budget, config, runner
+        from ergon import history as H
+        now = time.time()
+        with patch.object(config, "RUNS", self.hist.parent, create=True), patch.object(config, "BUDGET_CAP", 20):
+            H.record("window_call", call="lost", provider="codex", deadline=now + 60,
+                     points={"5h": 20, "7d": 20})
+            with patch.object(runner, "usage_windows") as read:
+                with self.assertRaises(budget.Refused), budget.reserve("codex", None, 60):
+                    self.fail("a crashed call's reservation must count")
+                read.assert_not_called()
+            snapshot = {name: {"used": 99.5, "reset": now + span} for name, span in budget.SPANS.items()}
+            with patch.object(runner, "usage_windows", return_value=snapshot):
+                with self.assertRaisesRegex(budget.Refused, "less than one point"), budget.reserve("claude", None, 60):
+                    self.fail("the provider has insufficient verified headroom")
 
 
 class TestUsageLimitShapes(unittest.TestCase):
@@ -709,21 +487,23 @@ class TestUsageLimit(DispatchProject):
     def test_probes_off_keeps_the_plain_wait(self):
         """T-266: `limit_probe = false` leaves no way to re-check, so the wait is the mark's."""
         cfg = self.root / ".ergon.toml"
-        cfg.write_text("limit_probe = false\n" + cfg.read_text())
-        self.env.pop("FAKE_PROBE_LIMIT", None)
         probes = Path(self.tmp.name) / "probes"
         self.env["FAKE_PROBES"] = str(probes)
         at = self.limit_at(3600)
         self.env["FAKE_STOPS"] = "limit|ok"
         self.ergon("dispatch", "--max", "6")
         self.assertEqual(self.status("T-001"), "blocked")
+        cfg.write_text("limit_probe = false\n" + cfg.read_text())
+        self.env.pop("FAKE_PROBE_LIMIT", None)
+        probes.unlink(missing_ok=True)
         out = self.ergon("dispatch", "--max", "6").stdout
         self.assertIn(f"skipped  T-001  limited until {self.clock(at)}", out)
         self.assertEqual(self.status("T-001"), "blocked")
         self.assertFalse(probes.exists())
 
     def test_no_reset_in_the_message_waits_half_an_hour(self):
-        self.env.update(FAKE_STOPS="limit", FAKE_LIMIT_TEXT="You've hit your limit")
+        self.env.update(FAKE_STOPS="limit", FAKE_LIMIT_TEXT="You've hit your limit",
+                        FAKE_RESETS_0=str(int(time.time()) + 1800))
         start = time.time()
         self.ergon("dispatch", "--max", "6")
         at = self.rows("limited")[0]["resets_at"]
@@ -746,7 +526,7 @@ class TestUsageLimit(DispatchProject):
         at = self.limit_at(3600)
         self.env["FAKE_STOPS"] = "limit|ok"
         p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2",
-                              "--budget-total", "5"], cwd=self.root, env=self.env, text=True,
+                              "--budget-total", "5%"], cwd=self.root, env=self.env, text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
             rec = wait_dispatch_json(self.root, lambda r: r["state"] == "paused", p)
@@ -769,7 +549,7 @@ class TestUsageLimit(DispatchProject):
         at_file = Path(self.tmp.name) / "limit_at"
         self.env.update(FAKE_LIMIT_IN="4", FAKE_LIMIT_AT=str(at_file))
         p = subprocess.Popen([sys.executable, "-c", PROBE_BEFORE_RESULT, str(ERGON.parent), "dispatch", "--watch", "--interval", "0.2", "--jobs", "1",
-                              "--budget-total", "5"], cwd=self.root, env=self.env, text=True,
+                              "--budget-total", "5%"], cwd=self.root, env=self.env, text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
             for tid in ("T-001", "T-002"):

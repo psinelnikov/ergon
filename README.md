@@ -71,7 +71,7 @@ ergon serve                 # the same, read-only, in a browser
 
 ### Before you leave it running
 
-- `ergon dispatch --watch` keeps picking up what you approve. Cap its spend with `--budget-total`, or with `budget_cap` in `.ergon.toml`, which counts over a rolling span and so survives a restart (`budget_cap = 20` is USD per 24 hours, `"20%/7d"` is points of a plan's weekly window). `budget_call` caps each call. Details: [Dispatch](skills/ergon/dispatch.md).
+- `ergon dispatch --watch` keeps picking up what you approve. The rolling cap defaults to 20% of each provider window and survives restarts. Set `budget_cap = "20%"` in `.ergon.toml` or use `--budget 20%`. Details: [Dispatch](docs/dispatch.md#spending-caps).
 - Dispatch also prepares proposed tasks, which costs money: each dispatch scan that finds something stale runs `ergon prep`. The default is `prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram"]`; `prep = []` turns it off, and `ergon dispatch --dry-run` lists it as `would run  prep`. One step, `ergon mock [T-NNN ...]`, draws what a proposed task will look like before you approve it.
 
 ### When there's a choice to make

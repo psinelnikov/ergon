@@ -2510,7 +2510,7 @@ AUTO_KINDS = ("breakdowns", "learn", "prep", "diagnose")
 
 def dispatch_start_cmd():
     """The command that starts dispatch: --standing needs budget_cap, --watch a --budget-total without one."""
-    return "ergon dispatch --standing" if _config.BUDGET_CAP else "ergon dispatch --watch --budget-total <USD>"
+    return "ergon dispatch --standing"
 
 
 def _usd(x):
@@ -2538,41 +2538,30 @@ def dispatch_view(now=None, rows=None):
     else:
         state = "stopped"
         line = f"dispatch  stopped: {'cap reached' if why == 'cap' else why or 'unknown'}"
-    cap = _budget.cap_state(rows=rows, now=now)
+    rows = _history.read() if rows is None else rows
+    providers = {_runner.resolve(tier).cli for tier in _config.WORKER_TIERS}
+    budget = rec.get("cap_points") if state in ("running", "paused") else None
+    states = [_budget.cap_state(provider, budget, rows=rows, now=now) for provider in sorted(providers)]
     kinds = {k: 0.0 for k in _status.STATUS_KINDS}
-    if cap:
-        rows = _history.read() if rows is None else rows
-        groups = {}
-        for r in rows:
-            if r.get("event") in SPEND_KINDS:
-                groups.setdefault(SPEND_KINDS[r["event"]], []).append(r)
-        for k, g in groups.items():  # history.spend's own filter, so this sums to cap["spent"]
-            kinds[k] = round(sum(x for _, x in _history.spend(g, since=now - cap["span"])), 4)
-        period = f"the last {_budget.SPAN_NAMES[cap['cap']['window']]}"
-        left = cap["left"]
-        of = f"budget_cap {_budget.cap_amount(cap)}" if cap["cap"]["unit"] == "pct" else f"budget_cap {cap['cap']['text']}"
-        money = lambda x: _budget.cap_money(cap, x)
-    else:
-        for k, v in (rec.get("spend") or {}).items():
-            if k in kinds and isinstance(v, (int, float)) and not isinstance(v, bool):
-                kinds[k] = round(float(v), 4)
-        period, left, of, money = "this run", rec.get("cap_left"), "its --budget-total", _usd
-        if not isinstance(left, (int, float)) or isinstance(left, bool):
-            left = None
+    for row in rows:
+        kind = SPEND_KINDS.get(row.get("event"))
+        if kind:
+            kinds[kind] += sum(x for _, x in _history.spend([row], since=now - 5 * 3600))
+    period = "the last 5 hours"
+    if not any(kinds.values()) and isinstance(rec.get("spend"), dict):
+        period = "this run"
+        for k, v in rec["spend"].items():
+            if k in kinds and isinstance(v, (int, float)):
+                kinds[k] = v
     spent, auto = round(sum(kinds.values()), 4), round(sum(kinds[k] for k in AUTO_KINDS), 4)
-    spend_line = None
-    if cap or isinstance(rec.get("spend"), dict):  # a run that wrote its spend, even none yet
-        parts = ", ".join(f"{k} {_usd(kinds[k])}" for k in AUTO_KINDS if kinds[k])
-        spend_line = (f"spent {money(spent)} in {period}: automatic steps {money(auto)}"
-                      + (f" ({parts})" if parts else "") + f", workers and reviews {money(spent - auto)}")
-        if left is not None:
-            spend_line += f"; {money(max(left, 0))} left of {of}"
-        elif cap:
-            spend_line += f"; left unknown ({of})"
+    parts = ", ".join(f"{k} {_usd(kinds[k])}" for k in AUTO_KINDS if kinds[k])
+    spend_line = (f"cost {_usd(spent)} in {period}: automatic steps {_usd(auto)}"
+                  + (f" ({parts})" if parts else "") + f", workers and reviews {_usd(spent - auto)}; "
+                  + "; ".join(_budget.cap_line(cap) for cap in states))
     return {"state": state, "line": line, "spend_line": spend_line,
             "start": None if state in ("running", "paused") else dispatch_start_cmd(),
             "period": period, "kinds": kinds, "auto_kinds": list(AUTO_KINDS), "auto": auto, "spent": spent,
-            "left": None if left is None else round(max(left, 0), 4)}
+            "left": min(cap["left"] for cap in states)}
 
 
 def print_dispatch(now=None):

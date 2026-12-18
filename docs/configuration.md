@@ -45,11 +45,9 @@ remerge_rounds = 3                 # a finished branch whose base moved but merg
                                    #   the same for a task held at review, and sends it back to ready on a red
 review_resume_secs = 3300          # a fix round resumes the worker's session only if its last request is younger than this
 review_resume_tokens = 80000       # and its context smaller than this; otherwise a fresh worker on the same branch
-limit_probe = true                 # read the plan's 5-hour window around each dispatch to show each task's share of it
-budget_cap = 20                    # dispatch's spend over a rolling span, from the history (a restart doesn't reset it): USD over
-                                   #   the last 24 hours, "20%" = 20 points of the 5-hour window over the last 5 hours, "20%/7d" =
-                                   #   20 points of the weekly window over the last 7 days (a % cap is refused on an API key)
-budget_call = 2                    # USD per agent call under --watch when --budget isn't given
+limit_probe = true                 # required for Claude's window readings
+budget_cap = "20%"                 # rolling allowance of each provider window, default 20%
+budget_call = "20%"                # legacy alias for the same rolling cap
 journal = true                     # when an epic finishes, an agent writes its journal entry (shown on /e/E-NNN); false: only `ergon journal` does
 prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram"]  # the steps `ergon prep` runs, in order; leave one out to turn it off, [] turns prep off
 diagnose = true                    # dispatch diagnoses each block in a --jobs slot (one opus call, within the caps); its

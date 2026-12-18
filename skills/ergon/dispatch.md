@@ -12,9 +12,9 @@ checkout.
 ```
 ergon dispatch --dry-run               # what would run
 ergon dispatch                         # up to 6 tasks, 3 at a time (a set-up login service runs it instead — below)
-ergon dispatch --epic E-012 --tier sonnet --jobs 2 --budget 5 --budget-total 20 --budget-pct 80   # $5/worker, stop launching at 80% of $20
+ergon dispatch --epic E-012 --tier sonnet --jobs 2 --budget 16%   # rolling provider window cap
 ergon dispatch --ids T-202,T-188
-ergon dispatch --watch --budget-total 20 --interval 30   # keep running; pick up tasks you approve meanwhile
+ergon dispatch --watch --budget 20% --interval 30   # keep running; pick up tasks you approve meanwhile
 ergon dispatch --standing                # HUMAN ONLY: --watch detached from the terminal, under budget_cap and [standing]
 ergon dispatch --status                  # what dispatch is doing now;  --stop (HUMAN ONLY) stops a standing one
 ergon dispatch --unit launchd|systemd [--write]   # a login unit running --standing --foreground; --write (HUMAN ONLY) saves it, never loads it
@@ -39,10 +39,8 @@ ergon board / ergon review               # both start with dispatch's state line
   a ready task from launching, dispatch prints once `capped  <cap> keeps T-… from launching`, and
   `--watch` says so when only capped tasks are left. `--dry-run` prints `mode       drain` for it.
 - **`--watch`** keeps the dispatcher alive, rescanning for newly `ready` tasks every `--interval`
-  seconds (default 30) until the cap is reached or Ctrl-C. It requires `--budget-total`, or
-  `budget_cap` in `.ergon.toml` in its place (below), and `--max` doesn't limit it unless given.
-  Every Claude Code call passes `--max-budget-usd`: `--budget`, else `budget_call` from
-  `.ergon.toml`, never more than what's left of the cap (the 5-hour probes pass $0.25). Codex refuses capped calls. The state
+  seconds (default 30) until Ctrl-C. The default rolling cap is 20% per provider window.
+  It waits while the cap is spent. `--max` doesn't limit it unless given. The state
   lock is held only during a scan, so `approve` works between scans. Ctrl-C once: no new launches,
   running workers finish. Ctrl-C twice: workers are killed and their tasks marked `blocked`. A task
   the run already ran is picked up again, with no restart, when a scan finds it `ready` with
@@ -52,9 +50,9 @@ ergon board / ergon review               # both start with dispatch's state line
   touches, isn't rerun by the same run.
 - **`--standing`** (human only; an agent shell is refused) runs `--watch` detached from the terminal
   and returns: a session of its own, so it outlives the shell, its output in
-  `<state>/runs/dispatch-<time>.log`. It needs `budget_cap`, refuses `--budget-total`, `--jobs`,
+  `<state>/runs/dispatch-<time>.log`. It refuses `--budget-total`, `--jobs`,
   `--interval` and `--budget`, and takes those from `[standing]` in `.ergon.toml` (`jobs` 3,
-  `interval` 30, `budget` per call, default `budget_call`; `restarts` 5, `backoff` 10 s). One per
+  `interval` 30, `budget` percentage, default `budget_cap`; `restarts` 5, `backoff` 10 s). One per
   checkout: a lock held for the whole run refuses a second start, naming the running one's pid and
   log. A loop that crashes (a signal, an uncaught exception) restarts after `backoff`, doubling, up
   to `restarts` crashes in a row, each written to `status.json`. `--stop` (human only) sends it
@@ -314,44 +312,17 @@ ergon board / ergon review               # both start with dispatch's state line
   A rejected task's next worker is shown the human's reason and picks up the same branch. Nothing
   opts a task out of a matching rule, and `ergon check` fails a task in `review` whose `task/<ID>`
   branch is gone.
-- **5-hour limit.** On a subscription, dispatch reads the plan's 5-hour window just before it
-  launches and again after the last worker ends, with one tiny haiku call each (about $0.003).
-  Claude Code reports the window only to the whole percent and once per session, and workers share
-  it, so no task's share can be read directly. Instead the run records the before and after readings
-  and its cost in a `window` history row. Points per dollar, pooled over the last 10 runs whose
-  window didn't reset, turn each task's cost into its share: the run summary lists every task's `$`
-  and `≈ N% of the 5-hour limit`, and `ergon stats` adds `5h%` columns. Anything else using the plan
-  during the run (an interactive session) counts too, so the shares are an upper bound. On an API
-  key there's no window and nothing is shown. `limit_probe = false` in `.ergon.toml` turns the
-  probes off.
-- **Spend cap across runs (`budget_cap`).** `--budget-total` lives in one process, so a dispatch
-  restarted after a crash or a reboot starts it from zero. `budget_cap` in `.ergon.toml` covers
-  every Claude Code call dispatch makes (workers and their fix rounds, reviews, epic resolvers,
-  breakdowns, learn, prep, diagnoses) over a rolling span, and reads spend back from the `cost` of
-  the history's `worker_end`, `review`, `breakdown`, `learned`, `prepped`, `diagnosed` and
-  `diagnose_failed` rows, so a restarted dispatch sees what was already spent. A row whose `by`
-  names a hand-run command (`breakdown`, `learn`) doesn't count; `prepped`, diagnose and resolver
-  rows carry no `by`, so a hand-run `ergon prep`, `ergon diagnose` or `ergon finish --resolve`
-  counts too. The probes and journal entries write no cost row and aren't counted. A plain number is
-  USD over the last 24 hours (`budget_cap = 20`), the only spelling an API key can honour. A % is in
-  the plan's units: `"20%"` is 20 points of the 5-hour window over the last 5 hours, `"20%/7d"` 20
-  points of the weekly window over the last 7 days; a call's share is its cost times the pooled
-  points per dollar of that window (the 5-hour rate above; the weekly one from the `week_*` fields
-  of the same `window` rows). A run refuses a % cap when the login reports no such window (an API
-  key), when `limit_probe = false`, or before any run has measured a rate, rather than run uncapped.
-  No launch, breakdown, learn or prep job, fix round or resolver starts once it would cross the cap:
-  with `--budget` (or `budget_call`) set, a launch needs one call's budget left. A run that isn't
-  `--watch` then stops launching; a `--watch` run prints `capped   budget_cap …` with when old spend
-  leaves the span, and launches again then. Running calls count too: a call's cost reaches the
-  history only as it ends, so until then its `--max-budget-usd` is held, taken off what's left for
-  every check above. Under `budget_cap` every call gets one, in any run: its job's share of what's
-  left after the other calls' holds, that left split evenly among the `--jobs` slots holding
-  nothing, and never above `--budget` or `budget_call`. So the calls running at once never add up
-  past what the cap had left: with `--jobs 3` and $5 left, three workers launched together get
-  about $1.66 each, as does a worker running alone. A hold lasts until its job makes its next
-  call or ends; a job ending frees its hold, and dispatch looks again then. `ergon dispatch
-  --dry-run` prints the cap's period, its amount in both units, what was spent and what's left; a
-  running dispatch's `capped` line also names what its calls hold.
+- **Usage windows.** Claude reads both windows with small haiku calls. Codex reads its account
+  windows without a model turn. A missing window or `limit_probe = false` on Claude prevents a call.
+  Other account activity can affect the observed changes. Historical cost reports still read old window rows.
+- **Spend cap across runs (`budget_cap`).** The cap defaults to 20 points of each provider window
+  over its rolling span. Set `budget_cap = "20%"` or use `--budget 20%`. Both the 5-hour and 7-day
+  windows must have verified headroom. `--budget-total` and `budget_call` are aliases for this cap.
+  Migrate old numeric USD amounts and window suffixes to explicit percentages.
+  Each call reserves the available points of its provider and records both window changes when it ends.
+  The history retains these points over restarts. Missing windows prevent calls.
+  A run that isn't `--watch` stops launching when the cap is spent. A watch waits for old spend to leave the span.
+  The cap acts between calls. One call can exceed its remaining points. See [Spending caps](../../docs/dispatch.md#spending-caps).
 - **Approver signals.** `ergon stats` prints a `red-on-base proof` section once the proof has run
   (runs, red, green on the base, waived, its time, and the count, cost and time of the fix rounds it
   sent back; a branch that changes only test files skips the proof, and that skip counts as waived),

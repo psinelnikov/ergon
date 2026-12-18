@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import Project, approve_epic, stamp  # noqa: E402
+from test_ergon import fake_claude, Project, approve_epic, stamp  # noqa: E402
 from test_serve import ServeFixture, row  # noqa: E402
 
 FAKE_JOURNAL_CLAUDE = r"""#!PYTHON
@@ -35,7 +35,7 @@ class JournalMixin:
     def fake_claude(self, **extra):
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir(exist_ok=True)
-        (bindir / "claude").write_text(FAKE_JOURNAL_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(fake_claude(FAKE_JOURNAL_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}")))
         (bindir / "claude").chmod(0o755)
         return dict(self.env, PATH=f"{bindir}{os.pathsep}{self.env['PATH']}", JOURNAL_TMP=self.tmp.name, **extra)
 

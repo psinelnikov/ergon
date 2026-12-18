@@ -43,7 +43,8 @@ class TestHistory(DispatchProject):
                         "landed"]])
         self.assertEqual(events(self.root, "T-004"), ["created"])  # the human task T-002 asked for
         # the epic verifies again when it merges main in first (T-196), so both orders are fine
-        self.assertIn([r["event"] for r in rows if r["task"] is None],
+        # window_call rows belong to a provider call, not to the epic (T-757)
+        self.assertIn([r["event"] for r in rows if r["task"] is None and r["event"] != "window_call"],
                       [["created", "approved", "epic_finished"],
                        ["created", "approved", "verify", "epic_finished"]])
 
@@ -150,7 +151,7 @@ class TestHistory(DispatchProject):
                  for n in range(100, 108)]
         for p in procs:
             self.assertEqual(p.wait(), 0)
-        rows = [r for r in history(self.root) if r["task"] >= "T-100"]
+        rows = [r for r in history(self.root) if r.get("task") and r["task"] >= "T-100"]
         self.assertEqual(len(rows), 8 * 150)
         for r in rows:
             self.assertEqual(r["reason"], r["task"][2:].lstrip("0") * 20000)

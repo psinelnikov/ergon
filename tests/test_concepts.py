@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import DispatchProject, Project, clean_env, end, events, history, sh, stamp, stamped, today  # noqa: E402
+from test_ergon import fake_claude, DispatchProject, Project, clean_env, end, events, history, sh, stamp, stamped, today  # noqa: E402
 from ergon import concepts as C  # noqa: E402
 from ergon import config as _config  # noqa: E402
 from ergon import tasks as T  # noqa: E402
@@ -85,7 +85,7 @@ print(json.dumps({"type": "result", "is_error": False, "total_cost_usd": 0.02, "
 def tag_bin(tmp):
     bindir = Path(tmp) / "bin"
     bindir.mkdir()
-    (bindir / "claude").write_text(FAKE_TAG_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+    (bindir / "claude").write_text(fake_claude(FAKE_TAG_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}")))
     (bindir / "claude").chmod(0o755)
     return f"{bindir}:{os.environ['PATH']}"
 
@@ -985,7 +985,7 @@ class TestArch(ConceptProject):
         super().setUp()
         bindir = Path(self.tmp.name) / "archbin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_ARCH_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(fake_claude(FAKE_ARCH_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}")))
         (bindir / "claude").chmod(0o755)
         self.env = clean_env(PATH=f"{bindir}:{os.environ['PATH']}", ARCH_TMP=self.tmp.name)
         self.ergon("new", "epic", "Planned pictures")

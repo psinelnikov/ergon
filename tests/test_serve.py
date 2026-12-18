@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import ERGON, Project, git_init, stamp  # noqa: E402
+from test_ergon import fake_claude, ERGON, Project, git_init, stamp  # noqa: E402
 from ergon import serve as S  # noqa: E402
 
 HOSTILE = '<script>alert("x")</script> <img src=x onerror=alert(1)> [click](javascript:alert(1))'
@@ -230,21 +230,21 @@ class TestServe(ServeFixture):
         # T-331: the Dispatch section, escaped, and the same view in /live.json for serve.js to redraw.
         page = self.req("GET", "/")[2]
         self.assertIn("<b id=dispatch-line>dispatch: not running</b>", page)
-        self.assertIn("<code id=dispatch-cmd>ergon dispatch --watch --budget-total &lt;USD&gt;</code>", page)
+        self.assertIn("<code id=dispatch-cmd>ergon dispatch --standing</code>", page)
         d = self.runs / "dispatch"
         d.mkdir()
         now = time.time()
         (d / "status.json").write_text(json.dumps(
             {"pid": os.getpid(), "started": now, "mode": "watch", "interval": 30, "beat": now, "last_scan": now,
              "state": "paused", "why": "sync failed: " + HOSTILE, "until": None,
-             "spend": {"workers": 1.5, "prep": 0.25, "diagnose": 0.5}, "spent": 2.25, "cap_left": 3}))
+             "spend": {"workers": 1.5, "prep": 0.25, "diagnose": 0.5}, "spent": 2.25, "cap_points": 3}))
         page = self.req("GET", "/")[2]
         sec = page[page.index("id=dispatch>"):page.index("</table>", page.index("id=dispatch>"))]
         self.assertNotIn("<script>", sec)
         self.assertNotIn("<img", sec)
         self.assertIn("dispatch  paused: sync failed: &lt;script&gt;", sec)
         self.assertIn("automatic steps $0.75 (prep $0.25, diagnose $0.50)", sec)
-        self.assertIn("$3.00 left of its --budget-total", sec)
+        self.assertIn("5h spent 0.0%, left 3.0%", sec)
         self.assertIn("<tr><td>prep</td><td>automatic</td><td class=num>$0.25</td></tr>", sec)
         self.assertIn("<tr><td>workers</td><td>worker</td><td class=num>$1.50</td></tr>", sec)
         self.assertIn("<p id=dispatch-start hidden>", sec)  # paused: no start command
@@ -889,7 +889,7 @@ class TestReview(ServeFixture):
     def fake_claude(self):
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir(exist_ok=True)
-        (bindir / "claude").write_text(FAKE_QUIZ_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(fake_claude(FAKE_QUIZ_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}")))
         (bindir / "claude").chmod(0o755)
         return dict(self.env, PATH=f"{bindir}{os.pathsep}{self.env['PATH']}", QUIZ_TMP=self.tmp.name)
 
@@ -1085,11 +1085,11 @@ class TestReview(ServeFixture):
     def fake_restate(self, reply):
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir(exist_ok=True)
-        (bindir / "claude").write_text(
+        (bindir / "claude").write_text(fake_claude(
             f"#!{sys.executable}\nimport json, os, sys\n"
             f"open(os.path.join({self.tmp.name!r}, 'restate-prompt.txt'), 'w').write(sys.stdin.read())\n"
             f"open(os.path.join({self.tmp.name!r}, 'restate-argv.json'), 'w').write(json.dumps(sys.argv[1:]))\n"
-            f"print(json.dumps({{'is_error': False, 'total_cost_usd': 0.01, 'result': {json.dumps(reply)!r}}}))\n")
+            f"print(json.dumps({{'is_error': False, 'total_cost_usd': 0.01, 'result': {json.dumps(reply)!r}}}))\n"))
         (bindir / "claude").chmod(0o755)
         return dict(self.env, PATH=f"{bindir}{os.pathsep}{self.env['PATH']}")
 
@@ -1157,8 +1157,8 @@ class TestReview(ServeFixture):
         # the claude -p call is grade.call, shared with `ergon grade`; its messages name the caller
         env = self.fake_claude()
         bindir = Path(self.tmp.name) / "bin"
-        (bindir / "claude").write_text(f"#!{sys.executable}\nimport json\n"
-                                       f"print(json.dumps({{'is_error': True, 'result': 'over budget'}}))\n")
+        (bindir / "claude").write_text(fake_claude(f"#!{sys.executable}\nimport json\n"
+                                       f"print(json.dumps({{'is_error': True, 'result': 'over budget'}}))\n"))
         r = self.ergon("quiz", env=env, check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("ergon quiz: claude failed (over budget); nothing written", r.stderr)
