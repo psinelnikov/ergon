@@ -334,6 +334,34 @@ def _turn_context(home, cwd, session):
         return None
 
 
+def last_request(home, session):
+    """(when, tokens) of the last `token_count` event in a Codex rollout, or None when the rollout
+    is unreadable or holds none. `when` is a Unix time and `tokens` is what that request sent."""
+    from . import transcripts
+    try:
+        if str(uuid.UUID(session)) != session:
+            return None
+        paths = list((home / "sessions").glob(f"*/*/*/rollout-*-{session}.jsonl"))
+        if len(paths) != 1:
+            return None
+        got = None
+        with paths[0].open("rb") as rollout:
+            while line := rollout.readline(16 * 1024 * 1024):
+                if b'"token_count"' not in line:
+                    continue
+                event = json.loads(line)
+                payload = event.get("payload") or {}
+                if event.get("type") != "event_msg" or payload.get("type") != "token_count":
+                    continue
+                held = int(((payload.get("info") or {}).get("last_token_usage") or {}).get("input_tokens") or 0)
+                at = transcripts._unix(event.get("timestamp"))
+                if held and at is not None:
+                    got = (at, held)
+        return got
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        return None
+
+
 def session_context(home, cwd, session):
     context = _turn_context(home, cwd, session)
     if context is None:

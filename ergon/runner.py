@@ -179,6 +179,10 @@ def codex_session(cwd, session):
     return _codex_worker.session_context(codex_home(cwd), cwd, session)
 
 
+def codex_last_request(cwd, session):
+    return _codex_worker.last_request(codex_home(cwd), session)
+
+
 def codex_interruption(text, status=None, retry_after=None):
     """Classify terminal provider failures without using token counts."""
     code = re.search(r"\b(?:status|HTTP)[: ]+(\d{3})\b", text, re.I)

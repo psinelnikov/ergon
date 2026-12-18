@@ -280,6 +280,7 @@ ergon board / ergon review               # both start with dispatch's state line
   - **Resume.** The next dispatch (or the next scan of one still running, `--watch` included) clears
     `answered:` at launch and resumes the worker's own session with the questions and the answer, by
     the same `resume_choice` rules as fix rounds (`review_resume_secs`, `review_resume_tokens`).
+    Both checks apply to Claude and to Codex workers. Codex reads them from its session rollout.
     Once the prompt cache has likely expired, which is the usual case after a human's wait, it
     starts a fresh worker on the same branch instead. The questions and answer are in its prompt,
     along with the task file and its Notes. Either way the worker is told the answer can't change
