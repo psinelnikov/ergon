@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
-from test_ergon import BREAKDOWN_REPLY, DispatchProject, ERGON, FAKE_EPIC_CLAUDE, FAKE_SHEBANG, LENS_OPTIONS, Project, SKILL_DIR, approve_epic, clean_env, has_pty, history, sh, skill_docs, stamp  # noqa: E402
+from test_ergon import fake_claude, BREAKDOWN_REPLY, DispatchProject, ERGON, FAKE_EPIC_CLAUDE, FAKE_SHEBANG, LENS_OPTIONS, Project, SKILL_DIR, approve_epic, clean_env, has_pty, history, sh, skill_docs, stamp  # noqa: E402
 
 
 class TestEpicBranch(Project):
@@ -26,13 +26,13 @@ class TestEpicBranch(Project):
         approve_epic(self)
         self.ergon("new", "task", "Part one", "--tier", "haiku", "--epic", "E-001")
         stamp(self.task_file("T-001"))
-        args = ("dispatch", "--dry-run", "--budget-total", "100", "--budget", "1")
+        args = ("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%")
         with_resolver = self.ergon(*args).stdout
-        m = re.search(r"estimated at most \$(\d+\.\d\d) for 1 task", with_resolver)
+        m = re.search(r"estimated at most (\d+) calls for 1 task", with_resolver)
         self.assertIn("1 epic resolver call", with_resolver)
         (self.root / ".ergon.toml").write_text("conflict_rounds = 0\n" + (self.root / ".ergon.toml").read_text())
         without = self.ergon(*args).stdout
-        m0 = re.search(r"estimated at most \$(\d+\.\d\d) for 1 task", without)
+        m0 = re.search(r"estimated at most (\d+) calls for 1 task", without)
         self.assertNotIn("resolver", without)
         # conflict_rounds = 1 adds its worker round and the 2 verify fix rounds that rerun on the
         # merge after it (T-111), and the resolver one more call
@@ -183,7 +183,7 @@ class TestEpicQuestions(Project):
         super().setUp()
         self.bin = Path(self.tmp.name) / "bin"
         self.bin.mkdir()
-        (self.bin / "claude").write_text(FAKE_EPIC_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+        (self.bin / "claude").write_text(fake_claude(FAKE_EPIC_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}")))
         (self.bin / "claude").chmod(0o755)
         self.base = clean_env(PATH=f"{self.bin}:{os.environ['PATH']}", EPIC_TMP=self.tmp.name)
         self.base.pop("ERGON_ASK_STDIN", None)
@@ -372,8 +372,10 @@ class TestEpicQuestions(Project):
 
     def test_a_slow_or_missing_claude_is_given_up_on(self):
         from unittest import mock
-        from ergon import tasks
-        (self.bin / "claude").write_text("#!/bin/sh\nsleep 60 &\nsleep 60\n")  # with a child holding its output open
+        from ergon import config, tasks
+        config.configure(self.root)
+        (self.bin / "claude").write_text(fake_claude(f"#!{sys.executable}\nimport subprocess, time\n"
+                                                     'subprocess.Popen(["sleep", "60"])\ntime.sleep(60)\n'))
         with mock.patch.dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}"), \
                 mock.patch.object(tasks, "EPIC_ASK_TIMEOUT", 1):
             start = time.monotonic()
@@ -978,10 +980,10 @@ class TestBreakdown(DispatchProject):
     def test_approved_empty_epic_gets_proposed_tasks_once(self):
         self.new_epic()
         approve_epic(self)
-        dry = self.ergon("dispatch", "--dry-run", "--budget", "2").stdout
+        dry = self.ergon("dispatch", "--dry-run", "--budget", "2%").stdout
         self.assertIn("would run  breakdown E-001  opus, read-only in the main checkout, "
-                      "estimated at most $2 (one call at --budget)  Widgets", dry)
-        out = self.ergon("dispatch", "--budget", "2").stdout
+                      "one call  Widgets", dry)
+        out = self.ergon("dispatch", "--budget", "2%").stdout
         self.assertEqual(len(self.calls()), 1, out)
         call = self.calls()[0]
         self.assertEqual(os.path.realpath(call["cwd"]), os.path.realpath(self.root))  # the main checkout
@@ -993,7 +995,7 @@ class TestBreakdown(DispatchProject):
         self.assertIn("Bash(git log:*)", allowed)
         self.assertFalse([a for a in allowed if a in ("Edit", "Write", "Bash")], allowed)
         self.assertIn("Write", argv[argv.index("--disallowedTools") + 1].split(","))
-        self.assertEqual(argv[argv.index("--max-budget-usd") + 1], "2.0")
+        self.assertNotIn("--max-budget-usd", argv)
         agent = json.loads(argv[argv.index("--agents") + 1])["task-breakdown"]
         self.assertEqual((agent["model"], agent["tools"]), ("opus", ["Read", "Grep", "Glob", "Bash"]))
         self.assertIn("Ship widgets end to end.", call["prompt"])  # the brief
@@ -1338,9 +1340,9 @@ class TestBreakdown(DispatchProject):
         self.assertFalse([r for r in history(self.root) if r["event"] == "breakdown"])
         # once a human approves the brief, it is broken down; the cap's estimate counts the call
         approve_epic(self)
-        dry = self.ergon("dispatch", "--dry-run", "--budget", "2", "--budget-total", "10").stdout
+        dry = self.ergon("dispatch", "--dry-run", "--budget", "2%", "--budget-total", "10%").stdout
         self.assertIn("would run  breakdown E-001", dry)
-        self.assertIn("estimated at most $2.00 for 0 task(s) and 1 breakdown(s) at --budget $2 per call", dry)
+        self.assertIn("estimated at most 1 call for 0 task(s) and 1 breakdown(s)", dry)
         self.assertNotIn("breakdown", self.ergon("dispatch", "--dry-run", "--tier", "haiku").stdout)
         self.assertNotIn("breakdown", self.ergon("dispatch", "--dry-run", "--epic", "E-009").stdout)
 
@@ -1503,7 +1505,7 @@ class TestBreakdown(DispatchProject):
         # by hand it runs again, and again only adds
         one = "TASK: First\ntier: easy\ntier_why: w\ncategory: chore\ntouches: a.md\ndepends:\n## What\nx\n## Done when\n- y\nEND TASK\nRESULT: done\n"
         self.env["FAKE_BREAKDOWN"] = one
-        out = self.ergon("breakdown", "E-001", "--budget", "1").stdout
+        out = self.ergon("breakdown", "E-001", "--budget", "1%").stdout
         self.assertIn("proposed T-001  (breakdown E-001)  First", out)
         before = self.task_file("T-001").read_text()
         self.env["FAKE_BREAKDOWN"] = one.replace("First", "Second").replace("depends:", "depends: T-001")
@@ -1565,11 +1567,12 @@ class TestBreakdown(DispatchProject):
     def test_breakdown_cost_counts_toward_the_cap(self):
         self.new_epic()
         approve_epic(self)
-        r = subprocess.run([sys.executable, str(ERGON), "dispatch", "--watch", "--interval", "0.2",
-                            "--budget-total", "0.04"], cwd=self.root, env=self.env, capture_output=True,
+        self.env["FAKE_WINDOW_STEP"] = "0.04"
+        r = subprocess.run([sys.executable, str(ERGON), "dispatch", "--interval", "0.2",
+                            "--budget-total", "4%"], cwd=self.root, env=self.env, capture_output=True,
                            text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("budget cap $0.04 reached (spent $0.05)", r.stdout)
+        self.assertIn("budget_cap 4%", r.stdout)
         self.assertEqual(len(self.calls()), 1)
 
 

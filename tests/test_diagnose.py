@@ -74,9 +74,13 @@ class TestDiagnose(DispatchProject):
         self.block()
         cfg = self.root / ".ergon.toml"
         cfg.write_text(cfg.read_text() + '\n[tiers.hard]\ncli = "codex"\nmodel = "test-model"\n')
-        result = self.ergon("diagnose", "T-001", "--budget", "1", check=False)
+        # A codex of the wrong version is refused, so the test never reaches the host's Codex account.
+        fake = Path(self.env["PATH"].split(os.pathsep)[0]) / "codex"
+        fake.write_text("#!/bin/sh\necho codex-cli 0.0.0\n")
+        fake.chmod(0o755)
+        result = self.ergon("diagnose", "T-001", "--budget", "1%", check=False)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("Codex cannot enforce the spending cap set by --budget", result.stdout)
+        self.assertIn("refused", result.stdout)
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.rows("diagnosed"), [])
 
@@ -84,7 +88,7 @@ class TestDiagnose(DispatchProject):
         self.block()
         wt = self.root / ".claude" / "worktrees" / "T-001"
         before = self.task_file("T-001").read_text()
-        out = self.ergon("diagnose", "T-001", "--budget", "1").stdout
+        out = self.ergon("diagnose", "T-001", "--budget", "1%").stdout
         self.assertIn("diagnosis: the test database was down during the run", out)
         self.assertIn("next: retry — the database is back up", out)
         blocked = self.rows("blocked")[-1]
@@ -122,7 +126,7 @@ class TestDiagnose(DispatchProject):
         argv, prompt = call["argv"], call["prompt"]
         self.assertEqual(argv[argv.index("--agent") + 1], "task-diagnose")
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
-        self.assertEqual(argv[argv.index("--max-budget-usd") + 1], "1.0")
+        self.assertNotIn("--max-budget-usd", argv)
         allowed = argv[argv.index("--allowedTools") + 1].split(",")
         self.assertIn("Bash(git diff:*)", allowed)
         self.assertFalse([a for a in allowed if a in ("Edit", "Write", "Bash")], allowed)
@@ -917,7 +921,7 @@ class TestFollowUpsDefaultDiagnose(DispatchProject):
     follow_ups_default; a bugfix block doesn't (preset_follow_ups only presets features)."""
     config = '''
         follow_ups_default = ["chore", "bugfix"]
-        limit_probe = false''' + DispatchProject.config
+        ''' + DispatchProject.config
     LINE = "\nfollow_ups: [chore, bugfix]\n"
 
     def test_a_feature_fix_block_gets_it_and_a_bugfix_block_doesnt(self):

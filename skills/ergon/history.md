@@ -122,6 +122,12 @@ commits are).
   after an escalation the higher), `text` (the limit's message), `kind` and `fixing` (what a round
   was fixing), `found`, `evidence` and `decided` (the run's FOUND, EVIDENCE and DECIDED lines so
   far, carried to the restart), `escalated` (why the lower tier blocked, after an escalation)
+- **`window_call`**: two rows for each provider call that the percentage cap holds. The first row is
+  written at launch and holds the points left. The second is written when the call ends. Both have
+  `task` and `epic` null. Fields: `call` (one id for both rows), `provider`, `before` (each window's
+  `used` and `reset`), `points` (per window: held at launch, used at the end). The first row also
+  has `pid` and `deadline`. The second has `ended` and `after`. A missing or reset window counts as
+  100 points. A restarted dispatch reads these rows to keep the rolling cap.
 - **`offline`**: when an API outage stopped a worker, fix or conflict round, or reviewer: dispatch
   couldn't reach the API (or held the step back during the outage pause). The task goes back to
   `ready` with no fault, no human task and no round used; its worktree, branch and `approved:`

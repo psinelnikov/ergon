@@ -189,10 +189,25 @@ Refuse calls that require all tools disabled.
 
 ## 9. Usage limits and recovery
 
-**Supported as local observations only.** The saved thread's `token_count` events included `rate_limits.primary` and `rate_limits.secondary`.
-Both had `used_percent`, `window_minutes` and integer `resets_at` fields.
-[session.json](session.json) preserves types only. The streams had no corresponding reset.
-**Unsupported for reliable exhaustion detection.** No live call hit a usage limit.
+The host's saved rollouts for 32 Codex TUI sessions on CLI 0.178.0 were examined on 2026-12-18.
+Of these, 31 reported both windows on every `token_count` event.
+The primary window had 300 minutes and the secondary window had 10080 minutes.
+Both reported whole percentage points and epoch seconds for their reset.
+The primary fell from 52% to 6% when its reset changed from 1797475398 to 1797494117.
+
+The secondary reported 57% at 2026-12-17T18:15Z, with reset 1797969576.
+At 2026-12-18T01:28Z it reported 0% with reset 1798162092, before the previous reset time.
+A new window can lack a reset until a call starts it.
+69 Desktop sessions on 0.178.0-alpha.5 reported null rate limits.
+One TUI session without a model turn had no `token_count` event.
+
+[rate-limits-0.178.0.json](rate-limits-0.178.0.json) contains representative values from these observations.
+The combined records illustrate the fields and resets; they do not reconstruct individual token events.
+The source was the host's saved rollouts for December 15–18 under `~/.codex/sessions/2026/12/`.
+The task's Notes record the host observations supplied to the worker.
+No new live probe ran for T-757.
+The `exec --json` stream reports token counts but has no window data.
+Ergon reads fresh account windows with app-server `account/rateLimits/read` as used in [zero-tool-live.md](zero-tool-live.md).
 
 Pause affected calls on a confirmed limit. Preserve pending reviews on their assigned provider.
 Use a verified reset when available.

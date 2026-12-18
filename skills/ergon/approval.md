@@ -227,7 +227,7 @@ between by score, highest first. Ties go to the cheaper tier, then the lower ID.
 `dispatch` and the `ergon serve` board all use this order. `ergon show` prints the score and its
 parts.
 
-`ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget USD] [--dry-run]` sets `cod:`
+`ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget PCT] [--dry-run]` sets `cod:`
 by pairwise comparison (one agent call without tools). By default only stale tasks are graded: those
 with no `graded:` stamp, or whose stamp no longer matches the brief. `--all` regrades every open
 task. Grading writes only `cod:`, `cod_why:` and `graded:`. None of them is in the brief digest, so
@@ -245,7 +245,7 @@ set` refuses them, the guard hook refuses an agent's file edit that touches them
 writes them in the file. They are in the brief digest, so writing one un-approves the task. Details:
 `shared.md`, "Fields that weaken a gate".
 
-`ergon fill [ID|E-ID ...] [--epic E] [--model sonnet] [--budget USD] [--dry-run]` writes the parts a
+`ergon fill [ID|E-ID ...] [--epic E] [--model sonnet] [--budget PCT] [--dry-run]` writes the parts a
 proposed brief left blank: What, Done when, `touches:`, and `tier` with `tier_why:` when nobody
 sized it (empty, or the placeholder a FOUND line or an import leaves). It runs one agent call per
 batch of up to 8 tasks in the main checkout with Read, Grep and Glob only, so it can cite

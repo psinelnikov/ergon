@@ -447,8 +447,7 @@ def _run_breakdown(e, args, log, info, gate, sync):
     result = _runner.agent("breakdown", breakdown_prompt(e, tasks), _config.HOME, args.timeout * 60, log,
                            agents={BREAKDOWN_AGENT: agent}, name=BREAKDOWN_AGENT, permission="dontAsk",
                            allow=BREAKDOWN_ALLOW, deny=BREAKDOWN_DENY, settings=_worker.worker_settings(read_only=True),
-                           budget=_budget.call_budget(args), route=_runner.resolve("hard"),
-                           cap_settings=_budget.cap_settings(args))
+                           budget=_budget.call_budget(args), route=_runner.resolve("hard"))
     info.update(offline=result.offline, limited=result.limited)
     if not (result.killed or result.invalid):
         info.update(cost=result.cost or 0, session=result.session)
@@ -561,7 +560,7 @@ def breakdown(args):
         raise SystemExit(f"refused: epic {args.id} is {e.get('status')}, not open")
     _config.RUNS.mkdir(exist_ok=True)
     print(f"breakdown {args.id}: asking {breakdown_agent()['model']} (read-only, in {_config.HOME})"
-          + (f", at most ${args.budget:g}" if args.budget else ""), flush=True)
+          + f", {_budget.amount(_budget.call_budget(args)):g}% rolling cap", flush=True)
     info = run_breakdown(e, args)
     print_breakdown(info, indent="")
     if info["filed"]:

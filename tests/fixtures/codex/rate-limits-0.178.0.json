@@ -1,0 +1,31 @@
+{
+  "cli_version": "0.178.0",
+  "observations": [
+    {
+      "description": "Primary before reset",
+      "rate_limits": {
+        "limit_id": "codex",
+        "primary": {"used_percent": 52.0, "window_minutes": 300, "resets_at": 1797475398},
+        "secondary": {"used_percent": 57.0, "window_minutes": 10080, "resets_at": 1797969576}
+      }
+    },
+    {
+      "description": "Primary after reset",
+      "rate_limits": {
+        "limit_id": "codex",
+        "primary": {"used_percent": 6.0, "window_minutes": 300, "resets_at": 1797494117},
+        "secondary": {"used_percent": 57.0, "window_minutes": 10080, "resets_at": 1797969576}
+      }
+    },
+    {
+      "description": "Secondary after early reset",
+      "rate_limits": {
+        "limit_id": "codex",
+        "primary": {"used_percent": 6.0, "window_minutes": 300, "resets_at": 1797545095},
+        "secondary": {"used_percent": 0.0, "window_minutes": 10080, "resets_at": 1798162092}
+      }
+    },
+    {"description": "Desktop token_count", "rate_limits": null},
+    {"description": "TUI session with no model turn"}
+  ]
+}

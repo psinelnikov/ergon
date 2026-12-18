@@ -465,7 +465,7 @@ def journal_inputs(eid, tasks, epics, rows):
     return "\n".join(out)
 
 
-def journal_entry(eid, model=None, budget=None, *, cap_settings=()):
+def journal_entry(eid, model=None, budget=None):
     """Write the medium-tier helper's journal entry for an epic. Return its path."""
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
     if eid not in epics:
@@ -473,7 +473,7 @@ def journal_entry(eid, model=None, budget=None, *, cap_settings=()):
     route = _runner.resolve("medium", model=model)
     model = route.model
     prompt = JOURNAL_PROMPT.format(inputs=journal_inputs(eid, tasks, epics, _history.read()))
-    result = _runner.helper(prompt, route, budget, JOURNAL_TIMEOUT, cap_settings=cap_settings)
+    result = _runner.helper(prompt, route, budget, JOURNAL_TIMEOUT)
     if result.failure:
         raise GitError(result.failure)
     body = result.text.strip()
@@ -493,16 +493,16 @@ def journal_entry(eid, model=None, budget=None, *, cap_settings=()):
     return path
 
 
-def flush_journals(budget=None, *, cap_settings=()):
+def flush_journals(budget=None):
     """Write the entries of epics finished by this command, unless `journal = false`, each call
-    capped at `budget` USD when given. Call it with no lock held. A failure prints one warning and
+    uses the rolling percentage `budget` when given. Call it with no lock held. A failure prints one warning and
     never fails the command."""
     queue, JOURNAL_QUEUE[:] = list(dict.fromkeys(JOURNAL_QUEUE)), []
     if not _config.JOURNAL:
         return
     for eid in queue:
         try:
-            path = journal_entry(eid, budget=budget, cap_settings=cap_settings)
+            path = journal_entry(eid, budget=budget)
             print(f"{eid} journal entry: {path.relative_to(_config.HOME)}")
         except GitError as err:
             print(f"warning: no journal entry for {eid}: {err}", file=sys.stderr)

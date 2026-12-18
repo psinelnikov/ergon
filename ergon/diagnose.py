@@ -635,7 +635,7 @@ def _run(t, row, args, log, info):
     result = _runner.agent("diagnose", text, where, args.timeout * 60, log,
                            agents={AGENT: agent()}, name=AGENT, permission="dontAsk",
                            allow=ALLOW, deny=DENY, settings=_worker.worker_settings(read_only=True),
-                           budget=args.budget, route=_runner.resolve("hard"), cap_settings=_budget.cap_settings(args))
+                           budget=_budget.call_budget(args), route=_runner.resolve("hard"))
     info.update(offline=result.offline, limited=result.limited)
     if result.killed or result.invalid:
         return result.failure
@@ -964,7 +964,7 @@ def diagnose(args):
     where, wt, _ = places(t, branch)
     print(f"diagnose {args.id}: asking {agent()['model']} (read-only, in "
           + (f"its worktree {wt}" if wt else f"the main checkout {where}: its worktree is gone") + ") about the "
-          f"block of {row.get('at')}" + (f", at most ${args.budget:g}" if args.budget else ""), flush=True)
+          f"block of {row.get('at')}, {_budget.amount(_budget.call_budget(args)):g}% rolling cap", flush=True)
     info = run(t, row, args)
     if not info["ok"]:
         print(f"diagnose {args.id} failed: {info['reason']} (${info['cost']:.2f}, log {info['log']})")

@@ -55,7 +55,7 @@ with who and when), with an `ergon choose T-NNN <lens>` command per lens while n
 "choose first"), findings flag a proposed feature with no options or no choice, and the board counts
 and lists "awaiting choice". Serve takes no input.
 
-The quiz comes from `ergon quiz [--all] [--per 2] [--model sonnet] [--budget USD]`, since serve
+The quiz comes from `ergon quiz [--all] [--per 2] [--model sonnet] [--budget PCT]`, since serve
 can't launch an agent. It runs one agent call with no tools over the proposed briefs and writes
 `<state>/runs/quiz/quiz-<time>.json`. Each question carries its task ID and a hash of that task's
 brief, and `/review` hides it once the task changes or stops being `proposed`. A second run keeps
@@ -63,7 +63,7 @@ the questions that are still current and asks only about tasks without one. It's
 run (it writes only that file), but it costs a sonnet call.
 
 An agent's reading of each proposed brief comes from `ergon restate [--all] [--model haiku]
-[--budget USD]`. It runs one agent call with no tools (haiku by default) that restates each brief
+[--budget PCT]`. It runs one agent call with no tools (haiku by default) that restates each brief
 in two or three plain sentences, saying what will change for a user and what won't. Each restatement
 goes in `<state>/runs/restate/restate.json`, keyed by the hash of the brief it read. `ergon review`,
 the interactive review and `/review` show it under the brief, marked as the agent's reading, and
@@ -71,13 +71,13 @@ hide it once the brief changes. A second run restates only tasks with no current
 (and dispatch's prep job) runs it as its `restate` step. A restatement with recommendation wording
 is refused with a warning, not stored. It's safe for agents to run (it writes only that file).
 
-`ergon mock [T-NNN ...] [--model sonnet] [--budget USD]` draws a script-free mock of each named
+`ergon mock [T-NNN ...] [--model sonnet] [--budget PCT]` draws a script-free mock of each named
 task's planned result into `<state>/runs/mock/`, checked against a fixed layout schema. With no IDs
 it mocks the proposed tasks that change something visible (`ui.serve` or `ui.stats` in the concept
 map, or `ergon/cli.py`) whose mock is missing or stale, and says which ones it skipped as current;
 name a task to mock it again.
 
-`ergon diagram [T-NNN|E-NNN ...] [--model sonnet] [--budget USD]` draws diagrams of the behaviour a
+`ergon diagram [T-NNN|E-NNN ...] [--model sonnet] [--budget PCT]` draws diagrams of the behaviour a
 task or epic will change into `<state>/runs/diagram/`. Each call reads the code with Read, Grep and
 Glob only, and its reply must pass a fixed schema. With no IDs it draws the proposed tasks and the
 proposed or open epics whose diagram is missing or stale. It's safe for agents to run (it writes
@@ -97,23 +97,22 @@ takes a model and a per-call budget, asks the agent only about what is due, and 
 cost, warning}`. A failed agent call or an unreadable reply is the warning, not an exit. The
 commands wrap these functions; their output and exit codes are as before.
 
-`ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]` runs those steps in
+`ergon prep [--dry-run] [--model sonnet] [--budget PCT] [--budget-total PCT]` runs those steps in
 order (fill, grade, tag, quiz, restate, mock, arch, diagram; fill first, since it edits briefs and
 makes the rest stale), each only on what its `due()` calls stale; a step with nothing stale makes no call.
-`--budget` caps each call, and no new step starts once `--budget-total` is spent. It prints what
+Each call uses the rolling provider cap. It prints what
 each step wrote and the total cost, and writes one `prepped` history row with each step's cost; a
 step that warns makes it exit non-zero after the rest run. `--dry-run` lists each step's stale items
 (or says nothing is stale) and asks nothing. `prep = ["fill", "grade", "tag", "quiz", "restate",
 "mock", "arch", "diagram"]` in `.ergon.toml` is the default; leave a step out to turn it off (`--dry-run` says
 it is off), `prep = []` turns prep off. It never changes an approved brief's digest. Dispatch runs
 prep too: each dispatch scan, plain runs and `--watch` alike, that finds something stale submits one
-prep job in a `--jobs` slot (one at a time). Each of its calls is capped at `--budget` and at what's
-left of `--budget-total`, and its cost counts toward that cap. It doesn't run while the cap is
+prep job in a `--jobs` slot (one at a time). Each call counts toward the rolling provider cap. It doesn't run while the cap is
 spent, while the usage limit holds, or with `prep = []`. A run asks again about an item only once
 its brief changes, so a step whose reply keeps failing isn't asked every scan. `--dry-run` lists it
 as `would run  prep` with each step's stale items, and the run summary prints prep's cost.
 
-The epic journal comes from `ergon journal [E-NNN ...] [--all] [--model sonnet] [--budget USD]`, for
+The epic journal comes from `ergon journal [E-NNN ...] [--all] [--model sonnet] [--budget PCT]`, for
 the same reason. One agent call per epic (no tools, empty folder) gets the epic's Why / When it's
 done (if filled) / Goal / Out of scope / Constraints, its tasks, its history rows and the commits
 citing them, and writes `<state>/runs/journal/E-NNN-<time>.json` (`{generated, model, cost, epic,

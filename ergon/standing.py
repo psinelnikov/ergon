@@ -38,8 +38,7 @@ from . import status as _status
 #   loop). A loop that exits otherwise (a refusal, a cap that ends a --watch, --max) is not restarted:
 #   it would only refuse again. A loop that ran STANDING_STABLE seconds before crashing starts the count
 #   of crashes in a row afresh, so a one-off crash a week later is restarted too.
-# - It never starts without budget_cap (the cap read back from the history, so a restart doesn't reset
-#   it), never with --budget-total (which a restart would reset), and never from an agent shell.
+# - It uses the rolling cap from history across restarts. A person starts it with settings from [standing].
 # - New code (T-524): a loop whose package (the folder _ergon_argv() runs: for ergon's own checkout, an
 #   editable install, that is trunk's ergon/, which landing merges into) changed on disk since it started
 #   launches nothing more, lets running work finish, then exits STANDING_RELOAD, and the supervisor
@@ -126,21 +125,17 @@ def standing_start(args):
     if _gates.in_agent_shell():
         raise SystemExit("refused: running inside an agent shell. A standing dispatch runs unattended and "
                          "spends on its own, so a person starts it from their own terminal.")
-    if not _config.BUDGET_CAP:
-        raise SystemExit(f"refused: --standing needs budget_cap in {_config.CONFIG_FILE}: a cap on spend read "
-                         f"back from the history, so a restart doesn't reset it (like budget_cap = 20)")
+    if _config.BUDGET_ERROR:
+        raise SystemExit(f"refused: {_config.BUDGET_ERROR}")
     given = [f for f, v in (("--jobs", args.jobs), ("--interval", args.interval), ("--budget", args.budget),
                             ("--budget-total", args.budget_total)) if v is not None]
     if given:
         raise SystemExit(f"--standing doesn't take {', '.join(given)}: jobs, interval and budget come from "
-                         f"[standing] in {_config.CONFIG_FILE}, and budget_cap caps its spend (--budget-total "
-                         f"would start from zero at each restart)")
+                         f"[standing] in {_config.CONFIG_FILE}")
     if args.dry_run:
         raise SystemExit("--standing and --dry-run don't combine")
     if _config.REPO != _config.HOME:
         raise SystemExit(f"run dispatch from the main checkout ({_config.HOME})")
-    if not _runner.available():
-        raise SystemExit("no `claude` on PATH")
     path = standing_lock_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
@@ -172,9 +167,9 @@ def standing_start(args):
     sc = _config.STANDING
     print(f"standing dispatch started: pid {p.pid}, log {rel}\n"
           f"  jobs {sc['jobs']}, every {sc['interval']:g}s, "
-          + (f"${sc['budget']:g} per call" if sc["budget"] else
-             f"${_config.BUDGET_CALL:g} per call (budget_call)" if _config.BUDGET_CALL else "per call: what's left of the cap")
-          + f", budget_cap {_config.BUDGET_CAP['text']}; a crashed loop restarts up to {sc['restarts']} "
+          + f"budget_cap {_config.BUDGET_CAP:g}% per window"
+          + (f", standing budget {sc['budget']:g}%" if sc["budget"] else "")
+          + f"; a crashed loop restarts up to {sc['restarts']} "
           f"time{'' if sc['restarts'] == 1 else 's'} in a row\n"
           f"  `ergon dispatch --status` says what it does, `ergon dispatch --stop` stops it", flush=True)
 
@@ -256,8 +251,6 @@ def standing_supervise(args):
     # must hold this checkout's lock, so it can't become a second standing dispatch either.
     if _gates.in_agent_shell():
         raise SystemExit("refused: running inside an agent shell. A person starts a standing dispatch.")
-    if not _config.BUDGET_CAP:
-        raise SystemExit(f"refused: a standing dispatch needs budget_cap in {_config.CONFIG_FILE}")
     fd = args.standing_lock_fd  # kept open for this process's life: it is the lock
     try:
         st, want = os.fstat(fd), os.stat(standing_lock_path())
@@ -305,7 +298,7 @@ def standing_supervise(args):
     while not stop.is_set():
         argv = (_ergon_argv() + ["dispatch", "--watch", "--standing-role", "loop", "--standing-restarts", str(restarts),
                                  "--jobs", str(sc["jobs"]), "--interval", str(sc["interval"])]
-                + (["--budget", str(sc["budget"])] if sc["budget"] else []) + _standing_passthrough(args))
+                + (["--budget", f"{sc['budget']:g}%"] if sc["budget"] else []) + _standing_passthrough(args))
         began = time.monotonic()
         fp = code_fingerprint()  # T-524: taken before the loop reads its code, so never newer than it
         child[0] = subprocess.Popen(argv, cwd=_config.HOME, stdin=subprocess.DEVNULL,  # output: this log

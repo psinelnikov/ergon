@@ -1,6 +1,7 @@
 """Run headless calls. Callers own the prompts and interpret the final text."""
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -371,7 +372,7 @@ def window(out):
     """The 5-hour window in `claude -p --output-format stream-json` output, as
     {"utilization": 0..1, "resets_at": epoch seconds, "cost": the call's USD}, or None. When the
     event also carries the weekly window, it comes as "seven_day": {"utilization", "resets_at"}
-    (budget_cap's "N%/7d" measures against it)."""
+    along with the primary window."""
     win, cost = None, 0.0
     for line in (out or "").splitlines():
         try:
@@ -384,16 +385,60 @@ def window(out):
             cost = float(d.get("total_cost_usd") or 0)
         if d.get("type") != "rate_limit_event" or win:
             continue
-        info = d.get("rate_limit_info") or {}
-        w = (info.get("unifiedWindows") or {}).get("five_hour")
+        info = d.get("rate_limit_info")
+        if not isinstance(info, dict):
+            continue
+        unified = info.get("unifiedWindows")
+        unified = unified if isinstance(unified, dict) else {}
+        w = unified.get("five_hour")
         if not w and info.get("rateLimitType") == "five_hour" and "utilization" in info:
             w = {"utilization": info["utilization"], "resetsAt": info.get("resetsAt")}
-        if isinstance(w, dict) and isinstance(w.get("utilization"), (int, float)):
+        if isinstance(w, dict) and type(w.get("utilization")) in (int, float):
             win = {"utilization": float(w["utilization"]), "resets_at": w.get("resetsAt")}
-            wk = (info.get("unifiedWindows") or {}).get("seven_day")
-            if isinstance(wk, dict) and isinstance(wk.get("utilization"), (int, float)):
+            wk = unified.get("seven_day")
+            if isinstance(wk, dict) and type(wk.get("utilization")) in (int, float):
                 win["seven_day"] = {"utilization": float(wk["utilization"]), "resets_at": wk.get("resetsAt")}
     return dict(win, cost=cost) if win else None
+
+
+def codex_windows(data):
+    """Normalize Codex app-server windows or a recorded rollout snapshot."""
+    if not isinstance(data, dict):
+        return None
+    if data.get("limitId", data.get("limit_id")) not in (None, "codex"):
+        return None
+    out = {}
+    for key, name, minutes in (("primary", "5h", 300), ("secondary", "7d", 10080)):
+        w = data.get(key)
+        if not isinstance(w, dict) or w.get("windowDurationMins", w.get("window_minutes")) != minutes:
+            return None
+        out[name] = {"used": w.get("usedPercent", w.get("used_percent")),
+                     "reset": w.get("resetsAt", w.get("resets_at"))}
+    return out
+
+
+def usage_windows(provider, timeout=None, **options):
+    """Read both current windows in percentage points and epoch seconds, or return None."""
+    if provider == "claude":
+        if not available():
+            return None
+        data = _limits.probe(timeout=min(timeout, _limits.PROBE_TIMEOUT)) if timeout is not None else _limits.probe()
+        if not data or not data.get("seven_day"):
+            return None
+        out = {name: {"used": 100 * w["utilization"], "reset": w.get("resets_at")}
+               for name, w in (("5h", data), ("7d", data["seven_day"]))}
+    elif provider == "codex":
+        out = codex_windows(_codex.rate_limits(**options))
+    else:
+        return None
+    if not out:
+        return None
+    for w in out.values():
+        if any(type(w[k]) not in (int, float) or not math.isfinite(w[k]) for k in ("used", "reset")):
+            return None
+        if not 0 <= w["used"] <= 100 or w["reset"] <= time.time():
+            return None
+    return out
 
 
 def result_line(out):
@@ -442,28 +487,9 @@ def _result(data, role=None):
                   limited=_limits.stop(data), offline=_limits.unreachable(data))
 
 
-def _budget(cmd, budget):
-    if budget:
-        cmd += ["--max-budget-usd", str(budget)]
-
-
-def codex_budget_failure(budget, cap_settings):
-    caps = list(cap_settings)
-    if _config.BUDGET_CAP:
-        caps.append("budget_cap")
-    if budget is not None and not caps:
-        caps.append("--budget")
-    if caps:
-        return f"Codex cannot enforce the spending cap set by {', '.join(dict.fromkeys(caps))}"
-    return None
-
-
-def _agent_route_failure(route, role, budget, cap_settings):
+def _agent_route_failure(route):
     if route.cli != "codex":
         return f"unsupported agent CLI {route.cli!r}"
-    capped = codex_budget_failure(budget, cap_settings)
-    if capped:
-        return capped
     return 'cli = "codex" requires a verified read-only tool allowlist for project calls'
 
 
@@ -507,7 +533,8 @@ def _codex_worker_result(out, err, resume):
     return Result(text=final, session=session)
 
 
-def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fresh_prompt, on_launch):
+def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fresh_prompt, on_launch, budget):
+    from . import budget as caps
     from . import worker as _worker
     from . import gitops as _gitops
 
@@ -551,9 +578,10 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
             cmd.extend(["resume", resume])
         text = ("Tracker state is read-only. Send FOUND and QUESTION lines to the dispatcher.\n\n"
                 + instructions + "\n\n" + prompt)
-        if on_launch:
-            on_launch(route.effort, fallback)
-        out, err = run_proc([*cmd, "--", text], cwd, timeout, isolated_env=env)
+        with caps.reserve("codex", budget, timeout, binary=binary, env=env):
+            if on_launch:
+                on_launch(route.effort, fallback)
+            out, err = run_proc([*cmd, "--", text], cwd, timeout, isolated_env=env)
     except (_codex_worker.PolicyError, _gitops.GitError, OSError, ValueError) as error:
         if route.effort is not None and not isinstance(error, EffortError):
             values = ", ".join(CODEX_EFFORT[route.model])
@@ -583,7 +611,8 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
     return result
 
 
-def _codex_reader(route, prompt, cwd, timeout, log=None):
+def _codex_reader(route, prompt, cwd, timeout, log=None, budget=None):
+    from . import budget as caps
     from . import gitops as _gitops
     from . import worker as _worker
 
@@ -597,7 +626,8 @@ def _codex_reader(route, prompt, cwd, timeout, log=None):
             cmd = [binary, "exec", "--json", "--ephemeral", "--strict-config", "--ignore-rules", "-C", str(cwd)]
             if route.model:
                 cmd.extend(["--model", route.model])
-            out, err = run_proc([*cmd, "--", prompt], cwd, timeout, isolated_env=env)
+            with caps.reserve("codex", budget, timeout, binary=binary, env=env):
+                out, err = run_proc([*cmd, "--", prompt], cwd, timeout, isolated_env=env)
     except (_codex_worker.PolicyError, _gitops.GitError, OSError, ValueError) as error:
         reason = f'cli = "codex" read-only helper launch refused: {error}'
         if log:
@@ -610,21 +640,39 @@ def _codex_reader(route, prompt, cwd, timeout, log=None):
     return _codex_worker_result(out, err, None)
 
 
-def agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings, budget,
-          allow=None, deny=None, resume=None, route=None, cap_settings=(), fresh_prompt=None, on_launch=None):
+def agent(role, prompt, cwd, timeout, log, *, budget, route=None, **kwargs):
+    from . import budget as caps
+    provider = route.cli if route else "claude"
+    try:
+        if provider == "codex":
+            return _agent(role, prompt, cwd, timeout, log, budget=budget, route=route, **kwargs)
+        with caps.reserve(provider, budget, timeout):
+            return _agent(role, prompt, cwd, timeout, log, budget=None, route=route, **kwargs)
+    except caps.Refused as err:
+        log.write_text(json.dumps({"error": str(err)}))
+        return _cap_failure(provider, err)
+
+
+def _cap_failure(provider, err):
+    if err.resets_at:
+        return Result(failure=str(err), limited={"cli": provider, "text": str(err), "resets_at": err.resets_at})
+    return Result(failure=str(err), invalid=True)
+
+
+def _agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings, budget,
+          allow=None, deny=None, resume=None, route=None, fresh_prompt=None, on_launch=None):
     """Run a named agent. Fresh and resumed workers have identical guard and sandbox settings."""
     if route is not None and route.cli != "claude":
-        if (route.cli == "codex" and role in ("breakdown", "diagnose")
-                and not codex_budget_failure(budget, cap_settings)):
+        if route.cli == "codex" and role in ("breakdown", "diagnose"):
             instructions = agents.get(name, {}).get("prompt", "")
-            return _codex_reader(route, instructions + "\n\n" + prompt, cwd, timeout, log)
-        if route.cli == "codex" and role == "worker" and not codex_budget_failure(budget, cap_settings):
+            return _codex_reader(route, instructions + "\n\n" + prompt, cwd, timeout, log, budget)
+        if route.cli == "codex" and role == "worker":
             if permission in ("auto", "never"):
                 instructions = agents.get(name, {}).get("prompt", "")
-                return _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fresh_prompt, on_launch)
+                return _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fresh_prompt, on_launch, budget)
             refusal = f'cli = "codex" cannot honor --permission-mode {permission}'
         else:
-            refusal = _agent_route_failure(route, role, budget, cap_settings)
+            refusal = _agent_route_failure(route)
         log.write_text(json.dumps({"error": refusal}))
         return Result(failure=refusal, invalid=True)
     cmd = ["claude", "-p", "--agents", json.dumps(agents), "--agent", name, "--permission-mode", permission]
@@ -655,7 +703,6 @@ def agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings
     cmd += ["--output-format", "json"]
     if session:
         cmd += ["--resume" if resume else "--session-id", session]
-    _budget(cmd, budget)
     try:
         if on_launch:
             on_launch(route.effort, fallback)
@@ -705,17 +752,26 @@ def _question(cmd, prompt, cwd, timeout):
     return subprocess.CompletedProcess(cmd, p.returncode, out, "")
 
 
-def helper(prompt, model, budget, timeout, *, read_only_in=None, question=False, cap_settings=()):
+def helper(prompt, model, budget, timeout, **kwargs):
+    from . import budget as caps
+    provider = model.cli if isinstance(model, Route) else "claude"
+    try:
+        if provider == "codex" and kwargs.get("read_only_in") is not None:
+            return _helper(prompt, model, budget, timeout, **kwargs)
+        with caps.reserve(provider, budget, timeout):
+            return _helper(prompt, model, None, timeout, **kwargs)
+    except caps.Refused as err:
+        return _cap_failure(provider, err)
+
+
+def _helper(prompt, model, budget, timeout, *, read_only_in=None, question=False):
     """Run a helper for a selected route. Only supported read-only project calls get tools."""
     if isinstance(model, Route):
         if model.cli != "claude":
             if model.cli != "codex":
-                return Result(failure=_agent_route_failure(model, "helper", budget, cap_settings), invalid=True)
-            capped = codex_budget_failure(budget, cap_settings)
-            if capped:
-                return Result(failure=capped, invalid=True)
+                return Result(failure=_agent_route_failure(model), invalid=True)
             if read_only_in is not None:
-                return _codex_reader(model, prompt, read_only_in, timeout)
+                return _codex_reader(model, prompt, read_only_in, timeout, budget=budget)
             try:
                 return Result(text=_codex.text(prompt, model.model, timeout))
             except _codex.TextError as err:
@@ -732,7 +788,6 @@ def helper(prompt, model, budget, timeout, *, read_only_in=None, question=False,
     if read_only_in or question:
         cmd.append("--strict-mcp-config")
     cmd += ["--output-format", "json"]
-    _budget(cmd, budget)
     with tempfile.TemporaryDirectory() as tmp:
         try:
             if question:
@@ -757,5 +812,5 @@ def probe(model, budget, timeout):
         model = route.model
     with tempfile.TemporaryDirectory() as cwd:
         return run_proc(["claude", "-p", "--model", model, "--max-turns", "1",
-                         "--max-budget-usd", str(budget), "--output-format", "stream-json",
+                         "--max-budget-usd", str(budget), "--tools", "", "--strict-mcp-config", "--output-format", "stream-json",
                          "--verbose", "Reply: ok"], cwd, timeout)[0]

@@ -145,7 +145,7 @@ def limit_stop():
                       "api_error_status": 429, "session_id": "s-1", "total_cost_usd": 0.01,
                       "result": limit_text(stop=True)}))
     sys.exit()
-if "--agent" not in sys.argv and "--tools" in sys.argv and sys.argv[sys.argv.index("--tools") + 1] == "":
+if "--max-turns" not in sys.argv and "--agent" not in sys.argv and "--tools" in sys.argv and sys.argv[sys.argv.index("--tools") + 1] == "":
     # a no-tools call: T-642's intent classifier answers $FAKE_INTENT (default correction; `fail` fails it)
     _prompt = sys.stdin.read()
     if _prompt.startswith("You classify how a follow-up task relates"):
@@ -158,21 +158,33 @@ if "--agent" not in sys.argv:
     if os.environ.get("FAKE_PROBES"):
         n = len(open(os.environ["FAKE_PROBES"]).read()) if os.path.exists(os.environ["FAKE_PROBES"]) else 0
         open(os.environ["FAKE_PROBES"], "a").write("p")
+    stopped = False
     if os.environ.get("FAKE_PROBE_LIMIT"):
         text = limit_text()
         reset = re.search(r"\|(\d+)$", text or "")
         if text and not (reset and int(reset[1]) <= time.time()):
-            limit_stop()
-    seq = [x for x in os.environ.get("FAKE_FIVE_HOUR", "").split("|") if x]
+            stopped = True
+    if os.environ.get("FAKE_WINDOW_STEP"):
+        count = int(open(os.environ["FAKE_WINDOW_COUNT"]).read()) if os.path.exists(os.environ["FAKE_WINDOW_COUNT"]) else 0
+        os.environ["FAKE_FIVE_HOUR"] = str(min(0.99, 0.1 + count * float(os.environ["FAKE_WINDOW_STEP"])))
+    seq = [x for x in os.environ.get("FAKE_FIVE_HOUR", "0.1").split("|") if x]
     if seq:
-        u, resets = float(seq[min(n, len(seq) - 1)]), int(os.environ.get("FAKE_RESETS_" + str(n), "1794935400"))
+        u, resets = float(seq[min(n, len(seq) - 1)]), int(os.environ.get("FAKE_RESETS_" + str(n), str((int(time.time()) // 18000 + 1) * 18000)))
         print(json.dumps({"type": "system", "subtype": "init"}))
         wins = {"five_hour": {"utilization": u, "resetsAt": resets, "status": "allowed"}}
-        if os.environ.get("FAKE_SEVEN_DAY"):  # the weekly window too (T-329)
-            wins["seven_day"] = {"utilization": float(os.environ["FAKE_SEVEN_DAY"]), "resetsAt": 1795000000}
+        if os.environ.get("FAKE_SEVEN_DAY", "0.1"):
+            wins["seven_day"] = {"utilization": float(os.environ.get("FAKE_SEVEN_DAY", "0.1")),
+                                 "resetsAt": (int(time.time()) // 604800 + 1) * 604800}
         print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": wins}}))
+    if stopped:
+        limit_stop()
     print(json.dumps({"type": "result", "result": "ok", "total_cost_usd": 0}))
     sys.exit()
+if os.environ.get("FAKE_WINDOW_STEP"):
+    count_file = os.environ["FAKE_WINDOW_COUNT"]
+    count = int(open(count_file).read()) if os.path.exists(count_file) else 0
+    role = sys.argv[sys.argv.index("--agent") + 1]
+    open(count_file, "w").write(str(count + (2 if role == "task-review" else 1)))
 time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
 if os.environ.get("FAKE_HOLD"):  # wait until the test makes that file (bounded: a broken test doesn't hang)
     _end = time.time() + 120
@@ -513,6 +525,19 @@ def cli(*args, cwd, check=True, env=None, inp=None):
     return r
 
 
+def fake_claude(script):
+    """Give fake helper CLIs both subscription windows for the runner's probes."""
+    shebang, _, body = script.partition("\n")
+    return shebang + "\n" + '''import json, sys, time
+if "--max-turns" in sys.argv:
+    windows = {name: {"utilization": 0.1, "resetsAt": (int(time.time()) // span + 1) * span}
+               for name, span in (("five_hour", 18000), ("seven_day", 604800))}
+    print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": windows}}))
+    print(json.dumps({"type": "result", "result": "ok", "total_cost_usd": 0}))
+    sys.exit(0)
+''' + body
+
+
 def clean_env(**extra):
     # ERGON_MAIN_CHECKOUT (config.MAIN_CHECKOUT_ENV): a dispatched worker running this suite has it, naming
     # its own project; left in, an agent-shell set/new in a test's project would read that one (T-490).
@@ -763,6 +788,7 @@ class DispatchProject(Project):
         (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
         (bindir / "claude").chmod(0o755)
         self.env = clean_env(PATH=f"{bindir}:{os.environ['PATH']}")
+        self.env["FAKE_WINDOW_COUNT"] = str(Path(self.tmp.name) / "window-count")
 
 
 @functools.cache
@@ -1063,7 +1089,7 @@ print(json.dumps({"type": "result", "is_error": False, "total_cost_usd": 0.03,
 def grade_bin(tmp):
     bindir = Path(tmp) / "bin"
     bindir.mkdir()
-    (bindir / "claude").write_text(FAKE_GRADE_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+    (bindir / "claude").write_text(fake_claude(FAKE_GRADE_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}")))
     (bindir / "claude").chmod(0o755)
     return f"{bindir}:{os.environ['PATH']}"
 

@@ -341,10 +341,9 @@ def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
     route = _runner.resolve(tier, model=None if who == "intent" else model,
                             fallback=model if who == "intent" else None)
     dispatch = _budget.dispatch_args.get()
-    caps = _budget.cap_settings(dispatch)
     if who == "intent" and dispatch is not None and route.cli == "claude":
         budget = _budget.call_budget(dispatch)
-    result = _runner.helper(text, route, budget, timeout, read_only_in=read_only_in, cap_settings=caps)
+    result = _runner.helper(text, route, budget, timeout, read_only_in=read_only_in)
     if result.failure:
         suffix = "" if result.failure.endswith("isn't on PATH") else "; nothing written"
         status = ""

@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import Project, clean_env, history  # noqa: E402
+from test_ergon import fake_claude, Project, clean_env, history  # noqa: E402
 from ergon import concepts as _concepts  # noqa: E402
 from ergon import narrow as N  # noqa: E402
 from ergon import tasks as T  # noqa: E402
@@ -162,7 +162,7 @@ class TestCommand(Project):
         super().setUp()
         bindir = self.root.parent / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(fake_claude(FAKE_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}")))
         (bindir / "claude").chmod(0o755)
         self.log = self.root.parent / "prompts"
         self.env = clean_env(PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", NARROW_TMP=str(self.root.parent),

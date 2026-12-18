@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -17,12 +18,20 @@ from ergon import budget as budget_rules
 from ergon import breakdown, codex, codex_worker, config, fill, found, gitops, grade, review, runner, tasks, worker
 
 
+def windows():
+    return {name: {"used": 10, "reset": time.time() + span}
+            for name, span in budget_rules.SPANS.items()}
+
+
 class TestRunner(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.cwd = Path(tmp.name)
         self.log = self.cwd / "run.json"
+        self.enterContext(patch.object(config, "RUNS", self.cwd, create=True))
+        self.read_windows = runner.usage_windows
+        self.enterContext(patch.object(runner, "usage_windows", return_value=windows()))
 
     def test_worker_effort_precedence_and_unfamiliar_models(self):
         for cli, model in (("claude", "claude-sonnet-5-5"), ("codex", "gpt-6.2-sol")):
@@ -117,7 +126,7 @@ class TestRunner(unittest.TestCase):
                                       permission="auto", settings=settings, budget=2, resume=resume)
             run.assert_called_once_with(["claude", "-p", "--agents", json.dumps(agents), "--agent", "task-medium",
                                          "--permission-mode", "auto", "--settings", settings, "--strict-mcp-config",
-                                         "--output-format", "json", flag, "sid", "--max-budget-usd", "2", "prompt"],
+                                         "--output-format", "json", flag, "sid", "prompt"],
                                         self.cwd, 60)
             self.assertEqual((result.text, result.cost, result.session), ("done", 0.25, "sid"))
             self.assertEqual(self.log.read_text(), out)
@@ -129,7 +138,7 @@ class TestRunner(unittest.TestCase):
                          permission="dontAsk", settings="{}", budget=1)
         run.assert_called_once_with(["claude", "-p", "--agents", json.dumps(agents), "--agent", "task-review",
                                      "--permission-mode", "dontAsk", "--settings", "{}", "--output-format", "json",
-                                     "--max-budget-usd", "1", "review"], self.cwd, 120)
+                                     "review"], self.cwd, 120)
 
     def test_no_tools(self):
         reply = subprocess.CompletedProcess([], 0, '{"result":"ok"}', "")
@@ -137,7 +146,7 @@ class TestRunner(unittest.TestCase):
                 patch.object(runner.subprocess, "run", return_value=reply) as run:
             self.assertEqual(runner.helper("prompt", "sonnet", 3, 90).text, "ok")
         self.assertEqual(run.call_args.args[0], ["claude", "-p", "--model", "sonnet", "--tools", "",
-                                                 "--output-format", "json", "--max-budget-usd", "3"])
+                                                 "--output-format", "json"])
         self.assertEqual(run.call_args.kwargs["input"], "prompt")
         self.assertFalse(Path(run.call_args.kwargs["cwd"]).exists())
 
@@ -306,36 +315,46 @@ print(json.dumps({"type": "turn.completed"}))
         self.assertNotIn("output was not JSONL", result.failure)
         run.assert_not_called()
 
-    def test_codex_caps_refuse_before_transport(self):
-        route = runner.Route("codex", "test-codex")
-        cases = (
-            (2, (), None, "--budget"),
-            (None, ("--budget-total", "--budget-pct"), None, "--budget-total, --budget-pct"),
-            (None, (), {"amount": 200, "unit": "usd"}, "budget_cap"),
-            (None, (), {"amount": 20, "unit": "pct"}, "budget_cap"),
-        )
-        for budget, caps, rolling, expected in cases:
-            with self.subTest(cap=expected, rolling=rolling), patch.object(config, "BUDGET_CAP", rolling), \
-                    patch.object(codex, "text") as request, patch.object(runner, "run_proc") as proc:
-                result = runner.helper("prompt", route, budget, 60, cap_settings=caps)
-                self.assertIn(expected, result.failure)
-                self.assertIsNone(result.cost)
+    def test_caps_refuse_missing_windows_before_transport(self):
+        for provider in ("claude", "codex", "future"):
+            route = runner.Route(provider, "model")
+            with self.subTest(provider=provider), patch.object(runner, "usage_windows", return_value=None), \
+                    patch.object(codex, "text") as request, patch.object(runner, "run_proc") as proc, \
+                    patch.object(config, "HOME", self.cwd, create=True), patch.object(config, "COMPANIONS", [], create=True), \
+                    patch.object(gitops, "git", return_value=str(self.cwd / ".git")), \
+                    patch.object(worker, "worker_sandbox", return_value={}), \
+                    patch.object(codex_worker, "prepare", return_value=("codex", {})), \
+                    patch.object(codex_worker, "policy_hash", return_value="fixture"):
+                result = runner.helper("prompt", route, 10, 60)
+                self.assertIn("no verified usage window", result.failure)
                 result = runner.agent("worker", "prompt", self.cwd, 60, self.log, agents={}, name="worker",
-                                      permission="never", settings="{}", budget=budget, route=route,
-                                      cap_settings=caps, resume="saved-thread")
-                self.assertIn(expected, result.failure)
+                                      permission="never", settings="{}", budget=10, route=route)
+                self.assertIn("no verified usage window", result.failure)
                 proc.assert_not_called()
                 request.assert_not_called()
 
-    def test_dispatch_cap_settings_name_watch_and_standing(self):
-        cases = (
-            ({"budget_total": 10, "budget_pct": 50}, ["--budget-total", "--budget-pct"]),
-            ({"budget_total": 10, "watch": True, "budget": 1}, ["--budget-total", "--watch", "--budget"]),
-            ({"standing_role": "loop", "watch": True}, ["[standing].budget"]),
-        )
-        for options, expected in cases:
-            with self.subTest(options=options):
-                self.assertEqual(budget_rules.cap_settings(SimpleNamespace(**options)), expected)
+    def test_codex_recorded_windows(self):
+        fixture = Path(__file__).parent / "fixtures/codex/rate-limits-0.178.0.json"
+        observations = json.loads(fixture.read_text())["observations"]
+        before, after, week = [runner.codex_windows(row["rate_limits"]) for row in observations[:3]]
+        self.assertEqual(before["5h"], {"used": 52, "reset": 1797475398})
+        self.assertEqual(after["5h"], {"used": 6, "reset": 1797494117})
+        self.assertEqual(week["7d"], {"used": 0, "reset": 1798162092})
+        for row in observations[3:]:
+            self.assertIsNone(runner.codex_windows(row.get("rate_limits")))
+        self.assertIsNone(runner.codex_windows({"primary": observations[0]["rate_limits"]["primary"]}))
+
+    def test_snapshot_requires_fresh_complete_numeric_data(self):
+        base = {name: {"usedPercent": 10, "windowDurationMins": minutes,
+                       "resetsAt": time.time() + minutes * 60}
+                for name, minutes in (("primary", 300), ("secondary", 10080))}
+        for changes in ({"resetsAt": None}, {"resetsAt": time.time() - 1}, {"usedPercent": True},
+                        {"usedPercent": float("nan")}, {"usedPercent": 101}, {"windowDurationMins": 60}):
+            with self.subTest(changes=changes), patch.object(codex, "rate_limits", return_value={
+                    **base, "primary": dict(base["primary"], **changes)}):
+                self.assertIsNone(self.read_windows("codex"))
+        with patch.object(codex, "rate_limits", return_value=base):
+            self.assertEqual(self.read_windows("codex")["7d"]["used"], 10)
 
     def test_codex_does_not_inherit_a_claude_model(self):
         with patch.object(config, "TIER_SETTINGS", {"hard": {"cli": "codex"}}):
@@ -575,6 +594,16 @@ if args == ["--version"]:
     print("codex-cli 0.178.0")
 elif args == ["login", "status"]:
     print("Logged in using ChatGPT")
+elif args == ["app-server"]:
+    import time
+    for line in sys.stdin:
+        request = json.loads(line)
+        result = {}
+        if request["method"] == "account/rateLimits/read":
+            result = {"rateLimits": {name: {"usedPercent": 10, "windowDurationMins": minutes,
+                                          "resetsAt": (int(time.time()) // (minutes * 60) + 1) * minutes * 60}
+                                     for name, minutes in (("primary", 300), ("secondary", 10080))}}
+        print(json.dumps({"id": request["id"], "result": result}), flush=True)
 else:
     assert args[0] == "exec"
     assert not list(Path.cwd().iterdir())
@@ -591,7 +620,8 @@ else:
             tiers = {tier: {"cli": "codex", "model": codex.MODEL} for tier in ("easy", "medium")}
             with patch.dict(os.environ, {"PATH": folder}), patch.object(config, "TIER_SETTINGS", tiers), \
                     patch.object(config, "BUDGET_CAP", None), patch.object(codex.platform, "system", return_value="Darwin"), \
-                    patch.object(codex.platform, "machine", return_value="arm64"):
+                    patch.object(codex.platform, "machine", return_value="arm64"), \
+                    patch.object(config, "RUNS", Path(folder), create=True):
                 self.assertFalse(runner.available())
                 for name in ("grade", "tag", "quiz", "restate", "mock", "arch", "learn", "narrow", "intent"):
                     with self.subTest(name=name):
@@ -602,8 +632,7 @@ else:
                         patch.object(config, "EPICS", Path(folder), create=True), \
                         patch.object(tasks, "load", return_value={"E-001": {}}), \
                         patch.object(gitops, "journal_dir", return_value=Path(folder)), \
-                        patch.object(gitops, "journal_inputs", return_value="journal fixture"), \
-                        patch("ergon.history.read", return_value=[]):
+                        patch.object(gitops, "journal_inputs", return_value="journal fixture"):
                     journal = gitops.journal_entry("E-001")
                 body = json.loads(journal.read_text())["body"]
                 self.assertIn("journal fixture", json.loads(body)["prompt"])
@@ -611,6 +640,8 @@ else:
 
 class TestCodexText(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(config, "RUNS", Path(self.enterContext(tempfile.TemporaryDirectory())), create=True))
+        self.enterContext(patch.object(runner, "usage_windows", return_value=windows()))
         self.proc = mock_text_cli(self)
         self.route = runner.Route("codex", "gpt-6.2-sol")
         cap = patch.object(config, "BUDGET_CAP", None)
@@ -705,6 +736,7 @@ class TestCodexSnapshotReview(unittest.TestCase):
         self.task = {"id": "T-001", "_path": brief}
         self.log = self.cwd / "review.json"
         self.route = runner.Route("codex", "test-codex")
+        self.enterContext(patch.object(runner, "usage_windows", return_value=windows()))
         self.companions = [({"name": "lib", "trunk": "main", "path": self.cwd / "lib"}, self.cwd / "pub")]
         self.evidence_dir = self.cwd / "T-001-evidence"
         self.evidence_dir.mkdir()

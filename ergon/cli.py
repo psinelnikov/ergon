@@ -73,7 +73,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
   ergon set ID status=doing    agents: ready -> doing -> done | blocked (never approval)
   ergon start E-ID             branch epic/<folder> off the trunk and check it out in its own
                                worktree, <worktrees>/E-ID (also happens on an epic's first `doing`)
-  ergon finish E-ID [--resolve] [--budget USD] [--timeout MIN]
+  ergon finish E-ID [--resolve] [--budget PCT] [--timeout MIN]
                                close the epic and merge its branch into the trunk (also happens
                                when its last task goes done); no checkout needs switching.
                                --resolve: if the branch conflicts with the trunk, a resolver
@@ -135,7 +135,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                open (detached or branch gone); keeps and explains any with
                                changes, or the one you're in
   ergon dispatch [--tier T] [--epic E] [--ids T-1,T-2] [--max N] [--jobs J]
-                      [--budget-total USD [--budget-pct P]] [--watch [--interval SEC]]
+                      [--budget PCT] [--watch [--interval SEC]]
                       [--until-done N] [--dry-run]
   ergon dispatch --standing [--foreground] | --stop | --status
   ergon dispatch --unit launchd|systemd [--write]
@@ -150,20 +150,13 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                runs and nothing is launchable; a held or `limited` task keeps it
                                alive until it can launch. A cap (--max, follow_ups, budget) that
                                keeps a ready task back prints `capped` with which tasks.
-                               --watch (needs --budget-total, or budget_cap) keeps rescanning for
-                               newly ready tasks every --interval seconds (default 30) until the
-                               cap is hit or Ctrl-C (stop launching, let workers finish; a second
-                               kills them). Under --watch each call uses --budget or budget_call.
-                               The call cannot exceed the remaining cap. Codex refuses capped calls.
-                               budget_cap in .ergon.toml caps dispatch's spend across runs, read
-                               back from the history so a restart doesn't reset it, over a
-                               rolling span: a number is USD over the last 24 hours, "20%" is 20
-                               points of the plan's 5-hour window over the last 5 hours,
-                               "20%/7d" 20 points of the weekly window over the last 7 days (a %
-                               cap is refused on an API key, which has no window). No launch or
-                               job starts once it would cross it; --watch then waits for old
-                               spend to leave the span. --dry-run prints its period, its amount
-                               in both units, what was spent and what's left.
+                               --watch keeps rescanning until Ctrl-C (running workers finish).
+                               budget_cap defaults to "20%" of each provider window over its
+                               rolling span. --budget and --budget-total take explicit percentages.
+                               Old dollar amounts and window-specific caps need migration.
+                               Without verified windows, the provider refuses calls. The cap acts
+                               between calls; a call can exceed the remaining points. --watch
+                               waits for old spend to leave the span. --dry-run reads history only.
                                A task this run already ran launches again, without a restart,
                                once you answer it (`ergon answer`) or move it back to ready
                                (`ergon set`, `ergon approve`); left untouched, it isn't rerun.
@@ -178,10 +171,10 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                remerge_rounds (default 3); then it blocks, and accept does the same.
                                A run's finished tasks on a common branch land one at a time, those
                                with more passes first; waiting uses up no pass.
-                               --standing (HUMAN ONLY, needs budget_cap) runs --watch detached
+                               --standing (HUMAN ONLY) runs --watch detached
                                from the terminal and returns: it outlives the shell, logs to
                                <state>/runs/dispatch-<time>.log, and takes jobs, interval and
-                               budget (per call) from [standing] in .ergon.toml. One per
+                               budget (percentage) from [standing] in .ergon.toml. One per
                                checkout: a second start is refused, naming the running one's
                                pid and log. A loop that crashes restarts after [standing]
                                backoff seconds (default 10, doubling), up to restarts (default
@@ -224,13 +217,13 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                a clone that sees another's claim skips it and says who holds it,
                                a claim that can't be pushed launches nothing, and a breakdown's
                                claim comes off when it ends (or lapses after --timeout + 15 min)
-  ergon breakdown E-ID [--budget USD] [--timeout MIN]
+  ergon breakdown E-ID [--budget PCT] [--timeout MIN]
                                one read-only agent call in the main
                                checkout reads the approved epic's brief, rules, policies and open
                                tasks, and replies with TASK blocks. Each block that passes check's
                                rules is filed as a proposed task in the epic (source: breakdown
                                E-ID); a malformed one is refused with a warning. Only adds tasks
-  ergon diagnose T-ID [--budget USD] [--timeout MIN]
+  ergon diagnose T-ID [--budget PCT] [--timeout MIN]
                                one read-only agent call in the blocked
                                task's kept worktree (the main checkout if it's gone) reads the
                                block's reason, Notes, `blocked` row, run log tail, the branch's log,
@@ -271,11 +264,11 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                first free port from 4300 up: run it once per project
                                Any --bind other than loopback warns: there is no login.
                                /review is the page to read before approving proposed tasks
-  ergon quiz [--all] [--model sonnet] [--per 2] [--budget USD]
+  ergon quiz [--all] [--model sonnet] [--per 2] [--budget PCT]
                                one agent call without tools writes a multiple-choice quiz on the
                                proposed briefs to <state>/runs/quiz/, for /review. Keeps the
                                questions still current in the newest quiz; --all asks afresh
-  ergon restate [--all] [--model haiku] [--budget USD]
+  ergon restate [--all] [--model haiku] [--budget PCT]
                                one agent call without tools restates each proposed brief in two or three
                                plain sentences (what changes for a user, what doesn't), to
                                <state>/runs/restate/restate.json keyed by the brief's hash. `ergon
@@ -283,7 +276,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                an edited brief hides it until this runs again. One that ranks or endorses
                                (the words `## Options` refuses) is refused with a warning, not stored.
                                --all restates afresh. `ergon prep` runs it as its restate step
-  ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget USD] [--dry-run]
+  ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget PCT] [--dry-run]
                                one agent call without tools compares open tasks (proposed, ready,
                                blocked) in pairs by cost of delay; a Bradley-Terry fit writes
                                cod: 0-100, cod_why: and graded: (nothing else; the brief digest,
@@ -291,13 +284,13 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                Only new and changed tasks are graded, against --per anchors
                                spread over the graded ones (all, with under 3 graded, or --all).
                                --dry-run lists the pairs and asks nothing
-  ergon fill [ID ...] [--epic E] [--model sonnet] [--budget USD] [--dry-run]
+  ergon fill [ID ...] [--epic E] [--model sonnet] [--budget PCT] [--dry-run]
                                one agent call per 8 tasks (Read, Grep and Glob in this checkout,
                                nothing that writes) fills the blank parts of proposed briefs: What,
                                Done when, touches:, tier and tier_why (when unsized). Never replaces
                                what's written, never edits an approved task; a Notes line says what
                                was filled. Record in <state>/runs/fill/. An epic ID means its tasks
-  ergon tag [ID ...] [--all] [--model sonnet] [--budget USD] [--dry-run]
+  ergon tag [ID ...] [--all] [--model sonnet] [--budget PCT] [--dry-run]
                                with `concepts` in .ergon.toml: one agent call without tools per 10
                                tasks writes concepts: (component ids from the map; any other id
                                is dropped) and a tagged: stamp. No IDs: every task not dropped
@@ -316,7 +309,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                commit -> task). A guess (a move or package split adds files too):
                                paste the right ones, write introduced_by = "none" to silence a wrong
                                one. `check` warns about each suggestion until one is written
-  ergon learn [--since D] [--model sonnet] [--budget USD] [--dry-run]
+  ergon learn [--since D] [--model sonnet] [--budget PCT] [--dry-run]
                                one agent call without tools groups the incidents no task's harden:
                                cites yet into mistake classes, each with the lowest layer that
                                could catch it (constraint, static, runtime, review, human) and a
@@ -325,21 +318,21 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                Asks only when an incident is new; only proposes, so agents may
                                run it. Record in <state>/runs/learn/. `learn = true` in
                                .ergon.toml runs it after each dispatch run and --watch scan
-  ergon journal [E-ID ...] [--all] [--model sonnet] [--budget USD]
+  ergon journal [E-ID ...] [--all] [--model sonnet] [--budget PCT]
                                one agent call without tools per epic writes its journal entry: what it
                                set out to do, what landed, how the work went (from its history rows
                                and commits), to <state>/runs/journal/E-NNN-<time>.json, shown on
                                /e/E-NNN. No IDs: epics with no entry or newer history rows; --all:
                                every epic; IDs always rewrite. An epic that finishes gets one too,
                                unless `journal = false` in .ergon.toml
-  ergon arch E-ID [--model sonnet] [--budget USD]
+  ergon arch E-ID [--model sonnet] [--budget PCT]
                                with `concepts`: one agent call without tools plans the concept map as
                                it will be once the epic lands, from the current map, the epic's brief
                                and its tasks' touches. The planned map must pass the map's checks, else
                                nothing is written and it exits non-zero. Writes <state>/runs/arch/
                                E-NNN-<time>.json with both maps (before, after) and a hash of the brief
                                and touches, so a breakdown or an edit makes it stale. Never run by serve
-  ergon mock [T-ID ...] [--model sonnet] [--budget USD]
+  ergon mock [T-ID ...] [--model sonnet] [--budget PCT]
                                one agent call without tools per task draws a mock of its planned result
                                from the brief: a layout tree of heading, text, table, list, box and
                                badge nodes holding plain text only, checked against a fixed schema
@@ -349,7 +342,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                proposed task touching ui.serve or ui.stats (concept map) or
                                ergon/cli.py whose mock is missing or stale (it says which it
                                skips as current; name a task to mock it again). Never run by serve
-  ergon diagram [T-ID|E-ID ...] [--model sonnet] [--budget USD]
+  ergon diagram [T-ID|E-ID ...] [--model sonnet] [--budget PCT]
                                one agent call per task or epic draws flowchart, state or sequence
                                diagrams of the behaviour it changes. The agent has read-only access
                                to the project. A reply that doesn't pass the fixed schema
@@ -357,25 +350,24 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                <ID>-<time>.json with a hash of the brief, so an edit makes it stale.
                                No IDs: every proposed task and every proposed or open epic whose
                                diagram is missing or stale
-  ergon narrow "<idea>" [--model sonnet] [--budget USD] [--max-questions 12]
+  ergon narrow "<idea>" [--model sonnet] [--budget PCT] [--max-questions 12]
                                HUMAN ONLY, with `concepts`: yes/no questions (y, n, ? for don't
                                know) that cut the map's components down to the ones the idea is
                                about, then asks the one-session question (can one worker finish
                                it in one session?) and files a proposed task (yes) or epic (no).
-                               One agent call without tools before each question; --budget caps each.
-  ergon prep [--dry-run] [--model sonnet] [--budget USD] [--budget-total USD]
+                               One agent call without tools before each question.
+  ergon prep [--dry-run] [--model sonnet] [--budget PCT] [--budget-total PCT]
                                run every stale prep step, in order: fill, grade, tag, quiz,
                                restate, mock, arch, diagram (fill first: it edits briefs,
-                               making the others stale). A step with nothing stale makes no call. --budget
-                               caps each call; once --budget-total is spent no new step starts. Prints what each step
+                               making the others stale). A stale step uses the rolling cap.
+                               Prints what each step
                                wrote and the total cost, and writes a `prepped` history row with
                                each step's cost. --dry-run lists, per step, what is stale. `prep`
                                in .ergon.toml lists the steps that run (default all eight): leave
                                one out to turn it off, `prep = []` turns prep off. Never touches
                                an approved brief's digest. Dispatch runs it too: each scan that
                                finds something stale runs one prep job in a --jobs slot, within
-                               its --budget and --budget-total (not while the cap is spent or the
-                               usage limit holds); --dry-run shows it as `would run  prep`
+                               its rolling provider cap. --dry-run shows it as `would run  prep`.
   ergon sync [--init | --join] HUMAN ONLY, with [shared] in .ergon.toml (docs/shared-state.md):
                                commit pending state edits, fetch, merge and push the state branch.
                                --init creates it from local state (first person), --join checks
@@ -809,6 +801,13 @@ def bare_numbers(args):
         args.ids = [resolve(v) for v in many]
 
 
+def _percentage(value):
+    try:
+        return _config.budget_cap(value, "budget option")
+    except _config.NotConfigured as err:
+        raise argparse.ArgumentTypeError(str(err)) from None
+
+
 def main():
     ap = argparse.ArgumentParser(prog="ergon", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -891,7 +890,7 @@ def main():
                     help="if the branch conflicts with the trunk, a resolver agent (task-hard) merges the "
                          "trunk in, in the epic's worktree; its merge is checked and the trunk's gates run there "
                          "before anything merges")
-    fi.add_argument("--budget", type=float, help="--resolve: max USD for the resolver's call (--max-budget-usd)")
+    fi.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     fi.add_argument("--timeout", type=int, default=60, help="--resolve: minutes for the resolver's call (default 60)")
     a = sub.add_parser("approve")
     a.add_argument("ids", nargs="+")
@@ -940,29 +939,29 @@ def main():
     qz.add_argument("--per", type=int, default=2, choices=range(1, 6), metavar="N",
                     help="questions per task (1-5, default 2)")
     qz.add_argument("--all", action="store_true", help="ask about every proposed task, not only those without current questions")
-    qz.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
+    qz.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     rs = sub.add_parser("restate", help="write an agent's plain restatement of each proposed brief, for review")
     rs.add_argument("--model", help="override the easy tier model (default haiku)")
     rs.add_argument("--all", action="store_true", help="restate every proposed task, not only those without a current one")
-    rs.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
+    rs.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     gr = sub.add_parser("grade", help="grade open tasks' cost of delay by pairwise comparison")
     gr.add_argument("--epic")
     gr.add_argument("--per", type=int, default=4, metavar="N", help="comparisons per task (default 4)")
     gr.add_argument("--model", help="override the medium tier model (default sonnet)")
-    gr.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
+    gr.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     gr.add_argument("--all", action="store_true", help="regrade every open task, not only new and changed ones")
     gr.add_argument("--dry-run", action="store_true", help="print the pairs; ask nothing, write nothing")
     fl = sub.add_parser("fill", help="fill the blank parts of proposed briefs from the code")
     fl.add_argument("ids", nargs="*", metavar="ID", help="tasks, or epics meaning their tasks (default: every proposed task with a gap)")
     fl.add_argument("--epic")
     fl.add_argument("--model", help="override the medium tier model (default sonnet)")
-    fl.add_argument("--budget", type=float, help="max USD per call (--max-budget-usd)")
+    fl.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     fl.add_argument("--dry-run", action="store_true", help="list each task's gaps; ask nothing, write nothing")
     tg = sub.add_parser("tag", help="tag tasks with components of the concept map")
     tg.add_argument("ids", nargs="*", metavar="ID", help="tasks, or epics meaning their tasks (default: those with stale tags)")
     tg.add_argument("--all", action="store_true", help="retag every task that isn't dropped")
     tg.add_argument("--model", help="override the medium tier model (default sonnet)")
-    tg.add_argument("--budget", type=float, help="max USD per call (--max-budget-usd)")
+    tg.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     tg.add_argument("--dry-run", action="store_true", help="list the tasks; ask nothing, write nothing")
     rl_help = ("tasks related to this one through the concept map, the files its commits on main changed and "
                "done tasks ranked by shared files (rarer files weigh more)")
@@ -977,36 +976,36 @@ def main():
     ln = sub.add_parser("learn", help="propose harden tasks from recurring incidents (only proposes)")
     ln.add_argument("--since", metavar="YYYY-MM-DD", help="only incidents caught on or after this day")
     ln.add_argument("--model", help="override the medium tier model (default sonnet)")
-    ln.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
+    ln.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     ln.add_argument("--dry-run", action="store_true", help="list the incidents it would send; ask nothing, write nothing")
     jn = sub.add_parser("journal", help="write each epic's journal entry, shown on /e/E-NNN")
     jn.add_argument("ids", nargs="*", metavar="E-ID", help="epics to write (default: those with no entry or newer history)")
     jn.add_argument("--all", action="store_true", help="every epic, not only those with a missing or stale entry")
     jn.add_argument("--model", help="override the medium tier model (default sonnet)")
-    jn.add_argument("--budget", type=float, help="max USD per epic (--max-budget-usd)")
+    jn.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     ar = sub.add_parser("arch", help="write an epic's planned concept map next to the current one")
     ar.add_argument("id", help="the epic, E-NNN")
     ar.add_argument("--model", help="override the medium tier model (default sonnet)")
-    ar.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
+    ar.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     mk = sub.add_parser("mock", help="write a script-free mock of proposed UI tasks' planned result")
     mk.add_argument("ids", nargs="*", metavar="T-ID", help="tasks to mock (default: proposed tasks that change something visible and have no current mock)")
     mk.add_argument("--model", help="override the medium tier model (default sonnet)")
-    mk.add_argument("--budget", type=float, help="max USD per task (--max-budget-usd)")
+    mk.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     dg = sub.add_parser("diagram", help="write diagrams of what a task or epic will change")
     dg.add_argument("ids", nargs="*", metavar="ID", help="tasks or epics to draw (default: proposed tasks and proposed or open epics with no current diagram)")
     dg.add_argument("--model", help="override the medium tier model (default sonnet)")
-    dg.add_argument("--budget", type=float, help="max USD per task or epic (--max-budget-usd)")
+    dg.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     nr = sub.add_parser("narrow", help="ask yes/no questions until the components an idea is about are left")
     nr.add_argument("idea", help="the vague request, in your own words")
     nr.add_argument("--model", help="override the medium tier model (default sonnet)")
-    nr.add_argument("--budget", type=float, help="max USD per call, one call per question (--max-budget-usd)")
+    nr.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     nr.add_argument("--max-questions", type=int, default=12, help="default 12")
     pp = sub.add_parser("prep", help="run every stale prep step: fill, grade, tag, quiz, restate, mock, arch, diagram",
                         description="Run fill, grade, tag, quiz, restate, mock, arch and diagram, in that order, each only on what is "
                                     "stale and only if `prep` in .ergon.toml lists it (default: all eight; [] turns prep off).")
     pp.add_argument("--model", help="override the medium tier model (default sonnet)")
-    pp.add_argument("--budget", type=float, help="max USD per call (--max-budget-usd)")
-    pp.add_argument("--budget-total", type=float, help="max USD for the run: no new step starts once it is spent")
+    pp.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
+    pp.add_argument("--budget-total", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     pp.add_argument("--dry-run", action="store_true", help="list, per step, what is stale; ask nothing, write nothing")
     ck = sub.add_parser("check")
     ck.add_argument("--style", action="store_true",
@@ -1043,21 +1042,17 @@ def main():
     d.add_argument("--ids", help="comma-separated task IDs (still only ready ones)")
     d.add_argument("--max", type=int, help="tasks to launch this run. Without it (and without --watch) dispatch drains the queue: "
                         "every eligible task and auto-approved follow-up launches (follow_ups is ignored) until "
-                        "nothing runs and nothing is launchable; --budget-total, if given, still caps it, "
-                        "and with no cap the run says spend is uncapped. With --max N follow_ups applies")
+                        "nothing runs and nothing is launchable. With --max N follow_ups applies")
     d.add_argument("--jobs", type=int, help="workers at once (default 3)")
     d.add_argument("--permission-mode", default="auto",
                    choices=["auto", "acceptEdits", "dontAsk", "bypassPermissions"])
     d.add_argument("--timeout", type=int, default=60, help="minutes per worker (default 60)")
-    d.add_argument("--budget", type=float, help="max USD per agent call; under --watch "
-                                                "it defaults to budget_call in .ergon.toml")
-    d.add_argument("--budget-total", type=float,
-                   help="max USD for the whole run: stop launching once finished workers' cost reaches it")
-    d.add_argument("--budget-pct", type=float, default=100,
-                   help="use only this %% of --budget-total as the cap (default 100)")
+    d.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
+    d.add_argument("--budget-total", type=_percentage, help="alias for --budget")
+    d.add_argument("--budget-pct", type=float,
+                   help=argparse.SUPPRESS)
     d.add_argument("--watch", action="store_true",
-                   help="keep running: rescan for newly ready tasks until Ctrl-C or --budget-total is reached "
-                        "(budget_cap in .ergon.toml may stand in for it: the watch then waits while it is spent); "
+                   help="keep running: rescan for newly ready tasks until Ctrl-C; wait while the rolling cap is spent; "
                         "after a usage-limit stop it waits for the reset, then resumes the parked tasks; a task you answer or "
                         "move back to ready meanwhile is relaunched without a restart")
     d.add_argument("--interval", type=float, help="seconds between rescans for newly approved tasks while workers run, and with --watch (default 30)")
@@ -1071,8 +1066,8 @@ def main():
     sd = d.add_mutually_exclusive_group()
     sd.add_argument("--standing", action="store_true",
                     help="HUMAN ONLY: start --watch detached from this terminal (its own session), output to "
-                         "<state>/runs/dispatch-<time>.log, and return. jobs, interval and budget (per call) come "
-                         "from [standing] in .ergon.toml; needs budget_cap. One per checkout: a second start is "
+                         "<state>/runs/dispatch-<time>.log, and return. jobs, interval and budget (percentage) come "
+                         "from [standing] in .ergon.toml. One per checkout: a second start is "
                          "refused with the running one's pid and log. A loop that crashes is restarted after "
                          "[standing] backoff seconds (doubling), up to [standing] restarts times in a row")
     sd.add_argument("--stop", action="store_true",
@@ -1097,11 +1092,11 @@ def main():
     d.add_argument("--standing-restarts", type=int, default=0, help=argparse.SUPPRESS)  # restarts so far, for status.json
     bd = sub.add_parser("breakdown", help="break an approved epic down into proposed tasks (uses a read-only agent)")
     bd.add_argument("id", help="the epic, E-NNN")
-    bd.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
+    bd.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     bd.add_argument("--timeout", type=int, default=60, help="minutes for the call (default 60)")
     dg = sub.add_parser("diagnose", help="diagnose a blocked task's newest block into its Notes (uses a read-only agent)")
     dg.add_argument("id", help="the task, T-NNN")
-    dg.add_argument("--budget", type=float, help="max USD for the call (--max-budget-usd)")
+    dg.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     dg.add_argument("--timeout", type=int, default=30, help="minutes for the call (default 30)")
     hk = sub.add_parser("hook")
     hk.add_argument("event", choices=["guard", "stop", "commit-msg"])
@@ -1114,6 +1109,8 @@ def main():
     hk.add_argument("--harness", help="guard: the agent harness whose payload and refusal format to speak, "
                                       "one of gates.EDGES (default: claude); an unknown one refuses")
     args = ap.parse_args()
+    if getattr(args, "budget_pct", None) is not None:
+        ap.error("--budget-pct was retired; specify the percentage directly with --budget")
     if args.cmd == "hook":
         return _gates.hook(args)  # configures itself, and stays silent outside an ergon project
     if args.cmd == "guide":
@@ -1150,7 +1147,7 @@ def main():
                         print("journal entries not written: the spend cap is reached; `ergon journal` writes them")
                 else:
                     if args.cmd == "dispatch":
-                        _gitops.flush_journals(_budget.call_budget(args), cap_settings=_budget.cap_settings(args))
+                        _gitops.flush_journals(_budget.call_budget(args))
                     else:
                         _gitops.flush_journals()
             except KeyboardInterrupt:

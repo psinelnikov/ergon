@@ -20,8 +20,8 @@ class TestGradeUnits(unittest.TestCase):
 
         with patch.object(config, "TIER_SETTINGS", {"medium": {"cli": "codex", "model": "test-model"}}), \
                 patch.object(config, "BUDGET_CAP", None), patch.object(codex, "text") as request, \
-                patch.object(runner, "available") as claude:
-            with self.assertRaisesRegex(SystemExit, "Codex cannot enforce.*--budget"):
+                patch.object(runner, "available") as claude, patch.object(runner, "usage_windows", return_value=None):
+            with self.assertRaisesRegex(SystemExit, "codex reports no verified usage window"):
                 grade.call("Compare the tasks", "test-model", 1)
         request.assert_not_called()
         claude.assert_not_called()

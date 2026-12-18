@@ -523,8 +523,8 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
     log = call_log(logs, t["id"], suffix, route)
     result = _runner.agent("worker", prompt, wt, args.timeout * 60, log, agents=agents, name=f"task-{t['tier']}",
                            permission=args.permission_mode, settings=settings, resume=resume,
-                           budget=_budget.call_budget(args) if route.cli == "claude" else None,
-                           route=route, cap_settings=_budget.cap_settings(args), fresh_prompt=fresh_prompt,
+                           budget=_budget.call_budget(args),
+                           route=route, fresh_prompt=fresh_prompt,
                            on_launch=on_launch)
     info = {"log": log.relative_to(_config.HOME), **_runner.route_fields(route), **_runner.effort_fields(route),
             **(result.metadata or {})}

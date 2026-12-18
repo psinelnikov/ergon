@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_narrow  # noqa: E402  (the module, so its test classes aren't collected twice)
-from test_ergon import Project, clean_env, sh, stamp  # noqa: E402
+from test_ergon import fake_claude, Project, clean_env, sh, stamp  # noqa: E402
 from ergon import config as _config  # noqa: E402
 from ergon import fill  # noqa: E402
 from ergon import mock as M  # noqa: E402
@@ -90,7 +90,7 @@ class MockProject(Project):
         sh("git", "commit", "-qm", "map", cwd=self.root)
         bindir = Path(self.tmp.name) / "mockbin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(fake_claude(FAKE_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}")))
         (bindir / "claude").chmod(0o755)
         self.env = clean_env(PATH=f"{bindir}:{os.environ['PATH']}", MOCK_TMP=self.tmp.name)
         # T-001 serve page, T-002 the CLI, T-003 stats, T-004 not visible, T-005 visible but ready
@@ -341,7 +341,7 @@ class TestNarrowWireframe(Project):
     def test_picking_the_tier_keeps_the_wireframe(self):
         bindir = self.root.parent / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(test_narrow.FAKE_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}"))
+        (bindir / "claude").write_text(fake_claude(test_narrow.FAKE_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}")))
         (bindir / "claude").chmod(0o755)
         (self.root / "concepts.toml").write_text(test_narrow.MAP + test_narrow.WEB)
         cfg = self.root / ".ergon.toml"
