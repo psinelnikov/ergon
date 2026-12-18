@@ -5528,6 +5528,12 @@ with rollout.open("a") as stream:
     print(json.dumps({"type": "turn_context", "payload": {
         "cwd": str(Path.cwd()), "model": model, "effort": effort or "low", "approval_policy": "never",
     }}), file=stream)
+    import datetime
+    mode = os.environ.get("CASE_MODE", "")
+    when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1 if mode == "verify-old" else 0)
+    print(json.dumps({"type": "event_msg", "timestamp": when.isoformat(), "payload": {
+        "type": "token_count",
+        "info": {"last_token_usage": {"input_tokens": 900_000 if mode == "verify-big" else 1_000}}}}), file=stream)
 with open(os.environ["CASE_TRACE"], "a") as stream:
     print(json.dumps({"provider": "codex", "task": tid, "resume": "resume" in args,
                       "model": model, "effort": effort, "prompt": prompt}), file=stream)
@@ -5549,7 +5555,7 @@ elif mode == "conflict" and attempt == 2:
     subprocess.run(["git", "merge", "--no-edit", "-X", "ours", "main"], check=True, capture_output=True)
     answer = "RESULT: done"
 else:
-    value = "first attempt" if mode == "verify" and attempt == 1 else "Codex fixture"
+    value = "first attempt" if mode.startswith("verify") and attempt == 1 else "Codex fixture"
     Path(f"{tid}.txt").write_text(value + "\n")
     subprocess.run(["git", "add", f"{tid}.txt"], check=True)
     subprocess.run(["git", "commit", "-qm", f"Change file ({tid})"], check=True)
@@ -5737,6 +5743,22 @@ limits.resets_at = fixture_reset
         self.assertEqual([(row["requested_effort"], row["effective_effort"]) for row in self.rows("dispatched")],
                          [("medium", "medium"), ("medium", "medium")])
         self.assertEqual(self.rows("resumed")[0]["round"], 2)
+
+    def _codex_fresh_fix(self, mode, why):
+        self.configure(model="gpt-6.2-sol", effort="medium")
+        self.add_task()
+        with (self.root / ".ergon.toml").open("a") as stream:
+            stream.write('[gates]\nruntime = "grep -q fixture T-001.txt"\n')
+        result = self.run_dispatch("--max", "1", mode=mode)
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual([call["resume"] for call in self.calls()], [False, False])
+        self.assertIn(why, result.stdout)
+
+    def test_verify_fix_starts_fresh_when_the_codex_context_is_large(self):
+        self._codex_fresh_fix("verify-big", "900,000 tokens")
+
+    def test_verify_fix_starts_fresh_when_the_codex_request_is_old(self):
+        self._codex_fresh_fix("verify-old", "prompt cache has likely expired")
 
     def test_changed_effort_starts_fresh_with_the_answer(self):
         self.configure(model="gpt-6.2-sol", effort="low")

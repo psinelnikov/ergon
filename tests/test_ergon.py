@@ -1168,7 +1168,7 @@ class PrepProject(Project):
             reply = {"pairs": [{"a": a, "b": b, "winner": "a"} for a, b in pairs], "why": {}}
         elif who == "fill":
             reply = {"tasks": {i: {"what": "It does x.", "done_when": ["y holds"], "touches": ["ergon/x.py"],
-                                   "tier": "sonnet", "tier_why": "one module", "category": "chore"} for i in ids}}
+                                   "tier": "sonnet", "tier_why": "one module", "category": "chore", "effort": "medium"} for i in ids}}
         elif who == "tag":
             reply = {"tasks": {i: ["model.tasks"] for i in ids}}
         elif who == "quiz":

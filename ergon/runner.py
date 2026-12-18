@@ -83,6 +83,13 @@ CODEX_EFFORT = {
 }
 
 
+def effort_levels(route):
+    """The levels the route's CLI and model support, or None when that is unknown (T-764)."""
+    if route.cli == "claude":
+        return CLAUDE_EFFORT.get(CLAUDE_ALIASES.get(route.model, route.model))
+    return CODEX_EFFORT.get(route.model) if route.cli == "codex" else None
+
+
 class EffortError(ValueError):
     pass
 
@@ -177,6 +184,10 @@ def codex_home(cwd):
 
 def codex_session(cwd, session):
     return _codex_worker.session_context(codex_home(cwd), cwd, session)
+
+
+def codex_last_request(cwd, session):
+    return _codex_worker.last_request(codex_home(cwd), session)
 
 
 def codex_interruption(text, status=None, retry_after=None):

@@ -50,13 +50,14 @@ from . import gitops as _gitops
 from . import grade as _grade
 from . import harden as _harden
 from . import history as _history
+from . import runner as _runner
 from . import serve as _serve
 from . import tasks as _tasks
 from . import worker as _worker
 
 BATCH = 8  # tasks per claude call: enough shared context, short enough to stay focused
 TIMEOUT = 1200  # it reads code, so it gets longer than grade's no-tool call
-PARTS = ("what", "done_when", "touches", "tier", "measures", "category")
+PARTS = ("what", "done_when", "touches", "tier", "measures", "category", "effort")
 NO_SIZE = "no honest `Size:` estimate"  # the Notes line that says why none was written
 UNSIZED = ("size it before approving", "not sized: pick the tier")  # file_found's and import's placeholders
 MAX_DONE = 8
@@ -106,7 +107,10 @@ code and run tests. Most bug fixes, doc-drift passes, config fixes.
 secrets or a stated invariant, root cause unknown, or needs a design decision first.
   human: what no model should or can do: production changes, third-party consoles, credentials, \
 on-chain or legal actions, risk or policy calls.
-- effort: an optional worker level alongside tier. Propose it only when the brief calls for a level.
+- effort: the reasoning level of the worker that will build the task. Weigh its complexity and \
+uncertainty: a higher level for a complex or uncertain task, a lower one for a mechanical task. Use only a \
+level the worker of your final tier supports:
+{levels}  A task of tier human gets no effort. Leave effort out when you don't know the level.
 {protect}{rules}
 Reply with only a JSON object, no prose and no code fence:
 {{"tasks": {{"T-NNN": {{"what": "...", "done_when": ["..."], "touches": ["..."], "tier": "medium", \
@@ -129,6 +133,9 @@ def gaps(t):
         ("tier", _serve.blank(why) or any(u in why for u in UNSIZED)),
         ("measures", bool(_tasks.unmeasured_lenses(t)) and NO_SIZE not in body),
         ("category", _serve.blank(str(t.get("category") or ""))),
+        # T-764: a proposed AI task with no effort: is a gap even when its tier is complete.
+        ("effort", t.get("status") == "proposed" and not t.get("effort")
+         and _config.difficulty(t.get("tier")) != "human"),
     ) if missing]
 
 
@@ -188,7 +195,9 @@ def prompt(batch, tasks, epics, fence, where=None):
                       f"above{': ' + r['note'] if r['note'] else ''}.\n" for r in _config.PROTECT)
     rules = _worker.worker_rules()
     rules = f"\nThe project's own rules for its workers, which may name tier signals of its own:\n{rules}\n" if rules else ""
-    return PROMPT.format(where=f"branch {where}" if where else "trunk", fence=fence,
+    levels = "".join(f"  {t}: {', '.join(effort_levels(t) or ()) or 'unknown, leave effort out'}\n"
+                     for t in _tasks.TIERS if t != "human")
+    return PROMPT.format(levels=levels, where=f"branch {where}" if where else "trunk", fence=fence,
                          protect=protect, rules=rules, briefs="\n".join(parts))
 
 
@@ -233,8 +242,8 @@ def clean(got, want):
         why = _grade.one_line(got["tier_why"])
         if why:
             out["tier"], out["tier_why"] = tier, why
-            if tier != "human" and _config.effort_level(got.get("effort")):
-                out["effort"] = got["effort"]
+    if "effort" in want and _config.effort_level(got.get("effort")):
+        out["effort"] = got["effort"]  # apply() checks it against the final tier's worker model
     if "measures" in want and isinstance(got.get("measures"), dict):
         rows = {}
         for lens, vals in got["measures"].items():
@@ -251,6 +260,11 @@ def clean(got, want):
     if "category" in want and str(got.get("category") or "").strip().lower() in _tasks.CATEGORIES:
         out["category"] = str(got["category"]).strip().lower()
     return out
+
+
+def effort_levels(tier):
+    """The effort levels the worker of `tier` supports, or None when that is unknown."""
+    return _runner.effort_levels(_runner.resolve(tier))
 
 
 def protect_floor(tier, touches):
@@ -324,7 +338,11 @@ def apply(text, got, model):
     if why is not None:
         fields["tier"], fields["tier_why"] = tier, _grade.one_line(why)
         wrote.append("tier")
-    if got.get("effort") and not meta.get("effort") and meta.get("status") == "proposed":
+    # T-764: invariant: effort is written only for a proposed AI task without one, and only when the
+    # final tier's worker model supports it. Anything else leaves the gap for the human.
+    if (got.get("effort") and not meta.get("effort") and meta.get("status") == "proposed"
+            and tier in _tasks.TIERS and _config.difficulty(tier) != "human"
+            and got["effort"] in (effort_levels(tier) or ())):
         fields["effort"] = got["effort"]
         wrote.append("effort")
     if "measures" in got or "no_size" in got:

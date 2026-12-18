@@ -257,6 +257,18 @@ def verify_lines(failed):
             "change nothing and end `RESULT: blocked — outside: <why>`.\n")
 
 
+def _fresh_enough(at, held):
+    """(True, None) while the last request is younger than review_resume_secs and its context is
+    under review_resume_tokens, else (False, why). Both providers use it."""
+    idle = max(0, time.time() - at)
+    if idle >= _config.RESUME_SECS:
+        return False, (f"its last request was {idle / 60:.0f} min ago, so its prompt cache has likely "
+                       f"expired (review_resume_secs = {_config.RESUME_SECS})")
+    if held >= _config.RESUME_TOKENS:
+        return False, f"its context holds {held:,} tokens (review_resume_tokens = {_config.RESUME_TOKENS:,})"
+    return True, None
+
+
 def resume_choice(session, wt, *, task=None, route=None):
     """Resume the worker's own session for a fix round, or start a fresh one? Resumed only while
     its prompt cache is likely alive (its last request younger than review_resume_secs) and its
@@ -278,7 +290,12 @@ def resume_choice(session, wt, *, task=None, route=None):
             if context["configured_model"] != route.model:
                 return False, "the Codex worker model setting changed"
             why = _runner.resume_effort_problem(route, previous, context)
-            return not why, why
+            if why:
+                return False, why
+            got = _runner.codex_last_request(wt, session)
+            if not got:
+                return False, "its Codex rollout can't be read"
+            return _fresh_enough(*got)
         why = _runner.resume_effort_problem(route, previous)
         if why:
             return False, why
@@ -288,14 +305,7 @@ def resume_choice(session, wt, *, task=None, route=None):
             break
     else:
         return False, "its transcript can't be read"
-    at, held = got
-    idle = max(0, time.time() - at)
-    if idle >= _config.RESUME_SECS:
-        return False, (f"its last request was {idle / 60:.0f} min ago, so its prompt cache has likely "
-                       f"expired (review_resume_secs = {_config.RESUME_SECS})")
-    if held >= _config.RESUME_TOKENS:
-        return False, f"its context holds {held:,} tokens (review_resume_tokens = {_config.RESUME_TOKENS:,})"
-    return True, None
+    return _fresh_enough(*got)
 
 
 def fix_round(t, tier, base, wt, branch, pubs, args, agents, settings, session, veto, rnd, verify=None, n=None,
