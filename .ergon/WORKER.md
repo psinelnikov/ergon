@@ -6,6 +6,10 @@ Ergon's own worker rules (the general ones on reads, diffs, edits and commits ar
   To run one test, use `python3 tests/run_parallel.py test_dispatch.TestDispatch.test_dispatch_lands_on_both_sides`.
   Some classes are slow (test_dispatch.TestDispatch, 70 tests, takes about 2 minutes): name the tests you need, not the class. `-v` prints each test's time.
 - Run the full suite once, before RESULT: `python3 tests/run_parallel.py 2>&1 | tail -20`. On a failure, rerun just the failing tests by name.
+- Run the full suite in the foreground, in one command. Never start it in the background and check on it.
+- Keep each command's output under about 150 lines. Pipe long output through `head` or `tail`, or narrow the `rg` pattern.
+- Read only the lines you need. Do not print the same range of a file twice.
+- Reason: each turn sends the whole conversation again, so output adds cost to every later turn.
 - Your Bash runs in a sandbox. Some tests skip there: the pty tests and the REPRO-sandbox tests. Those skips are expected, not failures to fix; the dispatcher's gates run them outside the sandbox. Don't chase them or change code to make them run in your shell.
 - If `python3` dies with exit 137, neither the sandbox nor the tests did it. Exit 137 means the process was killed, often before it prints anything. RansomWhere, the anti-ransomware tool on this Mac, kills Homebrew Python when it writes files and its rule for it was reset. A `brew upgrade python@3.14`, for example, resets the rule. Don't switch to another Python, and don't touch RansomWhere or its rules. Stop blocked and say a human must set Homebrew Python 3.14's rule back to allow.
 - Its default worker count is `default_jobs()` in tests/run_parallel.py: one per core, or performance cores plus efficiency cores ÷ 2 on a Mac that has both. `-j` overrides.
