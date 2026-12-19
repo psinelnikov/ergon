@@ -75,6 +75,8 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 # overlap = 1                   # how many running tasks may share a touches: path; above 1, tasks that
 #                               # share one run side by side (relies on the merge gates: remerge_rounds).
 #                               # No touches:, a shared gate file or reproduction, or different bases: held
+# touches_limit = 10            # `ergon check` and `ergon review` warn about an open task that lists more
+#                               # touches: entries than this; a human may still approve it (0: warn on any)
 # review_resume_secs = 3300     # resume the worker's own session only if its last request is younger
 # review_resume_tokens = 80000  # and its context smaller than these; else a fresh worker on the branch
 # codex_compact_tokens = 150000  # a Codex worker compacts its context at this many tokens; 0: Codex default
@@ -631,7 +633,7 @@ def configure(start=None, need_config=True, pin=False):
     refuses: a human runs it."""
     global REPO, HOME, CFG, TIER_SETTINGS, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENT_DIRS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, STATE_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
-        REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, RESUME_SECS, RESUME_TOKENS, CODEX_COMPACT_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
+        REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, TOUCHES_LIMIT, RESUME_SECS, RESUME_TOKENS, CODEX_COMPACT_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
         FOLLOW_UP_DEPTH, FOLLOW_UPS, FOLLOW_UPS_DEFAULT, BUDGET_CAP, BUDGET_CALL, BUDGET_ERROR, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
     start = Path(start or os.getcwd()).resolve()
     REPO, HOME = git_toplevels(start)
@@ -739,6 +741,7 @@ def configure(start=None, need_config=True, pin=False):
     OVERLAP = count("overlap", 1)
     if OVERLAP < 1:
         raise NotConfigured(f"{CONFIG_FILE}: overlap is a whole number, 1 or more")
+    TOUCHES_LIMIT = count("touches_limit", 10)  # T-770: `check` and `review` warn above this many touches: entries
     RESUME_SECS = count("review_resume_secs", 3300)
     RESUME_TOKENS = count("review_resume_tokens", 80000)
     CODEX_COMPACT_TOKENS = count("codex_compact_tokens", 150000)  # T-769; 0 turns Codex auto-compaction back to its default

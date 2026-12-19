@@ -35,6 +35,7 @@ conflict_rounds = 1                # a branch that conflicts with its base goes 
                                    #   conflicting trunk gets one resolver too (as `ergon finish E-NNN --resolve`)
                                    #   On a conflict round the worker (and the epic resolver, and the review after) is also shown the title, What and Done when of each task that landed on the base since the fork, trimmed and capped, so the other side's intent survives the merge
 overlap = 1                         # running tasks that may share a touches: path; above 1 they run side by side, relying on the merge gates (remerge_rounds). No touches:, a shared gate file or reproduction, or different bases: held whatever it is
+touches_limit = 10                 # `ergon check` and `ergon review` warn about an open task whose touches: lists more entries than this; a human may still approve it
 remerge_rounds = 3                 # a finished branch whose base moved but merges cleanly: dispatch merges the base in itself
                                    #   ("Merge <base> into task/<ID> (<ID>)", no worker) and reruns the done checks, the weakening check
                                    #   and the gates on the merge, so nothing lands that no gate saw; red goes to a verify fix round
