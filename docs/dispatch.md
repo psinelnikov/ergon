@@ -19,7 +19,7 @@ model = "gpt-6.2-sol"
 ```
 
 A Codex worker with no `model` uses the Codex CLI default. Snapshot reviewers and text-only
-helpers require an explicit `model = "gpt-6.2-sol"` and Codex CLI 0.178.0 on macOS arm64.
+helpers require an explicit `model = "gpt-6.2-sol"` and Codex CLI 0.178.0 or later on macOS arm64.
 
 Sign in once with `codex login` in the Codex home your account uses.
 Before each launch, dispatch links only `auth.json` into the isolated home.
@@ -95,10 +95,10 @@ effort = "low"
 ```
 
 The task's `effort:` wins over the active tier's `effort`. If neither is set, dispatch leaves the level to Codex.
-An explicit level requires a model with versioned evidence. Unfamiliar models can use the provider default.
+An explicit level requires a model in the table below. Unfamiliar models can use the provider default.
 Codex checks the effective configuration before launch and the recorded turn after launch.
 
-| Model in Codex CLI 0.177.4 | Levels |
+| Model in Codex CLI 0.178.0 or later | Levels |
 | --- | --- |
 | `gpt-6.2-sol` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
 | `gpt-5.5` | `low`, `medium`, `high`, `xhigh` |
@@ -106,8 +106,9 @@ Codex checks the effective configuration before launch and the recorded turn aft
 These levels come from the [T-739 catalog fixture](../tests/fixtures/codex/models.json).
 The [session fixture](../tests/fixtures/codex/session.json) records `low` on fresh and resumed turns.
 Model access depends on your account.
-Refresh the evidence with `codex --version` and `codex debug models --bundled`.
-Verify the settings probe and recorded effort on fresh and resumed turns before updating the table in `ergon/runner.py`.
+A new Codex release needs no update in ergon. Update the table in `ergon/runner.py` only when OpenAI changes the levels.
+`codex debug models --bundled` lists them.
+Verify the settings probe and recorded effort on fresh and resumed turns before you update the table.
 
 Both CLIs reuse the effort on compatible fixes and resumes.
 Dispatch starts a fresh session and records a reason if the effort changes or the previous effort cannot be verified.

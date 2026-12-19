@@ -418,6 +418,11 @@ class NotConfigured(Exception):
     pass
 
 
+class BadConfig(NotConfigured):
+    """.ergon.toml exists but can't be read. The hooks must not treat it as "not an ergon
+    project": that reading lets every call through (T-772)."""
+
+
 def agent_file(*names):
     """Find the first override by directory, then by name within that directory."""
     return next(path for folder in AGENT_DIRS for name in names
@@ -547,9 +552,7 @@ def read_config(path, name=CONFIG_FILE):
         try:
             return tomllib.load(f)
         except tomllib.TOMLDecodeError as err:
-            if name == CONFIG_FILE:
-                raise
-            raise NotConfigured(f"{name}: {err}")
+            raise (BadConfig if name == CONFIG_FILE else NotConfigured)(f"{name}: {err}")
 
 
 def git_toplevels(start):

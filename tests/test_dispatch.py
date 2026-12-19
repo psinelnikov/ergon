@@ -5539,7 +5539,8 @@ with open(os.environ["CASE_TRACE"], "a") as stream:
     print(json.dumps({"provider": "codex", "task": tid, "resume": "resume" in args,
                       "model": model, "effort": effort, "prompt": prompt}), file=stream)
 def event(kind, **fields):
-    print(json.dumps({"type": kind, **fields}))
+    # Flush each event: dispatch kills this process in burn mode, and a buffered pipe would lose it.
+    print(json.dumps({"type": kind, **fields}), flush=True)
 
 event("thread.started", thread_id=session)
 event("turn.started")

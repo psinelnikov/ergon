@@ -5902,6 +5902,12 @@ def guard_hook(args):
             ev, bad = None, err
         try:
             _config.configure(args.project or (ev and (ev.project or ev.cwd)) or None)
+        except _config.BadConfig as err:
+            # Invariant: a config that can't be read is not "no project", which lets every call
+            # through. The guard can't judge, so every guard refuses, the interactive one too (T-772).
+            edge.deny(f"the guard can't read the config ({err}), so it refuses the call. "
+                      "A human must fix it.")
+            sys.exit(0)  # the edge's refusal is the answer; deny doesn't exit
         except _config.NotConfigured:
             if read_only:
                 edge.deny("the read-only guard found no ergon project, so it refuses everything")
