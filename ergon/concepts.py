@@ -866,8 +866,9 @@ def arch_line(path, diff, cost):
 def arch_run(model="sonnet", budget=None, todo=None):
     """One arch run over `todo` (epic IDs, default `arch_due()`), one claude call per epic.
     Returns {ran, wrote {epic: path}, cost, warning}; an epic whose call fails or whose planned
-    map doesn't hold gets nothing, its message joins the warning and the others still run."""
-    info = _grade.info_of()
+    map doesn't hold gets nothing, its message joins the warning and the others still run.
+    A usage limit, an outage or a kill (grade.stop_of) ends the run; `skipped` lists the epics not asked."""
+    info = dict(_grade.info_of(), skipped=[])
     todo = arch_due() if todo is None else todo
     if not todo:
         return info
@@ -879,7 +880,7 @@ def arch_run(model="sonnet", budget=None, todo=None):
         return info
     epics, tasks = _tasks.load(_config.EPICS), _tasks.load(_config.ITEMS)
     failed, spent = [], None
-    for eid in todo:
+    for n, eid in enumerate(todo, 1):
         e = epics.get(eid)
         if not e:
             failed.append(f"no such epic: {eid}")
@@ -889,13 +890,16 @@ def arch_run(model="sonnet", budget=None, todo=None):
             path, diff, cost = arch_epic(e, tasks, cmap, raw, model, budget)
         except SystemExit as err:
             failed.append(str(err))
+            if _grade.stop_of(str(err)):
+                info["skipped"] = list(todo[n:])
+                break
             continue
         info["wrote"][eid] = path
         info.setdefault("diffs", {})[eid] = diff
         if isinstance(cost, (int, float)):
             spent = (spent or 0) + cost
     info["cost"], info["raw_cost"] = spent or 0, spent
-    info["warning"] = "\n".join(failed) or None
+    info["warning"] = _grade.loop_warning("arch", failed, info["skipped"])
     return info
 
 

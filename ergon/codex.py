@@ -3,12 +3,14 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 
+# The oldest CLI that ergon accepts. Every later version is accepted too.
 VERSION = "codex-cli 0.178.0"
 MODEL = "gpt-6.2-sol"
 CATALOG_HASH = "7fe44713b6fa9bca2d24493559aedb71e17541268b8e4525342be0b3f31d5e7c"
@@ -100,6 +102,21 @@ DISABLED_FEATURES = (
 )
 
 
+def _version_key(output):
+    """The version as numbers. A prerelease sorts before its release."""
+    found = re.search(r"(?<![\w.])([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(-[\w.-]+)?(?![\w.])", output)
+    return (*map(int, found.group(1, 2, 3)), not found[4]) if found else None
+
+
+def meets_minimum(output, minimum):
+    """Whether `--version` output names the minimum version or a later one.
+
+    Unreadable output is refused. There is no upper limit, so callers must keep their own launch checks.
+    """
+    installed = _version_key(output)
+    return installed is not None and installed >= _version_key(minimum)
+
+
 class TextError(Exception):
     """A text-only call could not return a verified reply."""
 
@@ -149,7 +166,7 @@ def rate_limits(binary=None, env=None):
         with tempfile.TemporaryDirectory() as cwd:
             opts = dict(cwd=cwd, env=env, capture_output=True, text=True, timeout=5)
             version = subprocess.run([binary, "--version"], **opts)
-            if version.returncode or version.stdout.strip() != VERSION:
+            if version.returncode or not meets_minimum(version.stdout, VERSION):
                 return None
             login = subprocess.run([binary, "login", "status"], **opts)
             if login.returncode or (login.stdout + login.stderr).strip() != "Logged in using ChatGPT":
@@ -164,6 +181,8 @@ def rate_limits(binary=None, env=None):
 
 def text(prompt, model, timeout):
     """Run a single text-only turn with the settings verified in T-750."""
+    from . import runner  # it imports this module
+
     if model != MODEL:
         raise TextError(f"the zero-tool Codex CLI requires the explicit model {MODEL}")
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
@@ -180,8 +199,8 @@ def text(prompt, model, timeout):
             work.mkdir()
             options = dict(cwd=work, env=env, capture_output=True, encoding="utf-8")
             version = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL, timeout=5, **options)
-            if version.returncode or version.stdout.strip() != VERSION:
-                raise TextError(f"the zero-tool settings require {VERSION}")
+            if version.returncode or not meets_minimum(version.stdout, VERSION):
+                raise TextError(f"the zero-tool settings require {VERSION} or later")
             catalog = Path(tmp, "models.json")
             catalog.write_bytes(CATALOG)
             if hashlib.sha256(catalog.read_bytes()).hexdigest() != CATALOG_HASH:
@@ -196,7 +215,7 @@ def text(prompt, model, timeout):
                    "-c", f"model_catalog_json={json.dumps(str(catalog))}"]
             for feature in DISABLED_FEATURES:
                 cmd.extend(("--disable", feature))
-            return _reply(subprocess.run(cmd + ["--", "-"], input=prompt, timeout=timeout, **options))
+            return _reply(runner.run_helper(cmd + ["--", "-"], input=prompt, timeout=timeout, cwd=work, env=env))
     except subprocess.TimeoutExpired:
         raise TextError("the Codex CLI call timed out") from None
     except (OSError, ValueError, TypeError, KeyError):

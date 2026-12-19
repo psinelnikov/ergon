@@ -188,30 +188,27 @@ class TestBasics(Project):
         self.ergon("set", "T-001", "status=doing")
         self.assertEqual(self.status("T-001"), "doing")
 
-    def test_pin_is_human_only(self):
+    def test_pin_is_gone(self):
+        """T-782: no `ergon pin`, and what it left behind (a field, a history row) breaks nothing."""
         self.ergon("new", "task", "Fix it", "--tier", "sonnet")
         f = self.task_file("T-001")
-        self.ergon("pin", "T-001", "first")
-        self.assertIn("pin: first", f.read_text())
-        self.ergon("pin", "T-001", "clear")
-        self.assertNotIn("pin:", f.read_text())
-        r = self.ergon("set", "T-001", "pin=first", check=False)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("human-only", r.stderr)
-        r = self.ergon("pin", "T-001", "last", check=False, env=clean_env(CLAUDECODE="1"))
-        self.assertIn("agent shell", r.stderr)
-        self.assertNotIn("pin:", f.read_text())
-        self.assertIn("human-only", self.guard("Bash", {"command": "ergon pin T-001 first"}))
-        p = str(f)
-        self.assertIn("ergon pin", self.guard("Edit", {"file_path": p, "old_string": "status: proposed",
-                                                      "new_string": "status: proposed\npin: first"}))
-        self.assertIsNone(self.guard("Edit", {"file_path": p, "old_string": "## What", "new_string": "## What\nmore"}))
-        # a pin left on a closed task is a warning, not a failure
-        f.write_text(f.read_text().replace("status: proposed", "status: dropped\npin: last"))
-        hist_row(f, event="status", to="dropped")
-        r = self.ergon("check", check=False)
-        self.assertIn("warning: T-001: pin: last", r.stdout)
-        self.assertEqual(r.returncode, 0)
+        r = self.ergon("pin", "T-001", "first", check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("invalid choice: 'pin'", r.stderr)
+        self.assertNotRegex(self.ergon("--help").stdout, r"\bpin\b")
+        warning = "warning: T-001: `pin:` is no longer read"
+        self.assertNotIn(warning, self.ergon("check").stdout)
+        text = f.read_text()
+        f.write_text(text.replace("status: proposed", "status: proposed\npin: first"))
+        self.assertIn(warning, self.ergon("check").stdout)  # a warning, not a failure
+        # the guard lets an agent delete the line, as the warning asks
+        self.assertIsNone(self.guard("Edit", {"file_path": str(f), "old_string": "pin: first\n", "new_string": ""}))
+        f.write_text(text)
+        hist_row(f, event="pinned", pin="first", signature="2026-01-01-000000-1-0.txt")
+        self.assertIn('"event": "pinned"', (self.root / "tasks" / "runs" / "history.jsonl").read_text())
+        self.assertNotIn("T-001", self.ergon("check").stdout)
+        for cmd in (["next"], ["show", "T-001"], ["stats"], ["report"], ["review"]):
+            self.assertEqual(self.ergon(*cmd).stderr, "", cmd)
 
     def test_check_warns_on_unsigned_local_mode(self):
         # T-446: local mode without [signing] (here: `init --unsigned`) warns and still exits 0
@@ -1129,7 +1126,7 @@ class TestBasics(Project):
         for key in ["credential.helper", "credential.https://x.helper", "submodule.x.update", "alias.x"]:
             forms += [f"git -c {key}='!{{c}}' log", f"git config {key} '!{{c}}'"]
         forms += ["git -c credential.helper='store; {c}' fetch", "git -c credential.helper='/bin/{c}' fetch"]
-        for verb in ["approve", "reject", "close", "accept", "answer", "sync", "pin", "choose", "review -i"]:
+        for verb in ["approve", "reject", "close", "accept", "answer", "sync", "choose", "review -i"]:
             for form in forms:
                 cmd = form.format(c=f"ergon {verb} T-1")
                 self.assertTrue(human_cmd(cmd), cmd)
@@ -1178,7 +1175,7 @@ class TestBasics(Project):
                 "i=0; export GIT_CONFIG_COUNT=1 \"GIT_CONFIG_KEY_$i=alias.x\" \"GIT_CONFIG_VALUE_$i=!{c}\"; git x",
                 "declare -n k=GIT_CONFIG_KEY_0 v=GIT_CONFIG_VALUE_0; k=alias.x; v='!{c}'; export k v; git x",
                 "set -a; : ${{GIT_CONFIG_KEY_0:=alias.x}} ${{GIT_CONFIG_VALUE_0:='!{c}'}}; git x"]
-        for verb in ["approve", "reject", "close", "accept", "answer", "sync", "pin", "choose", "review -i"]:
+        for verb in ["approve", "reject", "close", "accept", "answer", "sync", "choose", "review -i"]:
             for form in bash:
                 cmd = form.format(c=runs.format(v=verb))
                 self.assertTrue(git_config_reason(cmd) or human_cmd(cmd), cmd)
@@ -1365,7 +1362,7 @@ class TestBasics(Project):
                   f"git --git-dir={bare} x", f"git --git-dir {bare} x", f"GIT_DIR={bare} git x",
                   f"GIT_COMMON_DIR={bare} git x", f"git -C {bare} x", "git -C bare x", f"cd {bare} && git x",
                   f"bash -c 'HOME={home} git x'"]
-        for v in ["approve", "reject", "close", "accept", "answer", "sync", "pin", "choose", "review -i"]:
+        for v in ["approve", "reject", "close", "accept", "answer", "sync", "choose", "review -i"]:
             for f in [evil, home / ".gitconfig", xdg / "git" / "config"]:
                 f.write_text(alias.format(v=v))
             (bare / "config").write_text("[core]\n\tbare = true\n" + alias.format(v=v))
@@ -1448,7 +1445,7 @@ class TestBasics(Project):
         urls = ["ext::{c}", "ext::sh -c {c%}", "EXT::{c}"]
         forms += ["git instaweb --httpd='{c}'", "git instaweb --httpd '{c}'", "git instaweb -d '{c}'",
                   "git instaweb --start -d'{c}'", "git instaweb -p 1234 --http='{c}'", "git-instaweb -d '{c}'"]
-        for verb in ["approve", "reject", "close", "accept", "answer", "sync", "pin", "choose", "review -i"]:
+        for verb in ["approve", "reject", "close", "accept", "answer", "sync", "choose", "review -i"]:
             for c in [f"ergon {verb} T-1", "git status"]:
                 for form in forms:
                     for u in urls if "{u}" in form else [""]:
@@ -1475,7 +1472,7 @@ class TestBasics(Project):
                  "cd x && {v}='{c}' git log | cat", "echo $({v}='{c}' git log)", "{v}='{c}' /usr/bin/git log",
                  "{v}='{c}'; git log", "export {v}='{c}'; git log", "declare -x {v}='{c}'", "{v}='{c}' {v}+=' x' git log",
                  "bash -c \"{v}='{c}' git log\""]
-        verbs = ["approve", "reject", "close", "accept", "answer", "sync", "pin", "choose", "review -i"]
+        verbs = ["approve", "reject", "close", "accept", "answer", "sync", "choose", "review -i"]
         for var in sorted(GIT_COMMAND_ENV):
             for form in forms:
                 for verb in verbs:
@@ -1500,7 +1497,7 @@ class TestBasics(Project):
         expansion the guard can't resolve. A harmless value, a variable the text never sets ($HOME), a
         quoted heredoc and the verbs as data pass."""
         from ergon.gates import MAX_EXPANDED, expand_vars, human_cmd, shell_commands
-        verbs = ["approve", "reject", "close", "accept", "answer", "sync", "pin", "choose", "review -i"]
+        verbs = ["approve", "reject", "close", "accept", "answer", "sync", "choose", "review -i"]
         forms = ["V=\"{b}\"; ergon $V T-1", "V='{b}'; ergon ${{V}} T-1", "export V='{b}'; ergon $V T-1",
                  "V='ergon {b} T-1'; $V", "E=ergon; $E {b} T-1", "P='ergon {b} T-1'; GIT_PAGER=$P git log",
                  "P='ergon {b} T-1'; export GIT_EDITOR=\"$P\"; git commit", "V='{b} T-1'; ergon $V",
@@ -1546,7 +1543,7 @@ class TestBasics(Project):
         command human_cmd refuses, as is the same verb in the GIT_COMMAND_ENV variables. A harmless
         command, a key git doesn't run, and the same text as data pass."""
         from ergon.gates import git_config_reason, human_cmd
-        verbs = ["approve", "reject", "close", "accept", "answer", "sync", "pin", "choose", "review -i"]
+        verbs = ["approve", "reject", "close", "accept", "answer", "sync", "choose", "review -i"]
         cfg =["core.pager", "core.editor", "core.sshCommand", "sequence.editor", "diff.external", "pager.log",
                "credential.helper", "core.fsmonitor", "gpg.program", "filter.x.clean"]
         forms = ["GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0={k} GIT_CONFIG_VALUE_0='{c}' git log",
@@ -1598,7 +1595,7 @@ class TestBasics(Project):
                   "GIT_ASKPASS", "SSH_ASKPASS", "EDITOR", "VISUAL", "PAGER"]
         self.assertLessEqual(set(listed), GIT_COMMAND_ENV)
         self.assertEqual(GIT_ONLY_ENV, {v for v in listed if v.startswith("GIT_")} | {"GIT_PROXY_COMMAND"})
-        verbs = ["approve", "reject", "close", "accept", "answer", "sync", "pin", "choose", "review -i"]
+        verbs = ["approve", "reject", "close", "accept", "answer", "sync", "choose", "review -i"]
         for var in listed:
             for verb in verbs:
                 for form in ["{v}='ergon {b} T-1' git commit", "export {v}='ergon {b} T-1'; git commit"]:
@@ -2042,7 +2039,7 @@ class TestBasics(Project):
                   "git -c remote.o.url=\"ext::ergon $X\" fetch o", "git config submodule.s.url \"`cat u`\""]
         for cmd in unseen:
             self.assertIn("ext:: URL", git_config_reason(cmd) or "", cmd)
-        for verb in ["approve", "reject", "close", "accept", "answer", "sync", "pin", "choose", "review -i"]:
+        for verb in ["approve", "reject", "close", "accept", "answer", "sync", "choose", "review -i"]:
             for form in ["V='{u}' git --config-env=remote.origin.url=V fetch origin",
                          "env V='{u}' git --config-env remote.o.pushurl=V push o",
                          "export GIT_CONFIG_VALUE_3='{u}'"]:  # its key set by an earlier command
@@ -3881,7 +3878,7 @@ class TestSignedCategory(Seam):
         self.assertEqual(G.SIGNED_CATEGORIES, tuple(T.CATEGORIES))
 
     def test_the_approval_format_leaves_the_brief_digest_alone(self):
-        # the digest decisions embed (accept, reject, close, answer, pin) is brief_digest, unchanged
+        # the digest decisions embed (accept, reject, close, answer) is brief_digest, unchanged
         t = self.signed_as("bugfix")
         self.assertEqual(T.brief_digest(t), T.brief_digest(dict(t, category="feature")))
         self.assertEqual(G.approve_value(t), f"T-637 {T.digest_label(t)}:{T.brief_digest(t)} category:bugfix")

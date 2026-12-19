@@ -191,6 +191,8 @@ Options considered: a local-only state branch (shared mode with no remote), whic
 
 With `[signing]` on, approvals were signed but the other human decisions weren't: an agent that could write `<state>/` could still mark a held task `done`, drop a task, answer its own question or pin a task first. Now `accept`, `reject`, `close`, `answer` and `pin` (and the drops and answers in `review -i`) sign too. Without `[signing]` they behave exactly as before and sign nothing.
 
+T-782 removed the `pin` verb, with the `ergon pin` command and the `pin:` field. What this document says about pins is design history. Nothing signs or checks a pin now, and an old signed `pin` line causes no warning. Such a line still counts as a signed line that names its task (point 5).
+
 Options considered: a file per decision under `<state>/decisions/<verb>/`; signing only `reject` and `close`, the decisions that end work; and **the approvals format with a verb per line, chosen**:
 
 1. **Signing.** Each command signs one message with the same key, namespace and checks as `approve`, written to `<state>/approvals/` beside the approvals: an `at <UTC time>` line, then `<verb> <ID> sha256:<digest>` for each task it decides (`accept`, `reject`, `close`, `answer` or `pin`). Approval lines stay `<ID> sha256:<digest>`. The command checks that it can sign before it asks anything, and signs before it writes anything. If signing fails, nothing changes. `accept` signs every acceptance before it lands anything. The history row of each decision (`accepted`, `rejected`, `closed`, `answered`, `pinned`) names its file (`signature`).

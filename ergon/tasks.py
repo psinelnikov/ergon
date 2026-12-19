@@ -244,6 +244,8 @@ def dump(meta, keys):
     """Write a task file atomically: a temp file beside it, then os.replace, so a parallel reader
     (dispatch --jobs N) sees the old file or the new one, never a half-written one."""
     path = meta["_path"]
+    if meta.get("status") in ("done", "dropped"):  # T-775: a closed task has no place in the start order
+        meta.pop("order", None)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_text(render(meta, keys))
@@ -1858,6 +1860,14 @@ def deps_done(t, tasks):
     return not (apr and any(apr.decision_problem(d) for d in deps))
 
 
+def order_text(t):
+    """`order 2` or `order last` for a task a human placed (T-775), else an empty string."""
+    from . import priority as _pri
+    g = _pri.order_place(t)[0]
+    v = str(t.get("order") or "").strip()
+    return "" if g == 1 else f"order {v}"
+
+
 def line(t, tasks):
     flags = []
     if t.get("epic"):
@@ -1872,11 +1882,10 @@ def line(t, tasks):
     from . import priority as _pri
     n = _pri.unblocks(t, tasks)
     flags.append(f"p={_pri.score(t, tasks):.1f}")
+    if order_text(t):
+        flags.append(order_text(t))
     if n > 0:
         flags.append(f"unblocks {n}")
-    pin = str(t.get("pin") or "").strip()
-    if pin in ("first", "last"):
-        flags.append(f"pinned {pin}")
     lim = limited(t)
     if lim:
         from . import limits as _limits
@@ -2678,6 +2687,8 @@ def review(args):
                 print("         no options and no single: line: nobody said whether a second variant meets the rule")
             if apr and two_person(t):
                 print(f"         two-person: {apr.tally(t)}")
+            for why in long_touches_warnings(t):
+                print(f"         warning: {why}")
             for ln in _serve.restate_lines(t, store):  # T-388: an agent's reading, from `ergon restate`
                 print(ln)
     if not waiting and not briefs:
@@ -2803,7 +2814,8 @@ def show(args):
         elif str(t.get(SINGLE_KEY) or "").strip():
             print(f"OPTIONS  none: one variant meets the smallest-thing rule ({t[SINGLE_KEY]})")
         print(f"PRIORITY  cod={t.get('cod', '')}  cod_why={t.get('cod_why', '')}  graded={t.get('graded', '')}"
-              f"  unblocks={_pri.unblocks(t, tasks)}  p={_pri.score(t, tasks):.1f}")
+              f"  unblocks={_pri.unblocks(t, tasks)}  p={_pri.score(t, tasks):.1f}"
+              + (f"  {order_text(t)}" if order_text(t) else ""))
         fus = follow_ups(t, tasks, open_only=False)
         if fus:
             print(f"FOLLOW-UPS  {status_text(t, tasks)}")
@@ -3701,6 +3713,16 @@ def wide_touches_warnings(t):
             for e, paths in wide_touches(t)]
 
 
+def long_touches_warnings(t):
+    """T-770: a warning when t lists more touches: entries than `touches_limit` in .ergon.toml.
+    Invariant: a warning only, never an error, and it counts entries, not files they hold."""
+    n = len(t.get("touches") or [])
+    if n <= _config.TOUCHES_LIMIT:
+        return []
+    return [f"touches: lists {n} entries, more than touches_limit ({_config.TOUCHES_LIMIT}); one worker may not "
+            f"finish it in one session. Split the task, or make it an epic, unless it must stay whole"]
+
+
 def stale_test_touch_warnings(t):
     """T-469: tests/test_ergon.py now holds only fixtures; a touches: that names it and no other
     tests/ file locks the wrong file, since new tests go in tests/test_<module>.py."""
@@ -3797,8 +3819,8 @@ def lint(warns=None):
                         f"review, or fix/verify/conflict and a round number)")
         if t.get("answered") and t.get("status") not in ("ready", "done", "dropped"):
             errs.append(f"{where}: answered: is set but status is {t.get('status')}; `ergon answer` leaves it ready")
-        if t.get("pin") and t.get("status") in ("done", "dropped") and warns is not None:
-            warns.append(f"{where}: pin: {t['pin']} left on a {t['status']} task; clear it with `ergon pin {t['id']} clear`")
+        if t.get("pin") and t.get("status") not in ("done", "dropped") and warns is not None:  # T-782
+            warns.append(f"{where}: `pin:` is no longer read and doesn't change the order; delete the line")
         if t.get("accept") and str(t["accept"]).lower() not in YES:
             errs.append(f"{where}: accept: {t['accept']!r} isn't `yes` (leave it out for no; config "
                         f"[[accept]] rules can't be opted out of)")
@@ -3856,7 +3878,8 @@ def lint(warns=None):
         if t.get("status") not in ("done", "dropped"):
             errs += [f"{where}: {why}" for why in protect_problems(t)]
             if warns is not None:  # T-437: whoever wrote the touches:, the approver sees the lock
-                warns += [f"{where}: {why}" for why in wide_touches_warnings(t) + stale_test_touch_warnings(t)]
+                warns += [f"{where}: {why}" for why in wide_touches_warnings(t) + stale_test_touch_warnings(t)
+                                                 + long_touches_warnings(t)]
     for e in epics.values():
         if e.get("status") not in EPIC_STATUSES:
             errs.append(f"{e['id']}: status {e.get('status')!r} not in {EPIC_STATUSES}")

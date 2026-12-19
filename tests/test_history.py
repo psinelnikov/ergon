@@ -33,13 +33,13 @@ class TestHistory(DispatchProject):
         rows = history(self.root)
 
         self.assertEqual(events(self.root, "T-001"),
-                         ["created", "approved", "dispatched", "worker_end", "verify", "landed"])
+                         ["created", "approved", "ordered", "dispatched", "worker_end", "verify", "landed"])
         self.assertEqual(events(self.root, "T-002"),
-                         ["created", "approved", "dispatched", "worker_end", "blocked"])
+                         ["created", "approved", "ordered", "dispatched", "worker_end", "blocked"])
         # T-003 lands on main before E-001 finishes into it, or after, merging main in first (T-196)
         self.assertIn(events(self.root, "T-003"),
-                      [["created", "approved", "dispatched", "worker_end", "verify", "review", "landed"],
-                       ["created", "approved", "dispatched", "worker_end", "verify", "review", "merged_base", "verify",
+                      [["created", "approved", "ordered", "dispatched", "worker_end", "verify", "review", "landed"],
+                       ["created", "approved", "ordered", "dispatched", "worker_end", "verify", "review", "merged_base", "verify",
                         "landed"]])
         self.assertEqual(events(self.root, "T-004"), ["created"])  # the human task T-002 asked for
         # the epic verifies again when it merges main in first (T-196), so both orders are fine
@@ -51,7 +51,7 @@ class TestHistory(DispatchProject):
         one = lambda tid, ev: next(r for r in rows if r["task"] == tid and r["event"] == ev)
         for r in rows:
             self.assertRegex(r["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$")
-        self.assertEqual([r["epic"] for r in rows if r["task"] == "T-001"], ["E-001"] * 6)
+        self.assertEqual([r["epic"] for r in rows if r["task"] == "T-001"], ["E-001"] * 7)
         self.assertEqual({r["epic"] for r in rows if r["task"] in ("T-002", "T-003")}, {None})
         self.assertEqual(one("T-003", "created")["source"], "TODO.md:3")
         self.assertEqual(one("T-001", "approved")["by"], "Tester")

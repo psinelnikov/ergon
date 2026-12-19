@@ -24,6 +24,7 @@ from . import fix_rounds as _fix_rounds
 from . import found as _found
 from . import gates as _gates
 from . import gitops as _gitops
+from . import grade as _grade
 from . import harden as _harden
 from . import history as _history
 from . import landing as _landing
@@ -414,7 +415,7 @@ def run_dispatch(args):
     paused = 0.0
     # T-630: the latest reset a finished task's hit was announced for. Apart from `paused`, which a scan's
     # probe also sets: a worker's mark is on disk before its result is handled, so the probe can be first.
-    # Invariant: only the result handler raises it, and a probe that finds the login free zeroes both.
+    # Invariant: only claude_limit raises it, and a probe that finds the login free zeroes both.
     hit_said = 0.0
     probing = not args.dry_run and _runner.available() and _limits.enabled()  # the 5-hour window, read before and after
     # T-552: while the API can't be reached, nothing that calls it launches (see OFFLINE). `outage`:
@@ -522,6 +523,17 @@ def run_dispatch(args):
             return False
         return True
 
+    def claude_limit(reset):
+        """Launch nothing on Claude before `reset`, and say so once for each later reset. Main loop only."""
+        nonlocal paused, hit_said
+        paused = max(paused, reset)
+        if reset > hit_said:
+            hit_said = reset
+            print(f"  limit    the usage limit is hit: nothing launches before "
+                  f"{_limits.clock(paused)}" + ("; --watch waits for it" if args.watch else
+                                                "; the drain waits for it" if args.drain else
+                                                "; running workers finish"), flush=True)
+
     def helper_interrupted(info):
         nonlocal codex_reset
         offline = info.get("offline")
@@ -533,6 +545,10 @@ def run_dispatch(args):
             else:
                 codex_backoff(limit["text"])
             return True
+        if limit and limit.get("cli") == "claude" and limit.get("resets_at"):
+            if not limit.get("held"):  # a call the pause held back says nothing new about the limit
+                claude_limit(limit["resets_at"])
+            return True
         if isinstance(offline, dict) and offline.get("cli") == "codex":
             codex_backoff(offline["text"])
             return True
@@ -542,10 +558,14 @@ def run_dispatch(args):
         return False
 
     def helper_warning(info, text):
-        if re.match(r"^ergon [a-z]+: \[Codex offline\] ", text):
-            info["offline"] = {"cli": "codex", "text": text}
-        elif match := re.match(r"^ergon [a-z]+: \[Codex limited (\d+(?:\.\d+)?)\] ", text):
-            info["limited"] = {"cli": "codex", "text": text, "resets_at": float(match[1])}
+        """Put the usage limit or outage that a helper's failure `text` names in `info`. May probe."""
+        stop = _grade.stop_of(text)
+        if stop and stop["kind"] == "offline":
+            info["offline"] = {"cli": stop["cli"], "text": text}
+        elif stop and stop["kind"] == "limited":
+            info["limited"] = {"cli": stop["cli"], "text": text, "resets_at": stop["resets_at"]}
+            if stop["cli"] == "claude":  # as a worker's limit: a reset the message doesn't give is looked up
+                info["limited"]["resets_at"] = _limits.resets_at(info["limited"])
         elif _limits.unreachable_text(text):
             info["offline"] = text
         return bool(info.get("offline") or info.get("limited"))
@@ -2613,13 +2633,7 @@ def run_dispatch(args):
                                 codex_reset = max(codex_reset, res[3]["resets_at"])
                                 scan = True
                                 continue
-                            paused = max(paused, res[3].get("resets_at", 0))
-                            if res[3].get("resets_at", 0) > hit_said:
-                                hit_said = res[3]["resets_at"]
-                                print(f"  limit    the usage limit is hit: nothing launches before "
-                                      f"{_limits.clock(paused)}" + ("; --watch waits for it" if args.watch else
-                                                                    "; the drain waits for it" if args.drain else
-                                                                    "; running workers finish"), flush=True)
+                            claude_limit(res[3].get("resets_at", 0))
                         scan = True
                         if args.watch and res[1] == "done":
                             _breakdown.obsidian_write_back()

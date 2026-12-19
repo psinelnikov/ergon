@@ -315,13 +315,13 @@ def due(tasks=None, epics=None):
 
 def run(model="sonnet", budget=None, todo=None):
     """One diagram run over `todo` (task and epic IDs, default `due()`), one claude call each.
-    Returns {ran, wrote {id: path}, cost, warning} and failed {id: message}, as mock.run does."""
+    Returns {ran, wrote {id: path}, cost, warning}, failed {id: message} and skipped, as mock.run does."""
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
     todo = due(tasks, epics) if todo is None else todo
     items = {**tasks, **epics}
-    info = dict(_grade.info_of(), failed={})
+    info = dict(_grade.info_of(), failed={}, skipped=[])
     spent = None
-    for id in todo:
+    for n, id in enumerate(todo, 1):
         if id not in items:
             info["failed"][id] = f"no such task or epic: {id}"
             continue
@@ -331,13 +331,16 @@ def run(model="sonnet", budget=None, todo=None):
             path, cost = diagram_item(items[id], tasks, model, budget)
         except SystemExit as err:
             info["failed"][id] = str(err)
+            if _grade.stop_of(str(err)):
+                info["skipped"] = list(todo[n:])
+                break
             continue
         print(f"wrote {path.relative_to(_config.HOME)}")
         info["wrote"][id] = path
         if isinstance(cost, (int, float)):
             spent = (spent or 0) + cost
     info["cost"], info["raw_cost"] = spent or 0, spent
-    info["warning"] = "\n".join(info["failed"].values()) or None
+    info["warning"] = _grade.loop_warning("diagram", info["failed"].values(), info["skipped"])
     return info
 
 
@@ -358,7 +361,6 @@ def diagram(args):
         elif not todo:
             print("no proposed task and no proposed or open epic; name an ID to draw it")
     info = run(args.model, args.budget, todo)
-    for msg in info["failed"].values():
-        print(msg, file=sys.stderr)
-    if info["failed"]:
+    if info["warning"]:
+        print(info["warning"], file=sys.stderr)
         sys.exit(1)

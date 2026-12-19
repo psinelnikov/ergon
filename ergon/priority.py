@@ -42,15 +42,28 @@ def score(t, tasks):
     return (cod(t) + UNBLOCK_WEIGHT * unblocks(t, tasks)) / SIZE.get(t.get("tier"), max(SIZE.values()))
 
 
-def _bucket(t):
-    return {"first": 0, "last": 2}.get(str(t.get("pin") or "").strip(), 1)
-
-
 def _tier_rank(t):
     # Invariant: a missing or unknown tier sorts after every known tier and never raises.
     tiers = _tasks.TIERS
     return tiers.index(t.get("tier")) if t.get("tier") in tiers else len(tiers)
 
 
+LAST = "last"  # `order: last` puts a task after every other one
+
+
+def order_place(t):
+    """(group, n): 0 and its place for a task a human placed (`order: <int>`, lowest first), 1 for
+    a task with no place (the score decides), 2 for one set to last. Invariant: a value that is
+    neither an integer nor `last` counts as no place and never raises."""
+    v = str(t.get("order") or "").strip().lower()
+    if v == LAST:
+        return (2, 0)
+    try:
+        return (0, int(v))
+    except ValueError:
+        return (1, 0)
+
+
 def sort_key(t, tasks):
-    return (_bucket(t), -score(t, tasks), _tier_rank(t), _tasks.id_key(t.get("id")))
+    """Tasks with a place, then the score order, then tasks set to last (which go by score)."""
+    return (order_place(t)[0], order_place(t)[1], -score(t, tasks), _tier_rank(t), _tasks.id_key(t.get("id")))

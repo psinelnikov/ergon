@@ -81,7 +81,7 @@ only when the work calls for it:
 
 - File every new task and epic as `proposed`. Only a human approves them. Tasks in a proposed epic cannot run.
 - Never write approval stamps or move proposed tasks to ready. Only dispatch can grant inheritance for qualifying non-feature follow-ups. Read [approval.md](approval.md) for its conditions.
-- Never bypass the guard. Never run `approve`, `reject`, `close`, `accept`, `answer`, `pin`, `choose` or `review -i`.
+- Never bypass the guard. Never run `approve`, `reject`, `close`, `accept`, `answer`, `choose` or `review -i`.
 - Never change approved scope, tier, effort, touches, acceptance or gate exceptions. Ask for a re-plan if needed.
 - Work only approved ready tasks at your tier or below. Use `ergon next --tier <your tier>`. Resume doing tasks only when assigned.
 - Work in the assigned worktree. For a direct change requested by a human, create a worktree first. Never edit trunk-tracked files in the trunk checkout. Never push.

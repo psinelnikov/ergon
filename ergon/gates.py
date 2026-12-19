@@ -26,6 +26,7 @@ from . import gitops as _gitops
 from . import history as _history
 from . import landing as _landing
 from . import nested as _nested
+from . import priority as _priority
 from . import questions as _questions
 from . import report as _report
 from . import shared as _shared
@@ -66,6 +67,8 @@ def setf(args):
         key, _, val = kv.partition("=")
         if key == "approved":
             raise SystemExit("approval is human-only: use `approve` from a real terminal")
+        if key == ORDER_KEY:
+            raise SystemExit("`order:` is the start order a human sets: use `ergon order` from a real terminal")
         if key == "verify":  # a task's verify: replaces the runtime gate (`verify: true` passes anything)
             raise SystemExit("`verify:` overrides the runtime gate, so set won't write it: a human edits the "
                              "task file (it's in the brief digest, so an approved task needs approving again)")
@@ -87,8 +90,6 @@ def setf(args):
         if key == _tasks.INTENT_KEY:  # T-642: the classified relation decide_inheritance reads
             raise SystemExit("`intent:` is the classified intent relation approval by inheritance reads, so set "
                              "won't write it: dispatch classifies it when it files a follow-up")
-        if is_task and key == "pin":
-            raise SystemExit("`pin:` is human-only: use `ergon pin ID first|last|clear` from a real terminal")
         if is_task and key in ("asking", "answered"):
             raise SystemExit(f"`{key}:` is written by dispatch and a human's `ergon answer` only")
         if is_task and key == "limited":
@@ -643,6 +644,12 @@ def approve(args):
     waiting = stamp_approved(todo, me, ratify=set(ratify))
     print(f"approved {len(todo) - len(waiting)}"
           + (f"; {len(waiting)} wait for another approver: {', '.join(waiting)}" if waiting else ""))
+    batch = [i for i in dict.fromkeys(args.ids) if i in tasks]
+    if len(batch) > 1:  # T-775: two or more task IDs on one line set the start order
+        placed = {t["id"] for t in todo if not _tasks.is_epic(t) and t["id"] not in waiting}
+        batch = [i for i in batch if i in placed and tasks[i]["status"] not in ("done", "dropped")]
+        if batch:
+            place_order(batch, "back", me)
     tasks = _tasks.load(_config.ITEMS)
     for e in (t for t in todo if _tasks.is_epic(t)):
         left = sum(t.get("epic") == e["id"] and t["status"] == "proposed" for t in tasks.values())
@@ -651,6 +658,49 @@ def approve(args):
                   f"`ergon approve {e['id']}` again approves them")
     if count:  # publish, so the other approvers see this approval
         sync_for_count([t["id"] for t in todo], after=True)
+
+
+ORDER_KEY = "order"
+
+
+def place_order(ids, how, me=None):
+    """T-775: set the start order (`order:`, read by priority.sort_key) of tasks `ids`, in that order.
+    how: "front" (ahead of every placed task), "back" (behind the placed tasks, ahead of the score:
+    an approved batch), "last" (after all others) or "clear". Refuses (SystemExit) the whole
+    command for an unknown, done or dropped ID. Needs no signature: order:, like cod:, is not in
+    the brief digest, so it moves only work a human approved and never un-approves it. Takes the
+    state lock. Invariant: placed tasks hold distinct integers, so a place is never ambiguous."""
+    ids = list(dict.fromkeys(ids))
+    with _gitops.state_lock():
+        tasks = _tasks.load(_config.ITEMS)
+        bad = [i for i in ids if i not in tasks or tasks[i]["status"] in ("done", "dropped")]
+        if bad:
+            raise SystemExit(f"refused: {', '.join(bad)} is not an open task; nothing was ordered")
+        me = approver() if me is None else me
+        held = [_priority.order_place(t)[1] for t in tasks.values() if t["id"] not in ids
+                and t["status"] not in ("done", "dropped") and _priority.order_place(t)[0] == 0]
+        for n, i in enumerate(ids):
+            t = tasks[i]
+            if how == "clear":
+                t.pop(ORDER_KEY, None)
+            elif how == "last":
+                t[ORDER_KEY] = _priority.LAST
+            elif how == "front":
+                t[ORDER_KEY] = str(min(held, default=0) - len(ids) + n)
+            else:
+                t[ORDER_KEY] = str(max(held, default=-1) + 1 + n)
+            _tasks.dump(t, _tasks.TASK_KEYS)
+            _history.record("ordered", t, by=me, order=t.get(ORDER_KEY, ""))
+
+
+def order(args):
+    if in_agent_shell():
+        raise SystemExit("refused: running inside an agent shell. A human orders tasks from their own terminal.")
+    how = "last" if args.last else "clear" if args.clear else "front"
+    place_order(args.ids, how)
+    tasks = _tasks.load(_config.ITEMS)
+    for i in dict.fromkeys(args.ids):
+        print(f"{i}: {_tasks.order_text(tasks[i]) or 'no place (the score decides)'}")
 
 
 def sync_for_count(ids, after=False, what="approval"):
@@ -1466,29 +1516,6 @@ def choose_task(t, picks=None, approves=False):
     return waiting
 
 
-def pin(args):
-    """HUMAN ONLY: `ergon pin ID first|last|clear` writes or removes `pin:`, which overrides the
-    priority score in the order. Reorders only, so it asks for no confirmation."""
-    if in_agent_shell():
-        raise SystemExit("refused: running inside an agent shell. A human pins from their own terminal.")
-    decision_ready()
-    with _gitops.state_lock():
-        t = _tasks.load(_config.ITEMS).get(args.id)
-        if not t:
-            raise SystemExit(f"no such task: {args.id}")
-        # [signing]: first, last or clear at a signed time, signed before it's written; the newest
-        # signed pin is the one that counts (T-229)
-        at = _gitops.decision_at()
-        sig = _gitops.sign_decisions([("pin", args.id, _gitops.pin_digest(args.id, args.where, at))], at=at)
-        if args.where == "clear":
-            t.pop("pin", None)
-        else:
-            t["pin"] = args.where
-        _tasks.dump(t, _tasks.TASK_KEYS)
-        _history.record("pinned", t, by=approver(), pin=None if args.where == "clear" else args.where, **sig)
-    print(f"{args.id}: " + ("pin cleared" if args.where == "clear" else f"pinned {args.where}"))
-
-
 def close(args):
     """HUMAN ONLY: close approved tasks (ready / blocked / doing) whose work already landed
     elsewhere (--as done) or that no longer apply (--as dropped). Skips the epic-branch check
@@ -1655,9 +1682,9 @@ TAR_WRITE = re.compile(r"\btar\s+[xcru]|\btar\s[^;&|]*" + _TAR_MODE +
                        r"""|(?<![\w.-])tar(?=["']?\s)["']?""" + _CMD_WORDS + _TAR_MODE)
 # The human-only commands as plain text. human_cmd falls back to it for text it can't split into
 # words and for strings handed to a program that runs them as code (bash -c, python -c, ssh, ...).
-HUMAN_CMD = re.compile(r"\bergon(?:\.py)?[\"']?\s+(approve|reject|close|accept|answer|sync|pin|choose|init)\b|"
+HUMAN_CMD = re.compile(r"\bergon(?:\.py)?[\"']?\s+(approve|reject|close|accept|answer|sync|choose|order|init)\b|"
                        r"\breview\s+(-i|--interactive)\b")
-HUMAN_VERBS = {"approve", "reject", "close", "accept", "answer", "sync", "pin", "choose"}
+HUMAN_VERBS = {"approve", "reject", "close", "accept", "answer", "sync", "choose", "order"}
 # Human-only verbs that count only after a program the text names as ergon (T-447). `init` is git's
 # verb too (and many tools'), so a program that's still an expansion ahead of it (`$GIT init`) is let
 # through, unlike one ahead of a HUMAN_VERBS verb (`$E approve`, T-249). The CLI's own refusal
@@ -2687,7 +2714,7 @@ def _may_set(words, docs, names):
 
 def human_cmd(cmd):
     """Whether a shell command runs a human-only ergon command: approve, reject, close, accept,
-    answer, sync, pin, choose, or the interactive review. Only a real call counts: `ergon` (ergon.py, the package's
+    answer, sync, choose, or the interactive review. Only a real call counts: `ergon` (ergon.py, the package's
     folder or __main__.py) as a word of a simple command followed by the verb, wherever that
     command sits (after &&, inside $(...), behind sudo or xargs, in a heredoc or pipe fed to a shell:
     _piped_stdin). The verbs inside a quoted grep pattern or commit message are data and pass. Strings
@@ -2851,7 +2878,7 @@ def _piped_stdin(cmds, top, levels):
     return out
 
 
-HUMAN_MSG = ("approve / reject / close / accept / answer / sync / pin / choose / init / review -i are human-only; ask the "
+HUMAN_MSG = ("approve / reject / close / accept / answer / sync / choose / init / review -i are human-only; ask the "
              "user to run them in their own terminal")
 # The sections GIT_COMMAND_KEYS names keys in: `git config --rename-section user alias` turns keys the
 # guard never read as commands (user.name) into ones git runs. The include sections too: renaming one
@@ -5283,6 +5310,8 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     fb, fa = frontmatter(before), frontmatter(after)
     if fb.get("approved", "") != fa.get("approved", ""):
         return "`approved:` is written by a human only (the one rule: `ergon guide`)"
+    if fb.get(ORDER_KEY, "") != fa.get(ORDER_KEY, ""):
+        return "`order:` is the start order a human sets with `ergon order`; an agent doesn't edit it"
     if (p.name == _config.EPIC_FILE or is_flat_epic(path)) and fb.get("breakdown", "") != fa.get("breakdown", ""):
         return ("an epic's `breakdown:` is dispatch's claim that it is being broken down: an agent's fake claim "
                 "with a far-future deadline would keep the epic from ever being broken down, so only dispatch writes it")
@@ -5340,8 +5369,6 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
             return ("an epic leaves `proposed` only by a human's `ergon approve E-NNN` (it approves the brief); "
                     "agents file epics with `ergon new epic`, which writes proposed")
         return "change status with `ergon set ID status=…` (it enforces the allowed moves), not by editing the file"
-    if fb.get("pin", "") != fa.get("pin", ""):
-        return "`pin:` is written by a human's `ergon pin` only"
     # E-006: the human's pick among a task's options. Adding, changing or removing it (the whole
     # section going counts) is a human's `ergon choose`, so an agent can't choose for them.
     if _tasks.chosen_lines(before) != _tasks.chosen_lines(after):
@@ -5902,6 +5929,12 @@ def guard_hook(args):
             ev, bad = None, err
         try:
             _config.configure(args.project or (ev and (ev.project or ev.cwd)) or None)
+        except _config.BadConfig as err:
+            # Invariant: a config that can't be read is not "no project", which lets every call
+            # through. The guard can't judge, so every guard refuses, the interactive one too (T-772).
+            edge.deny(f"the guard can't read the config ({err}), so it refuses the call. "
+                      "A human must fix it.")
+            sys.exit(0)  # the edge's refusal is the answer; deny doesn't exit
         except _config.NotConfigured:
             if read_only:
                 edge.deny("the read-only guard found no ergon project, so it refuses everything")

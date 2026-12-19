@@ -5579,7 +5579,8 @@ with open(os.environ["CASE_TRACE"], "a") as stream:
     print(json.dumps({"provider": "codex", "task": tid, "resume": "resume" in args,
                       "model": model, "effort": effort, "prompt": prompt}), file=stream)
 def event(kind, **fields):
-    print(json.dumps({"type": kind, **fields}))
+    # Flush each event: dispatch kills this process in burn mode, and a buffered pipe would lose it.
+    print(json.dumps({"type": kind, **fields}), flush=True)
 
 event("thread.started", thread_id=session)
 event("turn.started")
@@ -6030,3 +6031,32 @@ limits.resets_at = fixture_reset
         result = self.run_dispatch("--max", "1", denial="the effective shell marker is missing")
         self.assertIn("the effective shell marker is missing", result.stdout)
         self.assertEqual(len(self.calls()), 1)
+
+
+class TestTouchesLimit(Project):
+    """T-770: `check` and `review` warn about an open task whose touches: lists more entries than
+    `touches_limit` (default 10). The warning never fails `check`."""
+
+    def file_task(self, n):
+        self.ergon("new", "task", "Wide job", "--tier", "sonnet", "--touches", ",".join(f"ergon/f{i}.py" for i in range(n)))
+
+    def test_warns_above_the_limit_only_and_never_fails_check(self):
+        self.file_task(11)
+        for cmd in ("check", "review"):
+            r = self.ergon(cmd, check=False)
+            self.assertIn("lists 11 entries, more than touches_limit (10)", r.stdout)
+            self.assertIn("Split the task, or make it an epic", r.stdout)
+            self.assertEqual(r.returncode, 0, cmd)
+
+    def test_ten_entries_say_nothing(self):
+        self.file_task(10)
+        for cmd in ("check", "review"):
+            self.assertNotIn("touches_limit", self.ergon(cmd, check=False).stdout)
+
+    def test_the_limit_is_a_setting(self):
+        self.file_task(4)
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text("touches_limit = 3\n" + cfg.read_text())
+        self.assertIn("lists 4 entries, more than touches_limit (3)", self.ergon("check", check=False).stdout)
+        cfg.write_text(cfg.read_text().replace("touches_limit = 3", "touches_limit = 4"))
+        self.assertNotIn("touches_limit", self.ergon("check", check=False).stdout)

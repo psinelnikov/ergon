@@ -18,6 +18,7 @@ import sys
 from . import breakdown as _breakdown
 from . import budget as _budget
 from . import config as _config
+from . import grade as _grade
 from . import history as _history
 from . import runner as _runner
 from . import worker as _worker
@@ -33,7 +34,6 @@ def functions():
     from . import concepts as _concepts
     from . import diagram as _diagram
     from . import fill as _fill
-    from . import grade as _grade
     from . import mock as _mock
     return {"fill": (lambda: sorted(_fill.due()), _fill.run),
             "grade": (_grade.due, _grade.run),
@@ -56,10 +56,12 @@ def due():
 def run(model=None, budget=None, cap=None, *, allowed=None):
     """Run each step that is on and has something stale, in order. `budget` and `cap` are
     percentage overrides of the rolling cap. Returns {steps: {step: its run's info}, skipped: {step: why}, cost,
-    warnings: [..]}. A step's failure is a warning; the next step still runs."""
+    warnings: [..]}. A step's failure is a warning; the next step still runs. After a usage limit
+    or an outage the later steps on that provider wait; after a kill no later step runs."""
     medium = _runner.resolve("medium", model=model)
     fns = functions()
     out = {"steps": {}, "skipped": {}, "cost": 0.0, "warnings": []}
+    stopped, killed = set(), False  # providers a step found limited or offline; a second Ctrl-C
     try:
         for s in STEPS:
             if s not in _config.PREP:
@@ -68,8 +70,11 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
             if not fns[s][0]():
                 out["skipped"][s] = "nothing stale"
                 continue
+            if killed or _runner.KILL_ALL.is_set():
+                out["skipped"][s] = _runner.KILLED_WHY
+                continue
             route = _runner.resolve("easy", model=model) if s == "restate" else medium
-            if allowed and not allowed(route):
+            if route.cli in stopped or (allowed and not allowed(route)):
                 out["skipped"][s] = "waiting for the provider"
                 continue
             call_budget = min((v for v in (budget, cap) if v is not None), default=None)
@@ -87,6 +92,9 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
             out["cost"] += info.get("cost") or 0
             if info.get("warning"):
                 out["warnings"].append(info["warning"])
+                if stop := _grade.stop_of(info["warning"]):
+                    stopped.add(stop["cli"])
+                    killed = stop["kind"] == "killed"
     finally:
         if out["steps"]:
             _history.record("prepped", None, model=medium.model, cost=round(out["cost"], 6),

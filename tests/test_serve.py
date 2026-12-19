@@ -546,12 +546,11 @@ class TestServe(ServeFixture):
     def test_priority_on_board_and_task_page(self):
         f = self.task_file("T-004")
         t = f.read_text()
-        t = t.replace("\ntier:", '\ncod: 80\ncod_why: "<b>x</b> see T-001"\ngraded: Tester 2026-11-17\npin: first\ntier:', 1)
+        t = t.replace("\ntier:", '\ncod: 80\ncod_why: "<b>x</b> see T-001"\ngraded: Tester 2026-11-17\ntier:', 1)
         f.write_text(t)
         _, _, board = self.req("GET", "/")
         li = re.search(r'<li><a class=id href="/t/T-004">.*?</li>', board, re.S)[0]
         self.assertIn('class="score"', li)
-        self.assertIn("pin: first", li)
         _, _, page = self.req("GET", "/t/T-004")
         self.assertIn("<h2>Priority</h2>", page)
         self.assertIn("cod 80, unblocks 0, size 1", page)

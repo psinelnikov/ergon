@@ -335,6 +335,28 @@ def set_fields(text, fields):
     return text[:m.start(1)] + "\n".join(lines) + text[m.end(1):]
 
 
+# Invariant: call() is the only writer of this prefix and stop_of() its only reader. It starts the
+# message, so model text quoted later in a failure can never pass for a stop.
+_STOP = re.compile(r"ergon [a-z]+: \[(Claude|Codex) (?:(offline|killed)|limited (\d+(?:\.\d+)?))\] ")
+
+
+def stop_of(text):
+    """What a failed call()'s message says stopped it, or None for a failure of that one call.
+    Returns {"kind": "limited", "offline" or "killed", "cli", "resets_at"}. resets_at is epoch
+    seconds, 0 when unknown. The provider's next call would end the same way, so a loop stops."""
+    m = _STOP.match(text or "")
+    return m and {"kind": m[2] or "limited", "cli": m[1].lower(), "resets_at": float(m[3] or 0)}
+
+
+def loop_warning(who, failed, skipped):
+    """The warning of a loop of calls: its failures, then the items a stop left unasked, or None.
+    The stop's message goes first, where stop_of() reads it."""
+    lines = sorted(failed, key=lambda msg: stop_of(msg) is None)
+    if skipped:
+        lines.append(f"ergon {who}: skipped {' '.join(skipped)}: not asked after that stop")
+    return "\n".join(lines) or None
+
+
 def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
     """Keep the result and cost fields that prep steps use."""
     tier = "easy" if who in ("intent", "restate") else "medium"
@@ -346,12 +368,9 @@ def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
     result = _runner.helper(text, route, budget, timeout, read_only_in=read_only_in)
     if result.failure:
         suffix = "" if result.failure.endswith("isn't on PATH") else "; nothing written"
-        status = ""
-        if result.offline:
-            status = "[Codex offline] "
-        elif result.limited:
-            reset = result.limited.get("resets_at")
-            status = f"[Codex limited {reset or 0}] "
+        stop = ("killed" if result.killed else "offline" if result.offline
+                else f"limited {result.limited.get('resets_at') or 0}" if result.limited else None)
+        status = f"[{route.cli.capitalize()} {stop}] " if stop else ""
         raise SystemExit(f"ergon {who}: {status}{result.failure}{suffix}")
     return {"result": result.text, "total_cost_usd": result.cost}
 

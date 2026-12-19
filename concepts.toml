@@ -263,7 +263,8 @@ id = "plan.priority"
 concern = "planning"
 labels = ["layer:state", "audience:human"]
 files = ["ergon/priority.py", "ergon/tasks.py", "ergon/serve.py", "ergon/grade.py"]
-terms = ["priority", "pin", "grade"]
+fns = ["order_place"]
+terms = ["priority", "grade", "order"]
 uses = ["model.digest", "obs.history"]
 # introduced_by: 771bc13 added priority.py; the suggested T-023 67d5131 only moved tasks.py
 introduced_by = "T-075"

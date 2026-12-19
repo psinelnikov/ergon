@@ -2,6 +2,8 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import contextlib
+import io
 import json
 import os
 import signal
@@ -334,6 +336,98 @@ class TestPrep(PrepProject):
             self.assertIn('prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram"]', text, doc)
 
 
+class TestStops(PrepProject):
+    """T-765: a usage limit, an outage or a second Ctrl-C ends a prep run's loop of calls."""
+    FIVE = ["T-001", "T-002", "T-003", "T-004", "T-005"]
+
+    def helper(self, *results):
+        """runner.helper stood in for: returns `results` in turn, the last one for every later call."""
+        from unittest import mock
+        from ergon import runner
+        left = list(results)
+        patched = mock.patch.object(runner, "helper", side_effect=lambda *a, **kw: left.pop(0) if left[1:] else left[0])
+        self.addCleanup(patched.stop)
+        return patched.start()
+
+    def stops(self):
+        from ergon import runner
+        return {"limited": runner.Result(failure="claude failed (You've hit your session limit)",
+                                         limited={"text": "You've hit your session limit", "resets_at": 1797534600}),
+                "offline": runner.Result(failure="claude failed (API Error)", offline={"text": "API Error"}),
+                "killed": runner.Result(failure=runner.KILLED_WHY, killed=True)}
+
+    def check(self, run, who, todo):
+        from ergon import grade as G
+        for kind, result in self.stops().items():
+            with self.subTest(step=who, kind=kind):
+                call = self.helper(result)
+                info, _ = self.quiet(run, "sonnet", None, todo)
+                self.assertEqual(call.call_count, 1)
+                self.assertEqual((info["ran"], info["skipped"]), (todo[:1], todo[1:]))
+                stop = G.stop_of(info["warning"])
+                self.assertEqual((stop["kind"], stop["cli"]), (kind, "claude"))
+                self.assertIn(f"ergon {who}: skipped {' '.join(todo[1:])}:", info["warning"])
+                if "failed" in info:
+                    self.assertEqual(list(info["failed"]), todo[:1])
+
+    def test_diagram_stops_at_the_first_limit(self):
+        from ergon import diagram as D
+        todo = D.due()
+        self.assertEqual(len(todo), 5)
+        self.check(D.run, "diagram", todo)
+
+    def test_mock_stops_at_the_first_limit(self):
+        from ergon import mock as M
+        self.ergon("new", "task", "Board row", "--tier", "sonnet", "--touches", "ergon/serve.py")
+        self.check(M.run, "mock", self.FIVE)
+
+    def test_arch_stops_at_the_first_limit(self):
+        from ergon import concepts as C
+        self.ergon("new", "epic", "Make it smaller")
+        self.check(C.arch_run, "arch", ["E-001", "E-002"])
+
+    def test_another_failure_lets_the_next_item_run_and_a_later_limit_still_leads_the_warning(self):
+        from ergon import diagram as D, grade as G, mock as M, runner
+        for who, run in (("diagram", D.run), ("mock", M.run)):
+            with self.subTest(step=who):
+                call = self.helper(runner.Result(failure="claude took over 5 min"), self.stops()["limited"])
+                info, _ = self.quiet(run, "sonnet", None, self.FIVE[:4])
+                self.assertEqual(call.call_count, 2)
+                self.assertEqual((list(info["failed"]), info["skipped"]), (["T-001", "T-002"], ["T-003", "T-004"]))
+                self.assertEqual(G.stop_of(info["warning"]),
+                                 {"kind": "limited", "cli": "claude", "resets_at": 1797534600.0})
+                self.assertIn("claude took over 5 min", info["warning"])
+
+    def test_prep_skips_the_later_steps_of_a_stopped_provider_only(self):
+        from unittest import mock
+        from ergon import config as _config, prep as P, runner
+        with mock.patch.object(_config, "BUDGET_CAP", None), \
+                mock.patch.object(_config, "PREP", ["grade", "restate", "diagram"]), \
+                mock.patch.object(_config, "TIER_SETTINGS", {"easy": {"cli": "codex", "model": "test-model"}}):
+            for kind, steps in (("limited", ["grade", "restate"]), ("offline", ["grade", "restate"]),
+                                ("killed", ["grade"])):
+                with self.subTest(kind=kind):
+                    call = self.helper(self.stops()[kind], runner.Result(text="[]"))
+                    got, _ = self.quiet(P.run)
+                    self.assertEqual((list(got["steps"]), call.call_count), (steps, len(steps)))
+                    self.assertEqual(got["skipped"]["diagram"],
+                                     runner.KILLED_WHY if kind == "killed" else "waiting for the provider")
+
+    def test_after_a_kill_no_loop_starts_a_process(self):
+        import threading
+        from unittest import mock
+        from ergon import diagram as D, prep as P, runner
+        with mock.patch.object(runner, "KILL_ALL", threading.Event()), \
+                mock.patch.object(runner.subprocess, "Popen") as start, \
+                mock.patch.object(runner.subprocess, "run") as run:
+            runner.KILL_ALL.set()
+            info, _ = self.quiet(D.run, "sonnet", None, self.FIVE[:4])
+            self.assertEqual((info["ran"], info["skipped"]), (["T-001"], ["T-002", "T-003", "T-004"]))
+            self.assertEqual(self.quiet(P.run)[0]["steps"], {})
+        start.assert_not_called()
+        run.assert_not_called()
+
+
 class TestDispatchPrep(PrepProject):
     """T-328: each dispatch scan that finds stale prep work runs one prep job in a --jobs slot,
     within --budget-total; not while the cap is spent, the usage limit holds or prep is off."""
@@ -389,6 +483,52 @@ class TestDispatchPrep(PrepProject):
         self.assertIn("grade wrote T-001 T-002 T-003 T-004", out)
         measure.assert_not_called()
         probe.assert_not_called()
+
+    def test_a_helpers_limit_pauses_its_own_provider(self):
+        from unittest.mock import patch
+        from ergon import config, grade, limits, runner
+        reset = int(time.time()) + 3600
+        for cli, name, at in (("claude", "Claude", reset), ("claude", "Claude", None), ("codex", "Codex", reset)):
+            with self.subTest(cli=cli, at=at), patch.object(config, "PREP", ["grade", "quiz"]), \
+                    patch.object(config, "TIER_SETTINGS", {"medium": {"cli": cli, "model": "test-model"}}), \
+                    patch.object(limits, "probe", return_value={"resets_at": reset}), \
+                    patch.object(runner, "helper", return_value=runner.Result(
+                        failure="usage limit", limited={"text": "usage limit", "resets_at": at})) as call, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                out = self.dispatch(fn=grade.call, budget=None, max=1)
+                self.assertEqual(call.call_count, 1, out)
+                self.assertIn(f"ergon grade: [{name} limited {at or 0}] usage limit", err.getvalue())
+                paused = f"the usage limit is hit: nothing launches before {limits.clock(reset)}"
+                (self.assertIn if cli == "claude" else self.assertNotIn)(paused, out)
+
+    def test_a_second_interrupt_kills_the_helper_and_starts_no_other(self):
+        import threading
+        from unittest.mock import patch
+        from ergon import config, grade, runner
+        log = Path(self.tmp.name) / "helpers"
+        (self.bindir / "claude").write_text(f"#!/bin/sh\necho $$ >> '{log}'\nexec sleep 60\n")
+
+        def interrupt():
+            end = time.monotonic() + 30
+            while not log.exists() and time.monotonic() < end:
+                time.sleep(0.05)
+            for _ in range(2):
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(0.3)
+        sender = threading.Thread(target=interrupt)
+        with patch.object(config, "PREP", ["mock", "diagram"]), patch.object(runner, "KILL_ALL", threading.Event()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            begun = time.monotonic()
+            sender.start()
+            out = self.dispatch(fn=grade.call, budget=None)
+            took = time.monotonic() - begun
+            sender.join()
+        self.assertEqual(len(log.read_text().split()), 1, out)
+        self.assertLess(took, 50)  # the helper sleeps for 60 seconds
+        self.assertIn("ergon mock: [Claude killed] killed by a second Ctrl-C", err.getvalue())
+        self.assertFalse(runner.PROCS)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(log.read_text()), 0)
 
     def test_a_plain_run_runs_one_prep_job_and_its_summary_shows_the_cost(self):
         out = self.dispatch(dry_run=True)
