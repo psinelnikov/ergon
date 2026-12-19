@@ -70,9 +70,10 @@ def effort_fields(route):
 # docs/configuration.md says when to update the levels.
 CLAUDE_EFFORT_VERSION = "2.1.352 (Claude Code)"
 CLAUDE_LEVELS = ("low", "medium", "high", "xhigh", "max")
-CLAUDE_ALIASES = {name: f"claude-{name}-5-5" for name in ("opus", "sonnet", "haiku")}
+CLAUDE_ALIASES = {name: f"claude-{name}-5-5" for name in ("opus", "sonnet", "haiku", "fable")}
 CLAUDE_EFFORT = {
     **dict.fromkeys((*CLAUDE_ALIASES.values(), "claude-opus-5", "claude-sonnet-5",
+                     "claude-fable-5-2", "claude-fable-5",
                      "claude-opus-4-8", "claude-opus-4-7"), CLAUDE_LEVELS),
     **dict.fromkeys(("claude-opus-4-6", "claude-sonnet-4-6"), ("low", "medium", "high", "max")),
 }
