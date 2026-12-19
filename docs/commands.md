@@ -12,7 +12,7 @@ Helpers use the configured `cli` and `model` for their difficulty tier. Claude i
 
 Codex project readers require verified read-only access. The conflict resolver uses the worker protections. Ergon refuses a launch if it cannot verify the required protections.
 
-Text-only helpers use the ChatGPT sign-in for Codex CLI 0.178.0 on macOS arm64. Set the tier model to `gpt-6.2-sol`. Ergon disables tools and runs the call in an empty, read-only folder.
+Text-only helpers use the ChatGPT sign-in for Codex CLI 0.178.0 or later on macOS arm64. Set the tier model to `gpt-6.2-sol`. Ergon disables tools and runs the call in an empty, read-only folder.
 
 Project readers and the conflict resolver use the Codex worker adapter, which requires Codex CLI 0.177.4 on macOS arm64.
 
