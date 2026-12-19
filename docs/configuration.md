@@ -133,7 +133,7 @@ An unsupported or unknown level stays a gap, and a tier default still applies wh
 Reviewers and helpers use their usual settings. A signed approval covers `effort:` when set.
 Upgrade every clone of a shared project before writing new tier names or `effort:`.
 
-| Models in Claude Code 2.1.352 | Levels |
+| Models in Claude Code 2.1.352 or later | Levels |
 | --- | --- |
 | Opus, Sonnet and Haiku 5.5, Opus and Sonnet 5, Opus 4.8 and 4.7 | `low`, `medium`, `high`, `xhigh`, `max` |
 | Opus and Sonnet 4.6 | `low`, `medium`, `high`, `max` |
@@ -143,11 +143,12 @@ The probe checks the effective model and effort on Anthropic's first-party provi
 Clear a conflicting `CLAUDE_CODE_EFFORT_LEVEL` or set it to the selected level.
 The probe refuses conflicting Claude Code settings, including a lower effort cap.
 
-To update the adapter, check Anthropic's [effort table](https://code.claude.com/docs/en/model-config#effort-levels)
-and [versioned release notes](https://github.com/anthropics/claude-code/releases/tag/v2.1.352).
-Run `claude --version` and check `--effort` in `claude --help`.
-Verify the `get_settings` response with the candidate CLI version before changing the evidence in `ergon/runner.py`.
-Send only the `initialize` and `get_settings` requests to the settings probe.
+Explicit effort needs Claude Code 2.1.352 or any later version. A new release needs no update in ergon.
+The probe runs before each launch, so ergon refuses a version that applies a different model or effort.
+
+Update `CLAUDE_EFFORT` in `ergon/runner.py` and the table above only when Anthropic changes its
+[effort table](https://code.claude.com/docs/en/model-config#effort-levels).
+Then run the settings probe for each changed model. Send only the `initialize` and `get_settings` requests.
 Repeat the probe with a conflicting effort cap and environment setting.
 
 See the [Codex worker effort example](dispatch.md#codex-worker-effort) for Codex levels.

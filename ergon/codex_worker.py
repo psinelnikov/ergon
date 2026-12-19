@@ -14,11 +14,12 @@ import uuid
 import tomllib
 from pathlib import Path
 
+from . import codex as _codex
 from . import config as _config
 from . import gates as _gates
 
 
-VERSION = "codex-cli 0.178.0"
+VERSION = _codex.VERSION
 PROFILE = "ergon-worker"
 FEATURES = {
     "hooks": True, "network_proxy": True, "unified_exec": True, "unified_exec_tty": False,
@@ -276,10 +277,12 @@ def prepare(home, cwd, sandbox, git_dirs, *, read_only=False):
     try:
         version = subprocess.run([binary, "--version"], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                                  capture_output=True, check=True, text=True, timeout=5)
-        if version.stdout.strip() != VERSION:
-            raise PolicyError(f"the Codex worker policy requires {VERSION}")
+        if not _codex.meets_minimum(version.stdout, VERSION):
+            raise PolicyError(f"the Codex worker policy requires {VERSION} or later")
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
         config, hooks = policy(home, cwd, sandbox, git_dirs, read_only=read_only)
+        # policy_hash reads this file, so a session resumes only on the version that wrote it.
+        config = f"# {_quote(version.stdout.strip())}\n{config}"
         _link_login(home)
         _check_login(binary, cwd, env)
         config_path = home / "config.toml"
@@ -302,8 +305,8 @@ def prepare(home, cwd, sandbox, git_dirs, *, read_only=False):
 
 
 def policy_hash(home):
-    """Identify the verified launch policy that a saved thread used."""
-    digest = hashlib.sha256(VERSION.encode())
+    """Identify the verified launch policy and CLI version that a saved thread used."""
+    digest = hashlib.sha256()
     for name in ("config.toml", "hooks.json"):
         try:
             digest.update((home / name).read_bytes())

@@ -154,9 +154,10 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                budget_cap defaults to "20%" of each provider window over its
                                rolling span. --budget and --budget-total take explicit percentages.
                                Old dollar amounts and window-specific caps need migration.
-                               Without verified windows, the provider refuses calls. The cap acts
-                               between calls; a call can exceed the remaining points. --watch
-                               waits for old spend to leave the span. --dry-run reads history only.
+                               Without verified windows, the provider refuses calls. Codex worker
+                               calls stop in mid-call at their share. Claude calls do not: the cap
+                               acts between them, and a Claude call can exceed the remaining points.
+                               --watch waits for old spend to leave the span. --dry-run reads history only.
                                A task this run already ran launches again, without a restart,
                                once you answer it (`ergon answer`) or move it back to ready
                                (`ergon set`, `ergon approve`); left untouched, it isn't rerun.
