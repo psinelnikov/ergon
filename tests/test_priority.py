@@ -64,13 +64,6 @@ class TestPriority(unittest.TestCase):
                      {"id": "H", "tier": "easy", "cod": 50})
         self.assertGreater(score(ts["A"], ts), score(ts["H"], ts))
 
-    def test_pin_buckets(self):
-        from ergon.priority import sort_key
-        ts = self.mk({"id": "T-1", "pin": "last", "cod": 100}, {"id": "T-2", "cod": 10},
-                     {"id": "T-3", "pin": "first", "cod": 0}, {"id": "T-4", "pin": "bogus", "cod": 40})
-        order = sorted(ts.values(), key=lambda t: sort_key(t, ts))
-        self.assertEqual([t["id"] for t in order], ["T-3", "T-4", "T-2", "T-1"])
-
     def test_ids_order_numerically_past_999(self):
         from ergon.priority import sort_key
         from ergon.tasks import id_key
@@ -109,14 +102,13 @@ class TestUnknownTier(unittest.TestCase):
                     {"id": "X", "tier": bad})
             got = sorted(ts, key=lambda i: sort_key(ts[i], ts))
             self.assertEqual([i for i in got if i != "X"], want)
-            self.assertEqual(sort_key(ts["X"], ts)[2], len(TIERS))
+            self.assertEqual(sort_key(ts["X"], ts)[1], len(TIERS))
 
 
 class TestPriorityOrder(Project):
-    def setcod(self, tid, cod, pin=None):
+    def setcod(self, tid, cod):
         f = self.task_file(tid)
-        extra = f"cod: {cod}\n" + (f"pin: {pin}\n" if pin else "")
-        f.write_text(f.read_text().replace("\ntier:", "\n" + extra + "tier:", 1))
+        f.write_text(f.read_text().replace("\ntier:", f"\ncod: {cod}\ntier:", 1))
 
     def order(self, *cmd):
         out = self.ergon(*cmd).stdout
@@ -142,14 +134,27 @@ class TestPriorityOrder(Project):
     def test_dry_run_uses_sort_key_order(self):
         self.ergon("new", "task", "Low", "--tier", "haiku")
         self.ergon("new", "task", "High", "--tier", "haiku")
-        self.ergon("new", "task", "Last", "--tier", "haiku")
+        self.ergon("new", "task", "Middle", "--tier", "haiku")
         for i in (1, 2, 3):
             stamp(self.task_file(f"T-00{i}"))
         self.setcod("T-001", 10)
         self.setcod("T-002", 90)
-        self.setcod("T-003", 100, "last")
-        self.assertEqual(self.order("dispatch", "--dry-run"), ["T-002", "T-001", "T-003"])
-        self.assertIn("pinned last", self.ergon("next").stdout)
+        self.setcod("T-003", 50)
+        self.assertEqual(self.order("dispatch", "--dry-run"), ["T-002", "T-003", "T-001"])
+
+    def test_a_pin_left_in_an_open_task_doesnt_change_the_order_and_check_warns(self):
+        for n, (cod, pin) in enumerate(((10, "first"), (90, "last"), (50, None)), 1):
+            self.ergon("new", "task", f"Task {n}", "--tier", "haiku")
+            f = self.task_file(f"T-00{n}")
+            stamp(f)
+            self.setcod(f"T-00{n}", cod)
+            if pin:
+                f.write_text(f.read_text().replace("\ntier:", f"\npin: {pin}\ntier:", 1))
+        self.assertEqual(self.order("next"), ["T-002", "T-003", "T-001"])
+        self.assertEqual(self.order("dispatch", "--dry-run"), ["T-002", "T-003", "T-001"])
+        self.assertNotIn("pin", self.ergon("next").stdout)
+        out = self.ergon("check").stdout
+        self.assertEqual(re.findall(r"warning: (T-\d+): `pin:` is no longer read", out), ["T-001", "T-002"])
 
     def test_dry_run_survives_unknown_tier_task(self):
         self.ergon("new", "task", "Good", "--tier", "haiku")

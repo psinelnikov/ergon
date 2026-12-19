@@ -1788,7 +1788,7 @@ class TestSignedLocal(DispatchProject):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("[signing] is for local mode", r.stdout + r.stderr)
 
-    # ---- accept, reject, close, answer and pin are signed too (T-229) ----
+    # ---- accept, reject, close and answer are signed too (T-229) ----
 
     def decisions(self):
         """The decision messages in <state>/approvals/, oldest first: by their `at` line, since the
@@ -1824,72 +1824,63 @@ class TestSignedLocal(DispatchProject):
             text = text.rstrip() + ("" if "## Notes" in text else "\n\n## Notes") + f"\n- {time.strftime('%Y-%m-%d')} {note}\n"
         f.write_text(text)
 
-    def test_a_pin_written_by_hand_doesnt_count(self):
+    def sign_decision_by_hand(self, key, *lines):
+        """A signed decision message with `lines`, written to <state>/approvals/ without ergon."""
+        folder = self.root / "tasks" / "approvals"
+        folder.mkdir(exist_ok=True)
+        msg = folder / "2026-11-22-100000-1-0.txt"
+        msg.write_text("\n".join(("at 2026-11-22T10:00:00.000000Z", *lines)) + "\n")
+        sh("ssh-keygen", "-Y", "sign", "-n", "ergon", "-f", str(self.keys / key), str(msg), cwd=folder)
+
+    OLD_PIN = "pin T-001 sha256:" + "a" * 64  # T-782: no check reads the digest of a pin
+
+    def test_an_old_signed_pin_line_causes_no_warning_and_dispatch_runs_the_task(self):
         self.approve("T-001")
-        self.ergon("pin", "T-001", "first")
-        msgs = self.decisions()
-        self.assertEqual(len(msgs), 1)
-        self.assertRegex(msgs[0], r"^at \d{4}-\d\d-\d\dT[\d:.]+Z\npin T-001 sha256:[0-9a-f]{64}\n$")
-        row = [r for r in history(self.root) if r["event"] == "pinned"][-1]
-        self.assertTrue(row.get("signature"))
-        self.counts("T-001")
+        self.sign_decision_by_hand("a", self.OLD_PIN)
+        self.assertNotIn("T-001", self.ergon("check").stdout)
+        self.counts("T-001", run=True)
+
+    def test_a_task_with_an_old_signed_pin_is_still_held_to_a_signed_drop(self):
+        """T-782: the pin line still proves that a human decided on the task under [signing]."""
         f = self.task_file("T-001")
-        f.write_text(f.read_text().replace("pin: first", "pin: last"))
-        self.undecided("T-001", "pin: last without a signed `ergon pin` (written by hand, or before [signing])")
-        f.write_text(re.sub(r"(?m)^pin:.*\n", "", f.read_text()))
-        self.undecided("T-001", "its signed pin (first) was removed by hand")
-        self.ergon("pin", "T-001", "clear")  # the newest signed pin counts
-        self.counts("T-001")
-        # copying the old `first` under a newer name changes nothing: the time that counts is signed
-        old = sorted((self.root / "tasks" / "approvals").glob("*.txt"))
-        pin_first = next(p for p in old if p.read_text().startswith("at ") and p.read_text() == msgs[0])
-        for suffix in ("", ".sig"):
-            (pin_first.parent / f"2099-12-31-235959-1-0.txt{suffix}").write_bytes(
-                (pin_first.parent / (pin_first.name + suffix)).read_bytes())
-        self.counts("T-001")
-        f.write_text(f.read_text().replace("\ntier:", "\npin: first\ntier:", 1))
-        self.undecided("T-001", "pin: first without a signed `ergon pin`")
+        stamp(f)  # a stamp without a digest, on a task filed before [signing]
+        f.write_text(re.sub(r"(?m)^created:.*$", "created: 2020-01-01", f.read_text()))
+        self.edit_status("T-001", "dropped")
+        problem = "T-001: dropped, but dropped without a signed `ergon reject` or `ergon close` (written by hand)"
+        self.assertNotIn(problem, self.ergon("check", check=False).stdout)
+        self.sign_decision_by_hand("a", self.OLD_PIN)
+        self.assertIn(problem, self.ergon("check", check=False).stdout)
 
     def test_a_decision_signed_by_an_unlisted_key_doesnt_count_and_isnt_made(self):
         self.approve("T-001")
         sh("git", "config", "user.signingkey", str(self.keys / "x.pub"), cwd=self.root)
-        r = self.ergon("pin", "T-001", "first", check=False)
+        r = self.ergon("close", "T-001", "--as", "dropped", "--reason", "moot", inp="y\n", check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("isn't in .ergon/approvers on main", r.stderr)
-        self.assertNotIn("pin:", self.task_file("T-001").read_text())
-        self.assertEqual(self.decisions(), [])
-        r = self.ergon("close", "T-001", "--as", "dropped", "--reason", "moot", inp="y\n", check=False)
-        self.assertIn("isn't in .ergon/approvers on main", r.stderr)
         self.assertEqual(self.status("T-001"), "ready")
-        # what pin refused to make, signed with x by hand
-        from ergon import gitops as G
-        at = "2026-11-22T10:00:00.000000Z"
-        folder = self.root / "tasks" / "approvals"
-        msg = folder / "2026-11-22-100000-1-0.txt"
-        msg.write_text(f"at {at}\npin T-001 sha256:{G.pin_digest('T-001', 'first', at)}\n")
-        sh("ssh-keygen", "-Y", "sign", "-n", "ergon", "-f", str(self.keys / "x"), str(msg), cwd=folder)
-        f = self.task_file("T-001")
-        f.write_text(f.read_text().replace("\ntier:", "\npin: first\ntier:", 1))
-        self.undecided("T-001", "pin: first without a signed `ergon pin`")
+        self.assertEqual(self.decisions(), [])
+        # what close refused to make, signed with x by hand
+        from ergon import gitops as G, tasks as T
+        self.edit_status("T-001", "dropped")
+        self.sign_decision_by_hand("x", f"close T-001 sha256:{G.ended_digest('close', T.parse(self.task_file('T-001')))}")
+        self.undecided("T-001", "dropped without a signed `ergon reject` or `ergon close` (not signed by a key in "
+                                ".ergon/approvers on main)", what="dropped")
 
     def test_an_old_format_approval_line_grants_nothing_while_a_decision_beside_it_verifies(self):
         """T-649, hard cut: in one message signed by a listed key, an approval line without its
         category grants nothing, while a decision line (whose digest the format doesn't touch) counts."""
-        from ergon import gitops as G
+        from ergon import gitops as G, tasks as T
         self.ergon("new", "task", "Two", "--tier", "haiku")
         self.approve("T-001")
         stamp(self.task_file("T-002"))
-        at = "2026-11-22T10:00:00.000000Z"
-        folder = self.root / "tasks" / "approvals"
-        msg = folder / "2026-11-22-100000-1-0.txt"
-        msg.write_text(f"at {at}\nT-002 sha256:{self.digest('T-002')}\n"
-                       f"pin T-001 sha256:{G.pin_digest('T-001', 'first', at)}\n")
-        sh("ssh-keygen", "-Y", "sign", "-n", "ergon", "-f", str(self.keys / "a"), str(msg), cwd=folder)
-        f = self.task_file("T-001")
-        f.write_text(f.read_text().replace("\ntier:", "\npin: first\ntier:", 1))
+        self.edit_status("T-001", "dropped")
+        unsigned = "T-001: dropped, but dropped without a signed"
+        self.assertIn(unsigned, self.ergon("check", check=False).stdout)
+        self.sign_decision_by_hand("a", f"T-002 sha256:{self.digest('T-002')}",
+                                   f"close T-001 sha256:{G.ended_digest('close', T.parse(self.task_file('T-001')))}")
         out = self.ergon("check", check=False).stdout
         self.assertIn("T-002: ready, but its approval doesn't verify: its only approval is in the old format", out)
-        self.assertNotIn("T-001:", out)  # the signed pin verifies, and T-001's category-aware approval does
+        self.assertNotIn(unsigned, out)  # the signed close verifies
 
     def test_a_close_or_reject_written_by_hand_doesnt_count(self):
         for title in ("Two", "Three", "Four"):
@@ -1995,7 +1986,7 @@ class TestSignedLocal(DispatchProject):
 
 
 class TestUnsignedDecisions(DispatchProject):
-    """Without [signing], accept, reject, close, answer and pin sign nothing and check nothing
+    """Without [signing], accept, reject, close and answer sign nothing and check nothing
     new: a hand-written decision counts as it always has (T-229)."""
 
     def setUp(self):
@@ -2007,13 +1998,10 @@ class TestUnsignedDecisions(DispatchProject):
     def test_nothing_is_signed_or_checked(self):
         stamp(self.task_file("T-001"))
         stamp(self.task_file("T-002"))
-        self.ergon("pin", "T-001", "first")
         self.ergon("close", "T-002", "--as", "dropped", "--reason", "moot", inp="y\n")
         self.ergon("reject", "T-003", "--reason", "no", inp="y\n")
         self.assertFalse((self.root / "tasks" / "approvals").exists())
         self.assertFalse([r for r in history(self.root) if r.get("signature")])
-        f = self.task_file("T-001")
-        f.write_text(f.read_text().replace("pin: first", "pin: last"))  # by hand, as before
         self.assertIn("  T-001  ", self.ergon("next").stdout)
         self.ergon("check")
 

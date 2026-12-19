@@ -42,10 +42,6 @@ def score(t, tasks):
     return (cod(t) + UNBLOCK_WEIGHT * unblocks(t, tasks)) / SIZE.get(t.get("tier"), max(SIZE.values()))
 
 
-def _bucket(t):
-    return {"first": 0, "last": 2}.get(str(t.get("pin") or "").strip(), 1)
-
-
 def _tier_rank(t):
     # Invariant: a missing or unknown tier sorts after every known tier and never raises.
     tiers = _tasks.TIERS
@@ -53,4 +49,4 @@ def _tier_rank(t):
 
 
 def sort_key(t, tasks):
-    return (_bucket(t), -score(t, tasks), _tier_rank(t), _tasks.id_key(t.get("id")))
+    return (-score(t, tasks), _tier_rank(t), _tasks.id_key(t.get("id")))

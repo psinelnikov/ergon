@@ -1000,18 +1000,18 @@ def approvals():
 SIGN_NAMESPACE = "ergon"  # ssh-keygen -Y's namespace, so an approval's signature is no commit's
 APPROVAL_FILE = re.compile(r"^[\w.-]+\.txt$")
 
-# T-229: the other human decisions, signed the same way. `accept`, `reject`, `close`, `answer` and
-# `pin` each sign one message into <state>/approvals/: an `at <UTC time>` line, then a line
+# T-229: the other human decisions, signed the same way. `accept`, `reject`, `close` and `answer`
+# each sign one message into <state>/approvals/: an `at <UTC time>` line, then a line
 # `<verb> <ID> sha256:<digest>` per task it decides. The digest (decision_digest) covers what the
 # decision did, as the task file shows it afterwards, so it is recomputed from the file:
 #   accept, close, and reject of a proposed task: the status it ended in and the brief digest;
 #   reject of a task in review: the Note sending it back (`review: rejected by …`);
 #   answer: the session it answers and the answer, as dispatch reads them back;
-#   pin: first, last or clear, and the message's signed time (the newest signed pin counts).
 # LocalApprovals.decision_problem says which of a task's decisions doesn't verify.
+# T-782 removed the `pin` verb: nothing signs one. Invariant: an old `pin` line is still read, but only
+# as proof that the task was decided on under [signing] (signed_era). Without it, a drop by hand of
+# such a task could pass unreported. No check asks for the digest of a pin.
 DECISION_VALUE = re.compile(r"^(accept|reject|close|answer|pin)\s+([TE]-\d{3,})\s+sha256:([0-9a-f]{64})$")
-AT_LINE = re.compile(r"^at\s+(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)$")
-PINS = ("first", "last", "clear")
 SIGNED_STAMP = re.compile(r"\s(?:sha256|sha256v2):[0-9a-f]{8}\s*$")  # a stamp a signed approval wrote
 SENT_BACK = re.compile(r"\breview: rejected by ")  # reject's Note on a task it sends back to ready
 HELD_MARK = "waits for a human: `ergon accept "  # dispatch's Note on a task it holds at review
@@ -1070,11 +1070,6 @@ def answer_digest(t):
     return decision_digest("answer", t["id"], session=str(t.get("answered") or ""), answer=_questions.asked(t)[1] or "")
 
 
-def pin_digest(tid, where, at):
-    """pin: first, last or clear, at the message's signed time."""
-    return decision_digest("pin", tid, pin=where, at=at)
-
-
 def signing_since():
     """The day [signing] was first committed to the trunk's config (YYYY-MM-DD), or today if it
     isn't committed yet. A task filed since then is held to signed decisions from the start."""
@@ -1113,7 +1108,7 @@ class LocalApprovals(Approvals):
         self.keygen, self.text = keygen, text
         self.loaded, self.verdicts = set(), {}
         self.files = {}  # ID: [(file name, message, digest)], newest first
-        self.decisions = {}  # (verb, ID): [(file name, message, digest, signed time)], newest file first
+        self.decisions = {}  # (verb, ID): [(file name, message, digest)], newest file first
         self.since = None  # signing_since(), read once if needed
         try:
             names = sorted((p.name for p in approvals_dir().iterdir() if APPROVAL_FILE.match(p.name)), reverse=True)
@@ -1125,7 +1120,6 @@ class LocalApprovals(Approvals):
             except OSError:
                 continue
             lines = [l.strip() for l in msg.decode("utf-8", "replace").splitlines()]
-            at = next((m[1] for l in lines if (m := AT_LINE.match(l))), None)
             for line in lines:
                 m = APPROVE_VALUE.match(line)
                 if m and (fact := approval_key(m)) is None:  # T-649: grants nothing (hard cut)
@@ -1135,7 +1129,7 @@ class LocalApprovals(Approvals):
                     self.seen.add(m[1])
                     self.files.setdefault(m[1], []).append((name, msg, fact))
                 elif m := DECISION_VALUE.match(line):
-                    self.decisions.setdefault((m[1], m[2]), []).append((name, msg, m[3], at))
+                    self.decisions.setdefault((m[1], m[2]), []).append((name, msg, m[3]))
 
     def load(self, tid):
         if tid in self.loaded:
@@ -1174,18 +1168,6 @@ class LocalApprovals(Approvals):
             return "ok"
         return "changed" if good else "unlisted" if recs else "none"
 
-    def signed_pin(self, tid):
-        """first, last or clear, as the newest verified pin decision of tid (by its signed time)
-        set it; None if no pin of it verifies."""
-        best = None
-        for name, msg, digest, at in self.decisions.get(("pin", tid), []):
-            if not at or not self.verdict(name, msg):
-                continue
-            where = next((w for w in PINS if pin_digest(tid, w, at) == digest), None)
-            if where and (best is None or at > best[0]):
-                best = (at, where)
-        return best[1] if best else None
-
     def signed_era(self, t):
         """Is done or dropped t held to a signed decision? Yes if it was approved under signing (a
         stamp naming a digest, or a verified line naming it) or filed since [signing] was
@@ -1205,7 +1187,7 @@ class LocalApprovals(Approvals):
         """Why a human decision t's file shows doesn't verify (written by hand, or the file
         changed after it), or None. Checked: a done task that needed acceptance (accept or close),
         a dropped one (reject or close), an `answered:` mark (answer), a ready task sent back
-        from review (reject) or moved out of it by hand, and `pin:` (pin). Epics aren't checked."""
+        from review (reject) or moved out of it by hand. Epics aren't checked."""
         if _tasks.is_epic(t):
             return None
         tid, status = t["id"], t.get("status")
@@ -1245,15 +1227,6 @@ class LocalApprovals(Approvals):
                 return (f"moved out of review by hand: its last Note is dispatch's hold for `ergon accept`; "
                         f"a human sets it back to review and runs `ergon accept {tid}` or `ergon reject {tid} "
                         f"--reason R`, or closes it")
-        pin = str(t.get("pin") or "").strip()
-        pin = pin if pin in ("first", "last") else "clear"
-        signed = self.signed_pin(tid) or "clear"
-        if pin != signed:
-            if pin != "clear":
-                return (f"pin: {pin} without a signed `ergon pin` (written by hand, or before [signing]); a "
-                        f"human runs `ergon pin {tid} {pin}` or `ergon pin {tid} clear`")
-            return (f"its signed pin ({signed}) was removed by hand; a human runs `ergon pin {tid} clear` "
-                    f"or pins it again")
         return None
 
 
@@ -1329,14 +1302,13 @@ def decision_at():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def sign_decisions(lines, at=None):
-    """[signing] (T-229): sign one message deciding `lines`, [(verb, ID, digest)], at `at`
-    (decision_at() if None), as sign_message does: a failure raises SystemExit, having written
-    nothing, so a caller signs before it writes. Returns the history rows' field naming the file
-    (`{"signature": name}`), or {} without [signing], signing nothing."""
+def sign_decisions(lines):
+    """[signing] (T-229): sign one message deciding `lines`, [(verb, ID, digest)], as
+    sign_message does: a failure raises SystemExit, having written nothing, so a caller signs
+    before it writes. Returns the history rows' field naming the file (`{"signature": name}`), or {} without [signing], signing nothing."""
     if not _config.SIGNING or not lines:
         return {}
-    message = f"at {at or decision_at()}\n" + "".join(f"{v} {tid} sha256:{d}\n" for v, tid, d in lines)
+    message = f"at {decision_at()}\n" + "".join(f"{v} {tid} sha256:{d}\n" for v, tid, d in lines)
     return {"signature": sign_message(message, "decision", "nothing was changed").name}
 
 

@@ -87,7 +87,7 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
 - **Agents never write `approved:`, never set `status: ready` on a proposed task, and never work a
   task that isn't `ready`.** `ergon set` enforces this, and `ergon check` fails on any task past
   `proposed` that has no stamp. The plugin's PreToolUse hook (`ergon hook guard`) also refuses agent
-  edits that change a task file's `status:`, `approved:`, `asking:`, `answered:` or `pin:`, or the
+  edits that change a task file's `status:`, `approved:`, `asking:` or `answered:`, or the
   `Chosen:` line under its `## Options` (adding, changing or removing it), or the `touches:` or
   `tier:` of a task past `proposed` (part of what a human approved: changing either is a re-plan, so
   a dispatched worker ends `RESULT: blocked — re-plan: <why>`; `ergon set` refuses both from an
@@ -95,12 +95,12 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   (`history.jsonl` and the run logs), git commands that change where the `[shared]` remote or the
   remote the trunk tracks fetches from (`git remote set-url|rename|remove`, `remote.<name>.url` /
   `pushurl`, `url.<base>.insteadOf`, by `git config`, `-c`, `--config-env` or `GIT_CONFIG_*`), or change `branch.<trunk>.remote` / `merge` (`git branch -u`, `git push -u`, `git config`, `-c` / `GIT_CONFIG_*`),
-  `approve`/`reject`/`close`/`accept`/`answer`/`pin`/`choose`/`review -i`, and touching
+  `approve`/`reject`/`close`/`accept`/`answer`/`choose`/`review -i`, and touching
   `CLAUDECODE`/`AI_AGENT`.
   Its Stop hook runs `check` once before a session ends. All of it is a speed bump, not security,
   and it fails open: if the guard crashes, or its process is killed or exits with any status but 0
   or 2, Claude Code runs the call it would have refused (T-548). The guard dispatch gives a worker
-  fails closed instead (`worker.fail_closed`, T-521). Bypassing it breaks this rule. (The guard refuses edits to `pin:` as well.)
+  fails closed instead (`worker.fail_closed`, T-521). Bypassing it breaks this rule.
 - **An agent never edits code outside an approved task's worktree.** Code changes through a task:
   file it with `ergon new task`, wait for a human to approve it, and it is worked in its own
   worktree (dispatch makes one per task, `ergon start` one per epic). In the trunk's checkout the
@@ -114,9 +114,6 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   files and reads stay allowed, and so does everything in a task's or epic's worktree. Like the rest
   of the guard, a speed bump: a write it can't name the target of (`python -c`, `git apply`) passes,
   and a human's own shell is never checked.
-- **Pins are a human's too.** `ergon pin <ID> first|last|clear` (human only: it refuses inside agent
-  shells) sets or clears the `pin:` field, which puts a task first or last in the order whatever its
-  score (see Priority). It reorders only, so it asks for no confirmation.
 - **Humans accept output too, where the project asks for it.** A task marked for acceptance (its own
   `accept: yes`, or an `[[accept]]` rule in `.ergon.toml` matching its tier or `touches:`) stops at
   `status: review` when dispatch would land it: verify and any reviewer agent have passed, the
@@ -222,8 +219,7 @@ Authority includes mandate and depth. Intent includes category and relation.
   dropped tasks don't count.
 - **`size`**: easy 1, medium 3, hard 8, human 3.
 
-Order: tasks pinned `first` go to the top, tasks pinned `last` to the bottom, and the rest sit
-between by score, highest first. Ties go to the cheaper tier, then the lower ID. `ergon next`,
+Order: by score, highest first. Ties go to the cheaper tier, then the lower ID. `ergon next`,
 `dispatch` and the `ergon serve` board all use this order. `ergon show` prints the score and its
 parts.
 
@@ -283,7 +279,6 @@ cod_why: one line       # optional, why that grade: written by `ergon grade`
 graded: 2026-11-17 3f9a0c1d2e4b   # optional, `ergon grade` stamp: day and brief-hash prefix; stale once the brief changes
 concepts: [approval.guard]   # optional, component ids from the concept map: written by `ergon tag`
 tagged: 2026-11-18 3f9a0c1d2e4b   # optional, `ergon tag` stamp: day and brief-hash prefix; stale once the brief changes
-pin: first              # optional, HUMAN ONLY (`ergon pin ID first|last|clear`): first or last in the order
 ---
 ## What
 ## Done when
