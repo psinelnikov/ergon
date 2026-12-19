@@ -66,7 +66,8 @@ def effort_fields(route):
     return {"requested_effort": route.effort} if route.effort is not None else {}
 
 
-# Keep the evidence and update instructions in docs/configuration.md.
+# The oldest CLI that ergon accepts for explicit effort. The settings probe checks every launch.
+# docs/configuration.md says when to update the levels.
 CLAUDE_EFFORT_VERSION = "2.1.352 (Claude Code)"
 CLAUDE_LEVELS = ("low", "medium", "high", "xhigh", "max")
 CLAUDE_ALIASES = {name: f"claude-{name}-5-5" for name in ("opus", "sonnet", "haiku")}
@@ -76,7 +77,6 @@ CLAUDE_EFFORT = {
     **dict.fromkeys(("claude-opus-4-6", "claude-sonnet-4-6"), ("low", "medium", "high", "max")),
 }
 # T-752 verified these entries with codex debug models --bundled on 0.178.0.
-CODEX_EFFORT_VERSION = "codex-cli 0.178.0"
 CODEX_EFFORT = {
     "gpt-6.2-sol": ("low", "medium", "high", "xhigh", "max", "ultra"),
     "gpt-5.5": ("low", "medium", "high", "xhigh"),
@@ -116,8 +116,8 @@ def _claude_effort_args(route, cwd, command, resume):
                                  text=True, check=True, timeout=5).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         raise _effort_error(route, "cannot verify the Claude Code version") from None
-    if version != CLAUDE_EFFORT_VERSION:
-        raise _effort_error(route, f"effort support is unknown on {version!r}. Evidence covers {CLAUDE_EFFORT_VERSION}")
+    if not _codex.meets_minimum(version, CLAUDE_EFFORT_VERSION):
+        raise _effort_error(route, f"effort requires {CLAUDE_EFFORT_VERSION} or later, not {version!r}")
     override = os.environ.get("CLAUDE_CODE_EFFORT_LEVEL")
     if override is not None and override != route.effort:
         raise _effort_error(route, f"CLAUDE_CODE_EFFORT_LEVEL overrides the selection. Supported values are {values}")
@@ -158,8 +158,6 @@ def _claude_effort_args(route, cwd, command, resume):
 
 def _codex_effort_args(route):
     _check_level(route, CODEX_EFFORT.get(route.model))
-    if _codex_worker.VERSION != CODEX_EFFORT_VERSION:
-        raise _effort_error(route, f"effort support is unknown for {_codex_worker.VERSION}")
     return ["-c", f"model_reasoning_effort={json.dumps(route.effort)}"]
 
 
