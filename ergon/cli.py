@@ -896,6 +896,11 @@ def main():
     a = sub.add_parser("approve")
     a.add_argument("ids", nargs="+")
     sub.add_parser("accept").add_argument("ids", nargs="+")
+    o = sub.add_parser("order", help="HUMAN ONLY: set the order approved tasks start in; no signature, no prompt")
+    o.add_argument("ids", nargs="+", help="tasks to put at the front, in this order")
+    og = o.add_mutually_exclusive_group()
+    og.add_argument("--last", action="store_true", help="put the tasks after all the others")
+    og.add_argument("--clear", action="store_true", help="remove their place: the priority score decides again")
     an = sub.add_parser("answer", help="HUMAN ONLY: answer a worker's question and requeue its task")
     an.add_argument("id")
     an.add_argument("text", nargs="*", help="the answer; leave it out to pick from the options")
@@ -1169,7 +1174,7 @@ def run(args):
     else:  # dispatch takes the lock itself, around each step (it runs for hours); grade around its
         # (and tag) around their writes only, not the minutes claude takes to answer; new around its
         # write, not the questions it asks a person
-        {"new": _tasks.new, "next": _tasks.nxt, "review": _tasks.review, "show": _tasks.show, "approve": _gates.approve, "reject": _gates.reject, "close": _gates.close, "accept": _gates.accept, "answer": _gates.answer, "choose": _gates.choose,
+        {"new": _tasks.new, "next": _tasks.nxt, "review": _tasks.review, "show": _tasks.show, "approve": _gates.approve, "reject": _gates.reject, "close": _gates.close, "accept": _gates.accept, "order": _gates.order, "answer": _gates.answer, "choose": _gates.choose,
          "audit": _tasks.audit, "stats": _report.stats, "report": _report.report, "check": _tasks.check, "dispatch": _dispatch.dispatch, "breakdown": _breakdown.breakdown, "diagnose": _diagnose.diagnose, "rules": rules,
          "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "restate": restate, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "arch": _concepts.arch, "mock": _mock.mock, "diagram": _diagram.diagram, "narrow": _narrow.narrow_cmd, "prep": _prep.prep, "sync": _shared.sync}[args.cmd](args)
 

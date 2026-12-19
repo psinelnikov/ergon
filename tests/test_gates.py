@@ -1552,6 +1552,19 @@ class TestSignedLocal(DispatchProject):
         msg.write_text(f"{tid} sha256:{self.digest(tid)} category:feature\n")
         sh("ssh-keygen", "-Y", "sign", "-n", "ergon", "-f", str(self.keys / key), str(msg), cwd=folder)
 
+    def test_order_needs_no_signing_key_and_check_stays_clean(self):
+        """T-775: `order:` is outside the brief digest, so ordering approved tasks asks for no key and
+        never un-approves them."""
+        self.ergon("new", "task", "Two", "--tier", "haiku")
+        self.approve("T-001", "T-002")
+        sh("git", "config", "--unset", "user.signingkey", cwd=self.root)
+        before = self.digest("T-001")
+        r = self.ergon("order", "T-002", "T-001")
+        self.assertIn("T-002: order", r.stdout)
+        self.assertEqual(self.digest("T-001"), before)
+        self.assertEqual(self.ergon("check", check=False).returncode, 0)
+        self.counts("T-001")
+
     def test_ratifying_a_done_task_is_signed_like_any_approval(self):
         """T-452: a done task stamped by hand with no `approved` row gets a signed approval of its
         brief and a `ratified` row; it stays done."""

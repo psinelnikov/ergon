@@ -154,7 +154,7 @@ def prio_key(t, tasks):
     try:
         return _priority.sort_key(t, tasks)
     except (KeyError, ValueError):
-        return (1, *tier_key(t))  # after every scored task: their first part is -score, never above 0
+        return (3, *tier_key(t))  # after every scored task: sort_key's first part is 0, 1 or 2
 
 
 def prio_score(t, tasks):
@@ -206,7 +206,7 @@ def grade_line():
 def priority_table(ts, tasks, anchor=False):
     """Tasks ranked as `ergon next` would take them: score, cod (or ungraded), unblocks, cod_why.
     anchor: link each ID to its card on the same page instead of its task page."""
-    o = ['<div class=table><table class=prio><thead><tr><th>#</th><th>task</th><th>tier</th><th>score</th>'
+    o = ['<div class=table><table class=prio><thead><tr><th>#</th><th>task</th><th>tier</th><th>order</th><th>score</th>'
          '<th>cod</th><th class=hide-narrow>unblocks</th><th>why it matters</th></tr></thead><tbody>']
     for i, t in enumerate(ts, 1):
         sc = prio_score(t, tasks)
@@ -217,6 +217,7 @@ def priority_table(ts, tasks, anchor=False):
         href = f'#{esc(t["id"])}' if anchor else f'/t/{esc(t["id"])}'
         o.append(f'<tr><td class=num>{i}</td><td class="id mono"><a href="{href}">{esc(t["id"])}</a></td>'
                  f'<td><span class=tier>{esc(t.get("tier"))}</span></td>'
+                 f'<td class=num>{esc(_tasks.order_text(t).removeprefix("order ")) or "—"}</td>'
                  f'<td class=num>{"—" if sc is None else f"{sc:.1f}"}</td><td class=num>{cod}</td>'
                  f'<td class="num hide-narrow">{_priority.unblocks(t, tasks) or ""}</td>'
                  f'<td class=why><b>{esc(t.get("title"))}</b>'

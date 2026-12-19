@@ -244,6 +244,8 @@ def dump(meta, keys):
     """Write a task file atomically: a temp file beside it, then os.replace, so a parallel reader
     (dispatch --jobs N) sees the old file or the new one, never a half-written one."""
     path = meta["_path"]
+    if meta.get("status") in ("done", "dropped"):  # T-775: a closed task has no place in the start order
+        meta.pop("order", None)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_text(render(meta, keys))
@@ -1858,6 +1860,14 @@ def deps_done(t, tasks):
     return not (apr and any(apr.decision_problem(d) for d in deps))
 
 
+def order_text(t):
+    """`order 2` or `order last` for a task a human placed (T-775), else an empty string."""
+    from . import priority as _pri
+    g = _pri.order_place(t)[0]
+    v = str(t.get("order") or "").strip()
+    return "" if g == 1 else f"order {v}"
+
+
 def line(t, tasks):
     flags = []
     if t.get("epic"):
@@ -1872,6 +1882,8 @@ def line(t, tasks):
     from . import priority as _pri
     n = _pri.unblocks(t, tasks)
     flags.append(f"p={_pri.score(t, tasks):.1f}")
+    if order_text(t):
+        flags.append(order_text(t))
     if n > 0:
         flags.append(f"unblocks {n}")
     lim = limited(t)
@@ -2802,7 +2814,8 @@ def show(args):
         elif str(t.get(SINGLE_KEY) or "").strip():
             print(f"OPTIONS  none: one variant meets the smallest-thing rule ({t[SINGLE_KEY]})")
         print(f"PRIORITY  cod={t.get('cod', '')}  cod_why={t.get('cod_why', '')}  graded={t.get('graded', '')}"
-              f"  unblocks={_pri.unblocks(t, tasks)}  p={_pri.score(t, tasks):.1f}")
+              f"  unblocks={_pri.unblocks(t, tasks)}  p={_pri.score(t, tasks):.1f}"
+              + (f"  {order_text(t)}" if order_text(t) else ""))
         fus = follow_ups(t, tasks, open_only=False)
         if fus:
             print(f"FOLLOW-UPS  {status_text(t, tasks)}")
