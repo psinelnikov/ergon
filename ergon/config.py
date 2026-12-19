@@ -544,15 +544,21 @@ def mini_toml(text, name=CONFIG_FILE):
 def read_config(path, name=CONFIG_FILE):
     """The TOML file at `path`, by tomllib where there is one, else by mini_toml. NotConfigured,
     labelled `name`, when it can't be read."""
+    # Invariant: a parse error is BadConfig for .ergon.toml on both paths (T-788), so the guard refuses
+    # instead of reading the file as "not an ergon project".
+    bad = BadConfig if name == CONFIG_FILE else NotConfigured
     try:
         import tomllib
     except ModuleNotFoundError:
-        return mini_toml(path.read_text(), name)
+        try:
+            return mini_toml(path.read_text(), name)
+        except NotConfigured as err:
+            raise bad(str(err)) from None
     with open(path, "rb") as f:
         try:
             return tomllib.load(f)
         except tomllib.TOMLDecodeError as err:
-            raise (BadConfig if name == CONFIG_FILE else NotConfigured)(f"{name}: {err}")
+            raise bad(f"{name}: {err}")
 
 
 def git_toplevels(start):

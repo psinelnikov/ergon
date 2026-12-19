@@ -3215,6 +3215,16 @@ class TestBadConfigSyntax(Project):
                 self.assertEqual(len(lines), 1, r.stderr)
                 self.assertRegex(lines[0], r"^ergon: \.ergon\.toml: .* \(at line \d+, column \d+\)$")
 
+    def test_a_syntax_error_is_bad_config_without_tomllib_too(self):
+        # T-788: on Pythons before 3.11 the mini_toml path must raise BadConfig, not a plain NotConfigured.
+        from unittest import mock
+        from ergon import config as _config
+        self.break_config()
+        with mock.patch.dict(sys.modules, {"tomllib": None}):
+            with self.assertRaises(_config.BadConfig) as ctx:
+                _config.read_config(self.root / ".ergon.toml")
+        self.assertRegex(str(ctx.exception), r"^\.ergon\.toml:\d+: ")
+
     def test_the_guard_still_refuses_with_a_syntax_error_in_the_config(self):
         rules = self.root / ".ergon" / "WORKER.md"
         rules.parent.mkdir(exist_ok=True)
