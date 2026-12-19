@@ -688,9 +688,13 @@ def cli_results(reply):
 
 class TestCodexHelperCLI(unittest.TestCase):
     def test_text_helpers_launch_with_only_codex_on_path(self):
+        # Compute the reset times once. A 5-hour boundary that passes during the test would otherwise
+        # move resetsAt, and budget.consumption would read the move as a reset and charge 100%.
+        now = int(time.time())
+        resets = {minutes: (now // (minutes * 60) + 1) * minutes * 60 for minutes in (300, 10080)}
         with tempfile.TemporaryDirectory() as folder:
             binary = Path(folder) / "codex"
-            binary.write_text(f"#!{sys.executable}\n" + r"""
+            binary.write_text(f"#!{sys.executable}\nRESETS = {resets!r}\n" + r"""
 import json
 from pathlib import Path
 import sys
@@ -701,13 +705,12 @@ if args == ["--version"]:
 elif args == ["login", "status"]:
     print("Logged in using ChatGPT")
 elif args == ["app-server"]:
-    import time
     for line in sys.stdin:
         request = json.loads(line)
         result = {}
         if request["method"] == "account/rateLimits/read":
             result = {"rateLimits": {name: {"usedPercent": 10, "windowDurationMins": minutes,
-                                          "resetsAt": (int(time.time()) // (minutes * 60) + 1) * minutes * 60}
+                                          "resetsAt": RESETS[minutes]}
                                      for name, minutes in (("primary", 300), ("secondary", 10080))}}
         print(json.dumps({"id": request["id"], "result": result}), flush=True)
 else:
