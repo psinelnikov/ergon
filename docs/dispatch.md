@@ -41,9 +41,14 @@ Claude and Codex each get that many points of their 5-hour and 7-day windows ove
 Each provider accounts for its own history, including completed calls from earlier dispatch runs.
 
 Use explicit percentages from 1% to 100% with `--budget`, `--budget-total`, `budget_cap`, `budget_call` or `[standing].budget`.
-If several caps apply, the smallest applies. Remove old numeric USD settings or express the new cap as a percentage.
+Each of them also takes `"off"`, for no cap.
+If several caps apply, the smallest applies, so `"off"` in one place does not lift a percentage in another. Remove old numeric USD settings or express the new cap as a percentage.
 Old window suffixes such as `"20%/7d"` and the `--budget-pct` multiplier need migration to a single percentage.
 Ergon refuses numeric dollar settings because their values have no direct mapping to provider points.
+
+With the cap off, spent points never stop a call, and a Codex worker call has no share to stop at.
+Ergon still needs verified readings and one point of headroom in the provider's own windows.
+Calls to the same provider still run one at a time. Ergon still records each call, so a cap that you set later counts them.
 
 Ergon needs fresh verified readings of both windows and at least one point of headroom before a call.
 Claude reads its windows with a small haiku probe. Codex reads its account windows without a model turn.

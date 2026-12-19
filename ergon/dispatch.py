@@ -748,11 +748,12 @@ def run_dispatch(args):
             status_now.clear()
             status_now.update(state=state, **fields)
         spend = {k: round(v, 4) for k, v in spend_by_kind().items()}
-        left = pstate(pending=True)["left"]
+        st = pstate(pending=True)
         _status.write_status({"pid": os.getpid(), "started": started_at, "mode": mode, "interval": args.interval,
                       "beat": time.time(), "last_scan": last_scan, **status_now, "spend": spend,
                       "spent": round(sum(spend.values()), 4),
-                      "cap_left": round(left, 4), "cap_points": _budget.amount(args.budget),
+                      "cap_left": None if st["off"] else round(st["left"], 4),
+                      "cap_points": "off" if st["off"] else st["cap"],
                       **({"code_changed": code_changed} if code_changed else {}),
                       **({"supervisor": os.getppid(), "restarts": args.standing_restarts} if standing else {})})
     line = _landing.LandingLine()  # the order finished tasks merge a moved base in and land (T-209)

@@ -52,7 +52,7 @@ ergon board / ergon review               # both start with dispatch's state line
   and returns: a session of its own, so it outlives the shell, its output in
   `<state>/runs/dispatch-<time>.log`. It refuses `--budget-total`, `--jobs`,
   `--interval` and `--budget`, and takes those from `[standing]` in `.ergon.toml` (`jobs` 3,
-  `interval` 30, `budget` percentage, default `budget_cap`; `restarts` 5, `backoff` 10 s). One per
+  `interval` 30, `budget` percentage or `"off"`, default `budget_cap`; `restarts` 5, `backoff` 10 s). One per
   checkout: a lock held for the whole run refuses a second start, naming the running one's pid and
   log. A loop that crashes (a signal, an uncaught exception) restarts after `backoff`, doubling, up
   to `restarts` crashes in a row, each written to `status.json`. `--stop` (human only) sends it
@@ -317,7 +317,7 @@ ergon board / ergon review               # both start with dispatch's state line
   windows without a model turn. A missing window or `limit_probe = false` on Claude prevents a call.
   Other account activity can affect the observed changes. Historical cost reports still read old window rows.
 - **Spend cap across runs (`budget_cap`).** The cap defaults to 20 points of each provider window
-  over its rolling span. Set `budget_cap = "20%"` or use `--budget 20%`. Both the 5-hour and 7-day
+  over its rolling span. Set `budget_cap = "20%"` or use `--budget 20%`. Set it to `"off"` for no cap; if several caps apply, the smallest applies. Both the 5-hour and 7-day
   windows must have verified headroom. `--budget-total` and `budget_call` are aliases for this cap.
   Migrate old numeric USD amounts and window suffixes to explicit percentages.
   Each call reserves the available points of its provider and records both window changes when it ends.

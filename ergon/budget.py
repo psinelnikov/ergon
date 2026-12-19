@@ -29,17 +29,25 @@ def amount(budget=None):
     return min(cap, budget) if any(k in getattr(_config, "CFG", {}) for k in ("budget_cap", "budget_call")) else budget
 
 
+def cap_text(cap):
+    """A cap as --budget and the config file take it: "20%" or "off"."""
+    return "off" if cap == _config.CAP_OFF else f"{cap:g}%"
+
+
 def cap_state(provider="claude", budget=None, rows=None, now=None, *, pending=True):
     """Use the last row of each reservation, over each window's own rolling span.
 
     The scheduler can ignore its own process's holds to queue jobs. The runner always counts them.
     An unfinished call holds the full allowance even if a later run raises the cap.
+    With the cap off, `left` stays CAP_OFF in every window, so `ok` is always true. Spent points are
+    still counted, so a cap set later sees them.
     """
     now = time.time() if now is None else now
     rows = _history.read() if rows is None else rows
     calls = {r["call"]: r for r in rows if r.get("event") == "window_call"
              and r.get("provider") == provider and "call" in r}
     cap = amount(budget)
+    off = cap == _config.CAP_OFF
     windows = {}
     for name, span in SPANS.items():
         entries = []
@@ -65,16 +73,20 @@ def cap_state(provider="claude", budget=None, rows=None, now=None, *, pending=Tr
         held = max(0, cap - spent) if pending_until > now else 0
         if pending_until > now:
             free = max(free or 0, pending_until)
-        windows[name] = {"spent": spent, "held": held, "left": max(0, cap - spent - held), "frees": free}
+        windows[name] = {"spent": spent, "held": held, "frees": free,
+                         "left": cap if off else max(0, cap - spent - held)}
     left = min(w["left"] for w in windows.values())
-    return {"provider": provider, "cap": cap, "windows": windows, "left": left, "ok": left >= 1,
+    return {"provider": provider, "cap": cap, "off": off, "windows": windows, "left": left, "ok": left >= 1,
             "error": _config.BUDGET_ERROR,
-            "frees": (max(w["frees"] or 0 for w in windows.values()) or None) if cap else None}
+            "frees": (max(w["frees"] or 0 for w in windows.values()) or None) if cap and not off else None}
 
 
 def cap_line(st):
     if st.get("error"):
         return st["error"]
+    if st["off"]:
+        spent = ", ".join(f"{name} spent {w['spent']:.1f}%" for name, w in st["windows"].items())
+        return f"budget_cap off ({st['provider']}, rolling): {spent}"
     windows = ", ".join(f"{name} spent {w['spent']:.1f}%, "
                         + (f"held {w['held']:.1f}%, " if w["held"] else "") + f"left {w['left']:.1f}%"
                         for name, w in st["windows"].items())
@@ -141,6 +153,8 @@ def reserve(provider, budget, timeout, **snapshot_options):
     A provider gives no reliable maximum consumption per call. Serialize its calls, including
     calls from other dispatch processes in this checkout. A crash leaves the reservation in
     history until its deadline and rolling span pass.
+    With the cap off, only verify()'s check of the provider's own windows refuses. The lock still runs
+    calls one at a time, so each call records its own points and a cap set later counts them right.
     """
     if provider not in ("claude", "codex"):
         raise Refused(f"{provider} reports no verified usage window")
@@ -162,7 +176,7 @@ def reserve(provider, budget, timeout, **snapshot_options):
         verify(provider, before, st)
         call = uuid4().hex
         record(call, provider=provider, pid=os.getpid(), deadline=time.time() + timeout + 90, before=before,
-               points={name: w["left"] for name, w in st["windows"].items()})
+               points={} if st["off"] else {name: w["left"] for name, w in st["windows"].items()})
         try:
             yield
         finally:

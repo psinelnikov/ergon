@@ -2519,7 +2519,7 @@ def dispatch_view(now=None, rows=None):
     running | paused | stopped | not running, "line": the state line, "spend_line": spend and what's
     left (None when nothing tells), "start": the command that starts it (None while it runs),
     "period": what the spend covers, "kinds": {kind: USD}, "auto_kinds", "auto": AUTO_KINDS' sum, "spent", "left":
-    USD (None: no cap, or a % cap with no rate yet)}. With budget_cap the spend is the cap's period,
+    points (None: the cap is off)}. With budget_cap the spend is the cap's period,
     from the history, whichever runs made it; without it, the status file's run."""
     now = time.time() if now is None else now
     rec = _status.dispatch_status(now=now)
@@ -2538,6 +2538,7 @@ def dispatch_view(now=None, rows=None):
     rows = _history.read() if rows is None else rows
     providers = {_runner.resolve(tier).cli for tier in _config.WORKER_TIERS}
     budget = rec.get("cap_points") if state in ("running", "paused") else None
+    budget = _config.CAP_OFF if budget == "off" else budget
     states = [_budget.cap_state(provider, budget, rows=rows, now=now) for provider in sorted(providers)]
     kinds = {k: 0.0 for k in _status.STATUS_KINDS}
     for row in rows:
@@ -2558,7 +2559,7 @@ def dispatch_view(now=None, rows=None):
     return {"state": state, "line": line, "spend_line": spend_line,
             "start": None if state in ("running", "paused") else dispatch_start_cmd(),
             "period": period, "kinds": kinds, "auto_kinds": list(AUTO_KINDS), "auto": auto, "spent": spent,
-            "left": min(cap["left"] for cap in states)}
+            "left": None if states[0]["off"] else min(cap["left"] for cap in states)}
 
 
 def print_dispatch(now=None):

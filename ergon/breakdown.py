@@ -560,7 +560,7 @@ def breakdown(args):
         raise SystemExit(f"refused: epic {args.id} is {e.get('status')}, not open")
     _config.RUNS.mkdir(exist_ok=True)
     print(f"breakdown {args.id}: asking {breakdown_agent()['model']} (read-only, in {_config.HOME})"
-          + f", {_budget.amount(_budget.call_budget(args)):g}% rolling cap", flush=True)
+          + f", rolling cap {_budget.cap_text(_budget.amount(_budget.call_budget(args)))}", flush=True)
     info = run_breakdown(e, args)
     print_breakdown(info, indent="")
     if info["filed"]:

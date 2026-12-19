@@ -964,7 +964,7 @@ def diagnose(args):
     where, wt, _ = places(t, branch)
     print(f"diagnose {args.id}: asking {agent()['model']} (read-only, in "
           + (f"its worktree {wt}" if wt else f"the main checkout {where}: its worktree is gone") + ") about the "
-          f"block of {row.get('at')}, {_budget.amount(_budget.call_budget(args)):g}% rolling cap", flush=True)
+          f"block of {row.get('at')}, rolling cap {_budget.cap_text(_budget.amount(_budget.call_budget(args)))}", flush=True)
     info = run(t, row, args)
     if not info["ok"]:
         print(f"diagnose {args.id} failed: {info['reason']} (${info['cost']:.2f}, log {info['log']})")

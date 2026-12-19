@@ -153,6 +153,8 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                --watch keeps rescanning until Ctrl-C (running workers finish).
                                budget_cap defaults to "20%" of each provider window over its
                                rolling span. --budget and --budget-total take explicit percentages.
+                               Each of them also takes "off", for no cap; a percentage set
+                               elsewhere still applies.
                                Old dollar amounts and window-specific caps need migration.
                                Without verified windows, the provider refuses calls. Codex worker
                                calls stop in mid-call at their share. Claude calls do not: the cap
@@ -175,7 +177,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                --standing (HUMAN ONLY) runs --watch detached
                                from the terminal and returns: it outlives the shell, logs to
                                <state>/runs/dispatch-<time>.log, and takes jobs, interval and
-                               budget (percentage) from [standing] in .ergon.toml. One per
+                               budget (percentage or "off") from [standing] in .ergon.toml. One per
                                checkout: a second start is refused, naming the running one's
                                pid and log. A loop that crashes restarts after [standing]
                                backoff seconds (default 10, doubling), up to restarts (default
