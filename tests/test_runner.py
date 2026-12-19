@@ -64,6 +64,17 @@ class TestRunner(unittest.TestCase):
                         self.assertIn(text, result.failure)
                     run.assert_not_called()
 
+    def test_fable_alias_and_ids_support_effort_and_refuse_an_unsupported_level(self):
+        self.assertEqual(runner.CLAUDE_ALIASES["fable"], "claude-fable-5-5")
+        for model in ("fable", "claude-fable-5-5", "claude-fable-5-2", "claude-fable-5"):
+            self.assertEqual(runner.effort_levels(runner.Route("claude", model)), runner.CLAUDE_LEVELS)
+        with patch.object(runner, "run_proc") as run:
+            route = runner.Route("claude", "fable", "ultra", "T-001 effort")
+            result = runner.agent("worker", "work", self.cwd, 60, self.log, agents={}, name="worker",
+                                  permission="auto", settings="{}", budget=None, route=route)
+        self.assertIn("supported values are low, medium, high, xhigh, max", result.failure)
+        run.assert_not_called()
+
     def test_claude_explicit_effort_checks_applied_settings_and_repeats_the_flags(self):
         model = "claude-haiku-5-5"
         route = runner.Route("claude", model, "high", "[tiers.easy].effort")

@@ -136,10 +136,10 @@ Upgrade every clone of a shared project before writing new tier names or `effort
 
 | Models in Claude Code 2.1.352 or later | Levels |
 | --- | --- |
-| Opus, Sonnet and Haiku 5.5, Opus and Sonnet 5, Opus 4.8 and 4.7 | `low`, `medium`, `high`, `xhigh`, `max` |
+| Opus, Sonnet and Haiku 5.5, Opus and Sonnet 5, Opus 4.8 and 4.7, Fable 5.5, 5.2 and 5 | `low`, `medium`, `high`, `xhigh`, `max` |
 | Opus and Sonnet 4.6 | `low`, `medium`, `high`, `max` |
 
-Ergon pins the `opus`, `sonnet` and `haiku` aliases to the 5.5 model IDs for explicit effort.
+Ergon pins the `opus`, `sonnet`, `haiku` and `fable` aliases to the 5.5 model IDs for explicit effort.
 The probe checks the effective model and effort on Anthropic's first-party provider.
 Clear a conflicting `CLAUDE_CODE_EFFORT_LEVEL` or set it to the selected level.
 The probe refuses conflicting Claude Code settings, including a lower effort cap.
