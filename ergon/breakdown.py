@@ -535,7 +535,7 @@ def print_breakdown(info, indent="  "):
     for n, title, why in info["refused"]:
         print(f"{indent}warning: breakdown {eid} block {n} refused ({title}): {why}")
     print(f"{indent}breakdown {eid}  {info['verdict']}: {len(info['filed'])} proposed, {len(info['refused'])} refused, "
-          f"${info['cost']:.2f}" + (f"; {info['reason']}" if info.get("reason") else "") + f" (log {info['log']})",
+          f"${info['cost']:.2f}{share(info['cost'])}" + (f"; {info['reason']}" if info.get("reason") else "") + f" (log {info['log']})",
           flush=True)
     if info.get("asked"):
         print(f"{indent}  empty in the brief: {', '.join(info['asked'])}. Fill them in {eid}'s brief (and approve it "
@@ -567,6 +567,13 @@ def breakdown(args):
         print(f"review and approve them from your own terminal: ergon review, then ergon approve {args.id}")
     if info["verdict"] != "done":
         sys.exit(1)
+
+
+def share(cost, per=None):
+    """' (≈ 6.3% of the 5-hour limit)' for a cost at the pooled rate (limits.rate()); '' before any
+    measurement. Every line that prints a spend in dollars appends this."""
+    per = _limits.rate()[0] if per is None else per
+    return "" if per is None else f" (≈ {_limits.pct(cost, per)} of the 5-hour limit)"
 
 
 def print_limit(results, window):

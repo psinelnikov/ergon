@@ -14,6 +14,7 @@ from pathlib import Path
 from . import config as _config
 from . import runner as _runner
 from . import gates as _gates
+from . import breakdown as _breakdown
 from . import limits as _limits
 from . import status as _status
 
@@ -231,7 +232,7 @@ def standing_status(args):
     spend = rec.get("spend") or {}
     if spend:
         parts = ", ".join(f"{k} ${v:.2f}" for k, v in spend.items() if v)
-        print(f"  spent ${rec.get('spent', 0):.2f} this run" + (f" ({parts})" if parts else "")
+        print(f"  spent ${rec.get('spent', 0):.2f}{_breakdown.share(rec.get('spent', 0))} this run" + (f" ({parts})" if parts else "")
               + ("" if rec.get("cap_left") is None else f"; cap left ${rec['cap_left']:.2f}"))
     if rec.get("restarts"):
         print(f"  restarted {rec['restarts']} time(s) after a crash")

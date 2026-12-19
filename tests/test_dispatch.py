@@ -4261,6 +4261,46 @@ class TestDispatchStatus(DispatchProject):
                          ["status.json"])  # no temp file left behind
 
 
+class TestSpendShare(unittest.TestCase):
+    """T-781: each $ spend line also shows its share of the 5-hour window at the pooled rate."""
+
+    def test_share_matches_limits_pct_and_is_empty_without_a_rate(self):
+        from unittest import mock
+        from ergon import breakdown as B, limits
+        with mock.patch.object(limits, "rate", return_value=(10.0, 3)):
+            self.assertEqual(B.share(0.5), f" (≈ {limits.pct(0.5, 10.0)} of the 5-hour limit)")
+            self.assertIn("5.0%", B.share(0.5))
+        with mock.patch.object(limits, "rate", return_value=(None, 0)):
+            self.assertEqual(B.share(0.5), "")
+
+    def test_standing_status_shows_the_spent_share(self):
+        import argparse
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from ergon import limits, standing as S
+        rec = {"state": "running", "spend": {"worker": 0.5}, "spent": 0.5, "cap_left": None}
+        for rate, want in (((10.0, 3), "spent $0.50 (≈ 5.0% of the 5-hour limit) this run"),
+                           ((None, 0), "spent $0.50 this run")):
+            out = io.StringIO()
+            with mock.patch.object(limits, "rate", return_value=rate), \
+                    mock.patch.object(S._status, "dispatch_status", return_value=rec), \
+                    mock.patch.object(S, "standing_holder", return_value=None), redirect_stdout(out):
+                S.standing_status(argparse.Namespace())
+            self.assertIn(want, out.getvalue())
+
+    def test_breakdown_line_shows_the_share(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from ergon import breakdown as B, limits
+        info = {"epic": "E-001", "filed": [], "refused": [], "verdict": "done", "cost": 0.5, "log": "x"}
+        out = io.StringIO()
+        with mock.patch.object(limits, "rate", return_value=(10.0, 3)), redirect_stdout(out):
+            B.print_breakdown(info)
+        self.assertIn("$0.50 (≈ 5.0% of the 5-hour limit)", out.getvalue())
+
+
 class TestKeepAwakeUnits(unittest.TestCase):
     """T-400: the keep-awake helper (awake.WakeHold) and the battery read (awake.battery)."""
 

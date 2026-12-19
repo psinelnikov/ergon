@@ -15,6 +15,7 @@ arch and diagram write files under <state>/runs.
 """
 import sys
 
+from . import breakdown as _breakdown
 from . import budget as _budget
 from . import config as _config
 from . import history as _history
@@ -120,12 +121,12 @@ def prep(args):
         if s in got["steps"]:
             info = got["steps"][s]
             wrote = " ".join(sorted(info.get("wrote") or {})) or "nothing"
-            print(f"  {s:<{width}}  wrote {wrote}; ${info.get('cost') or 0:.2f}"
+            print(f"  {s:<{width}}  wrote {wrote}; ${info.get('cost') or 0:.2f}{_breakdown.share(info.get('cost') or 0)}"
                   + ("  (warning)" if info.get("warning") else ""))
         else:
             why = got["skipped"].get(s, "")
             print(f"  {s:<{width}}  {'off (left out of prep in .ergon.toml)' if why == 'off' else why}")
-    print(f"  total  ${got['cost']:.2f}")
+    print(f"  total  ${got['cost']:.2f}{_breakdown.share(got['cost'])}")
     for w in got["warnings"]:
         print(f"warning: {w}", file=sys.stderr)
     if got["warnings"]:
