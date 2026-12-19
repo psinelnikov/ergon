@@ -87,8 +87,6 @@ def setf(args):
         if key == _tasks.INTENT_KEY:  # T-642: the classified relation decide_inheritance reads
             raise SystemExit("`intent:` is the classified intent relation approval by inheritance reads, so set "
                              "won't write it: dispatch classifies it when it files a follow-up")
-        if is_task and key == "pin":
-            raise SystemExit("`pin:` is human-only: use `ergon pin ID first|last|clear` from a real terminal")
         if is_task and key in ("asking", "answered"):
             raise SystemExit(f"`{key}:` is written by dispatch and a human's `ergon answer` only")
         if is_task and key == "limited":
@@ -1466,29 +1464,6 @@ def choose_task(t, picks=None, approves=False):
     return waiting
 
 
-def pin(args):
-    """HUMAN ONLY: `ergon pin ID first|last|clear` writes or removes `pin:`, which overrides the
-    priority score in the order. Reorders only, so it asks for no confirmation."""
-    if in_agent_shell():
-        raise SystemExit("refused: running inside an agent shell. A human pins from their own terminal.")
-    decision_ready()
-    with _gitops.state_lock():
-        t = _tasks.load(_config.ITEMS).get(args.id)
-        if not t:
-            raise SystemExit(f"no such task: {args.id}")
-        # [signing]: first, last or clear at a signed time, signed before it's written; the newest
-        # signed pin is the one that counts (T-229)
-        at = _gitops.decision_at()
-        sig = _gitops.sign_decisions([("pin", args.id, _gitops.pin_digest(args.id, args.where, at))], at=at)
-        if args.where == "clear":
-            t.pop("pin", None)
-        else:
-            t["pin"] = args.where
-        _tasks.dump(t, _tasks.TASK_KEYS)
-        _history.record("pinned", t, by=approver(), pin=None if args.where == "clear" else args.where, **sig)
-    print(f"{args.id}: " + ("pin cleared" if args.where == "clear" else f"pinned {args.where}"))
-
-
 def close(args):
     """HUMAN ONLY: close approved tasks (ready / blocked / doing) whose work already landed
     elsewhere (--as done) or that no longer apply (--as dropped). Skips the epic-branch check
@@ -1655,9 +1630,9 @@ TAR_WRITE = re.compile(r"\btar\s+[xcru]|\btar\s[^;&|]*" + _TAR_MODE +
                        r"""|(?<![\w.-])tar(?=["']?\s)["']?""" + _CMD_WORDS + _TAR_MODE)
 # The human-only commands as plain text. human_cmd falls back to it for text it can't split into
 # words and for strings handed to a program that runs them as code (bash -c, python -c, ssh, ...).
-HUMAN_CMD = re.compile(r"\bergon(?:\.py)?[\"']?\s+(approve|reject|close|accept|answer|sync|pin|choose|init)\b|"
+HUMAN_CMD = re.compile(r"\bergon(?:\.py)?[\"']?\s+(approve|reject|close|accept|answer|sync|choose|init)\b|"
                        r"\breview\s+(-i|--interactive)\b")
-HUMAN_VERBS = {"approve", "reject", "close", "accept", "answer", "sync", "pin", "choose"}
+HUMAN_VERBS = {"approve", "reject", "close", "accept", "answer", "sync", "choose"}
 # Human-only verbs that count only after a program the text names as ergon (T-447). `init` is git's
 # verb too (and many tools'), so a program that's still an expansion ahead of it (`$GIT init`) is let
 # through, unlike one ahead of a HUMAN_VERBS verb (`$E approve`, T-249). The CLI's own refusal
@@ -2687,7 +2662,7 @@ def _may_set(words, docs, names):
 
 def human_cmd(cmd):
     """Whether a shell command runs a human-only ergon command: approve, reject, close, accept,
-    answer, sync, pin, choose, or the interactive review. Only a real call counts: `ergon` (ergon.py, the package's
+    answer, sync, choose, or the interactive review. Only a real call counts: `ergon` (ergon.py, the package's
     folder or __main__.py) as a word of a simple command followed by the verb, wherever that
     command sits (after &&, inside $(...), behind sudo or xargs, in a heredoc or pipe fed to a shell:
     _piped_stdin). The verbs inside a quoted grep pattern or commit message are data and pass. Strings
@@ -2851,7 +2826,7 @@ def _piped_stdin(cmds, top, levels):
     return out
 
 
-HUMAN_MSG = ("approve / reject / close / accept / answer / sync / pin / choose / init / review -i are human-only; ask the "
+HUMAN_MSG = ("approve / reject / close / accept / answer / sync / choose / init / review -i are human-only; ask the "
              "user to run them in their own terminal")
 # The sections GIT_COMMAND_KEYS names keys in: `git config --rename-section user alias` turns keys the
 # guard never read as commands (user.name) into ones git runs. The include sections too: renaming one
@@ -5340,8 +5315,6 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
             return ("an epic leaves `proposed` only by a human's `ergon approve E-NNN` (it approves the brief); "
                     "agents file epics with `ergon new epic`, which writes proposed")
         return "change status with `ergon set ID status=…` (it enforces the allowed moves), not by editing the file"
-    if fb.get("pin", "") != fa.get("pin", ""):
-        return "`pin:` is written by a human's `ergon pin` only"
     # E-006: the human's pick among a task's options. Adding, changing or removing it (the whole
     # section going counts) is a human's `ergon choose`, so an agent can't choose for them.
     if _tasks.chosen_lines(before) != _tasks.chosen_lines(after):
@@ -5902,6 +5875,12 @@ def guard_hook(args):
             ev, bad = None, err
         try:
             _config.configure(args.project or (ev and (ev.project or ev.cwd)) or None)
+        except _config.BadConfig as err:
+            # Invariant: a config that can't be read is not "no project", which lets every call
+            # through. The guard can't judge, so every guard refuses, the interactive one too (T-772).
+            edge.deny(f"the guard can't read the config ({err}), so it refuses the call. "
+                      "A human must fix it.")
+            sys.exit(0)  # the edge's refusal is the answer; deny doesn't exit
         except _config.NotConfigured:
             if read_only:
                 edge.deny("the read-only guard found no ergon project, so it refuses everything")

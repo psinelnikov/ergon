@@ -210,8 +210,9 @@ commits are).
   `asked` (the incident ids sent), `filed` (the IDs it proposed), `joined` (task ID → incident ids
   added to its `harden:`), `refused` and `dropped` (counts: classes refused, incident ids in the
   reply it threw away), `record`
-- **`pinned`**: when `ergon pin` set or cleared a task's `pin:` (human only). Fields beyond at /
-  task / epic: `by`, `pin`: `first`, `last`, or null on a clear
+- **`pinned`**: ergon no longer writes it, since T-782 removed `ergon pin`. Old rows stay: the command
+  set or cleared a task's `pin:`. Fields beyond at / task / epic: `by`, `pin`: `first`, `last`, or
+  null on a clear
 
 `round` (2, 3, …) is on the `dispatched`, `resumed`, `worker_end`, `verify` and `review` rows of a
 fix round (review round N+1 is fix round N), of an `--until-done` round (its worker rows carry

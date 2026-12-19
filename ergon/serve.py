@@ -154,7 +154,7 @@ def prio_key(t, tasks):
     try:
         return _priority.sort_key(t, tasks)
     except (KeyError, ValueError):
-        return (3, 0, *tier_key(t))
+        return (1, *tier_key(t))  # after every scored task: their first part is -score, never above 0
 
 
 def prio_score(t, tasks):
@@ -212,7 +212,6 @@ def priority_table(ts, tasks, anchor=False):
         sc = prio_score(t, tasks)
         graded = t.get("cod") not in (None, "")
         cod = f"{_priority.cod(t):g}" if graded else '<span class=muted>—</span>'
-        pin = str(t.get("pin") or "").strip()
         why = (link_ids(esc(str(t.get("cod_why") or "")), tasks) or '<span class=muted>no cod_why</span>'
                if graded else '<span class=muted>not graded (neutral 50)</span>')
         href = f'#{esc(t["id"])}' if anchor else f'/t/{esc(t["id"])}'
@@ -221,7 +220,6 @@ def priority_table(ts, tasks, anchor=False):
                  f'<td class=num>{"—" if sc is None else f"{sc:.1f}"}</td><td class=num>{cod}</td>'
                  f'<td class="num hide-narrow">{_priority.unblocks(t, tasks) or ""}</td>'
                  f'<td class=why><b>{esc(t.get("title"))}</b>'
-                 + (f' <span class="pin">pin: {esc(pin)}</span>' if pin else "")
                  + f'<br>{why}</td></tr>')
     o.append("</tbody></table></div>")
     return "".join(o)
@@ -647,13 +645,11 @@ def task_li(t, tasks, extra=""):
     sc = prio_score(t, tasks)
     if sc is not None:
         n = _priority.unblocks(t, tasks)
-        pin = str(t.get("pin") or "").strip()
         cod = f"cod {_priority.cod(t):g}" if t.get("cod") not in (None, "") else "not graded"
         why = str(t.get("cod_why") or "").strip()
         tail += (f' <span class="score" title="{esc(why or cod)}">p {sc:.0f}</span>'
                  f' <span class=flags>{esc(cod)}</span>'
-                 + (f' <span class=flags>unblocks {n}</span>' if n > 0 else "")
-                 + (f' <span class="pin">pin: {esc(pin)}</span>' if pin else ""))
+                 + (f' <span class=flags>unblocks {n}</span>' if n > 0 else ""))
     return (f'<li><a class=id href="/t/{esc(t["id"])}">{esc(t["id"])}</a>'
             f'<span class=tier>{esc(t.get("tier"))}</span>{cat_span(t)}<span class=title>{esc(t.get("title"))}{tail}{extra}</span></li>')
 
@@ -1182,7 +1178,6 @@ def task_page(tid, nonce):
         n = _priority.unblocks(t, tasks)
         size = _priority.SIZE[t.get("tier")]
         graded = str(t.get("graded") or "").strip()
-        pin = str(t.get("pin") or "").strip()
         has_cod = t.get("cod") not in (None, "")
         parts = (f'cod {_priority.cod(t):g}' if has_cod else "not graded (neutral 50)")
         parts += f", unblocks {n}, size {size}"
@@ -1191,8 +1186,6 @@ def task_page(tid, nonce):
             row_.append(f'<tr><th>cod_why</th><td class=why>{link_ids(esc(str(t["cod_why"])), tasks)}</td></tr>')
         if graded:
             row_.append(f"<tr><th>graded</th><td>{esc(graded)}</td></tr>")
-        if pin:
-            row_.append(f"<tr><th>pin</th><td>{esc(pin)}</td></tr>")
         b.append("<h2>Priority</h2><div class=table><table class=prio><tbody>" + "".join(row_) + "</tbody></table></div>")
 
     # frontmatter

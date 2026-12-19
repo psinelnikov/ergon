@@ -323,7 +323,7 @@ ergon board / ergon review               # both start with dispatch's state line
   Each call reserves the available points of its provider and records both window changes when it ends.
   The history retains these points over restarts. Missing windows prevent calls.
   A run that isn't `--watch` stops launching when the cap is spent. A watch waits for old spend to leave the span.
-  The cap acts between calls. One call can exceed its remaining points. See [Spending caps](../../docs/dispatch.md#spending-caps).
+  Codex worker calls stop in mid-call at their share. Claude calls do not: the cap acts between them, and one Claude call can exceed its remaining points. See [Spending caps](../../docs/dispatch.md#spending-caps).
 - **Approver signals.** `ergon stats` prints a `red-on-base proof` section once the proof has run
   (runs, red, green on the base, waived, its time, and the count, cost and time of the fix rounds it
   sent back; a branch that changes only test files skips the proof, and that skip counts as waived),

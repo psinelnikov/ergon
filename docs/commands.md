@@ -12,7 +12,7 @@ Helpers use the configured `cli` and `model` for their difficulty tier. Claude i
 
 Codex project readers require verified read-only access. The conflict resolver uses the worker protections. Ergon refuses a launch if it cannot verify the required protections.
 
-Text-only helpers use the ChatGPT sign-in for Codex CLI 0.178.0 on macOS arm64. Set the tier model to `gpt-6.2-sol`. Ergon disables tools and runs the call in an empty, read-only folder.
+Text-only helpers use the ChatGPT sign-in for Codex CLI 0.178.0 or later on macOS arm64. Set the tier model to `gpt-6.2-sol`. Ergon disables tools and runs the call in an empty, read-only folder.
 
 Project readers and the conflict resolver use the Codex worker adapter, which requires Codex CLI 0.177.4 on macOS arm64.
 
@@ -53,7 +53,7 @@ Codex calls refuse spending caps before launch. Claude plan measurements apply t
 - **Concept map** (optional): `concepts = "concepts.toml"` in `.ergon.toml` names a map of the project's concerns and components. `ergon tag` has the agent tag each task's `concepts:` with component ids from it (nothing else is accepted, and tagging never un-approves a task). `ergon related T-NNN` and the task page then list the open tasks that share a component or a concern, the done work a task builds on, and depends it seems to be missing, which `ergon check` warns about. `ergon related` also lists the files changed by the commits on main that cite the task, and the done tasks whose commits changed the same files, with files most tasks change counting for little (tagged or not). `check` also warns about each tracked file under a directory the map's components name (`ergon/`, `hooks/`, ...) that no component covers; an `[[ignore]]` entry (`id`, `files`) in the map lists the ones that need no component. A `[[facet]]` table (`id`, `values`) declares labels, and a component's `labels = ["facet:value"]` uses them. `check` fails an unknown facet or value, and `ergon show` prints a task's labels. `ergon related --origins` suggests each component's `introduced_by` from the task cited by the commit that first added its files, shows the evidence and writes nothing. A suggestion needs your judgement, because a file move or package split also adds files. Paste the right ones, or write `introduced_by = "none"` to silence a wrong one; until then `check` warns about each (see [Concept map](../skills/ergon/SKILL.md#concept-map-optional)).
 - **Function-level touches**: a `touches:` entry can name one function as `<path>/::<fn>`, e.g. `ergon/gates.py/::guard_reason`. The `/` is there so every file-level rule (`[[protect]]`, `[[accept]]`, `[[evidence]]`, `[[two_person]]`, approval by inheritance) still matches the file; plain `path::fn` is refused by `check`, `set` and dispatch. A function counts only when the concept map's `fns` list it for a component whose `files` match the path. Tasks touching different functions of a file don't overlap.
 
-**Priority.** Open work is ordered by `(cod + 60 × unblocks) / size`: the cost of delay (`cod:`, 0-100, set by `ergon grade`), plus 60 for each open task it unblocks, divided by the tier's size (haiku 1, sonnet 3, opus 8, human 3). `next`, `dispatch` and the board all use that order. A human can pin a task to the front or back with `ergon pin`, which overrides the score. Grading never un-approves a task.
+**Priority.** Open work is ordered by `(cod + 60 × unblocks) / size`: the cost of delay (`cod:`, 0-100, set by `ergon grade`), plus 60 for each open task it unblocks, divided by the tier's size (haiku 1, sonnet 3, opus 8, human 3). `next`, `dispatch` and the board all use that order. Grading never un-approves a task.
 
 Commands for the ordering:
 
@@ -66,7 +66,6 @@ ergon fill [ID ...] [--epic E] [--model sonnet] [--dry-run]
                         # touches: and tier of proposed briefs, picks `effort:` for a proposed AI task that has none, and backfills measured `Size:` (and,
                         # where justified, Complexity/Uncertainty/Reuse) on lens options; never
                         # replaces what's written
-ergon pin ID first|last|clear   # HUMAN ONLY: pin a task first or last in the order, or clear the pin
 ```
 
 The prep steps (`fill`, `grade`, `tag`, `quiz`, `restate`, `mock`, `arch` and `diagram`) are also functions a caller such as dispatch can run without the command line: each has a `due()` listing what is stale (fill's blank parts, a stale `graded:` or `tagged:` stamp, no current quiz question, a proposed brief with no restatement for its current text, a missing or stale mock of a visible proposed task, a missing or stale planned map of a proposed or open epic when `concepts` is set, a missing or stale diagram of a proposed task or a proposed or open epic) and a `run(model, budget)` that asks the agent only about those and returns `{ran, wrote, cost, warning}`. A failed agent call comes back as the warning instead of exiting. The commands are thin wrappers around them, with the same output and exit codes.

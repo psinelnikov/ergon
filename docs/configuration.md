@@ -35,6 +35,7 @@ conflict_rounds = 1                # a branch that conflicts with its base goes 
                                    #   conflicting trunk gets one resolver too (as `ergon finish E-NNN --resolve`)
                                    #   On a conflict round the worker (and the epic resolver, and the review after) is also shown the title, What and Done when of each task that landed on the base since the fork, trimmed and capped, so the other side's intent survives the merge
 overlap = 1                         # running tasks that may share a touches: path; above 1 they run side by side, relying on the merge gates (remerge_rounds). No touches:, a shared gate file or reproduction, or different bases: held whatever it is
+touches_limit = 10                 # `ergon check` and `ergon review` warn about an open task whose touches: lists more entries than this; a human may still approve it
 remerge_rounds = 3                 # a finished branch whose base moved but merges cleanly: dispatch merges the base in itself
                                    #   ("Merge <base> into task/<ID> (<ID>)", no worker) and reruns the done checks, the weakening check
                                    #   and the gates on the merge, so nothing lands that no gate saw; red goes to a verify fix round
@@ -133,7 +134,7 @@ An unsupported or unknown level stays a gap, and a tier default still applies wh
 Reviewers and helpers use their usual settings. A signed approval covers `effort:` when set.
 Upgrade every clone of a shared project before writing new tier names or `effort:`.
 
-| Models in Claude Code 2.1.352 | Levels |
+| Models in Claude Code 2.1.352 or later | Levels |
 | --- | --- |
 | Opus, Sonnet and Haiku 5.5, Opus and Sonnet 5, Opus 4.8 and 4.7 | `low`, `medium`, `high`, `xhigh`, `max` |
 | Opus and Sonnet 4.6 | `low`, `medium`, `high`, `max` |
@@ -143,11 +144,12 @@ The probe checks the effective model and effort on Anthropic's first-party provi
 Clear a conflicting `CLAUDE_CODE_EFFORT_LEVEL` or set it to the selected level.
 The probe refuses conflicting Claude Code settings, including a lower effort cap.
 
-To update the adapter, check Anthropic's [effort table](https://code.claude.com/docs/en/model-config#effort-levels)
-and [versioned release notes](https://github.com/anthropics/claude-code/releases/tag/v2.1.352).
-Run `claude --version` and check `--effort` in `claude --help`.
-Verify the `get_settings` response with the candidate CLI version before changing the evidence in `ergon/runner.py`.
-Send only the `initialize` and `get_settings` requests to the settings probe.
+Explicit effort needs Claude Code 2.1.352 or any later version. A new release needs no update in ergon.
+The probe runs before each launch, so ergon refuses a version that applies a different model or effort.
+
+Update `CLAUDE_EFFORT` in `ergon/runner.py` and the table above only when Anthropic changes its
+[effort table](https://code.claude.com/docs/en/model-config#effort-levels).
+Then run the settings probe for each changed model. Send only the `initialize` and `get_settings` requests.
 Repeat the probe with a conflicting effort cap and environment setting.
 
 See the [Codex worker effort example](dispatch.md#codex-worker-effort) for Codex levels.
