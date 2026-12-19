@@ -3180,3 +3180,50 @@ class TestErgonWorktreeGuard(Project):
         wt = folder / "worktrees" / "T-001"
         sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), cwd=self.root)
         self.assertIsNone(self.guard("Edit", edit(wt / ".ergon" / "WORKER.md"), "--worker", cwd=wt))
+
+
+class TestBadConfigSyntax(Project):
+    """T-772: a TOML error in .ergon.toml is one `ergon: .ergon.toml: ...` line, and the guard does
+    not read it as "not an ergon project", which lets every call through."""
+
+    BAD = "[standing]\nbudget = 20%\n"
+
+    def break_config(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + "\n" + self.BAD)
+
+    def test_a_syntax_error_is_one_line_naming_the_file_line_and_column(self):
+        self.break_config()
+        for args in (("set", "T-001", "status=done"), ("dispatch", "--status")):
+            with self.subTest(args=args):
+                r = self.ergon(*args, check=False)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                lines = r.stderr.strip().splitlines()
+                self.assertEqual(len(lines), 1, r.stderr)
+                self.assertRegex(lines[0], r"^ergon: \.ergon\.toml: .* \(at line \d+, column \d+\)$")
+
+    def test_a_syntax_error_is_bad_config_without_tomllib_too(self):
+        # T-788: on Pythons before 3.11 the mini_toml path must raise BadConfig, not a plain NotConfigured.
+        from unittest import mock
+        from ergon import config as _config
+        self.break_config()
+        with mock.patch.dict(sys.modules, {"tomllib": None}):
+            with self.assertRaises(_config.BadConfig) as ctx:
+                _config.read_config(self.root / ".ergon.toml")
+        self.assertRegex(str(ctx.exception), r"^\.ergon\.toml:\d+: ")
+
+    def test_the_guard_still_refuses_with_a_syntax_error_in_the_config(self):
+        rules = self.root / ".ergon" / "WORKER.md"
+        rules.parent.mkdir(exist_ok=True)
+        rules.write_text("Use the task brief.\n")
+        sh("git", "add", ".ergon/WORKER.md", cwd=self.root)
+        sh("git", "commit", "-qm", "Add worker rules", cwd=self.root)
+        self.break_config()
+        edit = {"file_path": str(rules), "old_string": "Use the task brief.", "new_string": "Follow the brief."}
+        # every guard refuses, the interactive one too; none reads the error as "not an ergon project"
+        for extra in ((), ("--worker",), ("--read-only",)):
+            with self.subTest(extra=extra):
+                why = self.guard("Edit", edit, *extra)
+                self.assertIn("refuses", why or "")
+                self.assertIn(".ergon.toml", why)

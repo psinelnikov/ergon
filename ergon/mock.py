@@ -396,12 +396,13 @@ def due(tasks=None):
 def run(model="sonnet", budget=None, todo=None):
     """One mock run over `todo` (task IDs, default `due()`), one claude call per task. Returns
     {ran, wrote {id: path}, cost, warning} and failed {id: message}: a task whose call fails or
-    whose mock doesn't hold gets nothing, its message joins the warning and the others still run."""
+    whose mock doesn't hold gets nothing, its message joins the warning and the others still run.
+    A usage limit, an outage or a kill (grade.stop_of) ends the run; `skipped` lists the tasks not asked."""
     tasks = _tasks.load(_config.ITEMS)
     todo = due(tasks) if todo is None else todo
-    info = dict(_grade.info_of(), failed={})
+    info = dict(_grade.info_of(), failed={}, skipped=[])
     spent = None
-    for tid in todo:
+    for n, tid in enumerate(todo, 1):
         t = tasks.get(tid)
         if not t:
             info["failed"][tid] = f"no such task: {tid}"
@@ -412,13 +413,16 @@ def run(model="sonnet", budget=None, todo=None):
             path, cost = mock_task(t, model, budget, with_cost=True)
         except SystemExit as err:
             info["failed"][tid] = str(err)
+            if _grade.stop_of(str(err)):
+                info["skipped"] = list(todo[n:])
+                break
             continue
         print(f"wrote {path.relative_to(_config.HOME)}")
         info["wrote"][tid] = path
         if isinstance(cost, (int, float)):
             spent = (spent or 0) + cost
     info["cost"], info["raw_cost"] = spent or 0, spent
-    info["warning"] = "\n".join(info["failed"].values()) or None
+    info["warning"] = _grade.loop_warning("mock", info["failed"].values(), info["skipped"])
     return info
 
 
@@ -468,7 +472,6 @@ def mock(args):
               + "); name tasks to mock them anyway")
         return
     info = run(args.model, args.budget, todo)
-    for msg in info["failed"].values():
-        print(msg, file=sys.stderr)
-    if info["failed"]:
+    if info["warning"]:
+        print(info["warning"], file=sys.stderr)
         sys.exit(1)

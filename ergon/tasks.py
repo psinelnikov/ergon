@@ -2675,6 +2675,8 @@ def review(args):
                 print("         no options and no single: line: nobody said whether a second variant meets the rule")
             if apr and two_person(t):
                 print(f"         two-person: {apr.tally(t)}")
+            for why in long_touches_warnings(t):
+                print(f"         warning: {why}")
             for ln in _serve.restate_lines(t, store):  # T-388: an agent's reading, from `ergon restate`
                 print(ln)
     if not waiting and not briefs:
@@ -3698,6 +3700,16 @@ def wide_touches_warnings(t):
             for e, paths in wide_touches(t)]
 
 
+def long_touches_warnings(t):
+    """T-770: a warning when t lists more touches: entries than `touches_limit` in .ergon.toml.
+    Invariant: a warning only, never an error, and it counts entries, not files they hold."""
+    n = len(t.get("touches") or [])
+    if n <= _config.TOUCHES_LIMIT:
+        return []
+    return [f"touches: lists {n} entries, more than touches_limit ({_config.TOUCHES_LIMIT}); one worker may not "
+            f"finish it in one session. Split the task, or make it an epic, unless it must stay whole"]
+
+
 def stale_test_touch_warnings(t):
     """T-469: tests/test_ergon.py now holds only fixtures; a touches: that names it and no other
     tests/ file locks the wrong file, since new tests go in tests/test_<module>.py."""
@@ -3853,7 +3865,8 @@ def lint(warns=None):
         if t.get("status") not in ("done", "dropped"):
             errs += [f"{where}: {why}" for why in protect_problems(t)]
             if warns is not None:  # T-437: whoever wrote the touches:, the approver sees the lock
-                warns += [f"{where}: {why}" for why in wide_touches_warnings(t) + stale_test_touch_warnings(t)]
+                warns += [f"{where}: {why}" for why in wide_touches_warnings(t) + stale_test_touch_warnings(t)
+                                                 + long_touches_warnings(t)]
     for e in epics.values():
         if e.get("status") not in EPIC_STATUSES:
             errs.append(f"{e['id']}: status {e.get('status')!r} not in {EPIC_STATUSES}")

@@ -5531,14 +5531,16 @@ with rollout.open("a") as stream:
     import datetime
     mode = os.environ.get("CASE_MODE", "")
     when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1 if mode == "verify-old" else 0)
-    print(json.dumps({"type": "event_msg", "timestamp": when.isoformat(), "payload": {
-        "type": "token_count",
-        "info": {"last_token_usage": {"input_tokens": 900_000 if mode == "verify-big" else 1_000}}}}), file=stream)
+    if mode != "burn":  # its own events below carry the rate limits
+        print(json.dumps({"type": "event_msg", "timestamp": when.isoformat(), "payload": {
+            "type": "token_count",
+            "info": {"last_token_usage": {"input_tokens": 900_000 if mode == "verify-big" else 1_000}}}}), file=stream)
 with open(os.environ["CASE_TRACE"], "a") as stream:
     print(json.dumps({"provider": "codex", "task": tid, "resume": "resume" in args,
                       "model": model, "effort": effort, "prompt": prompt}), file=stream)
 def event(kind, **fields):
-    print(json.dumps({"type": kind, **fields}))
+    # Flush each event: dispatch kills this process in burn mode, and a buffered pipe would lose it.
+    print(json.dumps({"type": kind, **fields}), flush=True)
 
 event("thread.started", thread_id=session)
 event("turn.started")
@@ -5547,6 +5549,19 @@ if mode in ("offline", "limited") and attempt == 1:
     error = "Connection failed: error sending request" if mode == "offline" else "usage limit reached"
     event("error", message=error)
     sys.exit(1)
+if mode in ("burn", "no-limits") and attempt == 1:
+    import time
+    (home / "fixture-pid").write_text(str(os.getpid()))
+    for used in (19, 26, 31, 38, 39, 99):
+        limits = None if mode == "no-limits" else {"limit_id": "codex", **{
+            key: {"used_percent": percent, "window_minutes": minutes, "resets_at": int(time.time()) + minutes * 60}
+            for key, percent, minutes in (("primary", used, 300), ("secondary", 3, 10080))}}
+        with rollout.open("a") as stream:
+            print(json.dumps({"type": "event_msg", "timestamp": when.isoformat(), "payload": {
+                "type": "token_count", "info": {"last_token_usage": {"input_tokens": 1_000}},
+                "rate_limits": limits}}), file=stream)
+    if mode == "burn":
+        time.sleep(20)
 if (mode == "ask" and attempt == 1) or mode == "ask-again":
     answer = "QUESTION: Which color?\nRESULT: asking"
 elif mode == "escalate":
@@ -5824,6 +5839,39 @@ limits.resets_at = fixture_reset
         self.assertEqual(self.rows("limited")[0]["cli"], "codex")
         self.assertTrue(self.calls()[1]["resume"])
 
+    def test_codex_worker_stops_at_its_share_and_resumes(self):
+        self.configure(cap='"20%"')
+        self.add_task()
+        self.env["CASE_RESET"] = "4"
+        result = self.run_dispatch("--max", "1", mode="burn")
+        out = result.stdout + result.stderr
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        home, = (self.root / "tasks" / "runs" / "codex-workers").glob("*/")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((home / "fixture-pid").read_text()), 0)
+        text = "stopped after 20 points of the 5h window; its share was 20 of budget_cap 20%"
+        task = self.task_file("T-001").read_text()
+        self.assertIn("limited: the usage limit stopped its run", task)
+        self.assertIn(text, task)
+        self.assertTrue((self.root / ".claude" / "worktrees" / "T-001").is_dir())
+        self.assertTrue(sh("git", "branch", "--list", "task/T-001", cwd=self.root).stdout.strip())
+        parked, = self.rows("limited")
+        ended, = self.rows("worker_end")
+        self.assertIn(text, parked["text"])
+        self.assertEqual(ended["cap_stop"], {"window": "5h", "used": 20, "share": 20, "cap": 20})
+        self.assertTrue(list(home.glob(f"sessions/*/*/*/rollout-*-{parked['session']}.jsonl")))
+        result = self.run_dispatch("--interval", "1", mode="burn")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertTrue(self.calls()[1]["resume"])
+
+    def test_codex_worker_runs_on_without_rate_limits(self):
+        self.configure()
+        self.add_task()
+        result = self.run_dispatch("--max", "1", mode="no-limits")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("the mid-call stop is off for this call"), 1, result.stdout)
+        self.assertFalse(self.rows("limited"))
+
     def test_codex_usage_limit_allows_claude_to_continue(self):
         self.configure()
         self.add_task()
@@ -5943,3 +5991,32 @@ limits.resets_at = fixture_reset
         result = self.run_dispatch("--max", "1", denial="the effective shell marker is missing")
         self.assertIn("the effective shell marker is missing", result.stdout)
         self.assertEqual(len(self.calls()), 1)
+
+
+class TestTouchesLimit(Project):
+    """T-770: `check` and `review` warn about an open task whose touches: lists more entries than
+    `touches_limit` (default 10). The warning never fails `check`."""
+
+    def file_task(self, n):
+        self.ergon("new", "task", "Wide job", "--tier", "sonnet", "--touches", ",".join(f"ergon/f{i}.py" for i in range(n)))
+
+    def test_warns_above_the_limit_only_and_never_fails_check(self):
+        self.file_task(11)
+        for cmd in ("check", "review"):
+            r = self.ergon(cmd, check=False)
+            self.assertIn("lists 11 entries, more than touches_limit (10)", r.stdout)
+            self.assertIn("Split the task, or make it an epic", r.stdout)
+            self.assertEqual(r.returncode, 0, cmd)
+
+    def test_ten_entries_say_nothing(self):
+        self.file_task(10)
+        for cmd in ("check", "review"):
+            self.assertNotIn("touches_limit", self.ergon(cmd, check=False).stdout)
+
+    def test_the_limit_is_a_setting(self):
+        self.file_task(4)
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text("touches_limit = 3\n" + cfg.read_text())
+        self.assertIn("lists 4 entries, more than touches_limit (3)", self.ergon("check", check=False).stdout)
+        cfg.write_text(cfg.read_text().replace("touches_limit = 3", "touches_limit = 4"))
+        self.assertNotIn("touches_limit", self.ergon("check", check=False).stdout)

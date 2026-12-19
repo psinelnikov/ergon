@@ -281,18 +281,16 @@ class TestCommand(Project):
             self.assertNotIn(not_want, text)
 
     def test_claude_gets_read_grep_and_glob_only(self):
-        real, seen = subprocess.run, []
+        seen = []
 
-        def fake_run(cmd, *args, **kw):
-            if cmd[0] != "claude":
-                return real(cmd, *args, **kw)
+        def fake_run(cmd, **kw):
             seen.append((cmd, kw["cwd"]))
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": json.dumps(NO_CHANGE)}), "")
 
         tasks, items = self.items()
         from ergon import runner
         with mock.patch.object(runner.shutil, "which", return_value="/bin/claude"), \
-                mock.patch.object(runner.subprocess, "run", fake_run), \
+                mock.patch.object(runner, "run_helper", fake_run), \
                 mock.patch.object(runner, "usage_windows", return_value={
                     "5h": {"used": 10, "reset": 2000000000}, "7d": {"used": 10, "reset": 2000000000}}):
             D.diagram_item(items["T-001"], tasks)

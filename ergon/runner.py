@@ -66,7 +66,8 @@ def effort_fields(route):
     return {"requested_effort": route.effort} if route.effort is not None else {}
 
 
-# Keep the evidence and update instructions in docs/configuration.md.
+# The oldest CLI that ergon accepts for explicit effort. The settings probe checks every launch.
+# docs/configuration.md says when to update the levels.
 CLAUDE_EFFORT_VERSION = "2.1.352 (Claude Code)"
 CLAUDE_LEVELS = ("low", "medium", "high", "xhigh", "max")
 CLAUDE_ALIASES = {name: f"claude-{name}-5-5" for name in ("opus", "sonnet", "haiku")}
@@ -76,7 +77,6 @@ CLAUDE_EFFORT = {
     **dict.fromkeys(("claude-opus-4-6", "claude-sonnet-4-6"), ("low", "medium", "high", "max")),
 }
 # T-752 verified these entries with codex debug models --bundled on 0.178.0.
-CODEX_EFFORT_VERSION = "codex-cli 0.178.0"
 CODEX_EFFORT = {
     "gpt-6.2-sol": ("low", "medium", "high", "xhigh", "max", "ultra"),
     "gpt-5.5": ("low", "medium", "high", "xhigh"),
@@ -116,8 +116,8 @@ def _claude_effort_args(route, cwd, command, resume):
                                  text=True, check=True, timeout=5).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         raise _effort_error(route, "cannot verify the Claude Code version") from None
-    if version != CLAUDE_EFFORT_VERSION:
-        raise _effort_error(route, f"effort support is unknown on {version!r}. Evidence covers {CLAUDE_EFFORT_VERSION}")
+    if not _codex.meets_minimum(version, CLAUDE_EFFORT_VERSION):
+        raise _effort_error(route, f"effort requires {CLAUDE_EFFORT_VERSION} or later, not {version!r}")
     override = os.environ.get("CLAUDE_CODE_EFFORT_LEVEL")
     if override is not None and override != route.effort:
         raise _effort_error(route, f"CLAUDE_CODE_EFFORT_LEVEL overrides the selection. Supported values are {values}")
@@ -158,8 +158,6 @@ def _claude_effort_args(route, cwd, command, resume):
 
 def _codex_effort_args(route):
     _check_level(route, CODEX_EFFORT.get(route.model))
-    if _codex_worker.VERSION != CODEX_EFFORT_VERSION:
-        raise _effort_error(route, f"effort support is unknown for {_codex_worker.VERSION}")
     return ["-c", f"model_reasoning_effort={json.dumps(route.effort)}"]
 
 
@@ -205,11 +203,28 @@ def codex_interruption(text, status=None, retry_after=None):
 
 
 KILLED = "ergon: killed"
+KILLED_WHY = "killed by a second Ctrl-C"
 PROCS, PROCS_LOCK, KILL_ALL = set(), threading.Lock(), threading.Event()
 
 
+class Killed(Exception):
+    """kill_workers() ended a helper's process, or ran before it could start."""
+
+
+def _start(cmd, **options):
+    """Start `cmd` in a session of its own, or return None once KILL_ALL is set.
+    Invariant: the check and the PROCS entry share one hold of PROCS_LOCK, as kill_workers() does.
+    So each process is either killed by it or never started. The caller discards the entry."""
+    with PROCS_LOCK:
+        if KILL_ALL.is_set():
+            return None
+        p = subprocess.Popen(cmd, start_new_session=True, **options)
+        PROCS.add(p)
+    return p
+
+
 def kill_workers():
-    """Second Ctrl-C: kill every running worker (and its process group) and refuse new ones."""
+    """Second Ctrl-C: kill every running worker and helper (and its process group) and refuse new ones."""
     KILL_ALL.set()
     with PROCS_LOCK:
         for p in list(PROCS):
@@ -286,12 +301,37 @@ def live_procs(wt):
     return [g for _, g in sorted(live)]
 
 
-def run_proc(cmd, cwd, timeout, *, isolated_env=None):
+WATCH_SECONDS = 1  # how often run_proc asks its `watch` whether to stop the worker
+
+
+def _communicate(p, timeout, watch):
+    """p.communicate(timeout), but kill p's process group as soon as watch() is true."""
+    if watch is None:
+        return p.communicate(timeout=timeout)
+    end = time.monotonic() + timeout
+    while True:
+        left = end - time.monotonic()
+        try:
+            return p.communicate(timeout=max(0, min(left, WATCH_SECONDS)))
+        except subprocess.TimeoutExpired:
+            if watch():
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                return p.communicate()
+            if left <= WATCH_SECONDS:
+                raise
+
+
+def run_proc(cmd, cwd, timeout, *, isolated_env=None, watch=None):
     """Run a worker in its own session (a terminal Ctrl-C doesn't reach it) so the dispatcher
     decides what an interrupt means. Returns (stdout, stderr); stderr starts with KILLED if
     kill_workers() ended it. A KeyboardInterrupt (Ctrl-C outside dispatch's own SIGINT handler:
     breakdown, finish --resolve) kills the worker's process group, so the call stops spending,
     and is raised again for the caller (cli.main turns it into one line).
+    `watch` is called each WATCH_SECONDS while the worker runs. A true answer kills the process
+    group; the caller knows that from its own watch.
 
     The agent's environment names this project's main checkout (config.MAIN_CHECKOUT_ENV, T-490):
     an agent shell's `ergon set`/`new` take config and state from there, not from its worktree's
@@ -301,16 +341,13 @@ def run_proc(cmd, cwd, timeout, *, isolated_env=None):
         {**os.environ, _config.MAIN_CHECKOUT_ENV: str(home)} if home else None)
     if env is not None:  # the worker guard's own worktree (gates.outside_worktree_reason, T-634)
         env[_gates.WORKTREE_ENV] = str(Path(cwd).resolve())
-    with PROCS_LOCK:
-        if KILL_ALL.is_set():
-            return "", KILLED
-        options = {"stdin": subprocess.DEVNULL} if isolated_env is not None else {}
-        p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, start_new_session=True, env=env, **options)
-        PROCS.add(p)
+    options = {"stdin": subprocess.DEVNULL} if isolated_env is not None else {}
+    p = _start(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, **options)
+    if p is None:
+        return "", KILLED
     rec = _record_proc(p.pid, cwd)  # T-651: outlives a dispatch killed while p runs
     try:
-        out, err = p.communicate(timeout=timeout)
+        out, err = _communicate(p, timeout, watch)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(p.pid, signal.SIGKILL)
@@ -507,7 +544,7 @@ def _agent_route_failure(route):
 
 def _codex_worker_result(out, err, resume):
     if err.startswith(KILLED):
-        return Result(failure="killed by a second Ctrl-C", killed=True)
+        return Result(failure=KILLED_WHY, killed=True)
     if err.startswith("timed out"):
         return Result(failure=err.splitlines()[0], invalid=True)
     events = [_decode(line) for line in out.splitlines()]
@@ -543,6 +580,19 @@ def _codex_worker_result(out, err, resume):
                           **codex_interruption(failure))
         return Result(session=session, failure="Codex worker did not complete with a final answer", invalid=True)
     return Result(text=final, session=session)
+
+
+def _cap_stopped(result, stop, cap, budget):
+    """Make `result` a usage-limit stop (T-766). The share of the call in one window is used up."""
+    from . import budget as caps
+    from . import history as _history
+    # Only ended calls count here: a call that another dispatch started since then holds points too.
+    ended = [row for row in _history.read() if row.get("ended")]
+    text = (f"Codex call stopped after {stop['used']:g} points of the {stop['window']} window; "
+            f"its share was {stop['share']:g} of budget_cap {cap:g}%")
+    return replace(result, failure=text, invalid=False, offline=None, limited={
+        "cli": "codex", "text": text, "resets_at": caps.cap_state("codex", budget, ended)["frees"],
+        "cap_stop": {**stop, "cap": cap}})
 
 
 def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fresh_prompt, on_launch, budget):
@@ -591,9 +641,15 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
         text = ("Tracker state is read-only. Send FOUND and QUESTION lines to the dispatcher.\n\n"
                 + instructions + "\n\n" + prompt)
         with caps.reserve("codex", budget, timeout, binary=binary, env=env):
+            held = caps.cap_state("codex", budget)  # "held" is what reserve() just took for this call
+            watch = _codex_worker.CapWatch(
+                home, {name: w["held"] for name, w in held["windows"].items()},
+                lambda why: _worker.print(f"  warning: {cwd.name}  {why}", flush=True))
             if on_launch:
                 on_launch(route.effort, fallback)
-            out, err = run_proc([*cmd, "--", text], cwd, timeout, isolated_env=env)
+            out, err = run_proc([*cmd, "--", text], cwd, timeout, isolated_env=env, watch=watch.check)
+            stop = watch.stop
+            watch.finish()
     except (_codex_worker.PolicyError, _gitops.GitError, OSError, ValueError) as error:
         if route.effort is not None and not isinstance(error, EffortError):
             values = ", ".join(CODEX_EFFORT[route.model])
@@ -604,7 +660,11 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
     log.write_text(out)
     if err.strip():
         log.with_suffix(".err").write_text(err)
+    if stop and not out.endswith("\n"):
+        out = out[:out.rfind("\n") + 1]  # the kill can cut the last event
     result = _codex_worker_result(out, err, resume)
+    if stop and result.failure and not result.killed:  # a call that finished first keeps its answer
+        result = _cap_stopped(result, stop, held["cap"], budget)
     result.fresh_because = fallback
     if result.session:
         try:
@@ -727,7 +787,7 @@ def _agent(role, prompt, cwd, timeout, log, *, agents, name, permission, setting
     if err.strip():
         log.with_suffix(".err").write_text(err)
     if err.startswith(KILLED):
-        return Result(failure="killed by a second Ctrl-C", killed=True)
+        return Result(failure=KILLED_WHY, killed=True)
     data = _decode(out)
     transcript = None
     if data is None and session and not err.startswith("timed out"):
@@ -748,12 +808,16 @@ def _agent(role, prompt, cwd, timeout, log, *, agents, name, permission, setting
     return result
 
 
-def _question(cmd, prompt, cwd, timeout):
-    """Isolate the interactive epic question so Ctrl-C also ends its children."""
-    p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, encoding="utf-8", start_new_session=True)
+def run_helper(cmd, *, input, timeout, cwd, env=None, stderr=subprocess.PIPE):
+    """subprocess.run() for a helper call, in a process group that kill_workers() can kill.
+    A terminal's Ctrl-C does not reach that group. So a KeyboardInterrupt or a timeout here kills
+    the group and is raised again. Raises Killed when kill_workers() ended or refused the call."""
+    p = _start(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+               encoding="utf-8")
+    if p is None:
+        raise Killed
     try:
-        out = p.communicate(prompt, timeout=timeout)[0]
+        out, err = p.communicate(input, timeout=timeout)
     except BaseException:
         try:
             os.killpg(p.pid, signal.SIGKILL)
@@ -761,17 +825,27 @@ def _question(cmd, prompt, cwd, timeout):
             pass
         p.communicate()
         raise
-    return subprocess.CompletedProcess(cmd, p.returncode, out, "")
+    finally:
+        with PROCS_LOCK:
+            PROCS.discard(p)
+    if KILL_ALL.is_set() and p.returncode == -signal.SIGKILL:
+        raise Killed
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err or "")
 
 
 def helper(prompt, model, budget, timeout, **kwargs):
+    """Run one helper call under its provider's cap. After a second Ctrl-C it starts no process."""
     from . import budget as caps
+    if KILL_ALL.is_set():
+        return Result(failure=KILLED_WHY, killed=True)
     provider = model.cli if isinstance(model, Route) else "claude"
     try:
         if provider == "codex" and kwargs.get("read_only_in") is not None:
             return _helper(prompt, model, budget, timeout, **kwargs)
         with caps.reserve(provider, budget, timeout):
             return _helper(prompt, model, None, timeout, **kwargs)
+    except Killed:
+        return Result(failure=KILLED_WHY, killed=True)
     except caps.Refused as err:
         return _cap_failure(provider, err)
 
@@ -802,11 +876,8 @@ def _helper(prompt, model, budget, timeout, *, read_only_in=None, question=False
     cmd += ["--output-format", "json"]
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            if question:
-                r = _question(cmd, prompt, tmp, timeout)
-            else:
-                r = subprocess.run(cmd, input=prompt, cwd=read_only_in or tmp, capture_output=True,
-                                   text=True, timeout=timeout)
+            r = run_helper(cmd, input=prompt, cwd=read_only_in or tmp, timeout=timeout,
+                           stderr=subprocess.DEVNULL if question else subprocess.PIPE)
         except subprocess.TimeoutExpired:
             return Result(failure=f"claude took over {timeout // 60} min")
         except OSError as err:

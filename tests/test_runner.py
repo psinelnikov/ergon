@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -17,6 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ergon import budget as budget_rules
 from ergon import breakdown, codex, codex_worker, config, fill, found, gitops, grade, review, runner, tasks, worker
 from test_ergon import has_repro_sandbox  # noqa: E402
+
+
+CODEX_ACCEPTED = ("codex-cli 0.178.0", "codex-cli 0.178.1", "codex-cli 0.179.0", "codex-cli 1.0.0")
+CODEX_REFUSED = ("codex-cli 0.177.4", "codex-cli 0.178.0-alpha.5", "codex-cli", "")
 
 
 def windows():
@@ -88,6 +93,33 @@ class TestRunner(unittest.TestCase):
                         self.assertEqual("--resume" in command, resume is not None)
                         self.assertEqual(reply.metadata["effective_effort"], "high")
 
+    def test_claude_effort_accepts_the_minimum_version_and_every_later_one(self):
+        model = "claude-haiku-5-5"
+        route = runner.Route("claude", model, "high", "[tiers.easy].effort")
+
+        def check(version, applied="high"):
+            reply = {"response": {"subtype": "success", "request_id": "get_settings", "response": {
+                "served_settings_state": "ineligible",
+                "applied": {"apiProvider": "firstParty", "model": model, "effort": applied}}}}
+            calls = [subprocess.CompletedProcess([], 0, text, "") for text in (version + "\n", json.dumps(reply))]
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(runner.subprocess, "run", side_effect=calls) as run:
+                try:
+                    return runner._claude_effort_args(route, self.cwd, ["claude"], None), run.call_count
+                except runner.EffortError as error:
+                    return str(error), run.call_count
+
+        for number in ("2.1.352", "2.1.353", "2.1.1000", "2.2.0", "3.0.0"):
+            with self.subTest(number=number):
+                self.assertEqual(check(f"{number} (Claude Code)"), (["--model", model, "--effort", "high"], 2))
+                refusal, _ = check(f"{number} (Claude Code)", applied="low")
+                self.assertIn("applied different model or effort", refusal)
+        for version in ("2.1.351 (Claude Code)", "2.1.352-beta.1 (Claude Code)", "Claude Code", "2.1", ""):
+            with self.subTest(version=version):
+                refusal, calls = check(version)
+                self.assertIn("requires 2.1.352 (Claude Code) or later", refusal)
+                self.assertEqual(calls, 1)
+
     def test_codex_catalog_and_effective_effort_check(self):
         catalog = Path(__file__).parent / "fixtures/codex/models.json"
         levels = {model["slug"]: tuple(level["effort"] for level in model["supported_reasoning_levels"])
@@ -144,12 +176,40 @@ class TestRunner(unittest.TestCase):
     def test_no_tools(self):
         reply = subprocess.CompletedProcess([], 0, '{"result":"ok"}', "")
         with patch.object(runner, "available", return_value=True), \
-                patch.object(runner.subprocess, "run", return_value=reply) as run:
+                patch.object(runner, "run_helper", return_value=reply) as run:
             self.assertEqual(runner.helper("prompt", "sonnet", 3, 90).text, "ok")
         self.assertEqual(run.call_args.args[0], ["claude", "-p", "--model", "sonnet", "--tools", "",
                                                  "--output-format", "json"])
         self.assertEqual(run.call_args.kwargs["input"], "prompt")
         self.assertFalse(Path(run.call_args.kwargs["cwd"]).exists())
+
+    def test_a_kill_ends_a_running_helper_and_refuses_the_next(self):
+        ready = self.cwd / "ready"
+        cmd = ["/bin/sh", "-c", f"touch '{ready}'; exec sleep 60"]
+
+        def kill():
+            while not ready.exists():
+                time.sleep(0.02)
+            runner.kill_workers()
+        with patch.object(runner, "KILL_ALL", threading.Event()):
+            killer = threading.Thread(target=kill)
+            killer.start()
+            with self.assertRaises(runner.Killed):
+                runner.run_helper(cmd, input="", timeout=30, cwd=self.cwd)
+            killer.join()
+            self.assertFalse(runner.PROCS)
+            with patch.object(runner.subprocess, "Popen") as start, patch.object(runner, "usage_windows") as windows:
+                with self.assertRaises(runner.Killed):
+                    runner.run_helper(cmd, input="", timeout=30, cwd=self.cwd)
+                for route in ("sonnet", runner.Route("codex", "gpt-6.2-sol")):
+                    self.assertTrue(runner.helper("prompt", route, None, 60).killed)
+            start.assert_not_called()
+            windows.assert_not_called()
+
+    def test_a_helper_that_times_out_is_killed(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            runner.run_helper(["/bin/sh", "-c", "sleep 60"], input="", timeout=0.2, cwd=self.cwd)
+        self.assertFalse(runner.PROCS)
 
     def test_codex_project_calls_refuse_before_launch(self):
         route = runner.Route("codex", None)
@@ -332,6 +392,92 @@ print(json.dumps({"type": "turn.completed"}))
         self.assertNotIn("output was not JSONL", result.failure)
         run.assert_not_called()
 
+    def cap_watch(self, shares=None):
+        """A CapWatch on a fresh rollout, the function that adds an event to it, and the warnings."""
+        rollout = self.cwd / "sessions/2026/12/18/rollout-x.jsonl"
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+
+        def turn(primary, secondary=3, reset=18000, end="\n"):
+            limits = primary and {
+                "limit_id": "codex",
+                "primary": {"used_percent": primary, "window_minutes": 300, "resets_at": reset},
+                "secondary": {"used_percent": secondary, "window_minutes": 10080, "resets_at": 600000}}
+            with rollout.open("a") as stream:
+                stream.write(json.dumps({"type": "event_msg", "payload": {
+                    "type": "token_count", "rate_limits": limits}}) + end)
+
+        turn(1)  # an event of an earlier call in the same session: the watch must skip it
+        warnings = []
+        return codex_worker.CapWatch(self.cwd, shares or {"5h": 20, "7d": 20}, warnings.append), turn, warnings
+
+    def test_cap_watch_counts_from_the_first_turn_of_the_call(self):
+        watch, turn, warnings = self.cap_watch()
+        self.assertFalse(watch.check())
+        turn(19)
+        turn(38)
+        self.assertFalse(watch.check())
+        turn(39, end="")  # a line that Codex has not finished
+        self.assertFalse(watch.check())
+        with next(self.cwd.glob("sessions/*/*/*/*.jsonl")).open("a") as stream:
+            stream.write("\n")
+        self.assertTrue(watch.check())
+        self.assertEqual(watch.stop, {"window": "5h", "used": 20, "share": 20})
+        self.assertEqual(warnings, [])
+
+    def test_cap_watch_stops_on_either_window_and_counts_across_a_reset(self):
+        watch, turn, _ = self.cap_watch({"5h": 20, "7d": 2})
+        turn(19, secondary=3)
+        turn(20, secondary=5)
+        self.assertTrue(watch.check())
+        self.assertEqual(watch.stop["window"], "7d")
+        watch, turn, _ = self.cap_watch()
+        turn(85)
+        turn(95)
+        turn(94, reset=18002)  # the same window: its reset time moves by a second or two
+        turn(4, reset=36000)
+        self.assertFalse(watch.check())
+        turn(10, reset=36000)
+        self.assertTrue(watch.check())
+        self.assertEqual(watch.stop["used"], 20)
+
+    def test_cap_watch_warns_once_and_never_stops_without_readings(self):
+        for primary in (None, float("nan"), "high"):
+            with self.subTest(primary=primary):
+                watch, turn, warnings = self.cap_watch()
+                turn(primary)
+                turn(19)
+                turn(99)
+                self.assertFalse(watch.check())
+                watch.finish()
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("the mid-call stop is off for this call", warnings[0])
+        watch, _, warnings = self.cap_watch()
+        watch.finish()
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("no token_count event", warnings[0])
+
+    def test_run_proc_kills_the_worker_when_its_watch_says_so(self):
+        with patch.object(runner, "WATCH_SECONDS", 0.2), patch.object(config, "HOME", self.cwd, create=True):
+            start = time.monotonic()
+            out, _ = runner.run_proc([sys.executable, "-c", "import time; print('hi', flush=True); time.sleep(30)"],
+                                     self.cwd, 60, watch=lambda: time.monotonic() - start > 2)
+            self.assertLess(time.monotonic() - start, 20)
+            self.assertEqual(out, "hi\n")
+            _, err = runner.run_proc([sys.executable, "-c", "import time; time.sleep(30)"], self.cwd, 1,
+                                     watch=lambda: False)
+            self.assertTrue(err.startswith("timed out"))
+
+    def test_cap_stop_waits_until_the_cap_has_room(self):
+        now = time.time()
+        points = {"5h": 21, "7d": 2}
+        budget_rules.record("stopped", provider="codex", ended=now, points=points)
+        # Another dispatch started a call since then. Its reservation must not move the restart.
+        budget_rules.record("later", provider="codex", pid=1, deadline=now + 60, points=points)
+        result = runner._cap_stopped(runner.Result(session="s", failure="cut", invalid=True),
+                                     {"window": "5h", "used": 20, "share": 20}, 20, None)
+        self.assertEqual((result.session, result.invalid), ("s", False))
+        self.assertAlmostEqual(result.limited["resets_at"], now + 5 * 3600, delta=1)
+
     def test_caps_refuse_missing_windows_before_transport(self):
         for provider in ("claude", "codex", "future"):
             route = runner.Route(provider, "model")
@@ -378,14 +524,15 @@ print(json.dumps({"type": "turn.completed"}))
             self.assertEqual(runner.resolve("hard", fallback="opus"), runner.Route("codex", None))
             self.assertEqual(runner.resolve("hard", model="test-codex"), runner.Route("codex", "test-codex"))
 
-    def prepare_codex_worker(self, *, auth=True, login="Logged in using ChatGPT", read_only=False, hardlink=False):
+    def prepare_codex_worker(self, *, auth=True, login="Logged in using ChatGPT", read_only=False, hardlink=False,
+                             version=codex_worker.VERSION, refusal=None):
         project = self.cwd / "project"
-        project.mkdir()
+        project.mkdir(exist_ok=True)
         state = project / "tasks"
         runs = self.cwd / "runs"
         home = runs / "worker"
         host = self.cwd / "host-codex"
-        host.mkdir()
+        host.mkdir(exist_ok=True)
         if auth:
             (host / "auth.json").write_text("synthetic credential")
             if hardlink:
@@ -401,7 +548,7 @@ print(json.dumps({"type": "turn.completed"}))
 
         def run(cmd, **kwargs):
             if cmd[1:] == ["--version"]:
-                return subprocess.CompletedProcess(cmd, 0, codex_worker.VERSION + "\n", "")
+                return subprocess.CompletedProcess(cmd, 0, version + "\n", "")
             if cmd[1:] == ["login", "status"]:
                 ok = login == "Logged in using ChatGPT"
                 return subprocess.CompletedProcess(cmd, 0 if ok else 1, "", login)
@@ -416,7 +563,7 @@ print(json.dumps({"type": "turn.completed"}))
                 patch.object(codex_worker.shutil, "which", return_value=str(binary)), \
                 patch.object(codex_worker.subprocess, "run", side_effect=run) as proc, \
                 patch.object(codex_worker, "_inspect", return_value=({}, {})), \
-                patch.object(codex_worker, "_check_settings"), \
+                patch.object(codex_worker, "_check_settings", side_effect=refusal), \
                 patch.object(codex_worker, "_expected_hook", return_value=hook):
             try:
                 result = codex_worker.prepare(home, cwd, sandbox, [(common, linked)], read_only=read_only)
@@ -445,6 +592,50 @@ print(json.dumps({"type": "turn.completed"}))
         self.assertEqual(filesystem[str((host / "auth.json").resolve())], "deny")
         self.assertEqual(filesystem[str(home.resolve())], "deny")
 
+    def test_codex_worker_accepts_the_minimum_version_and_every_later_one(self):
+        for version in CODEX_ACCEPTED:
+            with self.subTest(version=version):
+                prepared, error, home, _, _ = self.prepare_codex_worker(version=version)
+                self.assertIsNone(error)
+                tomllib.loads((home / "config.toml").read_text())
+                prepared, error, *_ = self.prepare_codex_worker(
+                    version=version, refusal=codex_worker.PolicyError("setting not applied"))
+                self.assertIsNone(prepared)
+                self.assertIn("setting not applied", str(error))
+        for version in CODEX_REFUSED:
+            with self.subTest(version=version):
+                prepared, error, *_, proc = self.prepare_codex_worker(version=version)
+                self.assertIsNone(prepared)
+                self.assertIn("requires codex-cli 0.178.0 or later", str(error))
+                proc.assert_called_once()
+
+    def test_codex_session_does_not_resume_on_another_cli_version(self):
+        def fingerprint(version):
+            _, error, home, *_ = self.prepare_codex_worker(version=version)
+            self.assertIsNone(error)
+            return codex_worker.policy_hash(home)
+
+        saved = fingerprint("codex-cli 0.178.0")
+        self.assertEqual(fingerprint("codex-cli 0.178.0"), saved)
+        for installed, resumes in (("codex-cli 0.178.0", True), ("codex-cli 0.179.0", False)):
+            current = fingerprint(installed)
+            with self.subTest(installed=installed), patch.object(config, "BUDGET_CAP", None), \
+                    patch.object(config, "HOME", self.cwd, create=True), \
+                    patch.object(config, "COMPANIONS", [], create=True), \
+                    patch.object(gitops, "git", return_value="/lab/git"), \
+                    patch.object(worker, "worker_sandbox", return_value={}), \
+                    patch.object(codex_worker, "prepare", return_value=("codex", {})), \
+                    patch.object(codex_worker, "policy_hash", return_value=current), \
+                    patch.object(codex_worker, "session_context", return_value={
+                        "configured_model": None, "model": "effective", "policy_hash": saved}), \
+                    patch.object(runner, "run_proc", return_value=("", "")) as run:
+                result = runner.agent("worker", "prompt", self.cwd, 60, self.log, agents={"worker": {"prompt": "x"}},
+                                      name="worker", permission="never", settings="{}", budget=None,
+                                      route=runner.Route("codex", None), resume="11111111-2222-4333-8444-555555555555")
+                self.assertEqual(run.called, resumes)
+                if not resumes:
+                    self.assertIn("no longer matches the worker settings", result.failure)
+
     def test_codex_worker_sandbox_denies_the_linked_login(self):
         if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
             self.skipTest("the Codex worker policy requires macOS arm64")
@@ -452,8 +643,8 @@ print(json.dumps({"type": "turn.completed"}))
         if not binary:
             self.skipTest("Codex CLI is not installed")
         version = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5)
-        if version.stdout.strip() != codex_worker.VERSION:
-            self.skipTest(f"the Codex worker policy requires {codex_worker.VERSION}")
+        if not codex.meets_minimum(version.stdout, codex_worker.VERSION):
+            self.skipTest(f"the Codex worker policy requires {codex_worker.VERSION} or later")
         if not has_repro_sandbox():
             self.skipTest("a seatbelt sandbox can't start here: it can't nest in a dispatched worker's (T-464). "
                           "The dispatcher's gates run outside that sandbox and still run this test")
@@ -582,6 +773,7 @@ def mock_text_cli(case):
         (codex.platform, "machine", lambda: "arm64"),
         (codex.shutil, "which", lambda _: "/bin/codex"),
         (codex.subprocess, "run", proc),
+        (runner, "run_helper", proc),
     ):
         context = patch.object(target, key, value)
         context.start()
@@ -713,11 +905,23 @@ class TestCodexText(unittest.TestCase):
         self.assertIn("macOS arm64", result.failure)
         self.proc.assert_not_called()
 
-    def test_unverified_version_refuses_before_exec(self):
-        self.proc.return_value = subprocess.CompletedProcess([], 0, "codex-cli 0.177.4", "")
-        result = runner.helper("prompt", self.route, None, 45)
-        self.assertIn("require codex-cli 0.178.0", result.failure)
-        self.proc.assert_called_once()
+    def test_helper_and_usage_reading_accept_the_minimum_version_and_every_later_one(self):
+        limits = {"primary": {"usedPercent": 10}}
+        for output in CODEX_ACCEPTED + CODEX_REFUSED:
+            version = subprocess.CompletedProcess([], 0, output + "\n", "")
+            accepted = output in CODEX_ACCEPTED
+            with self.subTest(output=output), patch.object(codex_worker, "_request",
+                                                           return_value=({"rateLimits": limits},)):
+                self.proc.reset_mock()
+                self.proc.side_effect = [version, *cli_results(codex_completed("done"))[1:]]
+                result = runner.helper("prompt", self.route, None, 45)
+                if accepted:
+                    self.assertEqual(result.text, "done")
+                else:
+                    self.assertIn("require codex-cli 0.178.0 or later", result.failure)
+                    self.proc.assert_called_once()
+                self.proc.side_effect = [version, cli_results(None)[1]]
+                self.assertEqual(codex.rate_limits("codex", {}), limits if accepted else None)
 
     def test_unverified_catalog_refuses_before_exec(self):
         self.proc.return_value = cli_results(None)[0]
