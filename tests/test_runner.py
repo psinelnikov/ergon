@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -144,12 +145,40 @@ class TestRunner(unittest.TestCase):
     def test_no_tools(self):
         reply = subprocess.CompletedProcess([], 0, '{"result":"ok"}', "")
         with patch.object(runner, "available", return_value=True), \
-                patch.object(runner.subprocess, "run", return_value=reply) as run:
+                patch.object(runner, "run_helper", return_value=reply) as run:
             self.assertEqual(runner.helper("prompt", "sonnet", 3, 90).text, "ok")
         self.assertEqual(run.call_args.args[0], ["claude", "-p", "--model", "sonnet", "--tools", "",
                                                  "--output-format", "json"])
         self.assertEqual(run.call_args.kwargs["input"], "prompt")
         self.assertFalse(Path(run.call_args.kwargs["cwd"]).exists())
+
+    def test_a_kill_ends_a_running_helper_and_refuses_the_next(self):
+        ready = self.cwd / "ready"
+        cmd = ["/bin/sh", "-c", f"touch '{ready}'; exec sleep 60"]
+
+        def kill():
+            while not ready.exists():
+                time.sleep(0.02)
+            runner.kill_workers()
+        with patch.object(runner, "KILL_ALL", threading.Event()):
+            killer = threading.Thread(target=kill)
+            killer.start()
+            with self.assertRaises(runner.Killed):
+                runner.run_helper(cmd, input="", timeout=30, cwd=self.cwd)
+            killer.join()
+            self.assertFalse(runner.PROCS)
+            with patch.object(runner.subprocess, "Popen") as start, patch.object(runner, "usage_windows") as windows:
+                with self.assertRaises(runner.Killed):
+                    runner.run_helper(cmd, input="", timeout=30, cwd=self.cwd)
+                for route in ("sonnet", runner.Route("codex", "gpt-6.2-sol")):
+                    self.assertTrue(runner.helper("prompt", route, None, 60).killed)
+            start.assert_not_called()
+            windows.assert_not_called()
+
+    def test_a_helper_that_times_out_is_killed(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            runner.run_helper(["/bin/sh", "-c", "sleep 60"], input="", timeout=0.2, cwd=self.cwd)
+        self.assertFalse(runner.PROCS)
 
     def test_codex_project_calls_refuse_before_launch(self):
         route = runner.Route("codex", None)
@@ -668,6 +697,7 @@ def mock_text_cli(case):
         (codex.platform, "machine", lambda: "arm64"),
         (codex.shutil, "which", lambda _: "/bin/codex"),
         (codex.subprocess, "run", proc),
+        (runner, "run_helper", proc),
     ):
         context = patch.object(target, key, value)
         context.start()

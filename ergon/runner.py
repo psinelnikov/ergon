@@ -205,11 +205,28 @@ def codex_interruption(text, status=None, retry_after=None):
 
 
 KILLED = "ergon: killed"
+KILLED_WHY = "killed by a second Ctrl-C"
 PROCS, PROCS_LOCK, KILL_ALL = set(), threading.Lock(), threading.Event()
 
 
+class Killed(Exception):
+    """kill_workers() ended a helper's process, or ran before it could start."""
+
+
+def _start(cmd, **options):
+    """Start `cmd` in a session of its own, or return None once KILL_ALL is set.
+    Invariant: the check and the PROCS entry share one hold of PROCS_LOCK, as kill_workers() does.
+    So each process is either killed by it or never started. The caller discards the entry."""
+    with PROCS_LOCK:
+        if KILL_ALL.is_set():
+            return None
+        p = subprocess.Popen(cmd, start_new_session=True, **options)
+        PROCS.add(p)
+    return p
+
+
 def kill_workers():
-    """Second Ctrl-C: kill every running worker (and its process group) and refuse new ones."""
+    """Second Ctrl-C: kill every running worker and helper (and its process group) and refuse new ones."""
     KILL_ALL.set()
     with PROCS_LOCK:
         for p in list(PROCS):
@@ -326,13 +343,10 @@ def run_proc(cmd, cwd, timeout, *, isolated_env=None, watch=None):
         {**os.environ, _config.MAIN_CHECKOUT_ENV: str(home)} if home else None)
     if env is not None:  # the worker guard's own worktree (gates.outside_worktree_reason, T-634)
         env[_gates.WORKTREE_ENV] = str(Path(cwd).resolve())
-    with PROCS_LOCK:
-        if KILL_ALL.is_set():
-            return "", KILLED
-        options = {"stdin": subprocess.DEVNULL} if isolated_env is not None else {}
-        p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, start_new_session=True, env=env, **options)
-        PROCS.add(p)
+    options = {"stdin": subprocess.DEVNULL} if isolated_env is not None else {}
+    p = _start(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, **options)
+    if p is None:
+        return "", KILLED
     rec = _record_proc(p.pid, cwd)  # T-651: outlives a dispatch killed while p runs
     try:
         out, err = _communicate(p, timeout, watch)
@@ -532,7 +546,7 @@ def _agent_route_failure(route):
 
 def _codex_worker_result(out, err, resume):
     if err.startswith(KILLED):
-        return Result(failure="killed by a second Ctrl-C", killed=True)
+        return Result(failure=KILLED_WHY, killed=True)
     if err.startswith("timed out"):
         return Result(failure=err.splitlines()[0], invalid=True)
     events = [_decode(line) for line in out.splitlines()]
@@ -775,7 +789,7 @@ def _agent(role, prompt, cwd, timeout, log, *, agents, name, permission, setting
     if err.strip():
         log.with_suffix(".err").write_text(err)
     if err.startswith(KILLED):
-        return Result(failure="killed by a second Ctrl-C", killed=True)
+        return Result(failure=KILLED_WHY, killed=True)
     data = _decode(out)
     transcript = None
     if data is None and session and not err.startswith("timed out"):
@@ -796,12 +810,16 @@ def _agent(role, prompt, cwd, timeout, log, *, agents, name, permission, setting
     return result
 
 
-def _question(cmd, prompt, cwd, timeout):
-    """Isolate the interactive epic question so Ctrl-C also ends its children."""
-    p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, encoding="utf-8", start_new_session=True)
+def run_helper(cmd, *, input, timeout, cwd, env=None, stderr=subprocess.PIPE):
+    """subprocess.run() for a helper call, in a process group that kill_workers() can kill.
+    A terminal's Ctrl-C does not reach that group. So a KeyboardInterrupt or a timeout here kills
+    the group and is raised again. Raises Killed when kill_workers() ended or refused the call."""
+    p = _start(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+               encoding="utf-8")
+    if p is None:
+        raise Killed
     try:
-        out = p.communicate(prompt, timeout=timeout)[0]
+        out, err = p.communicate(input, timeout=timeout)
     except BaseException:
         try:
             os.killpg(p.pid, signal.SIGKILL)
@@ -809,17 +827,27 @@ def _question(cmd, prompt, cwd, timeout):
             pass
         p.communicate()
         raise
-    return subprocess.CompletedProcess(cmd, p.returncode, out, "")
+    finally:
+        with PROCS_LOCK:
+            PROCS.discard(p)
+    if KILL_ALL.is_set() and p.returncode == -signal.SIGKILL:
+        raise Killed
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err or "")
 
 
 def helper(prompt, model, budget, timeout, **kwargs):
+    """Run one helper call under its provider's cap. After a second Ctrl-C it starts no process."""
     from . import budget as caps
+    if KILL_ALL.is_set():
+        return Result(failure=KILLED_WHY, killed=True)
     provider = model.cli if isinstance(model, Route) else "claude"
     try:
         if provider == "codex" and kwargs.get("read_only_in") is not None:
             return _helper(prompt, model, budget, timeout, **kwargs)
         with caps.reserve(provider, budget, timeout):
             return _helper(prompt, model, None, timeout, **kwargs)
+    except Killed:
+        return Result(failure=KILLED_WHY, killed=True)
     except caps.Refused as err:
         return _cap_failure(provider, err)
 
@@ -850,11 +878,8 @@ def _helper(prompt, model, budget, timeout, *, read_only_in=None, question=False
     cmd += ["--output-format", "json"]
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            if question:
-                r = _question(cmd, prompt, tmp, timeout)
-            else:
-                r = subprocess.run(cmd, input=prompt, cwd=read_only_in or tmp, capture_output=True,
-                                   text=True, timeout=timeout)
+            r = run_helper(cmd, input=prompt, cwd=read_only_in or tmp, timeout=timeout,
+                           stderr=subprocess.DEVNULL if question else subprocess.PIPE)
         except subprocess.TimeoutExpired:
             return Result(failure=f"claude took over {timeout // 60} min")
         except OSError as err:

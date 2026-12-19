@@ -164,6 +164,8 @@ def rate_limits(binary=None, env=None):
 
 def text(prompt, model, timeout):
     """Run a single text-only turn with the settings verified in T-750."""
+    from . import runner  # it imports this module
+
     if model != MODEL:
         raise TextError(f"the zero-tool Codex CLI requires the explicit model {MODEL}")
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
@@ -196,7 +198,7 @@ def text(prompt, model, timeout):
                    "-c", f"model_catalog_json={json.dumps(str(catalog))}"]
             for feature in DISABLED_FEATURES:
                 cmd.extend(("--disable", feature))
-            return _reply(subprocess.run(cmd + ["--", "-"], input=prompt, timeout=timeout, **options))
+            return _reply(runner.run_helper(cmd + ["--", "-"], input=prompt, timeout=timeout, cwd=work, env=env))
     except subprocess.TimeoutExpired:
         raise TextError("the Codex CLI call timed out") from None
     except (OSError, ValueError, TypeError, KeyError):
