@@ -153,8 +153,8 @@ def reserve(provider, budget, timeout, **snapshot_options):
     A provider gives no reliable maximum consumption per call. Serialize its calls, including
     calls from other dispatch processes in this checkout. A crash leaves the reservation in
     history until its deadline and rolling span pass.
-    With the cap off, only verify()'s check of the provider's own windows refuses. The lock still runs
-    calls one at a time, so each call records its own points and a cap set later counts them right.
+    With the cap off, release the lock after recording the reservation. Overlapping calls can
+    count the same provider usage more than once. A later cap counts every recorded delta.
     """
     if provider not in ("claude", "codex"):
         raise Refused(f"{provider} reports no verified usage window")
@@ -177,6 +177,8 @@ def reserve(provider, budget, timeout, **snapshot_options):
         call = uuid4().hex
         record(call, provider=provider, pid=os.getpid(), deadline=time.time() + timeout + 90, before=before,
                points={} if st["off"] else {name: w["left"] for name, w in st["windows"].items()})
+        if st["off"]:
+            fcntl.flock(lock, fcntl.LOCK_UN)
         try:
             yield
         finally:

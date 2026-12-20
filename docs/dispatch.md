@@ -48,14 +48,15 @@ Ergon refuses numeric dollar settings because their values have no direct mappin
 
 With the cap off, spent points never stop a call, and a Codex worker call has no share to stop at.
 Ergon still needs verified readings and one point of headroom in the provider's own windows.
-Calls to the same provider still run one at a time. Ergon still records each call, so a cap that you set later counts them.
+Calls to the same provider can overlap. Each call records the change in provider usage between its readings.
+Overlapping calls can count the same points more than once. A cap set later counts every recorded change.
 
 Ergon needs fresh verified readings of both windows and at least one point of headroom before a call.
 Claude reads its windows with a small haiku probe. Codex reads its account windows without a model turn.
 Missing readings, including those from API-key accounts, prevent calls. `limit_probe = false` prevents Claude calls.
 See the [Codex evidence](../tests/fixtures/codex/README.md#9-usage-limits-and-recovery).
 
-Each running call reserves all remaining points of its provider. Calls to the same provider wait for that reservation, including across dispatch processes in one checkout.
+With a percentage cap, each running call reserves all remaining points of its provider. Calls to the same provider wait for that reservation, including across dispatch processes in one checkout.
 Independent providers and local work can run side by side. Calls record observed changes in both windows.
 A missing or reset reading after a call charges the window conservatively. A reset time that moves by up to a minute counts as the same window.
 One exception: a call that starts an idle window pays what it used. The before-reading has 0 used and a reset within a minute of the read time plus the window's span. The reset then moves later by less than the span minus a minute.
