@@ -87,10 +87,13 @@ def policy(home, cwd, sandbox, git_dirs, *, read_only=False):
     fs = sandbox["filesystem"]
     permissions = ({":minimal": "read", str(cwd): "read"} if read_only else
                    {str(Path(p).expanduser().resolve()): "write" for p in fs["allowWrite"]})
+    shell_path = os.environ.get("PATH", os.defpath)
     if read_only:
         developer = _active_developer_dir()
         if developer is not None:
             permissions[str(developer)] = "read"
+            # Run Git directly. The /usr/bin shim tries to write an xcrun cache.
+            shell_path = os.pathsep.join((str(developer / "usr/bin"), shell_path))
     permissions.update({str(project): "read", str(state): "read", str(home): "deny", str(package): "read"})
     for path in fs["denyWrite"]:
         permissions[str(Path(path).parent.resolve())] = "read"
@@ -119,8 +122,10 @@ def policy(home, cwd, sandbox, git_dirs, *, read_only=False):
         "[agents]", "enabled = false",
         "[shell_environment_policy]", 'inherit = "none"',
         "[shell_environment_policy.set]", 'AI_AGENT = "1"',
-        f'PATH = {_quote(os.environ.get("PATH", os.defpath))}',
+        f'PATH = {_quote(shell_path)}',
         f'HOME = {_quote(Path.home())}',
+        # Git cannot read the host's global config or update the index here.
+        *([f'GIT_CONFIG_GLOBAL = {_quote(os.devnull)}', 'GIT_OPTIONAL_LOCKS = "0"'] if read_only else []),
         f'[projects.{_quote(project)}]', 'trust_level = "untrusted"',
     ]
     if cwd != project:

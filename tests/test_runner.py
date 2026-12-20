@@ -350,6 +350,7 @@ print(json.dumps({"type": "turn.completed"}))
         sandbox = {"filesystem": {"allowWrite": [str(project)], "denyWrite": [], "denyRead": []},
                    "network": {"allowedDomains": []}}
         select = ["/usr/bin/xcode-select", "--print-path"]
+        shell_path = os.environ.get("PATH", os.defpath)
         with patch.object(config, "HOME", project, create=True), \
                 patch.object(config, "STATE", project / "tasks", create=True), \
                 patch.dict(os.environ, {"CODEX_HOME": str(host), "DEVELOPER_DIR": str(self.cwd)}), \
@@ -361,7 +362,8 @@ print(json.dumps({"type": "turn.completed"}))
                     run.return_value = subprocess.CompletedProcess(select, 0, f"{selected}\n", "")
                     run.side_effect = None if selected else subprocess.CalledProcessError(1, select)
                     declared, _ = codex_worker.policy(home, project, sandbox, [(common, common)], read_only=True)
-                    filesystem = tomllib.loads(declared)["permissions"][codex_worker.PROFILE]["filesystem"]
+                    active = tomllib.loads(declared)
+                    filesystem = active["permissions"][codex_worker.PROFILE]["filesystem"]
                     self.assertEqual(filesystem.get(str(developer.resolve())), "read" if selected == developer else None)
                     self.assertNotIn(str(developer.parent.resolve()), filesystem)
                     self.assertNotIn(str(Path.home()), filesystem)
@@ -369,12 +371,22 @@ print(json.dumps({"type": "turn.completed"}))
                     self.assertEqual(filesystem[str(home.resolve())], "deny")
                     self.assertEqual(filesystem[str(host.resolve())], "deny")
                     self.assertEqual(filesystem[str(host.resolve() / "auth.json")], "deny")
+                    env = active["shell_environment_policy"]["set"]
+                    expected_path = os.pathsep.join((str(developer.resolve() / "usr/bin"), shell_path))
+                    self.assertEqual(env["PATH"], expected_path if selected == developer else shell_path)
+                    self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+                    self.assertEqual(env["GIT_OPTIONAL_LOCKS"], "0")
                     self.assertEqual(run.call_args.args[0], select)
                     self.assertNotIn("DEVELOPER_DIR", run.call_args.kwargs["env"])
             run.reset_mock()
             declared, _ = codex_worker.policy(home, project, sandbox, [(common, common / "worktrees" / "worker")])
-            filesystem = tomllib.loads(declared)["permissions"][codex_worker.PROFILE]["filesystem"]
+            active = tomllib.loads(declared)
+            filesystem = active["permissions"][codex_worker.PROFILE]["filesystem"]
             self.assertNotIn(str(developer.resolve()), filesystem)
+            env = active["shell_environment_policy"]["set"]
+            self.assertEqual(env["PATH"], shell_path)
+            self.assertNotIn("GIT_CONFIG_GLOBAL", env)
+            self.assertNotIn("GIT_OPTIONAL_LOCKS", env)
             run.assert_not_called()
 
     def test_codex_worker_checks_the_policy_before_fresh_and_resumed_calls(self):
@@ -762,7 +774,8 @@ print(json.dumps({"type": "turn.completed"}))
         version = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5)
         if not codex.meets_minimum(version.stdout, codex_worker.VERSION):
             self.skipTest(f"the Codex reader policy requires {codex_worker.VERSION} or later")
-        if codex_worker._active_developer_dir() is None:
+        developer = codex_worker._active_developer_dir()
+        if developer is None:
             self.skipTest("no active macOS developer directory")
 
         project, home, host = (self.cwd / name for name in ("project", "isolated", "host-codex"))
@@ -773,17 +786,18 @@ print(json.dumps({"type": "turn.completed"}))
                    "commit", "--allow-empty", "-m", "reader fixture", cwd=project)
         common = project / ".git"
         sandbox = {"filesystem": {"allowWrite": [], "denyWrite": [], "denyRead": []}}
-        with patch.dict(os.environ, {"CODEX_HOME": str(host)}), \
+        with patch.dict(os.environ, {"CODEX_HOME": str(host), "PATH": "/usr/bin:/bin"}), \
                 patch.object(config, "HOME", project, create=True), \
                 patch.object(config, "STATE", project / "tasks", create=True):
             settings, _ = codex_worker.policy(home, project, sandbox, [(common, common)], read_only=True)
         (home / "config.toml").write_text(settings)
         env = {"PATH": "/usr/bin:/bin", "HOME": str(self.cwd), "TMPDIR": tempfile.gettempdir(),
                "CODEX_HOME": str(home)}
-        command = "git status --short --branch && git log -1 --format=%s"
+        command = "command -v git && git status --short --branch && git log -1 --format=%s"
         probe = subprocess.run([binary, "sandbox", "-P", codex_worker.PROFILE, "--", "/bin/sh", "-c", command],
                                cwd=project, env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        self.assertEqual(probe.stdout.splitlines()[0], str(developer / "usr/bin" / "git"))
         self.assertIn("## ", probe.stdout)
         self.assertIn("reader fixture", probe.stdout)
         self.assertNotIn("xcrun", probe.stderr)
