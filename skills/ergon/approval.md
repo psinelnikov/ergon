@@ -223,6 +223,29 @@ Order: by score, highest first. Ties go to the cheaper tier, then the lower ID. 
 `dispatch` and the `ergon serve` board all use this order. `ergon show` prints the score and its
 parts.
 
+A human can set the start order with the `order:` field. The full order is: tasks with a place,
+then the score order, then tasks set to last. Tasks set to last go by score among themselves.
+
+- `ergon order T-003 T-001` puts the named tasks at the front, in that order. They go ahead of every
+  task ordered before.
+- `ergon order --last T-003` puts the task after all the others.
+- `ergon order --clear T-003` removes its place, so the score decides again.
+- `ergon approve T-003 T-001 T-004` with two or more task IDs also sets the order. The batch goes
+  behind the tasks that already have a place, and ahead of the score. An epic ID sets no order.
+  Approving one task alone leaves its `order:` as it is.
+
+`ergon order` takes any task that is not done or dropped, and refuses the whole command if one ID is
+unknown, done or dropped. It sets when tasks start, not when they land. A dependency still wins: a
+task that waits does not hold back the tasks behind it. A running dispatch uses a new order the next
+time it picks a task. Ergon removes `order:` when the task becomes done or dropped.
+
+`ergon order` needs no signature, key or confirmation, also under `[signing]` and `[shared]`:
+`order:` is not in the brief digest, so a new order never un-approves a task. It is a human's choice,
+so it is human only. `ergon order` refuses in an agent shell, `ergon set` refuses `order=`, and the
+guard refuses an agent's edit of `order:` and `ergon order` in a tool call. `ergon show`, `ergon next`
+and the priority table of `ergon serve` show the place. Each task a human orders or clears gets an
+`ordered` history row.
+
 `ergon grade [--all] [--epic E] [--per 4] [--model sonnet] [--budget PCT] [--dry-run]` sets `cod:`
 by pairwise comparison (one agent call without tools). By default only stale tasks are graded: those
 with no `graded:` stamp, or whose stamp no longer matches the brief. `--all` regrades every open

@@ -55,6 +55,8 @@ Codex calls refuse spending caps before launch. Claude plan measurements apply t
 
 **Priority.** Open work is ordered by `(cod + 60 × unblocks) / size`: the cost of delay (`cod:`, 0-100, set by `ergon grade`), plus 60 for each open task it unblocks, divided by the tier's size (haiku 1, sonnet 3, opus 8, human 3). `next`, `dispatch` and the board all use that order. Grading never un-approves a task.
 
+**Order.** A human sets the start order with `ergon order T-003 T-001` (front, in that order), `ergon order --last T-003` and `ergon order --clear T-003`. `ergon approve` with two or more task IDs also sets it: the batch goes behind the tasks that already have a place and ahead of the score. The full order is: placed tasks, the score order, then tasks set to last. The `order:` field needs no signature and is not in the brief digest, so it never un-approves a task. It is human only: the CLI, `ergon set` and the guard refuse an agent. Ergon removes it when a task becomes done or dropped, and records an `ordered` history row for each task a human orders or clears.
+
 Commands for the ordering:
 
 ```bash

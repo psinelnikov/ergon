@@ -270,6 +270,15 @@ class TestPrep(PrepProject):
         self.assertEqual(self.calls[n:], [("grade", self.calls[n][1]), ("tag", ["T-002"]), ("quiz", ["T-002"]),
                                           ("restate", ["T-002"]), ("diagram", ["T-002"])])
 
+    def test_each_dollar_line_shows_its_share_of_the_5_hour_window(self):
+        """T-781: at a measured rate (10 points per $) the lines carry the share; $3.25 is 32.5%."""
+        from unittest import mock
+        from ergon import limits
+        with mock.patch.object(limits, "rate", return_value=(10.0, 3)):
+            out = self.prep()
+        self.assertIn("fill     wrote T-001 T-002 T-003 T-004; $0.25 (≈ 2.5% of the 5-hour limit)", out)
+        self.assertIn("total  $3.25 (≈ 32.5% of the 5-hour limit)", out)
+
     def test_a_step_left_out_of_prep_is_skipped_and_dry_run_says_off(self):
         cfg = self.root / ".ergon.toml"
         cfg.write_text(cfg.read_text() + 'prep = ["grade", "quiz"]\n')
@@ -537,6 +546,15 @@ class TestDispatchPrep(PrepProject):
         self.assertEqual(len(self.calls), n)
         self.assertNotIn("prep run(s)", out)
         self.assertNotIn("would run  prep", self.dispatch(dry_run=True))
+
+    def test_the_summary_and_the_prepped_line_show_the_share(self):
+        """T-781: a measured rate adds the 5-hour share to the prepped line and the prep summary."""
+        from unittest import mock
+        from ergon import limits
+        with mock.patch.object(limits, "rate", return_value=(10.0, 3)):
+            out = self.dispatch()
+        self.assertIn("  $3.25 (≈ 32.5% of the 5-hour limit)", out)  # the "prepped" line
+        self.assertIn("1 prep run(s), $3.25 (≈ 32.5% of the 5-hour limit): wrote", out)
 
     def test_its_cost_counts_toward_the_budget_total(self):
         budgets = []

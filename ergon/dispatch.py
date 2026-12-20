@@ -891,9 +891,9 @@ def run_dispatch(args):
             with live_lock:
                 diag_asked.discard(diag_key(t["id"], row))
         if not got["ok"]:
-            print(f"  diagnose {t['id']}  failed: {got['reason']}  ${got['cost']:.2f}  (log {got['log']})", flush=True)
+            print(f"  diagnose {t['id']}  failed: {got['reason']}  ${got['cost']:.2f}{_breakdown.share(got['cost'])}  (log {got['log']})", flush=True)
         else:
-            print(f"  diagnosed {t['id']}  {got['diagnosis']}  ${got['cost']:.2f}", flush=True)
+            print(f"  diagnosed {t['id']}  {got['diagnosis']}  ${got['cost']:.2f}{_breakdown.share(got['cost'])}", flush=True)
             if got.get("step"):
                 print(f"           next: {got['step']['text']}", flush=True)
             elif got["next"] == "none":
@@ -951,7 +951,7 @@ def run_dispatch(args):
         prep_asked.difference_update(key for key in set(prep_asked) - asked if key[0] in waiting_steps)
         wrote = {s: sorted(i.get("wrote") or {}) for s, i in info["steps"].items()}
         print("  prepped  " + ("; ".join(f"{s} wrote {' '.join(w) or 'nothing'}" for s, w in wrote.items())
-                               or "nothing") + f"  ${info['cost']:.2f}", flush=True)
+                               or "nothing") + f"  ${info['cost']:.2f}{_breakdown.share(info['cost'])}", flush=True)
         for w in info["warnings"]:
             print(f"  warning: prep: {w}", file=sys.stderr, flush=True)
         if claims and any(wrote.values()):
@@ -2680,7 +2680,7 @@ def run_dispatch(args):
               + (f", {limited} stopped by the usage limit" if limited else "")
               + (f", {offline} back to ready after an API outage" if offline else "")
               + (f", {closed} closed by you while running (nothing landed)" if closed else "")
-              + f", ${cost:.2f}" + (f" (reviews ${rcost:.2f} of it)" if rcost else "")
+              + f", ${cost:.2f}{_breakdown.share(cost)}" + (f" (reviews ${rcost:.2f} of it)" if rcost else "")
               + f". Logs in {_config.RUNS.relative_to(_config.HOME)}/")
         filed = [f for r in results for f in r[3].get("filed", [])]
         outcome = {r[0]["id"]: r[1] for r in results}
@@ -2696,7 +2696,8 @@ def run_dispatch(args):
     if breaks:
         filed = [i for b in breaks for i, _ in b["filed"]]
         refused = sum(len(b["refused"]) for b in breaks)
-        print(f"\n{len(breaks)} breakdown(s), ${sum(b.get('cost', 0) for b in breaks):.2f}: "
+        bcost = sum(b.get('cost', 0) for b in breaks)
+        print(f"\n{len(breaks)} breakdown(s), ${bcost:.2f}{_breakdown.share(bcost)}: "
               f"{len(filed)} task(s) proposed" + (f" ({', '.join(filed)})" if filed else "")
               + (f", {refused} block(s) refused" if refused else "")
               + ". `ergon review` lists them for your approval")
@@ -2712,14 +2713,16 @@ def run_dispatch(args):
     if preps:
         wrote = sorted({i for x in preps for st in x["steps"].values() for i in (st.get("wrote") or {})})
         warned = sum(len(x["warnings"]) for x in preps)
-        print(f"\n{len(preps)} prep run(s), ${sum(x.get('cost', 0) for x in preps):.2f}: "
+        pcost = sum(x.get('cost', 0) for x in preps)
+        print(f"\n{len(preps)} prep run(s), ${pcost:.2f}{_breakdown.share(pcost)}: "
               + (f"wrote {', '.join(wrote)}" if wrote else "wrote nothing")
               + (f", {warned} warning(s)" if warned else "") + ". `ergon prep --dry-run` lists what is still stale")
     if diags:
         ran = [x for x in diags if x.get("log")]  # a diagnosis the cap held never ran: it has no log
         failed = [x["id"] for x in ran if not x["ok"]]
         if ran:
-            print(f"\n{len(ran)} diagnosis(es), ${sum(x.get('cost', 0) for x in diags):.2f}: " + "; ".join(
+            dcost = sum(x.get('cost', 0) for x in diags)
+            print(f"\n{len(ran)} diagnosis(es), ${dcost:.2f}{_breakdown.share(dcost)}: " + "; ".join(
                 [", ".join(f"{x['id']} next: {x['next']}" for x in ran if x["ok"])]
                 + ([f"failed: {', '.join(failed)} (the next dispatch tries again; `ergon diagnose T-ID` now)"]
                    if failed else [])).lstrip("; ") + ". `ergon review` lists each block's next step")
