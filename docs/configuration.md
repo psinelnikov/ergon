@@ -106,7 +106,7 @@ For example, `[tiers.easy]` and `[tiers.haiku]` conflict even if they agree. The
 
 An explicit `--model` overrides the table. Model names are literal. Ergon never translates them into difficulty names.
 Without a configured model, Claude Code workers use the project agent's model or the bundled default.
-Codex workers use the Codex CLI default.
+Codex uses `gpt-6-luna` for easy, `gpt-6.1-terra` for medium, and `gpt-6.2-sol` for hard.
 The reviewer uses the next tier above the worker, up to `hard`. Its default is that tier's Claude model.
 Run `ergon dispatch --dry-run` to see the worker and reviewer choices.
 

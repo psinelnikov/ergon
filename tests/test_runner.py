@@ -531,9 +531,15 @@ print(json.dumps({"type": "turn.completed"}))
             self.assertEqual(self.read_windows("codex")["7d"]["used"], 10)
 
     def test_codex_does_not_inherit_a_claude_model(self):
-        with patch.object(config, "TIER_SETTINGS", {"hard": {"cli": "codex"}}):
-            self.assertEqual(runner.resolve("hard", fallback="opus"), runner.Route("codex", None))
-            self.assertEqual(runner.resolve("hard", model="test-codex"), runner.Route("codex", "test-codex"))
+        for tier, model in (("easy", "gpt-6-luna"), ("medium", "gpt-6.1-terra"),
+                            ("hard", "gpt-6.2-sol")):
+            with self.subTest(tier=tier), patch.object(config, "TIER_SETTINGS", {tier: {"cli": "codex"}}):
+                route = runner.resolve(tier, fallback="opus")
+                self.assertEqual(route, runner.Route("codex", model))
+                self.assertEqual(runner.route_fields(route), {"cli": "codex", "model": model})
+                self.assertEqual(runner.resolve(tier, model="test-codex"), runner.Route("codex", "test-codex"))
+            with patch.object(config, "TIER_SETTINGS", {tier: {"cli": "codex", "model": "configured"}}):
+                self.assertEqual(runner.resolve(tier), runner.Route("codex", "configured"))
 
     def prepare_codex_worker(self, *, auth=True, login="Logged in using ChatGPT", read_only=False, hardlink=False,
                              version=codex_worker.VERSION, refusal=None):

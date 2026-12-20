@@ -24,6 +24,7 @@ from . import limits as _limits
 
 # Model defaults can change independently of the tier names in signed digests.
 DEFAULT_MODELS = {"easy": "haiku", "medium": "sonnet", "hard": "opus"}
+CODEX_DEFAULT_MODELS = {"easy": "gpt-6-luna", "medium": "gpt-6.1-terra", "hard": "gpt-6.2-sol"}
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,8 @@ def resolve(tier, *, model=None, fallback=None):
     chosen = model if model is not None else settings.get("model")
     if chosen is None and cli == "claude":
         chosen = fallback or DEFAULT_MODELS[tier]
+    elif chosen is None and cli == "codex":
+        chosen = CODEX_DEFAULT_MODELS[tier]
     return Route(cli, chosen)
 
 

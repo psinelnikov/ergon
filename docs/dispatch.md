@@ -18,7 +18,7 @@ cli = "codex"
 model = "gpt-6.2-sol"
 ```
 
-A Codex worker with no `model` uses the Codex CLI default. Snapshot reviewers and text-only
+A Codex worker with no `model` uses its tier's default model. Snapshot reviewers and text-only
 helpers require an explicit `model = "gpt-6.2-sol"` and Codex CLI 0.178.0 or later on macOS arm64.
 
 Sign in once with `codex login` in the Codex home your account uses.

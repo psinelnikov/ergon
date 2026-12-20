@@ -5721,7 +5721,7 @@ limits.resets_at = fixture_reset
         self.assertEqual([call["provider"] for call in self.calls()], ["codex", "snapshot"])
         run, = self.rows("worker_end")
         review, = self.rows("review")
-        self.assertEqual((run["model"], run["effort"], review["verdict"]), ("fixture-default", "low", "pass"))
+        self.assertEqual((run["model"], run["effort"], review["verdict"]), ("gpt-6-luna", "low", "pass"))
         for row in (run, review):
             self.assertEqual(row["cli"], "codex")
             self.assertNotIn("cost", row)
