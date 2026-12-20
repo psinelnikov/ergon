@@ -325,6 +325,37 @@ class TestPrep(PrepProject):
         self.assertTrue(all(value == 3 for _, value in budgets))
         self.assertIn("total  $3.25", out)
 
+    def test_tag_batches_stop_at_total_cap(self):
+        import argparse
+        from unittest import mock
+        from ergon import config, concepts, grade, prep
+        for n in range(8):
+            self.ergon("new", "task", f"Extra {n}", "--tier", "sonnet", "--touches", "ergon/tasks.py")
+        config.PREP = ["tag"]
+        original = concepts.run_batch
+        calls = []
+
+        def batch(tasks, cmap, model, budget):
+            calls.append(list(tasks))
+            if len(calls) > 1 and budget is not None:
+                raise grade.CapExhausted("cap spent")
+            return original(tasks, cmap, model, budget)
+
+        args = argparse.Namespace(dry_run=False, model="sonnet", budget=None, budget_total=1.0)
+        with self.patched(), mock.patch.object(concepts, "run_batch", side_effect=batch):
+            result, _ = self.quiet(prep.prep, args)
+        self.assertIsNone(result)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.rows()[-1]["steps"]["tag"], 0.25)
+        for n in range(1, 13):
+            self.edit(f"T-{n:03d}")
+        calls.clear()
+        args.budget_total = None
+        with self.patched(), mock.patch.object(concepts, "run_batch", side_effect=batch):
+            self.quiet(prep.prep, args)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.rows()[-1]["steps"]["tag"], 0.5)
+
     def test_the_command_and_its_setting_are_documented(self):
         flat = lambda t: " ".join(t.split())
         out = flat(self.ergon("-h").stdout)
