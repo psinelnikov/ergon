@@ -80,6 +80,8 @@ CLAUDE_EFFORT = {
 # T-752 verified these entries with codex debug models --bundled on 0.178.0.
 CODEX_EFFORT = {
     "gpt-6.2-sol": ("low", "medium", "high", "xhigh", "max", "ultra"),
+    "gpt-6.1-terra": ("low", "medium", "high", "xhigh", "max", "ultra"),
+    "gpt-6-luna": ("low", "medium", "high", "xhigh", "max"),
     "gpt-5.5": ("low", "medium", "high", "xhigh"),
 }
 
