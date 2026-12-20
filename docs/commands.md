@@ -72,3 +72,10 @@ ergon fill [ID ...] [--epic E] [--model sonnet] [--dry-run]
 ```
 
 The prep steps (`fill`, `grade`, `tag`, `quiz`, `restate`, `mock`, `arch` and `diagram`) are also functions a caller such as dispatch can run without the command line: each has a `due()` listing what is stale (fill's blank parts, a stale `graded:` or `tagged:` stamp, no current quiz question, a proposed brief with no restatement for its current text, a missing or stale mock of a visible proposed task, a missing or stale planned map of a proposed or open epic when `concepts` is set, a missing or stale diagram of a proposed task or a proposed or open epic) and a `run(model, budget)` that asks the agent only about those and returns `{ran, wrote, cost, warning}`. A failed agent call comes back as the warning instead of exiting. The commands are thin wrappers around them, with the same output and exit codes.
+
+### `ergon seed`
+
+Run `ergon seed [--model sonnet] [--budget PCT] [--dry-run]` to propose a concept map.
+The draft is a proposal for a human to edit and commit.
+The command saves the draft under the state directory and leaves the map unchanged.
+Use `--dry-run` to print the evidence without a model call.

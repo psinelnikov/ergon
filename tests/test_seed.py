@@ -94,3 +94,139 @@ class TestSeed(unittest.TestCase):
         self.assertLessEqual(len(evidence['pairs']), seed.MAX_PAIRS)
         self.assertTrue(all(len(d['subjects']) <= seed.MAX_SUBJECTS for d in evidence['directories']))
         self.assertLess(len(seed.render(evidence)), 200000)
+
+
+class TestSeedDraft(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.args = SimpleNamespace(model=None, budget=None, dry_run=False)
+        for name, value in [('CONCEPTS', None), ('RUNS', self.root)]:
+            p = patch.object(seed._config, name, value, create=True)
+            p.start()
+            self.addCleanup(p.stop)
+        self.raw = {'concern': [{'id': 'app', 'label': "A 'quoted' # app"}],
+                    'component': [{'id': 'app.core', 'label': 'Core', 'concern': 'app',
+                                   'files': ['app/**'], 'terms': ['core']}]}
+
+    def run_seed(self, raw):
+        import json
+        with patch.object(seed, 'gather', return_value={'directories': []}), \
+             patch.object(seed, 'render', return_value='evidence'), \
+             patch.object(seed.concepts, 'tracked_files', return_value=['app/main.py']), \
+             patch('ergon.grade.call', return_value={'result': json.dumps(raw), 'total_cost_usd': 0.01}):
+            seed.seed(self.args)
+
+    def test_draft_round_trips(self):
+        import tomllib
+        self.run_seed(self.raw)
+        path, = (self.root / 'seed').glob('*.toml')
+        text = path.read_text()
+        self.assertEqual(tomllib.loads(text), self.raw)
+        self.assertEqual(seed._config.mini_toml(text), self.raw)
+
+    def test_rejects_extra_key_and_unmatched_pattern(self):
+        for raw in [dict(self.raw, ignore=[]),
+                    dict(self.raw, component=[dict(self.raw['component'][0], files=['missing/**'])])]:
+            with self.assertRaises(SystemExit):
+                self.run_seed(raw)
+        self.assertFalse((self.root / 'seed').exists())
+
+    def test_no_history_and_existing_map_skip_call(self):
+        with patch('ergon.grade.call') as call:
+            with patch.object(seed, 'gather', return_value={}):
+                with self.assertRaisesRegex(SystemExit, 'history'):
+                    seed.seed(self.args)
+            map_path = self.root / 'map.toml'
+            map_path.write_text('original')
+            with patch.object(seed._config, 'CONCEPTS', map_path):
+                with self.assertRaisesRegex(SystemExit, 'already exists'):
+                    seed.seed(self.args)
+            call.assert_not_called()
+            self.assertEqual(map_path.read_text(), 'original')
+
+    def test_dry_run_skips_call_and_writes(self):
+        self.args.dry_run = True
+        with patch.object(seed, 'gather', return_value={'directories': []}), \
+             patch.object(seed, 'render', return_value='evidence'), \
+             patch('ergon.grade.call') as call:
+            seed.seed(self.args)
+            call.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_unreadable_reply_saves_nothing(self):
+        with patch.object(seed, 'gather', return_value={'directories': []}), \
+             patch.object(seed, 'render', return_value='evidence'), \
+             patch('ergon.grade.call', return_value={'result': 'not JSON'}):
+            with self.assertRaisesRegex(SystemExit, 'unreadable'):
+                seed.seed(self.args)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+
+class TestSeedCLI(test_ergon.Project):
+    def setUp(self):
+        import os
+        super().setUp()
+        (self.root / 'app').mkdir()
+        (self.root / 'app' / 'main.py').write_text('pass\n')
+        test_ergon.sh('git', 'add', 'app', cwd=self.root)
+        test_ergon.sh('git', 'commit', '-qm', 'Add app', cwd=self.root)
+        bindir = Path(self.tmp.name) / 'bin'
+        bindir.mkdir()
+        script = '''#!PYTHON
+import json, os, sys
+with open(os.environ['SEED_CALLS'], 'a') as f:
+    f.write(sys.stdin.read() + "\\nCALL END\\n")
+print(json.dumps({'type': 'result', 'is_error': False, 'total_cost_usd': 0.02, 'result': os.environ['SEED_REPLY']}))
+'''.replace('#!PYTHON', f'#!{sys.executable}')
+        claude = bindir / 'claude'
+        claude.write_text(test_ergon.fake_claude(script))
+        claude.chmod(0o755)
+        self.calls = Path(self.tmp.name) / 'calls'
+        self.env = test_ergon.clean_env(PATH=f"{bindir}:{os.environ['PATH']}", SEED_CALLS=str(self.calls))
+        self.raw = {'concern': [{'id': 'app', 'label': 'App'}],
+                    'component': [{'id': 'app.core', 'label': 'Core', 'concern': 'app',
+                                   'files': ['app/**'], 'terms': ['core']}]}
+        self.drafts = self.root / 'tasks' / 'runs' / 'seed'
+
+    def invoke(self, reply, *args):
+        import json
+        return self.ergon('seed', *args, check=False, env=dict(self.env, SEED_REPLY=json.dumps(reply)))
+
+    def test_fake_claude_writes_only_draft(self):
+        import tomllib
+        before = (self.root / '.ergon.toml').read_bytes()
+        result = self.invoke(self.raw)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path, = self.drafts.glob('*.toml')
+        self.assertFalse(seed.concepts.check_map(tomllib.loads(path.read_text()))[1])
+        self.assertEqual(self.calls.read_text().count('CALL END'), 1)
+        self.assertEqual((self.root / '.ergon.toml').read_bytes(), before)
+        self.assertFalse((self.root / 'concepts.toml').exists())
+        self.assertIn('Uncovered', result.stdout)
+
+    def test_invalid_reply_writes_no_draft(self):
+        for raw in [dict(self.raw, ignore=[]), {'concern': []},
+                    dict(self.raw, component=[dict(self.raw['component'][0], files=['absent/**'])])]:
+            result = self.invoke(raw)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.drafts.exists())
+
+    def test_existing_map_and_dry_run_do_not_call(self):
+        config = self.root / '.ergon.toml'
+        config.write_text(config.read_text() + '\nconcepts = "concepts.toml"\n')
+        map_path = self.root / 'concepts.toml'
+        map_path.write_text('original')
+        before = config.read_bytes()
+        result = self.invoke(self.raw)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.calls.exists())
+        self.assertEqual(config.read_bytes(), before)
+        self.assertEqual(map_path.read_text(), 'original')
+        map_path.unlink()
+        result = self.invoke(self.raw, '--dry-run')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.drafts.exists())
+        self.assertEqual(config.read_bytes(), before)
