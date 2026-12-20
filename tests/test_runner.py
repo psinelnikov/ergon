@@ -389,6 +389,23 @@ print(json.dumps({"type": "turn.completed"}))
                     run.reset_mock()
         self.assertEqual(prepare.call_count, 4)
 
+    def test_codex_worker_jsonl_keeps_unicode_line_separators_in_records(self):
+        session = "12345678-1234-1234-1234-123456789abc"
+        events = [
+            {"type": "thread.started", "thread_id": session},
+            {"type": "item.completed", "item": {"type": "command_execution",
+                                                "aggregated_output": "before\u2028after"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer",
+                                                "text": "RESULT: done"}},
+            {"type": "turn.completed"},
+        ]
+        out = "\n".join(json.dumps(event, ensure_ascii=False) for event in events) + "\n"
+        result = runner._codex_worker_result(out, "", None)
+        self.assertEqual((result.text, result.session), ("RESULT: done", session))
+        for broken in (out + "{", "\n".join(out.split("\n")[:-3]) + "\n"):
+            with self.subTest(broken=broken):
+                self.assertTrue(runner._codex_worker_result(broken, "", None).invalid)
+
     def test_codex_missing_login_refuses_before_worker_launch(self):
         route = runner.Route("codex", None)
         refusal = "Codex ChatGPT login missing: run `codex login`"

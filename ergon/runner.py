@@ -553,7 +553,11 @@ def _codex_worker_result(out, err, resume):
         return Result(failure=KILLED_WHY, killed=True)
     if err.startswith("timed out"):
         return Result(failure=err.splitlines()[0], invalid=True)
-    events = [_decode(line) for line in out.splitlines()]
+    # JSON strings may contain Unicode line separators; JSONL records end at LF.
+    lines = out.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    events = [_decode(line) for line in lines]
     if not events or any(event is None for event in events):
         interruption = codex_interruption(err)
         if interruption:
