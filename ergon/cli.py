@@ -326,6 +326,8 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                /e/E-NNN. No IDs: epics with no entry or newer history rows; --all:
                                every epic; IDs always rewrite. An epic that finishes gets one too,
                                unless `journal = false` in .ergon.toml
+  ergon seed [--model sonnet] [--budget PCT] [--dry-run]
+                               propose a concept map draft for a human to edit and commit
   ergon arch E-ID [--model sonnet] [--budget PCT]
                                with `concepts`: one agent call without tools plans the concept map as
                                it will be once the epic lands, from the current map, the epic's brief
@@ -415,6 +417,7 @@ from . import history as _history
 from . import learn as _learn
 from . import mock as _mock
 from . import diagram as _diagram
+from . import seed as _seed
 from . import narrow as _narrow
 from . import obsidian as _obsidian
 from . import prep as _prep
@@ -986,6 +989,10 @@ def main():
     jn.add_argument("--all", action="store_true", help="every epic, not only those with a missing or stale entry")
     jn.add_argument("--model", help="override the medium tier model (default sonnet)")
     jn.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
+    sd = sub.add_parser("seed", help="draft a concept map for a human to edit and commit")
+    sd.add_argument("--model", help="override the medium tier model (default sonnet)")
+    sd.add_argument("--budget", type=_percentage, help="rolling provider window cap")
+    sd.add_argument("--dry-run", action="store_true", help="print evidence without a call")
     ar = sub.add_parser("arch", help="write an epic's planned concept map next to the current one")
     ar.add_argument("id", help="the epic, E-NNN")
     ar.add_argument("--model", help="override the medium tier model (default sonnet)")
@@ -1176,7 +1183,7 @@ def run(args):
         # write, not the questions it asks a person
         {"new": _tasks.new, "next": _tasks.nxt, "review": _tasks.review, "show": _tasks.show, "approve": _gates.approve, "reject": _gates.reject, "close": _gates.close, "accept": _gates.accept, "order": _gates.order, "answer": _gates.answer, "choose": _gates.choose,
          "audit": _tasks.audit, "stats": _report.stats, "report": _report.report, "check": _tasks.check, "dispatch": _dispatch.dispatch, "breakdown": _breakdown.breakdown, "diagnose": _diagnose.diagnose, "rules": rules,
-         "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "restate": restate, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "arch": _concepts.arch, "mock": _mock.mock, "diagram": _diagram.diagram, "narrow": _narrow.narrow_cmd, "prep": _prep.prep, "sync": _shared.sync}[args.cmd](args)
+         "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "restate": restate, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "seed": _seed.seed, "arch": _concepts.arch, "mock": _mock.mock, "diagram": _diagram.diagram, "narrow": _narrow.narrow_cmd, "prep": _prep.prep, "sync": _shared.sync}[args.cmd](args)
 
 
 if __name__ == "__main__":

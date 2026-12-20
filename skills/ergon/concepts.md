@@ -126,3 +126,11 @@ otherwise the entry is refused. Two tasks touching different functions of a file
 same function, or a file-level touch of the file, does.
 
 Without a `concepts` key, `tag` and `related` say so and nothing else changes.
+
+## Draft a map
+
+Run `ergon seed` to propose a concept map from tracked history.
+Use `--model` to select a model and `--budget` to set a provider window percentage.
+Use `--dry-run` to print the evidence without a model call.
+The draft is a proposal for a human to edit and commit.
+Copy the edited draft to the map path, set `concepts`, and run `ergon check`.
