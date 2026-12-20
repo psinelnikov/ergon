@@ -50,6 +50,23 @@ def host_auth_file():
     return (host_codex_home() / "auth.json").resolve()
 
 
+def _active_developer_dir():
+    """Find the macOS developer directory that xcrun uses in the worker shell."""
+    if platform.system() != "Darwin":
+        return None
+    # The worker shell does not inherit DEVELOPER_DIR. Use the system selection.
+    env = {key: value for key, value in os.environ.items() if key != "DEVELOPER_DIR"}
+    try:
+        selected = subprocess.run(["/usr/bin/xcode-select", "--print-path"], env=env,
+                                  capture_output=True, text=True, check=True, timeout=5)
+        path = Path(selected.stdout.strip())
+        if path.is_absolute() and path.is_dir():
+            return path.resolve()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def policy(home, cwd, sandbox, git_dirs, *, read_only=False):
     """Return settings and a hook declaration owned by the dispatcher."""
     cwd, home = Path(cwd).resolve(), Path(home).resolve()
@@ -70,6 +87,10 @@ def policy(home, cwd, sandbox, git_dirs, *, read_only=False):
     fs = sandbox["filesystem"]
     permissions = ({":minimal": "read", str(cwd): "read"} if read_only else
                    {str(Path(p).expanduser().resolve()): "write" for p in fs["allowWrite"]})
+    if read_only:
+        developer = _active_developer_dir()
+        if developer is not None:
+            permissions[str(developer)] = "read"
     permissions.update({str(project): "read", str(state): "read", str(home): "deny", str(package): "read"})
     for path in fs["denyWrite"]:
         permissions[str(Path(path).parent.resolve())] = "read"

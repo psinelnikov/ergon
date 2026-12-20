@@ -340,6 +340,43 @@ print(json.dumps({"type": "turn.completed"}))
         self.assertTrue(hook["command"].endswith(" --read-only"))
         self.assertEqual(hook["onFailure"], "block")
 
+    def test_codex_reader_profile_grants_the_active_developer_directory(self):
+        project = self.cwd / "project"
+        home = self.cwd / "settings"
+        host = self.cwd / "host-codex"
+        developer = self.cwd / "Developer" / "CommandLineTools"
+        developer.mkdir(parents=True)
+        common = project / ".git"
+        sandbox = {"filesystem": {"allowWrite": [str(project)], "denyWrite": [], "denyRead": []},
+                   "network": {"allowedDomains": []}}
+        select = ["/usr/bin/xcode-select", "--print-path"]
+        with patch.object(config, "HOME", project, create=True), \
+                patch.object(config, "STATE", project / "tasks", create=True), \
+                patch.dict(os.environ, {"CODEX_HOME": str(host), "DEVELOPER_DIR": str(self.cwd)}), \
+                patch.object(codex_worker.platform, "system", return_value="Darwin"), \
+                patch.object(codex_worker.subprocess, "run") as run:
+            for selected in (developer, developer / "missing", None):
+                with self.subTest(selected=selected):
+                    run.reset_mock()
+                    run.return_value = subprocess.CompletedProcess(select, 0, f"{selected}\n", "")
+                    run.side_effect = None if selected else subprocess.CalledProcessError(1, select)
+                    declared, _ = codex_worker.policy(home, project, sandbox, [(common, common)], read_only=True)
+                    filesystem = tomllib.loads(declared)["permissions"][codex_worker.PROFILE]["filesystem"]
+                    self.assertEqual(filesystem.get(str(developer.resolve())), "read" if selected == developer else None)
+                    self.assertNotIn(str(developer.parent.resolve()), filesystem)
+                    self.assertNotIn(str(Path.home()), filesystem)
+                    self.assertNotIn("write", filesystem.values())
+                    self.assertEqual(filesystem[str(home.resolve())], "deny")
+                    self.assertEqual(filesystem[str(host.resolve())], "deny")
+                    self.assertEqual(filesystem[str(host.resolve() / "auth.json")], "deny")
+                    self.assertEqual(run.call_args.args[0], select)
+                    self.assertNotIn("DEVELOPER_DIR", run.call_args.kwargs["env"])
+            run.reset_mock()
+            declared, _ = codex_worker.policy(home, project, sandbox, [(common, common / "worktrees" / "worker")])
+            filesystem = tomllib.loads(declared)["permissions"][codex_worker.PROFILE]["filesystem"]
+            self.assertNotIn(str(developer.resolve()), filesystem)
+            run.assert_not_called()
+
     def test_codex_worker_checks_the_policy_before_fresh_and_resumed_calls(self):
         session = "12345678-1234-1234-1234-123456789abc"
         events = [
@@ -581,6 +618,8 @@ print(json.dumps({"type": "turn.completed"}))
         hook = {"trustStatus": "trusted", "currentHash": "sha256:test", "key": "hook-key"}
 
         def run(cmd, **kwargs):
+            if cmd == ["/usr/bin/xcode-select", "--print-path"]:
+                raise subprocess.CalledProcessError(1, cmd)
             if cmd[1:] == ["--version"]:
                 return subprocess.CompletedProcess(cmd, 0, version + "\n", "")
             if cmd[1:] == ["login", "status"]:
@@ -713,6 +752,41 @@ print(json.dumps({"type": "turn.completed"}))
         self.assertIn(str(home / "auth.json"), probe.stderr)
         self.assertIn(str(credential.resolve()), probe.stderr)
         self.assertNotIn(secret, output)
+
+    def test_codex_reader_sandbox_runs_apple_git(self):
+        if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+            self.skipTest("the Codex reader policy requires macOS arm64")
+        binary = shutil.which("codex")
+        if not binary or not has_repro_sandbox():
+            self.skipTest("the Codex CLI and a working seatbelt sandbox are required")
+        version = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5)
+        if not codex.meets_minimum(version.stdout, codex_worker.VERSION):
+            self.skipTest(f"the Codex reader policy requires {codex_worker.VERSION} or later")
+        if codex_worker._active_developer_dir() is None:
+            self.skipTest("no active macOS developer directory")
+
+        project, home, host = (self.cwd / name for name in ("project", "isolated", "host-codex"))
+        for path in (project, home, host):
+            path.mkdir()
+        gitops.git("init", cwd=project)
+        gitops.git("-c", "user.name=Tester", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                   "commit", "--allow-empty", "-m", "reader fixture", cwd=project)
+        common = project / ".git"
+        sandbox = {"filesystem": {"allowWrite": [], "denyWrite": [], "denyRead": []}}
+        with patch.dict(os.environ, {"CODEX_HOME": str(host)}), \
+                patch.object(config, "HOME", project, create=True), \
+                patch.object(config, "STATE", project / "tasks", create=True):
+            settings, _ = codex_worker.policy(home, project, sandbox, [(common, common)], read_only=True)
+        (home / "config.toml").write_text(settings)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.cwd), "TMPDIR": tempfile.gettempdir(),
+               "CODEX_HOME": str(home)}
+        command = "git status --short --branch && git log -1 --format=%s"
+        probe = subprocess.run([binary, "sandbox", "-P", codex_worker.PROFILE, "--", "/bin/sh", "-c", command],
+                               cwd=project, env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        self.assertIn("## ", probe.stdout)
+        self.assertIn("reader fixture", probe.stdout)
+        self.assertNotIn("xcrun", probe.stderr)
 
     def test_codex_reader_prepare_uses_the_same_login_bootstrap(self):
         prepared, error, home, host, proc = self.prepare_codex_worker(read_only=True)
