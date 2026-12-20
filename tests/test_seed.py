@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -81,3 +82,15 @@ class TestSeed(unittest.TestCase):
         self.assertTrue(all(len(d['top_files']) <= seed.MAX_FILES for d in evidence['directories']))
         self.assertTrue(all(len(d['subjects']) <= seed.MAX_SUBJECTS for d in evidence['directories']))
         self.assertNotIn('secret file contents', seed.render(evidence))
+
+    def test_thousands_of_commits_are_bounded(self):
+        tracked = [f'd{i}/file' for i in range(150)]
+        log = ''.join(f'\x1esubject {i}\x1f\n' + '\n'.join(tracked[i % 150:i % 150 + 2]) + '\n'
+                      for i in range(3000))
+        with patch.object(seed.concepts, 'tracked_files', return_value=tracked), \
+             patch.object(seed.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=log)):
+            evidence = seed.gather()
+        self.assertLessEqual(len(evidence['directories']), seed.MAX_DIRECTORIES)
+        self.assertLessEqual(len(evidence['pairs']), seed.MAX_PAIRS)
+        self.assertTrue(all(len(d['subjects']) <= seed.MAX_SUBJECTS for d in evidence['directories']))
+        self.assertLess(len(seed.render(evidence)), 200000)
