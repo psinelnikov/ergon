@@ -291,12 +291,16 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                Done when, touches:, tier and tier_why (when unsized). Never replaces
                                what's written, never edits an approved task; a Notes line says what
                                was filled. Record in <state>/runs/fill/. An epic ID means its tasks
-  ergon tag [ID ...] [--all] [--model sonnet] [--budget PCT] [--dry-run]
+  ergon tag [ID ...] [--all] [--model sonnet] [--budget PCT] [--budget-total PCT] [--dry-run]
                                with `concepts` in .ergon.toml: one agent call without tools per 10
                                tasks writes concepts: (component ids from the map; any other id
                                is dropped) and a tagged: stamp. No IDs: every task not dropped
                                whose tags are stale (brief changed, or a component left the map);
                                --all: every one. Not in the brief digest. Record in <state>/runs/tag/
+                               --budget-total caps the run at a rolling provider percentage.
+                               Repeat without IDs as the cap frees up to tag a large history.
+                               The smaller budget applies. Use --all only without --budget-total.
+                               --dry-run lists the tasks and planned calls.
   ergon related T-ID           read-only, with `concepts`: open tasks sharing a component, then only
                                a concern; done tasks it builds on (Jaccard overlap of components);
                                the files changed by commits on main citing it (one git log; no
@@ -965,7 +969,9 @@ def main():
     tg.add_argument("--all", action="store_true", help="retag every task that isn't dropped")
     tg.add_argument("--model", help="override the medium tier model (default sonnet)")
     tg.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
-    tg.add_argument("--dry-run", action="store_true", help="list the tasks; ask nothing, write nothing")
+    tg.add_argument("--budget-total", type=_percentage,
+                    help="rolling percentage cap for the run; repeat without IDs to continue (incompatible with --all)")
+    tg.add_argument("--dry-run", action="store_true", help="list tasks and planned calls; ask nothing, write nothing")
     rl_help = ("tasks related to this one through the concept map, the files its commits on main changed and "
                "done tasks ranked by shared files (rarer files weigh more)")
     rl = sub.add_parser("related", help=rl_help, description=rl_help[0].upper() + rl_help[1:] + (

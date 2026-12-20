@@ -60,13 +60,20 @@ and warns about a missing target, an unused link and a direct use that the links
 that `check` can't confirm counts as a link to the whole component, so a stale map lists more users.
 
 A task's `concepts:` lists component ids. `ergon tag [ID|E-ID ...] [--all] [--model sonnet]
-[--budget PCT] [--dry-run]` writes it: one agent call with no tools per batch of up to 10 tasks
+[--budget PCT] [--budget-total PCT] [--dry-run]` writes it: one agent call with no tools per batch of up to 10 tasks
 picks from the map's ids, and any other id in the reply is dropped. A `tagged:` stamp (day and
 brief-hash prefix, like `graded:`) makes the tags stale once the brief changes or once they name a
 component the map no longer has. With no IDs, `tag` retags only stale tasks (any status but dropped,
 so done tasks are tagged too); `--all` retags every one, which is what to run after a big change to
 the map; named IDs are always retagged. Neither field is in the brief digest, so tagging never
 un-approves a task. Agents may run it. The record goes to `<state>/runs/tag/`.
+
+To tag a large history, run `ergon tag --budget-total 10%` without IDs.
+The cap applies to each rolling provider window, including usage from earlier and concurrent calls.
+The smaller cap applies if you also give `--budget`. Each batch uses the existing provider cap.
+The run ends normally when either window has less than one percentage point left under the cap.
+It reports how many tasks are still stale. Repeat the command when the cap has room again.
+Use `--dry-run` to see the tasks and planned calls. `--all` cannot be combined with `--budget-total`.
 
 `ergon related T-NNN` (read-only) prints, for a tagged task:
 - open tasks that share a component with it, then open tasks that share only a concern.
