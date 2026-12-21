@@ -1494,9 +1494,10 @@ class TestVerifyRounds(DispatchProject):
                                            "RESULT: blocked \u2014 premise: the gate counts lines of the wrong file")
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "blocked", out)
-        self.assertEqual(len([c for c in self.calls() if c["agent"] == "EASY"]), 3)
+        self.assertEqual(len([c for c in self.calls() if c["agent"] == "EASY"]), 4)
         self.assertIn("premise: the gate counts lines of the wrong file", self.notes())
-        self.assertEqual(self.rows("worker_end")[-1].get("premise"), True)
+        self.assertEqual(self.rows("worker_end")[-2].get("premise"), True)
+        self.assertEqual(self.rows("worker_end")[-1]["after"], "quit")
 
     def test_zero_rounds_blocks_at_once(self):
         (self.root / ".ergon.toml").write_text("verify_rounds = 0\n" + (self.root / ".ergon.toml").read_text())
@@ -1596,6 +1597,124 @@ class TestVerifyRounds(DispatchProject):
         self.assertIn("depends: [T-002]", self.task_file("T-001").read_text())
 
 
+class TestQuitRound(DispatchProject):
+    def setUp(self):
+        super().setUp()
+        home = Path(self.tmp.name) / "home"
+        home.mkdir()
+        self.seen = Path(self.tmp.name) / "seen.jsonl"
+        self.env.update(FAKE_SEEN=str(self.seen), HOME=str(home), FAKE_TRANSCRIPT_AGE="0",
+                        FAKE_STOPS_FILE=str(Path(self.tmp.name) / "stops"))
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
+        # Extend the existing fake worker's sequence with a block that can leave work behind.
+        fake = Path(self.tmp.name) / "bin" / "claude"
+        fake.write_text(fake.read_text().replace('    if kind == "nojson":', r'''    mode, _, why = kind.partition(":")
+    if mode in ("block", "edit", "commit", "pubedit", "pubcommit"):
+        where = "pub/src" if mode.startswith("pub") else "."
+        if mode.endswith("edit"):
+            open(os.path.join(where, "README.md"), "a").write("work\n")
+        if mode.endswith("commit"):
+            subprocess.run(["git", "-C", where, "commit", "-qm", "Work", "--allow-empty"], check=True)
+        print(json.dumps({"result": "RESULT: blocked — " + why, "session_id": "s-1", "total_cost_usd": 0.01}))
+        sys.exit()
+    if kind == "nojson":'''))
+        self.ergon("new", "task", "Job", "--tier", "easy", "--touches", "acme/public")
+        stamp(self.task_file("T-001"))
+
+    def rows(self, event):
+        return [r for r in history(self.root) if r["task"] == "T-001" and r["event"] == event]
+
+    def run_it(self, sequence, *args, **env):
+        self.env.update(FAKE_STOPS=sequence, **env)
+        return self.ergon("dispatch", *args).stdout
+
+    def test_quit_then_done_resumes_without_diagnosis(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text().replace("diagnose = false", "diagnose = true"))
+        diagnosis = Path(self.tmp.name) / "diagnosis"
+        out = self.run_it("block:still have work to do|ok", FAKE_DIAGNOSE_SEEN=str(diagnosis))
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertTrue((self.root / "T-001.txt").exists())
+        self.assertFalse(diagnosis.exists())
+        self.assertEqual([(r["after"], r["round"]) for r in self.rows("resumed")], [("quit", 2)])
+        calls = [json.loads(l) for l in self.seen.read_text().splitlines()]
+        self.assertIn("still have work to do", calls[1]["prompt"])
+        self.assertIn("Unfinished work is not an obstacle", calls[1]["prompt"])
+
+    def test_two_quits_block_with_second_reason(self):
+        out = self.run_it("block:first reason|block:second reason|ok", "--until-done", "3", FAKE_TRANSCRIPT_AGE="999999")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual(len(self.rows("worker_end")), 2)
+        self.assertEqual(self.rows("blocked")[0]["reason"], "second reason")
+        fresh = [r for r in self.rows("dispatched") if r.get("after") == "quit"]
+        self.assertEqual([r["round"] for r in fresh], [2])
+
+    def test_quit_round_result_stands_even_without_result_line(self):
+        out = self.run_it("block:first reason|noresult|ok", "--until-done", "3")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual(len(self.rows("worker_end")), 2)
+        self.assertEqual(self.rows("blocked")[0]["reason"], "worker ended without a RESULT line")
+
+    def test_until_done_stop_then_quit_then_done(self):
+        out = self.run_it("noresult|block:need help|ok", "--until-done", "1")
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual([r.get("after") for r in self.rows("worker_end")], [None, "until_done", "quit"])
+
+    def test_quit_during_verify_fix(self):
+        cfg = self.root / ".ergon.toml"
+        flag = Path(self.tmp.name) / "red-once"
+        cfg.write_text(f'verify = "test -e {flag} || {{ touch {flag}; exit 1; }}"\n' + cfg.read_text())
+        out = self.run_it("ok|block:need help|ok")
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual([r.get("after") for r in self.rows("worker_end")], [None, "verify", "quit"])
+
+    def test_quit_round_is_shared_with_verify_fixes(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('verify = "false"\n' + cfg.read_text())
+        out = self.run_it("block:first|ok|block:second|ok")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual([r.get("after") for r in self.rows("worker_end")], [None, "quit", "verify"])
+
+    def test_no_retry_for_excluded_blocks_or_changes(self):
+        for mode in ("block:re-plan: widen touches", "block:outside: trunk is red", "edit:dirty", "commit:work",
+                     "pubedit:dirty", "pubcommit:work"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                out = self.run_it(mode + "|ok", "--until-done", "2")
+                self.assertEqual(self.status("T-001"), "blocked", out)
+                self.assertEqual(len(self.rows("worker_end")), 1)
+
+    def test_no_retry_for_report_only(self):
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("\ntier:", "\nreport_only: yes\ntier:", 1))
+        out = self.run_it("block:need help|ok")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual(len(self.rows("worker_end")), 1)
+
+    def test_quit_on_kept_worktree_with_old_edit(self):
+        wt = self.root / ".claude" / "worktrees" / "T-001"
+        sh("git", "worktree", "add", "-qb", "task/T-001", str(wt), "main", cwd=self.root)
+        (wt / "README.md").write_text("old edit\n")
+        out = self.run_it("block:need help|ok")
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual((self.root / "README.md").read_text(), "old edit\n")
+        self.assertEqual(len(self.rows("worker_end")), 2)
+
+    def test_budget_cap_stops_quit_round(self):
+        out = self.run_it("block:need help|ok", "--budget", "1%", "--escalate", FAKE_WINDOW_STEP="0.01")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual(len(self.rows("worker_end")), 1)
+        self.assertIn("no quit round 1: budget_cap 1%", self.rows("blocked")[0]["reason"])
+
+    def test_quit_round_precedes_escalation_and_escalated_block_stands(self):
+        out = self.run_it("block:first|block:second|block:third|ok", "--escalate")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual([(r["tier"], r.get("after")) for r in self.rows("worker_end")],
+                         [("easy", None), ("easy", "quit"), ("medium", None)])
+        self.assertEqual(self.rows("escalated")[0]["reason"], "second")
+        self.assertEqual(self.rows("blocked")[0]["reason"], "third")
+
+
 class TestUntilDone(DispatchProject):
     """--until-done N: a worker that stops short runs again on the same branch."""
 
@@ -1686,7 +1805,7 @@ class TestUntilDone(DispatchProject):
         self.assertIn("worker ended without a RESULT line", self.notes())
         self.assertEqual(len(self.rows("worker_end")), 1)
 
-    def test_workers_own_block_is_not_retried(self):
+    def test_workers_own_block_after_a_commit_is_not_retried(self):
         out = self.run_it("ok", 2, FAKE_RESULT="RESULT: blocked \u2014 rotate the key")
         self.assertEqual(self.status("T-001"), "blocked", out)
         self.assertEqual(len(self.rows("worker_end")), 1)
@@ -5758,8 +5877,8 @@ limits.resets_at = fixture_reset
         self.add_task()
         result = self.run_dispatch("--max", "1", "--escalate", mode="escalate")
         self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
-        self.assertEqual([row["cli"] for row in self.rows("worker_end")], ["codex", "claude"])
-        self.assertFalse(self.rows("resumed"))
+        self.assertEqual([row["cli"] for row in self.rows("worker_end")], ["codex", "codex", "claude"])
+        self.assertEqual(self.rows("worker_end")[1]["after"], "quit")
 
     def test_answered_question_resumes_with_the_saved_model(self):
         self.configure()
@@ -5839,7 +5958,8 @@ limits.resets_at = fixture_reset
                 task.write_text(task.read_text().replace("status: ready", f"status: ready\neffort: {task_level}"))
             result = self.run_dispatch("--max", "1", "--escalate", mode="escalate")
             self.assertEqual(self.status(f"T-{number:03}"), "done", result.stdout + result.stderr)
-            self.assertEqual(tuple(row["effective_effort"] for row in self.rows("worker_end")[-2:]), expected)
+            self.assertEqual(tuple(row["effective_effort"] for row in self.rows("worker_end")[-3:]),
+                             (expected[0], *expected))
 
     def test_conflict_round_resumes_the_codex_thread(self):
         self.configure()

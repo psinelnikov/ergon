@@ -55,7 +55,7 @@ commits are).
   `companions`; at launch `touches`, `harden`, `suppress_ok` and `digest` (stand in for the approved
   ones when no `approved` row recorded them); on a fix or conflict round also `round`,
   `fresh_because`, and `after: "conflict"` on a conflict round or `"until_done"` on an
-  `--until-done` round; `answered: true` when it carries a human's answer; `beside` and
+  `--until-done` round or `"quit"` on a quit round; `answered: true` when it carries a human's answer; `beside` and
   `beside_touches` (running task ids it shares paths with, and the paths) when it launched beside
   such tasks under `overlap`; `after: "limit"` and `step` when it restarts a task the usage limit
   stopped, or `after: "outage"` when it restarts one an API outage stopped (`offline`).
@@ -66,8 +66,8 @@ commits are).
   check. The `dispatched` row follows when the adapter verifies the launch.
 - **`resumed`**: when a fix or conflict round, a launch carrying an answer, or a restart after the
   usage limit resumes the worker's own session. Fields beyond at / task / epic: `session`, `round`
-  (fix, conflict and until-done rounds), `tier`, `after`: `"answer"` (an answer), `"conflict"` (a
-  conflict round), `"until_done"` (an `--until-done` round), `"limit"` (after the usage limit's
+  (fix, conflict, quit and until-done rounds), `tier`, `after`: `"answer"` (an answer), `"conflict"` (a
+  conflict round), `"until_done"` (an `--until-done` round), `"quit"` (a block without changes), `"limit"` (after the usage limit's
   reset, with `step`) or `"outage"` (after an API outage, with `step`)
 - **`worker_end`**: when a worker run ends, each run of an escalation and each fix round included,
   and an epic's resolver (`task` null, `after: "conflict"`). Fields beyond at / task / epic: `tier`,
@@ -75,7 +75,7 @@ commits are).
   stopped the run), `reason`, `session`, `cost`, `seconds`, `log`, `requested_effort` when set,
   and `effective_effort` when known. A fix round also has `round` and
   `after`: what sent it back (`review`, `verify`, `weaken`, `prove`, `harden`, `evidence`,
-  `until_done`, or `limit` or `outage` for the restart after the usage limit or an API outage)
+  `until_done`, `quit`, or `limit` or `outage` for the restart after the usage limit or an API outage)
 - **`decided`**: when a worker run ended with `DECIDED:` lines (none: no row). Fields beyond at /
   task / epic: `decisions`: `[{what, why, evidence}]`, `log`; on a fix round also `round`
 - **`escalated`**: when `--escalate` retries a tier up. Fields beyond at / task / epic: `from`,
@@ -216,7 +216,7 @@ commits are).
 
 `round` (2, 3, …) is on the `dispatched`, `resumed`, `worker_end`, `verify` and `review` rows of a
 fix round (review round N+1 is fix round N), of an `--until-done` round (its worker rows carry
-`after: "until_done"`), and on the `conflict` row, the worker rows of the conflict round that
+`after: "until_done"`), of a quit round (`after: "quit"`), and on the `conflict` row, the worker rows of the conflict round that
 follows it and the verify and review rows after that. It numbers worker runs on the branch in order,
 whatever the kind of round. A row without `round` is round 1. Other loops are to mark their rounds
 the same way.

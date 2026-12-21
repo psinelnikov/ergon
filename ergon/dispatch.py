@@ -393,6 +393,7 @@ def run_dispatch(args):
     agents, settings = _worker.worker_agents(), _worker.worker_settings()
     reviewer = _review.review_agent() if _config.REVIEW else None
     tried, skipped, results = set(), {}, []
+    quit_retried = set()  # at most one quit round per task, even across a parked run's restart
     # T-325: task id -> the history file's size when its worker returned (its verdict). A later
     # scan lets a task back out of `tried` if it's ready with something new since then.
     ended = {}
@@ -1032,13 +1033,13 @@ def run_dispatch(args):
             info.update(log=finfo["log"], session=finfo.get("session") or info.get("session"),
                         asked=finfo.get("asked"), questions=finfo.get("questions"),
                         stopped=finfo.get("stopped"), limited=finfo.get("limited"),
-                        offline=finfo.get("offline"), cli=finfo.get("cli", "claude"))
+                        offline=finfo.get("offline"), cli=finfo.get("cli", "claude"), unchanged=finfo.get("unchanged"))
             with live_lock:
                 live[t["id"]] = info["cost"]
-            if args.until_done and v == "blocked" and finfo.get("stopped"):
+            if v == "blocked":
                 info["round_cost"] = round_cost
-                v, w = until_done(t, base, wt, branch, pubs, v, w, info, tier=tier,
-                                  extra=f"The round it stopped in was fixing:\n{failed}\n")
+                v, w = until_done(t, base, wt, branch, pubs, v, w, info, tier=tier, allow_quit=tier == t["tier"],
+                                  extra=f"The round it stopped in was fixing:\n{failed}\n" + premise)
                 rnd, round_cost = info["rnd"], info["round_cost"]
             # a check-and-report task's answer to a review is a new report, with nothing to commit (T-584)
             if v == "done" and tips is not None and not verify and not _fix_rounds.report_only(t):
@@ -1224,11 +1225,11 @@ def run_dispatch(args):
         info.update(log=finfo["log"], session=finfo.get("session") or session,
                     asked=finfo.get("asked"), questions=finfo.get("questions"),
                     stopped=finfo.get("stopped"), limited=finfo.get("limited"),
-                    offline=finfo.get("offline"), cli=finfo.get("cli", "claude"))
+                    offline=finfo.get("offline"), cli=finfo.get("cli", "claude"), unchanged=finfo.get("unchanged"))
         with live_lock:
             live[t["id"]] = info["cost"]
-        if args.until_done and v == "blocked" and finfo.get("stopped"):
-            v, w = until_done(t, base, wt, branch, pubs, v, w, info, tier=tier,
+        if v == "blocked":
+            v, w = until_done(t, base, wt, branch, pubs, v, w, info, tier=tier, allow_quit=tier == t["tier"],
                               extra="The round it stopped in: the branch conflicts with its base, which moved "
                                     f"since the work started.\n\n{body}\n")
         if v in ("limited", OFFLINE):  # uses up no round: the task parks at this one
@@ -1343,20 +1344,35 @@ def run_dispatch(args):
         # one pass; a base that moved again meanwhile is found under the lock, which sends it back here
         return remerge(t, tier, base, wt, branch, pubs, info, moved)
 
-    def until_done(t, base, wt, branch, pubs, verdict, why, info, tier=None, extra=""):
+    def until_done(t, base, wt, branch, pubs, verdict, why, info, tier=None, extra="", allow_quit=False):
         """A worker that stopped short (info["stopped"]: it timed out, errored, printed no JSON or
         no RESULT line) runs again on the same branch, up to --until-done times: its session
         resumed if resume_choice() allows, else a fresh worker. Also used for a fix-round or
         conflict-round worker that stopped short. A stop by the usage limit isn't one: it ends the
-        loop as verdict `limited`, and uses up no round. Returns (verdict, reason)."""
+        loop as verdict `limited`, and uses up no round. On the task's own tier, also allow one retry
+        of a worker's own block if it changed nothing. Its result stands. Returns (verdict, reason)."""
         halts, tier, limit = [], tier or t["tier"], args.until_done
-        while verdict == "blocked" and info.get("stopped"):
-            halts.append(why)
-            n = len(halts)
-            stop = (f"; no until-done rounds left (--until-done {limit})" if n > limit
+        while verdict == "blocked":
+            quit = (allow_quit and t["id"] not in quit_retried and info.get("asked") and info.get("unchanged")
+                    and not why.startswith(("re-plan:", "outside:")) and not _fix_rounds.report_only(t))
+            if not quit and not (limit and info.get("stopped")):
+                break
+            kind, after = ("quit", "quit") if quit else ("until-done", "until_done")
+            if quit:
+                closed = closed_hold(t)
+                if closed:
+                    info["retry_held"] = True
+                    return closed
+            else:
+                halts.append(why)
+            n, rounds = (1, 1) if quit else (len(halts), limit)
+            stop = (f"; no until-done rounds left (--until-done {limit})" if n > rounds
                     else round_stop(info, info.get("round_cost", info.get("cost", 0)), info.get("rnd", 1) + 1,
-                                    kind="until-done"))
+                                    kind=kind))
             if stop:
+                if quit:
+                    info["retry_held"] = True
+                    return "blocked", why + stop
                 return "blocked", _fix_rounds.until_done_note(halts, stop)
             held = provider_hold(info, _worker.worker_route(tier, agents))
             if held:  # the step it stopped in restarts once a probe answers, with no round used (T-552)
@@ -1365,22 +1381,26 @@ def run_dispatch(args):
             session = info.get("session")
             route = _worker.worker_route(tier, agents, t)
             resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=route)
-            fmt = dict(id=t["id"], n=n, rounds=limit, why=why, branch=branch, wt=wt)
+            fmt = dict(id=t["id"], n=n, rounds=rounds, why=why, branch=branch, wt=wt)
             tt = dict(t, tier=tier)
+            prompt = _fix_rounds.QUIT_PROMPT if quit else _fix_rounds.UNTIL_DONE_PROMPT
+            lines = _fix_rounds.QUIT_PROMPT if quit else _fix_rounds.UNTIL_DONE_LINES
+            if quit:
+                quit_retried.add(t["id"])
             if resume:
-                _history.record("resumed", t, session=session, round=rnd, tier=tier, after="until_done")
-                print(f"  until-done {t['id']}  round {n}/{limit} ({why}): resumed {session}", flush=True)
+                _history.record("resumed", t, session=session, round=rnd, tier=tier, after=after)
+                print(f"  {kind} {t['id']}  round {n}/{rounds} ({why}): resumed {session}", flush=True)
                 v, w, finfo = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd, resume=session,
-                                         prompt=_fix_rounds.UNTIL_DONE_PROMPT.format(**fmt) + extra, after="until_done", route=route)
+                                         prompt=prompt.format(**fmt) + extra, after=after, route=route)
             else:
                 if route.effort is None:
                     _history.record("dispatched", t, tier=tier, **_runner.route_fields(route), base=base,
                                     branch=branch, worktree=wt, companions=[c["name"] for c, _ in pubs],
-                                    round=rnd, fresh_because=fresh_because, after="until_done")
-                print(f"  until-done {t['id']}  round {n}/{limit} ({why}): fresh session ({fresh_because})",
+                                    round=rnd, fresh_because=fresh_because, after=after)
+                print(f"  {kind} {t['id']}  round {n}/{rounds} ({why}): fresh session ({fresh_because})",
                       flush=True)
                 v, w, finfo = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, rnd=rnd,
-                                         lines=_fix_rounds.UNTIL_DONE_LINES.format(**fmt) + extra, after="until_done",
+                                         lines=lines.format(**fmt) + extra, after=after,
                                          fresh_because=fresh_because, route=route)
             info["round_cost"] = finfo.get("cost", 0)
             info["cost"] = info.get("cost", 0) + info["round_cost"]
@@ -1388,10 +1408,12 @@ def run_dispatch(args):
                 info[k] = (info.get(k) or []) + (finfo.get(k) or [])
             info.update(log=finfo["log"], session=finfo.get("session") or session, asked=finfo.get("asked"),
                         questions=finfo.get("questions"), stopped=finfo.get("stopped"), limited=finfo.get("limited"),
-                        offline=finfo.get("offline"), cli=finfo.get("cli", "claude"))
+                        offline=finfo.get("offline"), cli=finfo.get("cli", "claude"), unchanged=finfo.get("unchanged"))
             with live_lock:
                 live[t["id"]] = info["cost"]
             verdict, why = v, w
+            if quit:
+                break
         if halts:
             if verdict == "done":
                 info["fixed"] = "; ".join(x for x in (info.get("fixed"),
@@ -1612,12 +1634,12 @@ def run_dispatch(args):
                 _history.record("fresh_session", t, after="answer", reason=info["fresh_because"])
         else:
             verdict, why, info = _worker.run_worker(t, base, wt, branch, pubs, args, agents, settings)
-        if args.until_done and not skip_gate and not regate:
+        if not skip_gate and not regate:
             with live_lock:
                 live[t["id"]] = info.get("cost", 0)
-            verdict, why = until_done(t, base, wt, branch, pubs, verdict, why, info, tier=up,
+            verdict, why = until_done(t, base, wt, branch, pubs, verdict, why, info, tier=up, allow_quit=not up,
                                       extra=_questions.conflict_round_lines(conflict) if conflict else "")
-        if (args.escalate and not up and verdict == "blocked" and info.get("asked")
+        if (args.escalate and not up and verdict == "blocked" and info.get("asked") and not info.get("retry_held")
                 and t["tier"] in _config.WORKER_TIERS[:-1]):
             # the worker itself reported blocked: retry once a tier up on the same branch
             up = _config.WORKER_TIERS[_config.WORKER_TIERS.index(t["tier"]) + 1]
@@ -1991,6 +2013,7 @@ def run_dispatch(args):
                   + (f", {crounds} if its branch conflicts" if cr else "")
                   + (", gates rerun on its merge if its base moves" if _config.REMERGE_ROUNDS
                      else ", blocks if its base moves (remerge_rounds = 0)")
+                  + (", one quit round if blocked without changes" if not _fix_rounds.report_only(t) else "")
                   + (f", escalates to {_config.WORKER_TIERS[_config.WORKER_TIERS.index(t['tier']) + 1]} if blocked"
                      if args.escalate and t["tier"] in _config.WORKER_TIERS[:-1] else "")
                   + (", held for your accept" if _tasks.needs_accept(t) else "")
@@ -2072,6 +2095,9 @@ def run_dispatch(args):
                     calls = max(calls, 2 + after(reviewed) + cr * (1 + after(reviewed)) + remerged(reviewed))
                 if args.until_done:
                     counted.add("until-done")
+                if not _fix_rounds.report_only(t):
+                    counted.add("quit")
+                    calls += 1
                 return calls + args.until_done
             # The n costliest count, so the estimate stays an upper bound whichever tasks launch.
             calls = sorted((max_calls(t) for t in plan), reverse=True)[:n]
@@ -2102,6 +2128,7 @@ def run_dispatch(args):
                             + (" and its fix rounds" if rr else "") + " each, if the merge goes red; "
                             "a fix call that uses no round, an `outside:` answer or a prove waiver, is not counted)"),
                 ("until-done", f"up to {args.until_done} until-done rounds (a worker each) if it stops short"),
+                ("quit", "one quit round if the worker blocks without changes"),
                 ("resolver", f"{resolvers} epic resolver call{'s' if resolvers != 1 else ''} "
                              "(one per epic whose last task lands, if its branch conflicts)"))
                 if k in counted]

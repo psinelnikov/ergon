@@ -202,12 +202,21 @@ ergon board / ergon review               # both start with dispatch's state line
   starts with the earlier attempt's commits; the prompt says how it stopped and to carry on from
   there, and a worker that needs a decision ends with `QUESTION:` lines and `RESULT: asking`. After
   a round says done, the done checks, verify, review and conflict rounds run as usual, and their
-  rounds count apart from until-done rounds. Not retried: a worker's own `RESULT: blocked` (it files
-  a human task; `--escalate` covers it), `RESULT: asking`, a second Ctrl-C, the `--budget-total` cap
+  rounds count apart from until-done rounds. Not retried by until-done: a worker's own `RESULT: blocked`,
+  `RESULT: asking`, a second Ctrl-C, the `--budget-total` cap
   (no round starts if it would cross it, as for fix rounds) and a stop by the 5-hour limit. Rounds
   out, the task blocks with each stop's reason in Notes, last first. `--dry-run` says `up to N
   until-done rounds` and counts N more worker calls per task in its estimate. A round's log is
   `<ID>-<time>-fix<N>.json`.
+- **Quit round.** Dispatch retries a worker's own block once before `--escalate` if it changed nothing.
+  Each branch tip and Git status, companions included, must match its state at launch.
+  This applies to a kept worktree with earlier commits or edits too.
+  Blocks with `re-plan:` or `outside:` reasons and `report_only` tasks are exempt.
+  The task has one quit round per dispatch, for workers on its original tier, including fix and conflict rounds.
+
+  The prompt quotes the block reason and asks the worker to finish or name the exact obstacle.
+  Dispatch uses the same session choice as until-done rounds. The round's result stands, even with `--until-done`.
+  Caps, the usage limit and a human's close can stop the round. `--dry-run` counts one extra call per eligible task.
 - **Keep-awake and low battery.** While a dispatch loop has running slots (tasks, breakdowns, learn,
   prep, diagnose), it holds the device awake: `caffeinate -i -s` on macOS, `systemd-inhibit
   --what=sleep:idle` on Linux (caffeinate first, whichever is on PATH; neither means no hold). The
