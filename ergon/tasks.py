@@ -2756,7 +2756,7 @@ def review(args):
 
 
 def _print_run_usage(tid):
-    """Tokens, top tools and denials of each run of tid whose transcript still exists."""
+    """Recorded usage of each run of tid."""
     from . import transcripts
     branch = _config.TASK_BRANCH + tid
     try:
@@ -2765,7 +2765,20 @@ def _print_run_usage(tid):
         wt = None
     wt = str(wt or _config.WORKTREES / tid)
     rows = []
+    codex_logs = set()
+    where = wt
+    for run in _history.read():
+        if run.get("task") != tid:
+            continue
+        if run.get("event") == "dispatched" and run.get("worktree"):
+            where = _config.HOME / run["worktree"]
+        if run.get("event") == "worker_end" and run.get("cli") == "codex":
+            name = Path(run.get("log") or "").stem
+            codex_logs.add(name)
+            rows.append((name or run.get("at", "Codex run"), _runner.codex_run_usage(where, run)))
     for log in sorted(_config.RUNS.glob(f"{tid}-*.json")):
+        if log.stem in codex_logs:
+            continue
         try:
             d = json.loads(log.read_text())
         except (OSError, ValueError):
@@ -2777,13 +2790,13 @@ def _print_run_usage(tid):
             if s:
                 break
         if s:
-            rows.append((log.stem, s))
+            rows.append((log.stem, transcripts.describe(s)))
     if rows:
         print("RUNS")
-        for stem, s in rows:
+        for stem, lines in sorted(rows, key=lambda row: row[0]):
             print(f"  {stem}")
-            for l in transcripts.describe(s):
-                print(f"    {l}")
+            for l in lines:
+                print("    " + l.replace("\n", "\n    "))
 
 
 def _print_labels(t):

@@ -395,6 +395,144 @@ def last_request(home, session):
         return None
 
 
+def run_usage(home, session, ended, seconds):
+    """Describe the recorded turn of one worker run, including an incomplete turn."""
+    from . import transcripts
+
+    missing = ["Codex session file missing or unreadable"]
+    try:
+        if str(uuid.UUID(session)) != session:
+            return missing
+        paths = list((home / "sessions").glob(f"*/*/*/rollout-*-{session}.jsonl"))
+        if len(paths) != 1 or not paths[0].resolve().is_relative_to(home / "sessions"):
+            return missing
+        end = transcripts._unix(ended)
+        # History records end times to the second. A resume appends a new turn to the same file.
+        start = end - seconds - 1 if end is not None and isinstance(seconds, (int, float)) else None
+        turn = None
+        with paths[0].open("rb") as rollout:
+            meta = json.loads(rollout.readline())
+            if meta.get("type") != "session_meta" or meta["payload"]["id"] != session:
+                return missing
+            for line in rollout:
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue  # A stopped worker can leave a cut last line.
+                if not isinstance(event, dict) or not isinstance(event.get("payload"), dict):
+                    continue
+                at = transcripts._unix(event.get("timestamp"))
+                if end is not None and at is not None and at >= end + 1:
+                    break
+                payload = event["payload"]
+                if event.get("type") == "event_msg" and payload.get("type") == "task_started":
+                    turn = _RunUsage(at) if start is None or (at is not None and at >= start) else None
+                if turn is not None:
+                    try:
+                        turn.read(event.get("type"), payload, at)
+                    except (TypeError, AttributeError, ValueError, OverflowError):
+                        continue
+        return turn.describe() if turn is not None else ["Codex session file has no recorded turn for this run"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return missing
+
+
+class _RunUsage:
+    """Accumulate only recorded events from one turn. No inference from shell command text."""
+
+    def __init__(self, start):
+        self.start = self.last = start
+        self.duration = None
+        self.calls = 0
+        self.files = set()
+        self.commands = []
+        self.failed = []
+        self.tokens = {}
+        self.turn_tokens = None
+        self.context = None
+        self.limits = None
+        self.final = None
+        self.reasoning = []
+
+    def read(self, kind, p, at):
+        if at is not None:
+            self.last = at
+        event = p.get("type")
+        if kind == "response_item":
+            if event in ("function_call", "custom_tool_call"):
+                self.calls += 1
+            elif event == "reasoning":
+                self.reasoning.extend(x["text"] for x in p.get("summary", [])
+                                      if isinstance(x, dict) and isinstance(x.get("text"), str) and x["text"])
+            elif event == "message" and p.get("role") == "assistant" and p.get("phase") == "final_answer":
+                self.final = "\n".join(x["text"] for x in p.get("content", [])
+                                       if isinstance(x, dict) and isinstance(x.get("text"), str))
+        elif kind == "token_usage_record" and isinstance(p.get("turn_token_usage"), dict):
+            self.turn_tokens = p["turn_token_usage"]
+        elif kind == "event_msg":
+            if event == "item_completed" and isinstance(p.get("item"), dict):
+                self.item(p["item"])
+            elif event == "token_count":
+                self.usage(p)
+            elif event == "task_complete":
+                self.duration = p.get("duration_ms")
+                if isinstance(p.get("last_agent_message"), str):
+                    self.final = p["last_agent_message"]
+
+    def item(self, item):
+        if item.get("type") == "CommandExecution":
+            command = item.get("command")
+            if isinstance(command, list) and all(isinstance(x, str) for x in command):
+                command = shlex.join(command)
+            if isinstance(command, str):
+                self.commands.append(command)
+                code = item.get("exit_code")
+                if code not in (None, 0) or item.get("status") in ("failed", "declined"):
+                    self.failed.append(f"{command} (exit {code})" if code is not None else command)
+        elif item.get("type") == "FileChange" and item.get("status") == "completed":
+            changes = item.get("changes")
+            if isinstance(changes, dict):
+                self.files.update(changes)
+                self.files.update(c["move_path"] for c in changes.values()
+                                  if isinstance(c, dict) and isinstance(c.get("move_path"), str))
+
+    def usage(self, p):
+        info = p.get("info") or {}
+        last = info.get("last_token_usage") or {}
+        # Older rollouts have request counts only. Sum those within this turn.
+        for key, value in last.items():
+            if type(value) is int:
+                self.tokens[key] = self.tokens.get(key, 0) + value
+        window, size = info.get("model_context_window"), last.get("input_tokens")
+        if type(window) is int and window > 0 and type(size) is int:
+            self.context = max(self.context or 0, 100 * size / window)
+        rates = p.get("rate_limits") or {}
+        for name in ("primary", "secondary"):
+            used = (rates.get(name) or {}).get("used_percent")
+            if type(used) in (int, float) and math.isfinite(used):
+                self.limits = max(self.limits or 0, used)
+
+    def describe(self):
+        lines = []
+        if type(self.duration) in (int, float):
+            lines.append(f"turn {self.duration / 1000:.1f}s")
+        elif self.start is not None and self.last is not None:
+            lines.append(f"turn {self.last - self.start:.1f}s recorded (no completion recorded)")
+        lines += [f"tool calls {self.calls}", f"files changed by recorded patches {len(self.files)}",
+                  *sorted(self.files), f"commands failed {len(self.failed)}", *self.failed]
+        tokens = self.turn_tokens or self.tokens
+        labels = {"input_tokens": "in", "output_tokens": "out", "cached_input_tokens": "cache-read",
+                  "reasoning_output_tokens": "thinking", "total_tokens": "total"}
+        lines.append("tokens " + (", ".join(f"{label} {tokens[key]:,}" for key, label in labels.items()
+                                             if type(tokens.get(key)) is int) or "not recorded"))
+        lines.append("peak context window input " + (f"{self.context:.1f}%" if self.context is not None else "not recorded"))
+        lines.append("highest usage limit " + (f"{self.limits:g}%" if self.limits is not None else "not recorded"))
+        lines += ["last commands", *self.commands[-5:]] if self.commands else ["no commands recorded"]
+        lines += ["final message", self.final] if self.final else ["no final message recorded"]
+        lines += ["reasoning summaries", *self.reasoning] if self.reasoning else ["no reasoning text recorded"]
+        return lines
+
+
 class CapWatch:
     """Watch the usage windows of one worker call and say when the call must stop (T-766).
 

@@ -1165,6 +1165,24 @@ class TestReview(ServeFixture):
 
 
 class TestServeUnits(unittest.TestCase):
+    def test_codex_run_card_usage(self):
+        from ergon import config as C
+        from test_runner import USAGE_FACTS, USAGE_SESSION, write_usage_rollout
+
+        with tempfile.TemporaryDirectory() as folder:
+            runs = Path(folder).resolve()
+            where = runs / "worktree"
+            path = write_usage_rollout(runs, where)
+            run = dict(cli="codex", session=USAGE_SESSION, at="2026-12-20T13:46:34+00:00", seconds=342.2)
+            with mock.patch.object(C, "RUNS", runs, create=True):
+                card = S.run_card("round 1", run, where, {})
+                for fact in USAGE_FACTS:
+                    self.assertIn(S.esc(fact), card)
+                self.assertNotIn("<command>", card)
+                self.assertNotIn("<final>", card)
+                path.unlink()
+                self.assertIn("Codex session file missing or unreadable", S.run_card("round 1", run, where, {}))
+
     def test_held_elsewhere_marker_is_shown_and_escaped(self):
         from ergon import config as C, tasks as T
         t = {"id": "T-009", "tier": "hard", "title": "x", "status": "review", "tags": [],

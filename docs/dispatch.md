@@ -86,6 +86,13 @@ When the provider changes or the session no longer matches, dispatch starts a fr
 the saved task context. The history records the reason. Claude resumes still use Claude's
 transcript age and context limits.
 
+`ergon show T-NNN` and the task page show the recorded turn of each Codex worker run.
+The block gives the turn time, tool calls, files changed by recorded patches and failed commands.
+It shows turn tokens, peak input as a share of the context window, and the highest recorded usage limit share.
+It includes the last five commands, the full final message and any reasoning summaries in the session file.
+If the file holds no summary text, the block says "no reasoning text recorded".
+If the session file is missing or unreadable, the block says so.
+
 Dispatch retries Codex connection failures with bounded backoff. A usage-limit response parks
 the affected call until the reported reset or a fallback retry time. Calls on healthy providers
 can continue. A parked review keeps its assigned provider and model.

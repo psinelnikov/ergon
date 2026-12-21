@@ -1,4 +1,5 @@
 """Headless command and result contracts."""
+import hashlib
 import json
 import os
 import platform
@@ -22,6 +23,94 @@ from test_ergon import has_repro_sandbox  # noqa: E402
 
 CODEX_ACCEPTED = ("codex-cli 0.178.0", "codex-cli 0.178.1", "codex-cli 0.179.0", "codex-cli 1.0.0")
 CODEX_REFUSED = ("codex-cli 0.177.4", "codex-cli 0.178.0-alpha.5", "codex-cli", "")
+
+USAGE_SESSION = "01a293b3-e1c1-7ba2-a3c7-547024580662"
+USAGE_FACTS = ("turn 20.8s", "tool calls 4", "files changed by recorded patches 1", "src.py",
+               "commands failed 1", "exit 1", "tokens in 28,000, out 500, cache-read 10,000, thinking 100, total 28,500",
+               "peak context window input 6.0%", "highest usage limit 17%", "last commands", "echo <command>",
+               "final message", "Full <final> message\nRESULT: blocked", "reasoning summaries", "Checked the parser.")
+
+
+def write_usage_rollout(runs, where, *, reasoning=True):
+    """A fixture in the format of the saved T-810 rollout."""
+    key = hashlib.sha256(os.fsencode(where.resolve())).hexdigest()
+    path = runs / "codex-workers" / key / "sessions/2026/12/20" / f"rollout-test-{USAGE_SESSION}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    events = []
+
+    def add(kind, payload, time="13:46:11"):
+        events.append(dict(timestamp=f"2026-12-20T{time}Z", type=kind, payload=payload))
+
+    add("session_meta", {"id": USAGE_SESSION}, "13:46:10")
+    add("event_msg", {"type": "task_started", "turn_id": "first"}, "13:46:10")
+    for i in range(4):
+        add("response_item", {"type": "custom_tool_call", "name": "exec", "call_id": str(i)})
+    for command, code in ((["cat", "AGENTS.md"], 0), (["sh", "-c", "echo <command>"], 1)):
+        add("event_msg", {"type": "item_completed", "item": {"type": "CommandExecution", "command": command,
+                                                              "status": "completed", "exit_code": code}})
+    add("event_msg", {"type": "item_completed", "item": {"type": "FileChange", "status": "completed",
+                                                          "changes": {"src.py": {"type": "update"}}}})
+    usage = dict(input_tokens=28000, output_tokens=500, cached_input_tokens=10000,
+                 reasoning_output_tokens=100, total_tokens=28500)
+    add("token_usage_record", {"turn_token_usage": usage})
+    add("event_msg", {"type": "token_count", "info": {"model_context_window": 475000,
+                                                     "last_token_usage": {"input_tokens": 28500}},
+                      "rate_limits": {"primary": {"used_percent": 17}, "secondary": {"used_percent": 14}}})
+    add("future_event", {"type": "unknown"})
+    add("event_msg", {"type": "token_count", "info": {"model_context_window": 475000,
+                                                     "last_token_usage": {"input_tokens": 20000}},
+                      "rate_limits": {"primary": {"used_percent": 12}}})
+    add("response_item", {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Checked the parser."}]
+                          if reasoning else [], "encrypted_content": "ciphertext"})
+    add("response_item", {"type": "message", "role": "assistant", "phase": "final_answer",
+                          "content": [{"type": "output_text", "text": "Full <final> message\nRESULT: blocked"}]},
+        "13:46:31")
+    add("event_msg", {"type": "task_complete", "duration_ms": 20765}, "13:46:31")
+    path.write_text("".join(json.dumps(event) + "\n" for event in events))
+    return path
+
+
+class TestCodexRunUsage(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(config, "RUNS", self.root, create=True))
+        self.where = self.root / "worktree"
+        self.run_row = dict(session=USAGE_SESSION, at="2026-12-20T13:46:34+00:00", seconds=342.2)
+
+    def read(self):
+        return "\n".join(runner.codex_run_usage(self.where, self.run_row))
+
+    def test_missing_and_torn_rollout(self):
+        self.assertEqual(self.read(), "Codex session file missing or unreadable")
+        path = write_usage_rollout(self.root, self.where)
+        before = self.read()
+        with path.open("a") as f:
+            f.write('{"timestamp":')
+        self.assertEqual(self.read(), before)
+        for fact in USAGE_FACTS:
+            self.assertIn(fact, before)
+
+    def test_empty_reasoning(self):
+        write_usage_rollout(self.root, self.where, reasoning=False)
+        self.assertIn("no reasoning text recorded", self.read())
+        self.assertNotIn("ciphertext", self.read())
+
+    def test_resumed_turn_uses_its_own_events(self):
+        path = write_usage_rollout(self.root, self.where)
+        before = self.read()
+        with path.open("a") as f:
+            for time, kind, payload in (
+                    ("13:50:00", "event_msg", {"type": "task_started", "turn_id": "second"}),
+                    ("13:50:02", "event_msg", {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 7}}}),
+                    ("13:50:03", "event_msg", {"type": "task_complete", "duration_ms": 3000,
+                                               "last_agent_message": "Second answer"})):
+                f.write(json.dumps(dict(timestamp=f"2026-12-20T{time}Z", type=kind, payload=payload)) + "\n")
+        self.assertEqual(self.read(), before)
+        self.run_row.update(at="2026-12-20T13:50:04+00:00", seconds=5)
+        after = self.read()
+        for fact in ("turn 3.0s", "tool calls 0", "tokens in 7", "no reasoning text recorded", "Second answer"):
+            self.assertIn(fact, after)
+        self.assertNotIn("Full <final> message", after)
 
 
 def windows():
