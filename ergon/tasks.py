@@ -1976,7 +1976,7 @@ def close_command(tid, s):
     return f"ergon close {tid} --as {s['as']} --reason {shlex.quote(s['evidence'])}"
 
 
-def blocked_view(t, tasks, rows):
+def _blocked_view(t, tasks, rows):
     """What `ergon review`, the board and /t/T-NNN say about blocked task t (T-338), from the
     history `rows`: the newest `blocked` row and the `diagnosed` / `diagnose_failed` /
     `diagnosis_next` rows naming it (diagnose.py). Returns {diagnosis (None when there is none),
@@ -2041,6 +2041,28 @@ def blocked_view(t, tasks, rows):
     else:
         why = step.get("refused") or step.get("error") or "no step taken"
         out.update(step=f"waits for you ({why})", act=wait)
+    return out
+
+
+def blocked_view(t, tasks, rows):
+    out = _blocked_view(t, tasks, rows)
+    tid = t["id"]
+    if t.get("depends") and deps_done(t, tasks):
+        from . import diagnose as _diagnose
+        why = _diagnose.release_problem(t, tasks, rows)
+        if why:
+            if out["diagnosis"] is None:
+                out["diagnosis"] = out["pending"] + (f" (log {out['log']})" if out["log"] else "")
+            out["step"] = (f"{out['step']}; " if out["step"] else "") + f"release refused: {why}"
+            # Approval accepts a blocked task only when its own approval needs renewal.
+            apr = _gitops.approvals()
+            renewable = (apr.approval_problem(t) if apr else
+                         any(check(t, rows) for check in (_weakening.unapproved_touches,
+                             _weakening.unapproved_harden, _weakening.unapproved_suppress_ok)))
+            if (why.startswith(("its approval doesn't hold:", "its approval doesn't verify:",
+                                "its brief changed since it was approved"))
+                    and renewable and not choice_problem(t)):
+                out["act"] = f"ergon approve {tid}"
     return out
 
 

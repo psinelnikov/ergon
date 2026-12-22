@@ -48,14 +48,15 @@ Ergon refuses numeric dollar settings because their values have no direct mappin
 
 With the cap off, spent points never stop a call, and a Codex worker call has no share to stop at.
 Ergon still needs verified readings and one point of headroom in the provider's own windows.
-Calls to the same provider still run one at a time. Ergon still records each call, so a cap that you set later counts them.
+Calls to the same provider can overlap. Each call records the change in provider usage between its readings.
+Overlapping calls can count the same points more than once. A cap set later counts every recorded change.
 
 Ergon needs fresh verified readings of both windows and at least one point of headroom before a call.
 Claude reads its windows with a small haiku probe. Codex reads its account windows without a model turn.
 Missing readings, including those from API-key accounts, prevent calls. `limit_probe = false` prevents Claude calls.
 See the [Codex evidence](../tests/fixtures/codex/README.md#9-usage-limits-and-recovery).
 
-Each running call reserves all remaining points of its provider. Calls to the same provider wait for that reservation, including across dispatch processes in one checkout.
+With a percentage cap, each running call reserves all remaining points of its provider. Calls to the same provider wait for that reservation, including across dispatch processes in one checkout.
 Independent providers and local work can run side by side. Calls record observed changes in both windows.
 A missing or reset reading after a call charges the window conservatively. A reset time that moves by up to a minute counts as the same window.
 One exception: a call that starts an idle window pays what it used. The before-reading has 0 used and a reset within a minute of the read time plus the window's span. The reset then moves later by less than the span minus a minute.
@@ -191,6 +192,14 @@ human. [Isolation evidence](../tests/fixtures/codex/isolation.md)
   No step changes a task's tier, `touches:` or `accept:`. It refuses a task that isn't blocked, one parked by the usage limit or on a question, and a block already diagnosed. It writes nothing if any checkout or the worktree changed while it ran (its `git status`, HEAD, or a changed file's content).
 
   Dispatch runs it for you: with `diagnose = true` (the default), each scan diagnoses every blocked task whose newest block has no `diagnosed` row yet, the block a task of this run just hit or one from an earlier run, each in a `--jobs` slot (`diagnose T-NNN` in the output). It skips a usage-limit park, a question, and a block a second Ctrl-C left. A block is diagnosed once, across restarts too; a run that fails is tried again by the next dispatch, not the next scan. Its provider window consumption counts toward the rolling cap. A spent cap, a usage-limit pause or an API outage holds it until a scan that can run it (a diagnosis that couldn't reach the API isn't a failed one: the run sends it again once a probe answers). A retry it makes relaunches the task in the same run. With it on, a worker's `RESULT: blocked` files no human task (`pending  T-NNN` in the output): the diagnosis's replan files that, informed by the cause, and a fix or retry leaves nothing to clear. A red gate on the base still files its gate fix. `--dry-run` lists each as `would run  diagnose T-NNN`. `diagnose = false` turns it off, and a worker's `RESULT: blocked` files its human task as before.
+
+  Before each dispatch scan selects tasks, it releases blocked tasks whose dependencies are all done. At least one dependency must have become done after the newest block. The task's approval and brief must pass the retry checks. A usage-limit park, a question, an open close suggestion or a block with a `base_red` row prevents release. A dropped dependency also prevents release.
+
+  A release writes a `status` row and one Notes line naming the dependencies. The task can launch in the same run. Release leaves the retry count as it was. A refused release leaves the task blocked and writes nothing.
+
+  When all dependencies are done, `ergon review` shows a release refusal in the blocked task's `next:` line. The board and task page show it too. For an approval or brief refusal, `act:` suggests approval if `ergon approve` accepts the task. Otherwise, `act:` keeps its usual command.
+
+  In shared mode, local history must identify the current block on the state branch. A dependency's completion in another clone can count when its state commit descends from the block's commit. Older shared blocks with no recorded state parent need a human to release them.
 
   `ergon review` lists every blocked task that isn't asking or `limited` under BLOCKED, with its newest block's diagnosis, the step filed for it, and the command that acts on it (`act:`). The step is `fix T-NNN (proposed)` (act: `ergon approve T-NNN`), `fix T-NNN (ready)` (act: `ergon dispatch`), `retried at HH:MM`, `re-plan T-NNN (proposed)`, `close suggested as done: <evidence>` (act: the full `ergon close` command, with the evidence quoted for the shell), or `waits for you (<why>)` after a repeated block, a refused retry or no NEXT (act: `ergon show`, then `ergon set <ID> status=ready` or `ergon close`). A block with no diagnosis yet says `diagnosis pending` (`diagnose = false` when that's set in `.ergon.toml`, `diagnosis failed: <why>` after a failed run), keeps the run's log path, and its act is `ergon diagnose <ID>`. The board's BLOCKED group and `/t/T-NNN` show the same lines, escaped, with the filed task linked. The full text stays in the task's Notes (`ergon show`).
 

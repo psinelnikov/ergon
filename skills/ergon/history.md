@@ -152,7 +152,9 @@ commits are).
 - **`blocked`**: when the task went `blocked`, from dispatch or a failed `accept`. Fields beyond at
   / task / epic: `id` (a random hex that names this block, which `diagnose` matches by as
   `block_id`; an `at` can be shared by two blocks in one second), `reason`, `log`, `session`,
-  `asked` (the worker itself said blocked), `gate` (the layer, when a red gate blocked it)
+  `asked` (the worker itself said blocked), `gate` (the layer, when a red gate blocked it).
+  In shared mode, dispatch also records `state_parent`, the state branch tip before its block commit.
+  Release uses that field to match the local history row to the current block.
 - **`diagnosed`**: when `ergon diagnose` wrote a blocked task's diagnosis to its Notes. Fields
   beyond at / task / epic: `block` (the `at` of the `blocked` row it read), `block_id` (its `id`,
   when the row has one), `diagnosis`, `next` (`fix` / `retry` / `replan` / `close` /
@@ -180,10 +182,12 @@ commits are).
   it. Fields beyond at / task / epic: `status` (`done` or `dropped`, as the human closed it),
   `verdict` (what the run had reached: `done`, `review`, `blocked`, `asking` or `limited`),
   `reason`, `branch` (kept), `base`, `log`, `session`
-- **`status`**: when `set` changed a task's or epic's status: work moved by hand or by an
-  interactive agent, outside dispatch (dispatch and the human gates record their own events, never
-  this one). Fields beyond at / task / epic: `from`, `to`, `by` (git `user.name`), `agent` (true if
-  run in an agent shell, `CLAUDECODE` or `AI_AGENT` set; a hint, not proof)
+- **`status`**: when `set` changes a task's or epic's status. Fields beyond at / task / epic are
+  `from`, `to`, `by` (git `user.name`) and `agent` (true if `CLAUDECODE` or `AI_AGENT` is set).
+  The `agent` field is a hint that the move came from an agent shell.
+  A diagnosis's retry also records this row with `by: diagnose`. When a dispatch scan releases a
+  blocked task because its dependencies are done, it writes `from: blocked`, `to: ready` and
+  `by: dispatch`. The release has no `diagnosis_next` row and uses no retry.
 - **`window`**: when a dispatch run ended and both probes read the 5-hour window (`task` and `epic`
   are null). Fields beyond at / task / epic: `before`, `after` (utilization, 0..1), `resets_at`
   (epoch seconds), `cost` (the run's workers, reviewers and probes, USD), `same` (false if the

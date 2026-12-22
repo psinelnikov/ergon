@@ -268,6 +268,41 @@ class TestBudgetCap(DispatchProject):
                     self.fail("a spent percentage cap must refuse")
         self.assertNotIn("Infinity", self.hist.read_text())
 
+    def test_reserve_parallel_only_with_cap_off(self):
+        import threading
+        from unittest.mock import patch
+        from ergon import budget, config, runner
+
+        now = time.time()
+        wins = {name: {"used": 10, "reset": now + span} for name, span in budget.SPANS.items()}
+        with patch.object(config, "RUNS", self.hist.parent, create=True), patch.object(config, "BUDGET_ERROR", None), \
+                patch.object(config, "CFG", {"budget_cap": "off"}, create=True), \
+                patch.object(runner, "usage_windows", return_value=wins):
+            for cap, overlaps in ((config.CAP_OFF, True), (20, False)):
+                with self.subTest(cap=cap), patch.object(config, "BUDGET_CAP", cap):
+                    entered, release, started = threading.Event(), threading.Event(), threading.Event()
+                    errors = []
+
+                    def second():
+                        started.set()
+                        try:
+                            with budget.reserve("claude", None, 60):
+                                entered.set()
+                                release.wait(5)
+                        except Exception as exc:
+                            errors.append(exc)
+
+                    with budget.reserve("claude", None, 60):
+                        thread = threading.Thread(target=second)
+                        thread.start()
+                        self.assertTrue(started.wait(2))
+                        self.assertEqual(entered.wait(0.5), overlaps)
+                        release.set()
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive())
+                    self.assertFalse(errors)
+                    self.assertTrue(entered.is_set())
+
     def test_cap_off_dispatches_past_spent_points(self):
         self.tasks(1)
         self.cfg('budget_cap = "off"')
