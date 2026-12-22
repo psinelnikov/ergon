@@ -128,6 +128,35 @@ class TestRunner(unittest.TestCase):
         self.read_windows = runner.usage_windows
         self.enterContext(patch.object(runner, "usage_windows", return_value=windows()))
 
+    def test_helper_preserves_rolling_cap_refusal(self):
+        # A missing reset time does not change the reason for refusal.
+        for cli in ("claude", "codex"):
+            for reset in (None, 123456):
+                with self.subTest(cli=cli, reset=reset), \
+                        patch.object(budget_rules, "cap_state", return_value={"ok": False, "frees": reset}), \
+                        patch.object(budget_rules, "cap_line", return_value="rolling cap exhausted"), \
+                        patch.object(runner, "_helper") as model_call, \
+                        patch.object(runner, "resolve", return_value=runner.Route(cli, "test")):
+                    result = runner.helper("prompt", runner.Route(cli, "test"), 1, 30)
+                    self.assertIsInstance(result.refusal, budget_rules.CapExhausted)
+                    with self.assertRaises(grade.CapExhausted) as caught:
+                        grade.call("prompt", "test", 1)
+                    self.assertIsInstance(caught.exception, SystemExit)
+                    self.assertEqual(str(caught.exception),
+                                     f"ergon grade: {f'[{cli.capitalize()} limited {reset}] ' if reset else ''}"
+                                     "rolling cap exhausted; nothing written")
+                    self.assertEqual(caught.exception.__cause__.resets_at, reset)
+                    model_call.assert_not_called()
+
+    def test_missing_usage_is_not_rolling_cap_exhaustion(self):
+        with patch.object(runner, "usage_windows", return_value=None), \
+                patch.object(runner, "_helper") as model_call:
+            with self.assertRaises(SystemExit) as caught:
+                grade.call("prompt", "test", 1)
+            self.assertNotIsInstance(caught.exception, grade.CapExhausted)
+            self.assertIn("reports no verified usage window", str(caught.exception))
+            model_call.assert_not_called()
+
     def test_worker_effort_precedence_and_unfamiliar_models(self):
         for cli, model in (("claude", "claude-sonnet-5-5"), ("codex", "gpt-6.2-sol")):
             for task_level, tier_level, expected in (

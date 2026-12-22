@@ -1,5 +1,20 @@
 # Importing issues
 
+## Build a tagged map from project history
+
+Run `ergon seed` in the existing project. Read and edit the draft it writes.
+Copy the draft to the map path and set `concepts` in `.ergon.toml` to that path.
+Run `ergon check` and commit the map and configuration.
+
+Import past issues as described below. Run `ergon tag --budget-total PCT` until no tasks are stale.
+Replace `PCT` with a percentage, such as `2%`. Read `ergon stats --by component` and `ergon related T-NNN`.
+
+Once `concepts` is set, dispatch prep also tags stale tasks, including done tasks, within its own caps.
+To tag by hand first, leave `"tag"` out of `prep` in [configuration](configuration.md).
+
+`ergon related` lists files only from commits that cite a `T-NNN` task ID.
+Its `--co-change` option counts file pairs only from those commits. Older commits do not cite a task ID.
+
 ```bash
 ergon import gh#123 [--epic E-001] [--tier sonnet] [--touches a,b]   # this checkout's GitHub repo
 ergon import gh:acme/app#123                                          # another repo

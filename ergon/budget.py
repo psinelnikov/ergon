@@ -99,11 +99,15 @@ class Refused(Exception):
         self.resets_at = resets_at
 
 
+class CapExhausted(Refused):
+    """The rolling cap has less than one point left."""
+
+
 def verify(provider, snapshot, st):
     if not snapshot:
         raise Refused(f"{provider} reports no verified usage window")
     if not st["ok"]:
-        raise Refused(cap_line(st), st["frees"])
+        raise (Refused if st.get("error") else CapExhausted)(cap_line(st), st["frees"])
     for name, win in snapshot.items():
         if win["used"] > 99:
             raise Refused(f"{provider} has less than one point left in its {name} window", win["reset"])
@@ -170,7 +174,7 @@ def reserve(provider, budget, timeout, **snapshot_options):
         fcntl.flock(lock, fcntl.LOCK_EX)
         st = cap_state(provider, budget)
         if not st["ok"]:
-            raise Refused(cap_line(st), st["frees"])
+            raise (Refused if st.get("error") else CapExhausted)(cap_line(st), st["frees"])
         read_at = time.time()
         before = _runner.usage_windows(provider, timeout=timeout, **snapshot_options)
         verify(provider, before, st)

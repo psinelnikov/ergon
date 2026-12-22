@@ -538,6 +538,7 @@ class Result:
     killed: bool = False
     metadata: Optional[dict] = None
     fresh_because: Optional[str] = None
+    refusal: Optional[Exception] = None
 
 
 def _decode(out):
@@ -753,8 +754,9 @@ def agent(role, prompt, cwd, timeout, log, *, budget, route=None, **kwargs):
 
 def _cap_failure(provider, err):
     if err.resets_at:
-        return Result(failure=str(err), limited={"cli": provider, "text": str(err), "resets_at": err.resets_at})
-    return Result(failure=str(err), invalid=True)
+        return Result(failure=str(err), limited={"cli": provider, "text": str(err), "resets_at": err.resets_at},
+                      refusal=err)
+    return Result(failure=str(err), invalid=True, refusal=err)
 
 
 def _agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings, budget,

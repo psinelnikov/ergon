@@ -357,6 +357,10 @@ def loop_warning(who, failed, skipped):
     return "\n".join(lines) or None
 
 
+class CapExhausted(SystemExit):
+    """A helper call was refused by the rolling cap."""
+
+
 def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
     """Keep the result and cost fields that prep steps use."""
     tier = "easy" if who in ("intent", "restate") else "medium"
@@ -371,7 +375,10 @@ def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
         stop = ("killed" if result.killed else "offline" if result.offline
                 else f"limited {result.limited.get('resets_at') or 0}" if result.limited else None)
         status = f"[{route.cli.capitalize()} {stop}] " if stop else ""
-        raise SystemExit(f"ergon {who}: {status}{result.failure}{suffix}")
+        failure = f"ergon {who}: {status}{result.failure}{suffix}"
+        if isinstance(result.refusal, _budget.CapExhausted):
+            raise CapExhausted(failure) from result.refusal
+        raise SystemExit(failure)
     return {"result": result.text, "total_cost_usd": result.cost}
 
 
