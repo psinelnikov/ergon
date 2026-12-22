@@ -1084,7 +1084,7 @@ class TestReviewBlocked(Project):
         self.assertEqual(f.read_bytes(), before)
         self.assertEqual(path.read_bytes(), history_before)
         self.assertIn("release refused: its brief changed since it was approved", got)
-        self.assertIn("act: ergon set T-001 status=ready", got)
+        self.assertIn("act: ergon approve T-001", got)
 
     def test_release_refusal_added_touch(self):
         self.release_case(lambda s: s.replace("touches: []", "touches: [extra.py]"))

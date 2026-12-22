@@ -2056,7 +2056,9 @@ def blocked_view(t, tasks, rows):
             out["step"] = (f"{out['step']}; " if out["step"] else "") + f"release refused: {why}"
             # Approval accepts a blocked task only when its own approval needs renewal.
             apr = _gitops.approvals()
+            rec = _diagnose.approved_digest(t) if not apr else None
             renewable = (apr.approval_problem(t) if apr else
+                         (rec and rec[1] != brief_digest(t)) or
                          any(check(t, rows) for check in (_weakening.unapproved_touches,
                              _weakening.unapproved_harden, _weakening.unapproved_suppress_ok)))
             if (why.startswith(("its approval doesn't hold:", "its approval doesn't verify:",

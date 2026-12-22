@@ -856,6 +856,19 @@ class TestDependencyRelease(DispatchProject):
         self.assertEqual(self.f.read_text(), before)
         self.assertEqual([r for r in history(self.root) if r["task"] == "T-001"], rows)
 
+    def test_edited_brief_can_be_approved_and_released(self):
+        self.block()
+        end(self.task_file("T-002"), "done")
+        self.f.write_text(self.f.read_text().replace("## What\n", "## What\nChange the parser.\n", 1))
+        out = self.ergon("review").stdout
+        self.assertIn("ergon approve T-001", out)
+        out = self.ergon("approve", "T-001", env=dict(self.env, ERGON_ASK_STDIN="1"), inp="y\n").stdout
+        self.assertIn("its brief changed", out)
+        self.assertEqual(self.status("T-001"), "ready")
+        approved = [r for r in history(self.root) if r["task"] == "T-001" and r["event"] == "approved"]
+        from ergon import tasks
+        self.assertEqual(approved[-1]["digest"], tasks.brief_digest(tasks.parse(self.f)))
+
     def test_parks_close_suggestions_and_dropped_dependencies_hold_the_block(self):
         self.block()
         dep = self.task_file("T-002")
