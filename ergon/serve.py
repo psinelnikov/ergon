@@ -524,7 +524,8 @@ def live(tasks, rows):
             s = summary(session, worktree_of(trail, t["id"])) if session else None
             if s:
                 tokens = sum(s["tokens"].get(k, 0) for k in ("input", "output", "cache_read", "cache_write"))
-        last = cur[-1] if cur else (trail[-1] if trail else None)
+        steps = [r for r in (cur or trail) if r.get("event") != "window_call"]  # a call's window readings (T-820)
+        last = steps[-1] if steps else None
         out.append({"id": t["id"], "title": t.get("title", ""), "tier": t.get("tier", ""),
                     "epic": t.get("epic") or None, "since_ts": since, "round": rnd, "spent": round(spent, 4),
                     "tokens": tokens,

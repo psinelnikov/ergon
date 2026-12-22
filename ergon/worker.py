@@ -274,17 +274,6 @@ def prepare(t, epics):
     return base, wt, branch, pubs
 
 
-def worktree_state(wt, branch, pubs):
-    """Compare with launch, since a kept worktree can already have commits or dirty files.
-    A failed Git check cannot establish that nothing changed."""
-    try:
-        return [(_gitops.git("rev-parse", branch, cwd=tree),
-                 _gitops.git("status", "--porcelain", "--untracked-files=all", raw=True, cwd=tree))
-                for tree in [wt] + [pub for _, pub in pubs]]
-    except _gitops.GitError:
-        return None
-
-
 def run_worker(t, base, wt, branch, pubs, args, agents, settings, rnd=None, prompt=None, resume=None, veto=None, lines=None,
                after=None, premise=False, fresh_because=None, route=None):
     """Run one headless worker and record its worker_end. Returns (verdict, reason, run info);
@@ -317,11 +306,8 @@ def run_worker(t, base, wt, branch, pubs, args, agents, settings, rnd=None, prom
                             **_runner.effort_fields(route), base=base, branch=branch, worktree=wt,
                             companions=[c["name"] for c, _ in pubs], **extras)
 
-    before = worktree_state(wt, branch, pubs)
     verdict, why, info = _run_worker(t, wt, args, agents, settings, prompt, resume, rnd, fresh_prompt=fresh,
                                     route=route, on_launch=on_launch)
-    if verdict == "blocked" and info.get("asked"):
-        info["unchanged"] = before is not None and before == worktree_state(wt, branch, pubs)
     info["seconds"] = round(time.monotonic() - start, 1)
     metrics = {key: info[key] for key in ("model", "effort", "requested_effort", "effective_effort",
                                          "session", "cost", "fresh_because") if key in info}
@@ -529,18 +515,19 @@ def call_log(folder, tid, suffix, route):
 
 
 def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, logs=None, *, fresh_prompt=None,
-                route=None, on_launch=None):
+                route=None, on_launch=None, kind=None):
     # A fix round's log is <ID>-<time>-fix<N>.json: `stats` counts its cost, not another run.
     suffix = f"-fix{rnd}" if rnd and rnd > 1 else ("-" + t["tier"] if t.get("escalated") else "")
     logs = logs or _config.RUNS  # an epic's resolver logs apart (resolve_dir()), as breakdowns do
     logs.mkdir(parents=True, exist_ok=True)
     route = route or worker_route(t["tier"], agents)
     log = call_log(logs, t["id"], suffix, route)
-    result = _runner.agent("worker", prompt, wt, args.timeout * 60, log, agents=agents, name=f"task-{t['tier']}",
-                           permission=args.permission_mode, settings=settings, resume=resume,
-                           budget=_budget.call_budget(args),
-                           route=route, fresh_prompt=fresh_prompt,
-                           on_launch=on_launch)
+    with _budget.tag(kind or ("fix" if rnd and rnd > 1 else "worker"), t):
+        result = _runner.agent("worker", prompt, wt, args.timeout * 60, log, agents=agents, name=f"task-{t['tier']}",
+                               permission=args.permission_mode, settings=settings, resume=resume,
+                               budget=_budget.call_budget(args),
+                               route=route, fresh_prompt=fresh_prompt,
+                               on_launch=on_launch)
     info = {"log": log.relative_to(_config.HOME), **_runner.route_fields(route), **_runner.effort_fields(route),
             **(result.metadata or {})}
     if result.fresh_because:

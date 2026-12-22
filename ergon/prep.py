@@ -85,10 +85,11 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
             print(f"ergon prep: {s}", flush=True)
             try:
                 step_model = medium.model if medium.cli == route.cli == "claude" else route.model
-                if s == "tag":
-                    info = fns[s][1](step_model, call_budget, budget_total=cap)
-                else:
-                    info = fns[s][1](step_model, call_budget)
+                with _budget.tag("prep"):  # a batch for several tasks: its calls name no task
+                    if s == "tag":
+                        info = fns[s][1](step_model, call_budget, budget_total=cap)
+                    else:
+                        info = fns[s][1](step_model, call_budget)
             except SystemExit as err:  # a step's own refusal: a warning, the next step still runs
                 info = {"ran": [], "wrote": {}, "cost": 0, "warning": str(err)}
             out["steps"][s] = info

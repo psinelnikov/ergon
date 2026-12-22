@@ -180,7 +180,8 @@ class TestFoundArbitration(DispatchProject):
         self.assertIn("reused   T-002  (found by T-001 again: the same work as T-002 (ready))", out)
         self.assertEqual(sorted(p.name[:5] for p in (self.root / "tasks").rglob("T-*.md")), ["T-001", "T-002", "T-003"])
         reused = [r for r in history(self.root) if r["event"] == "found_reused"]
-        self.assertEqual([(r["task"], r["source"]) for r in reused], [("T-002", "T-001")] * 2)
+        # each dispatch runs the worker and its quit round (T-828): every run after the first files the line again
+        self.assertEqual([(r["task"], r["source"]) for r in reused], [("T-002", "T-001")] * 5)
         self.assertIn("found: Restore SIGHUP after the child exits — the same work as T-002 (ready), so not filed again",
                       self.task_file("T-001").read_text())
         # once T-002 is done, finding it again may be a regression: held proposed, never joined or approved
@@ -607,8 +608,11 @@ print("BASE", base, wt)
         stamp(self.task_file("T-001"))
         self.env["FAKE_RESULT"] = "RESULT: blocked — needs a hand"
         self.env["FAKE_WINDOW_STEP"] = "0.01"
-        dispatched = lambda: events(self.root, "T-001").count("dispatched")
-        p = self.watch("--budget-total", "3%")
+        # launches only: the quit round after the first block records a `dispatched` row of its own (T-828),
+        # and spends 1% of the budget, so 3 launches need 4%
+        dispatched = lambda: sum(1 for r in history(self.root) if r["task"] == "T-001"
+                                 and r["event"] == "dispatched" and not r.get("after"))
+        p = self.watch("--budget-total", "4%")
         for n in (1, 2):
             self.wait_status("T-001", "blocked", p)
             time.sleep(1.5)  # several scans: nobody touched it, so it isn't relaunched
@@ -1182,11 +1186,12 @@ print("BASE", base, wt)
 
     def test_escalate_retries_one_tier_up(self):
         blocked = "RESULT: blocked \u2014 too hard"
-        cases = [("easy", "--escalate", {"FAKE_RESULT_EASY": blocked}, "done", "medium", 2),
-                 ("easy", None, {"FAKE_RESULT_EASY": blocked}, "blocked", "easy", 1),
-                 ("hard", "--escalate", {"FAKE_RESULT_HARD": blocked}, "blocked", "hard", 1),
-                 ("easy", "--escalate", {"FAKE_DIRTY": "1"}, "blocked", "easy", 1)]
-        for tier, flag, env, want, want_tier, runs in cases:
+        # A worker's own block gets one quit round on its tier first (T-828), so its tier shows twice.
+        cases = [("easy", "--escalate", {"FAKE_RESULT_EASY": blocked}, "done", "medium", ["easy", "easy", "medium"]),
+                 ("easy", None, {"FAKE_RESULT_EASY": blocked}, "blocked", "easy", ["easy", "easy"]),
+                 ("hard", "--escalate", {"FAKE_RESULT_HARD": blocked}, "blocked", "hard", ["hard", "hard"]),
+                 ("easy", "--escalate", {"FAKE_DIRTY": "1"}, "blocked", "easy", ["easy"])]
+        for tier, flag, env, want, want_tier, tiers in cases:
             with self.subTest(tier=tier, flag=flag, env=env):
                 self.setUp()
                 self.ergon("new", "task", "Hard", "--tier", tier)
@@ -1196,11 +1201,10 @@ print("BASE", base, wt)
                 self.assertEqual(self.status("T-001"), want, out)
                 text = self.task_file("T-001").read_text()
                 self.assertIn(f"tier: {want_tier}", text)
-                self.assertEqual(len(list((self.root / "tasks" / "runs").glob("*.json"))), runs, out)
+                self.assertEqual(len(list((self.root / "tasks" / "runs").glob("*.json"))), len(tiers), out)
                 self.assertEqual("escalated easy\u2192medium: too hard" in text, want_tier == "medium")
                 rows = [r for r in history(self.root) if r["task"] == "T-001"]
-                self.assertEqual([r["tier"] for r in rows if r["event"] == "worker_end"],
-                                 ["easy", "medium"][:runs] if tier == "easy" else [tier])
+                self.assertEqual([r["tier"] for r in rows if r["event"] == "worker_end"], tiers)
                 esc = [r for r in rows if r["event"] == "escalated"]
                 self.assertEqual([(r["from"], r["to"], r["reason"]) for r in esc],
                                  [("easy", "medium", "too hard")] if want_tier == "medium" else [])
@@ -1733,9 +1737,35 @@ class TestQuitRound(DispatchProject):
         self.assertEqual(self.status("T-001"), "blocked", out)
         self.assertEqual([r.get("after") for r in self.rows("worker_end")], [None, "quit", "verify"])
 
-    def test_no_retry_for_excluded_blocks_or_changes(self):
-        for mode in ("block:re-plan: widen touches", "block:outside: trunk is red", "edit:dirty", "commit:work",
-                     "pubedit:dirty", "pubcommit:work"):
+    def test_quit_after_uncommitted_edit_lands_it(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text().replace("diagnose = false", "diagnose = true"))
+        diagnosis = Path(self.tmp.name) / "diagnosis"
+        out = self.run_it("edit:implementation incomplete|ok", FAKE_DIAGNOSE_SEEN=str(diagnosis))
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertTrue((self.root / "README.md").read_text().endswith("work\n"))
+        self.assertFalse(diagnosis.exists())
+        self.assertEqual([r.get("after") for r in self.rows("worker_end")], [None, "quit"])
+        prompt = [json.loads(l) for l in self.seen.read_text().splitlines()][1]["prompt"]
+        self.assertIn("Keep the work that is already there", prompt)
+        self.assertNotIn("without changing", prompt)
+
+    def test_quit_after_commit_or_companion_change(self):
+        for mode in ("commit:half done", "pubedit:half done", "pubcommit:half done"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                out = self.run_it(mode + "|ok")
+                self.assertEqual(self.status("T-001"), "done", out)
+                self.assertEqual([r.get("after") for r in self.rows("worker_end")], [None, "quit"])
+
+    def test_two_blocks_with_partial_changes_get_one_quit_round(self):
+        out = self.run_it("edit:first reason|commit:second reason|ok", "--until-done", "3")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual([r.get("after") for r in self.rows("worker_end")], [None, "quit"])
+        self.assertEqual(self.rows("blocked")[0]["reason"], "second reason")
+
+    def test_no_retry_for_excluded_blocks(self):
+        for mode in ("block:re-plan: widen touches", "block:outside: trunk is red", "edit:re-plan: widen touches"):
             with self.subTest(mode=mode):
                 self.setUp()
                 out = self.run_it(mode + "|ok", "--until-done", "2")
@@ -1863,10 +1893,10 @@ class TestUntilDone(DispatchProject):
         self.assertIn("worker ended without a RESULT line", self.notes())
         self.assertEqual(len(self.rows("worker_end")), 1)
 
-    def test_workers_own_block_after_a_commit_is_not_retried(self):
+    def test_workers_own_block_after_a_commit_gets_only_the_quit_round(self):
         out = self.run_it("ok", 2, FAKE_RESULT="RESULT: blocked \u2014 rotate the key")
         self.assertEqual(self.status("T-001"), "blocked", out)
-        self.assertEqual(len(self.rows("worker_end")), 1)
+        self.assertEqual([r.get("after") for r in self.rows("worker_end")], [None, "quit"])
 
     def test_budget_cap_stops_a_round(self):
         out = self.run_it("noresult|ok", 2, "--budget", "1%", FAKE_WINDOW_STEP="0.01")
@@ -2849,9 +2879,9 @@ class TestEpicConflict(DispatchProject):
         return [c for c in rows if "work on E-001" in c["prompt"]]
 
     def epic_rows(self):
-        """The epic's own rows since it was approved (no task's)."""
+        """The epic's own rows since it was approved (no task's), without its calls' window readings."""
         return [r for r in history(self.root) if r["epic"] == "E-001" and r["task"] is None
-                and r["event"] not in ("created", "approved", "status")]
+                and r["event"] not in ("created", "approved", "status", "window_call")]
 
     def test_finish_resolve_refuses_a_cap_for_the_configured_codex_worker(self):
         cfg = self.root / ".ergon.toml"
@@ -3847,14 +3877,15 @@ class TestDispatchDiagnose(DispatchProject):
     def test_a_retry_relaunches_in_the_run_and_the_same_block_again_gets_no_next_step(self):
         self.env["FAKE_DIAGNOSE"] = "DIAGNOSIS: the test db was down\nNEXT: retry — it is back up"
         out = self.ergon("dispatch").stdout
-        self.assertEqual([c["agent"] for c in self.lines(self.workers) if c["agent"] != "DIAGNOSE"], ["EASY", "EASY"], out)
+        # the first run, its quit round (T-828), then the retry: one quit round per task and dispatch
+        self.assertEqual([c["agent"] for c in self.lines(self.workers) if c["agent"] != "DIAGNOSE"], ["EASY"] * 3, out)
         self.assertEqual(len(self.lines(self.seen)), 2, out)  # each block once
         first, second = self.rows("diagnosis_next")
         self.assertEqual((first["step"], first.get("moved")), ("retry", True))
         self.assertEqual((second["step"], second["wanted"]), ("none", "retry"))
         self.assertEqual(self.status("T-001"), "blocked")
         # T-478: the retry is told the diagnosis from its `diagnosed` row, not from the note
-        first_run, retry = [c["prompt"] for c in self.lines(self.workers) if c["agent"] == "EASY"]
+        first_run, _, retry = [c["prompt"] for c in self.lines(self.workers) if c["agent"] == "EASY"]
         self.assertNotIn("An agent diagnosed", first_run)
         head = retry.partition("The task's Notes, context only")[0]
         self.assertIn("An agent diagnosed why the last attempt blocked: the test db was down\n"
@@ -3872,7 +3903,8 @@ class TestDispatchDiagnose(DispatchProject):
         fix = next(i for i, r in enumerate(rows) if r["task"] == "T-002" and r["event"] == "landed")
         release = next(i for i, r in enumerate(rows) if r["task"] == "T-001" and r["event"] == "status"
                        and r.get("from") == "blocked" and r.get("to") == "ready")
-        launches = [i for i, r in enumerate(rows) if r["task"] == "T-001" and r["event"] == "dispatched"]
+        launches = [i for i, r in enumerate(rows) if r["task"] == "T-001" and r["event"] == "dispatched"
+                    and not r.get("after")]  # not the quit round's row (T-828)
         self.assertLess(fix, release)
         self.assertLess(release, launches[-1])
         self.assertEqual(len(launches), 2)
@@ -4247,7 +4279,7 @@ class TestAsking(DispatchProject):
         self.assertEqual(events(self.root, "T-001"),
                          ["created", "dispatched", "worker_end", "question", "answered", "dispatched", "resumed",
                           "worker_end", "landed"])
-        rows = [r for r in history(self.root) if r["task"] == "T-001"]
+        rows = [r for r in history(self.root) if r["task"] == "T-001" and r["event"] != "window_call"]
         self.assertEqual(rows[2]["verdict"], "asking")
         self.assertTrue(rows[5]["answered"])
         self.assertEqual((rows[6]["session"], rows[6]["after"]), ("s-1", "answer"))

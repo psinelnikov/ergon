@@ -1040,7 +1040,8 @@ def check_incident(test, row, layer, reason):
 
 
 def events(root, tid):
-    return [r["event"] for r in history(root) if r["task"] == tid]
+    """tid's steps. A window_call row names its task too (T-820), but it holds one call's window readings."""
+    return [r["event"] for r in history(root) if r["task"] == tid and r["event"] != "window_call"]
 
 
 ARGV_LOG_CLAUDE = r"""#!PYTHON
