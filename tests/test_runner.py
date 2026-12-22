@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -1041,9 +1042,21 @@ def mock_text_cli(case):
     return proc
 
 
-def cli_results(reply):
+CODEX_FIXTURES = Path(__file__).parent / "fixtures/codex"
+# The models with a passing verdict: gpt-6.2-sol from T-750 and each "Pass" row from T-856.
+PROVEN_MODELS = ("gpt-6.2-sol", *re.findall(r"^\| `([^`]+)` \| Pass \|", (
+    CODEX_FIXTURES / "zero-tool-models.md").read_text(), re.M))
+
+
+def catalog_fixture(model):
+    """The T-750 or T-856 catalog that proved `model`."""
+    name = "zero-tool-catalog.json" if model == "gpt-6.2-sol" else f"zero-tool-catalog-{model}.json"
+    return CODEX_FIXTURES / name
+
+
+def cli_results(reply, version="codex-cli 0.179.0"):
     return [
-        subprocess.CompletedProcess([], 0, "codex-cli 0.178.0\n", ""),
+        subprocess.CompletedProcess([], 0, version + "\n", ""),
         subprocess.CompletedProcess([], 0, "", "Logged in using ChatGPT\n"),
         reply,
     ]
@@ -1064,7 +1077,7 @@ import sys
 
 args = sys.argv[1:]
 if args == ["--version"]:
-    print("codex-cli 0.178.0")
+    print("codex-cli 0.179.0")
 elif args == ["login", "status"]:
     print("Logged in using ChatGPT")
 elif args == ["app-server"]:
@@ -1083,13 +1096,20 @@ else:
     assert "mcp_servers={}" in args
     assert "shell_tool" in args and "web_search=\"disabled\"" in args
     assert args[-2:] == ["--", "-"]
-    reply = {"prompt": sys.stdin.read()}
+    model = args[args.index("-m") + 1]
+    catalog = next(arg.split("=", 1)[1] for arg in args if arg.startswith("model_catalog_json="))
+    entries = json.loads(Path(json.loads(catalog)).read_text())["models"]
+    assert [entry["slug"] for entry in entries] == [model]
+    reply = {"prompt": sys.stdin.read(), "model": model}
     print(json.dumps({"type": "item.completed",
                       "item": {"type": "agent_message", "text": json.dumps(reply)}}))
     print(json.dumps({"type": "turn.completed"}))
 """)
             binary.chmod(0o755)
-            tiers = {tier: {"cli": "codex", "model": codex.MODEL} for tier in ("easy", "medium")}
+            # No tier names a model, so each call uses the Codex default for its tier. T-856 proved
+            # both defaults, so arch runs on gpt-6.1-terra and intent on gpt-6-luna.
+            tiers = {tier: {"cli": "codex"} for tier in ("easy", "medium")}
+            easy, medium = runner.CODEX_DEFAULT_MODELS["easy"], runner.CODEX_DEFAULT_MODELS["medium"]
             with patch.dict(os.environ, {"PATH": folder}), patch.object(config, "TIER_SETTINGS", tiers), \
                     patch.object(config, "BUDGET_CAP", None), patch.object(codex.platform, "system", return_value="Darwin"), \
                     patch.object(codex.platform, "machine", return_value="arm64"), \
@@ -1098,16 +1118,18 @@ else:
                 for name in ("grade", "tag", "quiz", "restate", "mock", "arch", "learn", "narrow", "intent"):
                     with self.subTest(name=name):
                         reply = grade.call(name, None, None, name)
-                        self.assertEqual(json.loads(reply["result"]), {"prompt": name})
-                self.assertEqual(tasks._claude_json("question"), {"prompt": "question"})
+                        model = easy if name in ("intent", "restate") else medium
+                        self.assertEqual(json.loads(reply["result"]), {"prompt": name, "model": model})
+                self.assertEqual(tasks._claude_json("question"), {"prompt": "question", "model": easy})
                 with patch.object(config, "ITEMS", Path(folder), create=True), \
                         patch.object(config, "EPICS", Path(folder), create=True), \
                         patch.object(tasks, "load", return_value={"E-001": {}}), \
                         patch.object(gitops, "journal_dir", return_value=Path(folder)), \
                         patch.object(gitops, "journal_inputs", return_value="journal fixture"):
                     journal = gitops.journal_entry("E-001")
-                body = json.loads(journal.read_text())["body"]
-                self.assertIn("journal fixture", json.loads(body)["prompt"])
+                body = json.loads(json.loads(journal.read_text())["body"])
+                self.assertIn("journal fixture", body["prompt"])
+                self.assertEqual(body["model"], medium)
 
 
 class TestCodexText(unittest.TestCase):
@@ -1120,8 +1142,25 @@ class TestCodexText(unittest.TestCase):
         cap.start()
         self.addCleanup(cap.stop)
 
+    def test_proven_models_match_the_report_and_each_catalog_matches_its_fixture(self):
+        self.assertEqual(len(PROVEN_MODELS), 9)
+        self.assertEqual(sorted(codex.CATALOGS), sorted(PROVEN_MODELS))
+        for model, (minimum, digest, data) in codex.CATALOGS.items():
+            with self.subTest(model=model):
+                fixture = catalog_fixture(model).read_bytes()
+                self.assertEqual(data, fixture)
+                self.assertEqual(digest, hashlib.sha256(fixture).hexdigest())
+                self.assertEqual([entry["slug"] for entry in json.loads(data)["models"]], [model])
+                self.assertEqual(minimum, "codex-cli 0.178.0" if model == "gpt-6.2-sol" else "codex-cli 0.179.0")
+
     def test_signed_in_helper_uses_the_proven_launch_settings(self):
-        fixture = Path(__file__).parent / "fixtures/codex/zero-tool-catalog.json"
+        for model in PROVEN_MODELS:
+            with self.subTest(model=model):
+                self.check_launch_settings(model)
+
+    def check_launch_settings(self, model):
+        fixture = catalog_fixture(model)
+        route = runner.Route("codex", model)
 
         def launch(cmd, **options):
             if "exec" not in cmd:
@@ -1131,7 +1170,7 @@ class TestCodexText(unittest.TestCase):
             self.assertEqual(Path(catalog).read_bytes(), fixture.read_bytes())
             self.assertEqual(cmd[1:cmd.index("--disable")], [
                 "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
-                "--skip-git-repo-check", "-s", "read-only", "-C", str(options["cwd"]), "-m", "gpt-6.2-sol",
+                "--skip-git-repo-check", "-s", "read-only", "-C", str(options["cwd"]), "-m", model,
                 "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', "-c", "mcp_servers={}",
                 "-c", "tools.experimental_request_user_input={enabled=false}",
                 "-c", f"model_catalog_json={json.dumps(catalog)}",
@@ -1148,16 +1187,25 @@ class TestCodexText(unittest.TestCase):
             self.assertEqual(options["env"], {"HOME": "/fixture-home"})
             return reply
 
-        *checks, reply = cli_results(codex_completed("done"))
+        *checks, reply = cli_results(codex_completed(f"done by {model}"))
         self.proc.side_effect = launch
-        result = runner.helper("prompt", self.route, None, 45)
-        self.assertEqual(result.text, "done")
+        result = runner.helper("prompt", route, None, 45)
+        self.assertEqual(result.text, f"done by {model}")
         self.assertIsNone(result.session)
 
         checks[:] = cli_results(reply)[:2]
         with patch.dict(os.environ, dict.fromkeys(
                 ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "CODEX_BASE_URL"), "ignored")):
-            self.assertEqual(runner.helper("prompt", self.route, None, 45).text, "done")
+            self.assertEqual(runner.helper("prompt", route, None, 45).text, f"done by {model}")
+
+    def test_models_proven_on_a_later_cli_refuse_older_ones_before_exec(self):
+        for model in PROVEN_MODELS[1:]:
+            with self.subTest(model=model):
+                self.proc.reset_mock()
+                self.proc.side_effect = cli_results(codex_completed("done"), "codex-cli 0.178.0")
+                result = runner.helper("prompt", runner.Route("codex", model), None, 45)
+                self.assertIn(f"settings for {model} require codex-cli 0.179.0 or later", result.failure)
+                self.proc.assert_called_once()
 
     def test_unverified_host_refuses_before_cli(self):
         with patch.object(codex.platform, "machine", return_value="x86_64"):
@@ -1178,22 +1226,32 @@ class TestCodexText(unittest.TestCase):
                 if accepted:
                     self.assertEqual(result.text, "done")
                 else:
-                    self.assertIn("require codex-cli 0.178.0 or later", result.failure)
+                    self.assertIn("settings for gpt-6.2-sol require codex-cli 0.178.0 or later", result.failure)
                     self.proc.assert_called_once()
                 self.proc.side_effect = [version, cli_results(None)[1]]
                 self.assertEqual(codex.rate_limits("codex", {}), limits if accepted else None)
 
     def test_unverified_catalog_refuses_before_exec(self):
         self.proc.return_value = cli_results(None)[0]
-        with patch.object(codex, "CATALOG", b"changed"):
-            result = runner.helper("prompt", self.route, None, 45)
-        self.assertIn("catalog failed verification", result.failure)
-        self.proc.assert_called_once()
+        for model in PROVEN_MODELS:
+            minimum, digest, data = codex.CATALOGS[model]
+            # One changed byte, then a catalog that holds another proven model's entry.
+            for changed in (data.replace(b"[]", b"[ ]", 1), codex.CATALOGS[PROVEN_MODELS[model == "gpt-6.2-sol"]][2]):
+                with self.subTest(model=model, changed=changed[:40]), \
+                        patch.dict(codex.CATALOGS, {model: (minimum, digest, changed)}):
+                    self.assertNotEqual(changed, data)
+                    self.proc.reset_mock()
+                    result = runner.helper("prompt", runner.Route("codex", model), None, 45)
+                    self.assertIn("catalog failed verification", result.failure)
+                    self.proc.assert_called_once()
 
     def test_unverified_model_refuses_before_cli(self):
-        result = runner.helper("prompt", runner.Route("codex", "other"), None, 45)
-        self.assertIn("explicit model gpt-6.2-sol", result.failure)
-        self.proc.assert_not_called()
+        proven = ", ".join(sorted(PROVEN_MODELS))
+        for model in ("other", "gpt-6.2-sol-preview", "GPT-6-LUNA", None):
+            with self.subTest(model=model):
+                result = runner.helper("prompt", runner.Route("codex", model), None, 45)
+                self.assertIn(f"refuses the unproven model {model}; proven models: {proven}", result.failure)
+                self.proc.assert_not_called()
 
     def test_api_login_refuses_before_exec(self):
         self.proc.side_effect = [cli_results(None)[0], subprocess.CompletedProcess([], 0, "", "Logged in using API key")]
@@ -1242,13 +1300,16 @@ class TestCodexSnapshotReview(unittest.TestCase):
                                   route=self.route)
 
     def test_signed_in_cli_returns_a_snapshot_review(self):
-        self.route = runner.Route("codex", "gpt-6.2-sol")
         proc = mock_text_cli(self)
-        proc.side_effect = cli_results(codex_completed("REVIEW: pass"))
-        with patch.object(review._gitops, "git", return_value="test diff"):
-            self.assertIsNone(self.check_review()[0])
-        self.assertIn("test diff", proc.call_args.kwargs["input"])
-        self.assertNotIn("OPENAI_API_KEY", proc.call_args.kwargs["env"])
+        for model in PROVEN_MODELS:
+            with self.subTest(model=model), patch.object(review._gitops, "git", return_value="test diff"):
+                self.route = runner.Route("codex", model)
+                proc.side_effect = cli_results(codex_completed("REVIEW: pass"))
+                self.assertIsNone(self.check_review()[0])
+                cmd = proc.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("-m") + 1], model)
+                self.assertIn("test diff", proc.call_args.kwargs["input"])
+                self.assertNotIn("OPENAI_API_KEY", proc.call_args.kwargs["env"])
 
     def test_cli_interruptions_keep_the_assigned_review_route(self):
         self.route = runner.Route("codex", "gpt-6.2-sol")

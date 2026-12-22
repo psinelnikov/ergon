@@ -18,8 +18,8 @@ cli = "codex"
 model = "gpt-6.2-sol"
 ```
 
-A Codex worker with no `model` uses its tier's default model. Snapshot reviewers and text-only
-helpers require an explicit `model = "gpt-6.2-sol"` and Codex CLI 0.178.0 or later on macOS arm64.
+A Codex worker, snapshot reviewer or text-only helper with no `model` uses its tier's default model.
+Snapshot reviewers and text-only helpers run only a [proven zero-tool model](#proven-zero-tool-models) on macOS arm64.
 
 Sign in once with `codex login` in the Codex home your account uses.
 Before each launch, dispatch links only `auth.json` into the isolated home.
@@ -33,6 +33,38 @@ The `auth.json` target must also stay outside the project.
 Dispatch refuses the launch when the login is missing or is not a ChatGPT login.
 Ergon removes API keys from the launch environment.
 [Zero-tool launch evidence](../tests/fixtures/codex/zero-tool-live.md)
+
+### Proven zero-tool models
+
+A snapshot review or text-only helper launches only a model that passed the zero-tool probe.
+Each call gets a catalog that holds only the entry for its model.
+Ergon checks the exact bytes of that catalog before the launch.
+It refuses any other model before a CLI process starts, and the message lists the proven models.
+
+| Model | Oldest Codex CLI | Evidence |
+| --- | --- | --- |
+| `gpt-6.2-sol` | 0.178.0 | [T-750](../tests/fixtures/codex/zero-tool-live.md) |
+| `gpt-6-luna` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
+| `gpt-6.1-terra` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
+| `gpt-6.3-astra` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
+| `gpt-6.2-astra` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
+| `gpt-6.1-sol` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
+| `gpt-6-astra` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
+| `gpt-6-sol` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
+| `gpt-5.6-luna` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
+
+To add a model, follow these steps:
+
+1. Build a catalog that holds only the model's entry, as `zero-tool-models.md` describes.
+2. Run the probe from `zero-tool-live.md` with that catalog.
+3. Pass only if the outgoing request has no `tools` field and no `additional_tools` item.
+4. Save the catalog as `tests/fixtures/codex/zero-tool-catalog-<model>.json`.
+5. Add a `Pass` row for the model to the verdict table in `zero-tool-models.md`.
+6. Add the model to `CATALOGS` in `ergon/codex.py` with the oldest CLI it passed on.
+7. Copy the fixture's exact bytes and its SHA-256 into the entry.
+
+The tests compare each entry with its fixture byte for byte.
+They also check that `CATALOGS` names exactly the models with a passing verdict.
 
 ### Spending caps
 

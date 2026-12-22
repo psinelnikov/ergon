@@ -12,88 +12,6 @@ from pathlib import Path
 
 # The oldest CLI that ergon accepts. Every later version is accepted too.
 VERSION = "codex-cli 0.178.0"
-MODEL = "gpt-6.2-sol"
-CATALOG_HASH = "7fe44713b6fa9bca2d24493559aedb71e17541268b8e4525342be0b3f31d5e7c"
-# Keep the exact bytes from tests/fixtures/codex/zero-tool-catalog.json in the installed module.
-CATALOG = b'''{
-  "models": [
-    {
-      "slug": "gpt-6.2-sol",
-      "display_name": "GPT-6.2-Sol",
-      "description": "Fast, go-to model for coding and everyday work.",
-      "default_reasoning_level": "low",
-      "supported_reasoning_levels": [
-        {
-          "effort": "low",
-          "description": "Fast responses with lighter reasoning"
-        },
-        {
-          "effort": "medium",
-          "description": "Balances speed and reasoning depth for everyday tasks"
-        },
-        {
-          "effort": "high",
-          "description": "Greater reasoning depth for complex problems"
-        },
-        {
-          "effort": "xhigh",
-          "description": "Extra high reasoning depth for complex problems"
-        },
-        {
-          "effort": "max",
-          "description": "Maximum reasoning depth for the hardest problems"
-        },
-        {
-          "effort": "ultra",
-          "description": "Maximum reasoning with automatic task delegation"
-        }
-      ],
-      "shell_type": "disabled",
-      "visibility": "list",
-      "supported_in_api": true,
-      "priority": 2,
-      "additional_speed_tiers": [
-        "fast"
-      ],
-      "service_tiers": [
-        {
-          "id": "priority",
-          "name": "Fast",
-          "description": "2x speed, increased usage"
-        }
-      ],
-      "availability_nux": null,
-      "upgrade": null,
-      "include_skills_usage_instructions": false,
-      "include_plugin_usage_instructions": false,
-      "include_apps_usage_instructions": false,
-      "default_reasoning_summary": "none",
-      "support_verbosity": true,
-      "default_verbosity": "low",
-      "truncation_policy": {
-        "mode": "tokens",
-        "limit": 10000
-      },
-      "supports_image_detail_original": true,
-      "context_window": 500000,
-      "max_context_window": 872000,
-      "comp_hash": "3000",
-      "effective_context_window_percent": 95,
-      "experimental_supported_tools": [],
-      "input_modalities": [
-        "text"
-      ],
-      "supports_search_tool": false,
-      "supports_experimental_context": false,
-      "use_responses_lite": true,
-      "supports_reasoning_effort_updates": true,
-      "node_repl_auto_review_required": true,
-      "node_repl_disabled": false,
-      "base_instructions": "You are a text-only assistant."
-    }
-  ]
-}
-'''
 DISABLED_FEATURES = (
     "shell_tool", "unified_exec", "hooks", "apps", "plugins", "remote_plugin",
     "multi_agent", "multi_agent_v2", "default_mode_request_user_input", "send_async_message",
@@ -180,11 +98,16 @@ def rate_limits(binary=None, env=None):
 
 
 def text(prompt, model, timeout):
-    """Run a single text-only turn with the settings verified in T-750."""
+    """Run a single text-only turn with the settings verified in T-750 and T-856.
+
+    Only a model in CATALOGS launches, and it launches as `-m model` with only its own catalog.
+    """
     from . import runner  # it imports this module
 
-    if model != MODEL:
-        raise TextError(f"the zero-tool Codex CLI requires the explicit model {MODEL}")
+    if model not in CATALOGS:
+        raise TextError(f"the zero-tool Codex CLI refuses the unproven model {model}; "
+                        f"proven models: {', '.join(sorted(CATALOGS))}")
+    minimum, digest, data = CATALOGS[model]
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise TextError("the zero-tool Codex CLI is verified only on macOS arm64")
     binary = shutil.which("codex")
@@ -199,11 +122,11 @@ def text(prompt, model, timeout):
             work.mkdir()
             options = dict(cwd=work, env=env, capture_output=True, encoding="utf-8")
             version = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL, timeout=5, **options)
-            if version.returncode or not meets_minimum(version.stdout, VERSION):
-                raise TextError(f"the zero-tool settings require {VERSION} or later")
+            if version.returncode or not meets_minimum(version.stdout, minimum):
+                raise TextError(f"the zero-tool settings for {model} require {minimum} or later")
             catalog = Path(tmp, "models.json")
-            catalog.write_bytes(CATALOG)
-            if hashlib.sha256(catalog.read_bytes()).hexdigest() != CATALOG_HASH:
+            catalog.write_bytes(data)
+            if hashlib.sha256(catalog.read_bytes()).hexdigest() != digest:
                 raise TextError("the zero-tool model catalog failed verification")
             login = subprocess.run([binary, "login", "status"], stdin=subprocess.DEVNULL, timeout=5, **options)
             if login.returncode or (login.stdout + login.stderr).strip() != "Logged in using ChatGPT":
@@ -220,3 +143,728 @@ def text(prompt, model, timeout):
         raise TextError("the Codex CLI call timed out") from None
     except (OSError, ValueError, TypeError, KeyError):
         raise TextError("could not verify the Codex CLI launch or reply") from None
+
+
+# The models with a passing zero-tool verdict. Each maps to the oldest CLI it passed on, and to
+# the SHA-256 and exact bytes of its own catalog. A catalog holds only the entry for its model.
+# T-750 proved gpt-6.2-sol on 0.178.0. T-856 proved the others on 0.179.0, as
+# tests/fixtures/codex/zero-tool-models.md records. Keep each catalog's bytes equal to the
+# fixture named above it. To add a model, prove it the same way, then add its fixture and entry.
+CATALOGS = {
+    # zero-tool-catalog.json
+    "gpt-6.2-sol": ("codex-cli 0.178.0", "7fe44713b6fa9bca2d24493559aedb71e17541268b8e4525342be0b3f31d5e7c", b'''{
+  "models": [
+    {
+      "slug": "gpt-6.2-sol",
+      "display_name": "GPT-6.2-Sol",
+      "description": "Fast, go-to model for coding and everyday work.",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        },
+        {
+          "effort": "ultra",
+          "description": "Maximum reasoning with automatic task delegation"
+        }
+      ],
+      "shell_type": "disabled",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 2,
+      "additional_speed_tiers": [
+        "fast"
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "2x speed, increased usage"
+        }
+      ],
+      "availability_nux": null,
+      "upgrade": null,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_usage_instructions": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "supports_image_detail_original": true,
+      "context_window": 500000,
+      "max_context_window": 872000,
+      "comp_hash": "3000",
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_search_tool": false,
+      "supports_experimental_context": false,
+      "use_responses_lite": true,
+      "supports_reasoning_effort_updates": true,
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "base_instructions": "You are a text-only assistant."
+    }
+  ]
+}
+'''),
+    # zero-tool-catalog-gpt-6-luna.json
+    "gpt-6-luna": ("codex-cli 0.179.0", "df23aee58e260eeeb3c44df50cb22b07766844735cb100d8344fd2706d41e7c9", b'''{
+  "models": [
+    {
+      "slug": "gpt-6-luna",
+      "display_name": "GPT-6-Luna",
+      "description": "Fast and affordable model for easier tasks.",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        }
+      ],
+      "shell_type": "disabled",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 9,
+      "additional_speed_tiers": [
+        "fast"
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "1.5x speed"
+        }
+      ],
+      "availability_nux": null,
+      "upgrade": null,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_usage_instructions": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "supports_image_detail_original": true,
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "comp_hash": "3000",
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_search_tool": false,
+      "supports_experimental_context": false,
+      "use_responses_lite": true,
+      "supports_reasoning_effort_updates": true,
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "base_instructions": "You are a text-only assistant."
+    }
+  ]
+}
+'''),
+    # zero-tool-catalog-gpt-6.1-terra.json
+    "gpt-6.1-terra": ("codex-cli 0.179.0", "0a5dc29472308857343f8e4656806d95400d5523bf5cdcad09327821718f1866", b'''{
+  "models": [
+    {
+      "slug": "gpt-6.1-terra",
+      "display_name": "GPT-6.1 Terra",
+      "description": "Efficient model that excels at visual understanding and computer use.",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        },
+        {
+          "effort": "ultra",
+          "description": "Maximum reasoning with automatic task delegation"
+        }
+      ],
+      "shell_type": "disabled",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 5,
+      "additional_speed_tiers": [
+        "fast"
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "1.5x speed"
+        }
+      ],
+      "availability_nux": null,
+      "upgrade": null,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_usage_instructions": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "supports_image_detail_original": true,
+      "context_window": 500000,
+      "max_context_window": 872000,
+      "comp_hash": "3000",
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_search_tool": false,
+      "supports_experimental_context": false,
+      "use_responses_lite": true,
+      "supports_reasoning_effort_updates": true,
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "base_instructions": "You are a text-only assistant."
+    }
+  ]
+}
+'''),
+    # zero-tool-catalog-gpt-6.3-astra.json
+    "gpt-6.3-astra": ("codex-cli 0.179.0", "f25c49c5b967cf64cc1c8e611e7f56f5147f0c20d2bbd9d2d180946fe0876eee", b'''{
+  "models": [
+    {
+      "slug": "gpt-6.3-astra",
+      "display_name": "GPT-6.3-Astra",
+      "description": "Our most capable and intuitive model.",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        },
+        {
+          "effort": "ultra",
+          "description": "Maximum reasoning with automatic task delegation"
+        },
+        {
+          "effort": "persistent",
+          "description": "Keep working on long-running tasks"
+        }
+      ],
+      "shell_type": "disabled",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 1,
+      "additional_speed_tiers": [
+        "fast"
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "2x speed, increased usage"
+        }
+      ],
+      "availability_nux": null,
+      "upgrade": null,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_usage_instructions": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "supports_image_detail_original": true,
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "comp_hash": "3000",
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_search_tool": false,
+      "supports_experimental_context": false,
+      "use_responses_lite": true,
+      "supports_reasoning_effort_updates": true,
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "base_instructions": "You are a text-only assistant."
+    }
+  ]
+}
+'''),
+    # zero-tool-catalog-gpt-6.2-astra.json
+    "gpt-6.2-astra": ("codex-cli 0.179.0", "51514ff94d7c23066fba850370d8e4cafed56b25c7b1895747c1cd34e5cea184", b'''{
+  "models": [
+    {
+      "slug": "gpt-6.2-astra",
+      "display_name": "GPT-6.2-Astra",
+      "description": "Previous generation model for complex coding and professional work.",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        },
+        {
+          "effort": "ultra",
+          "description": "Maximum reasoning with automatic task delegation"
+        }
+      ],
+      "shell_type": "disabled",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 2,
+      "additional_speed_tiers": [
+        "fast"
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "2x speed, increased usage"
+        }
+      ],
+      "availability_nux": null,
+      "upgrade": null,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_usage_instructions": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "supports_image_detail_original": true,
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "comp_hash": "3000",
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_search_tool": false,
+      "supports_experimental_context": false,
+      "use_responses_lite": true,
+      "supports_reasoning_effort_updates": true,
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "base_instructions": "You are a text-only assistant."
+    }
+  ]
+}
+'''),
+    # zero-tool-catalog-gpt-6.1-sol.json
+    "gpt-6.1-sol": ("codex-cli 0.179.0", "4eb5d59eedf439a8675bff8df4b27e1bff4d648584ac5919d8340c05df972dc7", b'''{
+  "models": [
+    {
+      "slug": "gpt-6.1-sol",
+      "display_name": "GPT-6.1-Sol",
+      "description": "Previous generation model for coding and everyday work.",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        },
+        {
+          "effort": "ultra",
+          "description": "Maximum reasoning with automatic task delegation"
+        }
+      ],
+      "shell_type": "disabled",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 6,
+      "additional_speed_tiers": [
+        "fast"
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "2x speed, increased usage"
+        }
+      ],
+      "availability_nux": null,
+      "upgrade": null,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_usage_instructions": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "supports_image_detail_original": true,
+      "context_window": 500000,
+      "max_context_window": 872000,
+      "comp_hash": "3000",
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_search_tool": false,
+      "supports_experimental_context": false,
+      "use_responses_lite": true,
+      "supports_reasoning_effort_updates": true,
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "base_instructions": "You are a text-only assistant."
+    }
+  ]
+}
+'''),
+    # zero-tool-catalog-gpt-6-astra.json
+    "gpt-6-astra": ("codex-cli 0.179.0", "67ff0be71b9509898ac038f1c6d62a545f6215bb6359048fe6a4b54cd2521712", b'''{
+  "models": [
+    {
+      "slug": "gpt-6-astra",
+      "display_name": "GPT-6-Astra",
+      "description": "Previous generation model for complex coding and professional work.",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        },
+        {
+          "effort": "ultra",
+          "description": "Maximum reasoning with automatic task delegation"
+        }
+      ],
+      "shell_type": "disabled",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 7,
+      "additional_speed_tiers": [
+        "fast"
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "2x speed, increased usage"
+        }
+      ],
+      "availability_nux": null,
+      "upgrade": null,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_usage_instructions": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "supports_image_detail_original": true,
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "comp_hash": "3000",
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_search_tool": false,
+      "supports_experimental_context": false,
+      "use_responses_lite": true,
+      "supports_reasoning_effort_updates": true,
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "base_instructions": "You are a text-only assistant."
+    }
+  ]
+}
+'''),
+    # zero-tool-catalog-gpt-6-sol.json
+    "gpt-6-sol": ("codex-cli 0.179.0", "c4a0827649116e1723ebdf7728f110d91ea1a72d274f5660be540587eef6cde8", b'''{
+  "models": [
+    {
+      "slug": "gpt-6-sol",
+      "display_name": "GPT-6-Sol",
+      "description": "Legacy model for coding and everyday work.",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        },
+        {
+          "effort": "ultra",
+          "description": "Maximum reasoning with automatic task delegation"
+        }
+      ],
+      "shell_type": "disabled",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 8,
+      "additional_speed_tiers": [
+        "fast"
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "1.5x speed"
+        }
+      ],
+      "availability_nux": null,
+      "upgrade": null,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_usage_instructions": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "supports_image_detail_original": true,
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "comp_hash": "3000",
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_search_tool": false,
+      "supports_experimental_context": false,
+      "use_responses_lite": true,
+      "supports_reasoning_effort_updates": true,
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "base_instructions": "You are a text-only assistant."
+    }
+  ]
+}
+'''),
+    # zero-tool-catalog-gpt-5.6-luna.json
+    "gpt-5.6-luna": ("codex-cli 0.179.0", "9dede1b0233271a9b6b6ab34a7dceabdcd3460ed94851b520cb25c7dc68b3929", b'''{
+  "models": [
+    {
+      "slug": "gpt-5.6-luna",
+      "display_name": "GPT-5.6-Luna",
+      "description": "Legacy fast model for simpler tasks.",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        }
+      ],
+      "shell_type": "disabled",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 12,
+      "additional_speed_tiers": [
+        "fast"
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "1.5x speed, increased usage"
+        }
+      ],
+      "availability_nux": null,
+      "upgrade": null,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_usage_instructions": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "supports_image_detail_original": true,
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "comp_hash": "3000",
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_search_tool": false,
+      "supports_experimental_context": false,
+      "use_responses_lite": true,
+      "supports_reasoning_effort_updates": false,
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "base_instructions": "You are a text-only assistant."
+    }
+  ]
+}
+'''),
+}

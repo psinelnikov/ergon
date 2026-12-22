@@ -8,7 +8,7 @@ to personal Codex sessions. Dispatch checks the saved thread before a resume and
 why it starts fresh. Connection failures and usage limits pause the affected provider.
 
 Codex workers require Codex CLI 0.178.0 or later on macOS arm64. Codex snapshot reviews and text-only helpers
-also require a ChatGPT login and an explicit `gpt-6.2-sol` model.
+also require a ChatGPT login and a [proven zero-tool model](dispatch.md#proven-zero-tool-models).
 Dispatch links only `auth.json` into each isolated worker or helper home.
 Worker shells cannot read the linked sign-in data or the original Codex home.
 Dispatch refuses capped Codex calls, including watch and

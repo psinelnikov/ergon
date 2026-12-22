@@ -19,9 +19,12 @@ class TestGradeUnits(unittest.TestCase):
         from types import SimpleNamespace
         from ergon import config, grade, runner
 
-        for cli, configured, expected in (("codex", "gpt-6-luna", "gpt-6.2-sol"),
+        # T-856 proved gpt-6-luna for zero-tool calls, so intent keeps the configured easy model.
+        for cli, configured, expected in (("codex", "gpt-6-luna", "gpt-6-luna"),
+                                           ("codex", "gpt-6.3-astra", "gpt-6.3-astra"),
+                                           ("codex", None, "gpt-6-luna"),
                                            ("claude", "haiku-custom", "haiku-custom")):
-            with self.subTest(cli=cli), \
+            with self.subTest(cli=cli, configured=configured), \
                     patch.object(config, "TIER_SETTINGS", {"easy": {"cli": cli, "model": configured}}), \
                     patch.object(runner, "helper", return_value=SimpleNamespace(
                         failure=None, text="ok", cost=0)) as helper:
