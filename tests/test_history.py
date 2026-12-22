@@ -93,7 +93,7 @@ class TestHistory(DispatchProject):
         # stats still reads the run files, and doesn't take history.jsonl for one.
         stats = self.ergon("stats").stdout
         rows_by_tier = {l.split()[0]: l.split() for l in stats.splitlines()
-                        if l.split()[:1] in (["medium"], ["hard"], ["easy"])}
+                        if l.startswith(("medium ", "hard ", "easy "))}
         self.assertEqual(rows_by_tier["easy"][:4], ["easy", "1", "1", "0"])
         self.assertNotRegex(" ".join(rows_by_tier["easy"]), r"\$\d")  # no cost column (T-821)
         self.assertIn("\n  easy    5h <1%, 7d <1%  (per run 5h <1%, 7d <1%)\n", stats)  # the run and its review
