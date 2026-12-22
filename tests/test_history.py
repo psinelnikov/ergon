@@ -34,8 +34,10 @@ class TestHistory(DispatchProject):
 
         self.assertEqual(events(self.root, "T-001"),
                          ["created", "approved", "ordered", "dispatched", "worker_end", "verify", "landed"])
+        # the fake worker commits, then blocks, so it gets the quit round first (T-828)
         self.assertEqual(events(self.root, "T-002"),
-                         ["created", "approved", "ordered", "dispatched", "worker_end", "blocked"])
+                         ["created", "approved", "ordered", "dispatched", "worker_end", "dispatched", "worker_end",
+                          "blocked"])
         # T-003 lands on main before E-001 finishes into it, or after, merging main in first (T-196)
         self.assertIn(events(self.root, "T-003"),
                       [["created", "approved", "ordered", "dispatched", "worker_end", "verify", "review", "landed"],
