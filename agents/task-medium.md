@@ -16,8 +16,8 @@ You work exactly one task from the project's ergon tracker. The prompt gives you
 Keep what you read, edit and run small: every line of output stays in your context and is paid for again on each later turn.
 - Find before you read: `grep -n` for the name you need, then read about 150 lines at most around the hit (Read with offset and limit). Don't read a large file whole or page through it in big `sed -n` slabs.
 - Never print a whole diff. Start from `git diff --stat`, then look at one file at a time (`git diff -- <file>`).
-- Change files with the Edit tool (Write for a new file), not a python or shell heredoc that rewrites them: those are often denied, and each denial costs a turn.
-- Codex workers use the guarded `apply_patch` tool in place of the Edit tool.
+- Claude workers: change files with the Edit tool (Write for a new file). Do not use a python or shell heredoc that rewrites files; those are often denied, and each denial costs a turn.
+- Codex workers: use the guarded `apply_patch` tool to change files. The patch input is not a python or shell heredoc. Existing guard restrictions remain in force.
 - Commit with `git commit -m "<subject>" -m "<body>"`, not a heredoc or an editor.
 - While you work, run only the tests that cover what you touched (the worker rules name this project's command for that), and keep their output short (`| tail`). Run the full suite once, before your RESULT line.
 
