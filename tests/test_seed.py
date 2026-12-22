@@ -178,7 +178,7 @@ class TestSeedCLI(test_ergon.Project):
 import json, os, sys
 with open(os.environ['SEED_CALLS'], 'a') as f:
     f.write(sys.stdin.read() + "\\nCALL END\\n")
-print(json.dumps({'type': 'result', 'is_error': False, 'total_cost_usd': 0.02, 'result': os.environ['SEED_REPLY']}))
+print(json.dumps({'type': 'result', 'is_error': False, 'total_cost_usd': 0.02, 'result': os.environ.get('TAG_REPLY', os.environ.get('SEED_REPLY', ''))}))
 '''.replace('#!PYTHON', f'#!{sys.executable}')
         claude = bindir / 'claude'
         claude.write_text(test_ergon.fake_claude(script))
@@ -205,6 +205,45 @@ print(json.dumps({'type': 'result', 'is_error': False, 'total_cost_usd': 0.02, '
         self.assertEqual((self.root / '.ergon.toml').read_bytes(), before)
         self.assertFalse((self.root / 'concepts.toml').exists())
         self.assertIn('Uncovered', result.stdout)
+
+    def test_history_to_tagged_map(self):
+        import json
+        import os
+        import shutil
+        import time
+        from ergon import budget, concepts, runner
+        from test_concepts import configure, set_field
+
+        for number in range(1, 4):
+            self.ergon('new', 'task', f'Core change {number}', '--tier', 'sonnet')
+            path = self.task_file(f'T-{number:03}')
+            set_field(path, 'source', f'gh#{number}')
+            if number < 3:
+                test_ergon.stamp(path)
+                test_ergon.end(path, 'done')
+        result = self.invoke(self.raw)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        draft, = self.drafts.glob('*.toml')
+        shutil.copyfile(draft, self.root / 'concepts.toml')
+        config = self.root / '.ergon.toml'
+        config.write_text('concepts = "concepts.toml"\n' + config.read_text())
+        self.assertEqual(self.ergon('check', check=False).returncode, 0)
+        test_ergon.sh('git', 'add', 'concepts.toml', '.ergon.toml', cwd=self.root)
+        test_ergon.sh('git', 'commit', '-qm', 'Add map', cwd=self.root)
+        configure(self)
+        reply = json.dumps({'tasks': {f'T-{n:03}': ['app.core'] for n in range(1, 4)}})
+        windows = {name: {'used': 10, 'reset': time.time() + span}
+                   for name, span in budget.SPANS.items()}
+        with patch.dict(os.environ, dict(self.env, TAG_REPLY=reply)), \
+                patch.object(runner, 'usage_windows', return_value=windows):
+            for ids in (['T-001', 'T-002'], ['T-003']):
+                concepts.tag(SimpleNamespace(ids=ids, all=False, dry_run=False, model=None,
+                                             budget=None, budget_total=2))
+        self.assertEqual(concepts.due(), [])
+        stats = self.ergon('stats', '--by', 'component').stdout
+        self.assertRegex(stats, r'app\.core\s+\d*[1-9]')
+        related = self.ergon('related', 'T-003').stdout
+        self.assertIn('T-001', related.split('BUILDS ON')[1].split('MISSING DEPENDS')[0])
 
     def test_invalid_reply_writes_no_draft(self):
         for raw in [dict(self.raw, ignore=[]), {'concern': []},

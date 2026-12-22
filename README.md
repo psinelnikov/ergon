@@ -107,7 +107,7 @@ The guide to the workflow, schema and rules is [`skills/ergon/SKILL.md`](skills/
 
 - [Shared task state for teams](docs/teams.md); guide: [shared mode](skills/ergon/shared.md); design: [shared-state.md](docs/shared-state.md)
 - [Web board: `ergon serve`](docs/web-board.md); guide: [serve](skills/ergon/serve.md)
-- [Importing issues](docs/importing.md); guide: [import](skills/ergon/import.md)
+- [Importing issues](docs/importing.md), including [a tagged map from project history](docs/importing.md#build-a-tagged-map-from-project-history); guide: [import](skills/ergon/import.md)
 - [Working with Obsidian](docs/obsidian.md)
 
 **Contributing**
