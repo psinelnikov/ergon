@@ -4603,43 +4603,41 @@ class TestDispatchStatus(DispatchProject):
 
 
 class TestSpendShare(unittest.TestCase):
-    """T-781: each $ spend line also shows its share of the 5-hour window at the pooled rate."""
+    """T-821: the standing status and a breakdown's line show the share of both limits, never dollars."""
 
-    def test_share_matches_limits_pct_and_is_empty_without_a_rate(self):
-        from unittest import mock
-        from ergon import breakdown as B, limits
-        with mock.patch.object(limits, "rate", return_value=(10.0, 3)):
-            self.assertEqual(B.share(0.5), f" (≈ {limits.pct(0.5, 10.0)} of the 5-hour limit)")
-            self.assertIn("5.0%", B.share(0.5))
-        with mock.patch.object(limits, "rate", return_value=(None, 0)):
-            self.assertEqual(B.share(0.5), "")
-
-    def test_standing_status_shows_the_spent_share(self):
+    def test_standing_status_shows_the_share_by_kind(self):
         import argparse
         import io
         from contextlib import redirect_stdout
         from unittest import mock
-        from ergon import limits, standing as S
-        rec = {"state": "running", "spend": {"worker": 0.5}, "spent": 0.5, "cap_left": None}
-        for rate, want in (((10.0, 3), "spent $0.50 (≈ 5.0% of the 5-hour limit) this run"),
-                           ((None, 0), "spent $0.50 this run")):
-            out = io.StringIO()
-            with mock.patch.object(limits, "rate", return_value=rate), \
-                    mock.patch.object(S._status, "dispatch_status", return_value=rec), \
-                    mock.patch.object(S, "standing_holder", return_value=None), redirect_stdout(out):
-                S.standing_status(argparse.Namespace())
-            self.assertIn(want, out.getvalue())
+        from ergon import standing as S
+        from test_limits import TestShares
+        call = TestShares.call
+        rows = [*call("T-1", "worker", {"5h": 4, "7d": 1}, started=1000, pid=7),
+                *call("T-1", "review", {"5h": 2, "7d": 1}, started=1100, pid=7),
+                *call(None, "prep", {"5h": 1, "7d": 0}, started=1200, pid=7),
+                *call("T-1", "worker", {"5h": 50, "7d": 50}, started=1300, pid=8)]  # another run's process
+        rec = {"state": "running", "pid": 7, "started": 1000, "spend": {"workers": 9.0}, "spent": 9.0, "cap_left": 12.5}
+        out = io.StringIO()
+        with mock.patch.object(S._history, "read", return_value=rows), \
+                mock.patch.object(S._status, "dispatch_status", return_value=rec), \
+                mock.patch.object(S, "standing_holder", return_value=None), redirect_stdout(out):
+            S.standing_status(argparse.Namespace())
+        self.assertIn("  used 5h 7%, 7d 2% this run (workers: 5h 4%, 7d 1%; reviews: 5h 2%, 7d 1%; prep: 5h 1%, 7d <1%)"
+                      "; cap left 12.5% of the tightest window\n", out.getvalue())
+        self.assertNotIn("$", out.getvalue())
 
     def test_breakdown_line_shows_the_share(self):
         import io
         from contextlib import redirect_stdout
-        from unittest import mock
         from ergon import breakdown as B, limits
-        info = {"epic": "E-001", "filed": [], "refused": [], "verdict": "done", "cost": 0.5, "log": "x"}
+        from test_limits import TestShares
+        use = limits.use(TestShares.call(None, "breakdown", {"5h": 3, "7d": 1}, epic="E-001"))
+        info = {"epic": "E-001", "filed": [], "refused": [], "verdict": "done", "cost": 0.5, "log": "x", "use": use}
         out = io.StringIO()
-        with mock.patch.object(limits, "rate", return_value=(10.0, 3)), redirect_stdout(out):
+        with redirect_stdout(out):
             B.print_breakdown(info)
-        self.assertIn("$0.50 (≈ 5.0% of the 5-hour limit)", out.getvalue())
+        self.assertIn("breakdown E-001  done: 0 proposed, 0 refused, 5h 3%, 7d 1% (log x)", out.getvalue())
 
 
 class TestKeepAwakeUnits(unittest.TestCase):
@@ -4907,8 +4905,8 @@ class TestKeepAwake(DispatchProject):
 
 
 class TestDispatchOnBoard(Project):
-    """T-331: `ergon board` and `ergon review` print dispatch's state line (dispatch_status()) and what
-    the automatic steps spent in budget_cap's period, read from the history, and what's left."""
+    """T-331: `ergon board` and `ergon review` print dispatch's state line (dispatch_status()) and the
+    share of the limits by kind in the last 5 hours, read from the history (T-821), and what's left."""
 
     def put_status(self, **fields):
         now = time.time()
@@ -4923,11 +4921,14 @@ class TestDispatchOnBoard(Project):
         cfg = self.root / ".ergon.toml"
         cfg.write_text('budget_cap = "20%"\n' + cfg.read_text())
         at = lambda ago: datetime.datetime.fromtimestamp(time.time() - ago).astimezone().isoformat()
-        rows = [{"at": at(60), "event": "worker_end", "task": "T-001", "cost": 1.0},
+        # older rows, with only a cost: an older measurement of 8 and 4 points per dollar estimates them
+        rows = [{"at": at(3 * 86400), "event": "window", "same": True, "before": 0.0, "after": 0.08, "cost": 1.0,
+                 "week_same": True, "week_before": 0.0, "week_after": 0.04},
+                {"at": at(60), "event": "worker_end", "task": "T-001", "cost": 1.0},
                 {"at": at(50), "event": "review", "task": "T-001", "cost": 0.5},
                 {"at": at(40), "event": "prepped", "cost": 0.25},
-                {"at": at(30), "event": "diagnosed", "task": "T-001", "cost": 0.125},
-                {"at": at(20), "event": "breakdown", "by": "ergon breakdown", "cost": 9},  # by hand: not dispatch's
+                {"at": at(30), "event": "diagnosed", "task": "T-001", "cost": 0.25},
+                {"at": at(20), "event": "breakdown", "by": "ergon breakdown", "cost": 0.5},  # by hand: the limits count it too
                 {"at": at(2 * 86400), "event": "prepped", "cost": 7},
                 {"at": at(10), "event": "window_call", "provider": "claude", "call": "a",
                  "ended": time.time() - 10, "points": {"5h": 5, "7d": 3}}]
@@ -4946,8 +4947,9 @@ class TestDispatchOnBoard(Project):
         for out in self.both():
             self.assertIn("dispatch: not running", out)
             self.assertIn("start it: ergon dispatch --standing", out)
-            self.assertIn("cost $1.88 in the last 5 hours: automatic steps $0.38 (prep $0.25, diagnose $0.12), "
-                          "workers and reviews $1.50; budget_cap 20%", out)
+            self.assertIn("use in the last 5 hours: automatic steps 5h ≈8%, 7d ≈4% (breakdowns: 5h ≈4%, 7d ≈2%; "
+                          "prep: 5h ≈2%, 7d ≈1%; diagnose: 5h ≈2%, 7d ≈1%); workers and reviews 5h ≈12%, 7d ≈6%; "
+                          "budget_cap 20%", out)
             self.assertIn("5h spent 5.0%, left 15.0%", out)
 
     def test_running(self):
@@ -4956,7 +4958,7 @@ class TestDispatchOnBoard(Project):
         for out in self.both():
             self.assertIn(f"dispatch  running since {limits.clock(rec['started'])} (watch)", out)
             self.assertNotIn("start it:", out)
-            self.assertIn("cost $0.00 in this run: automatic steps $0.00, workers and reviews $0.00", out)
+            self.assertIn("use in this run: automatic steps not measured; workers and reviews not measured", out)
 
     def test_paused(self):
         from ergon import limits
@@ -4965,16 +4967,23 @@ class TestDispatchOnBoard(Project):
         self.put_status(state="paused", why="usage limit", until=until, mode="standing")
         for out in self.both():
             self.assertIn(f"dispatch  paused until {limits.clock(until)}: usage limit", out)
-            self.assertIn("automatic steps $0.38", out)
+            self.assertIn("automatic steps 5h ≈8%, 7d ≈4%", out)
             self.assertNotIn("start it:", out)
 
     def test_stopped(self):
-        self.put_status(state="stopped", why="cap", spend={"workers": 2, "prep": 0.5, "learn": 0.25},
-                        cap_left=0)
+        now = time.time()
+        self.put_status(state="stopped", why="cap", started=now - 6 * 3600, cap_left=0)
+        runs = self.root / "tasks" / "runs"
+        with open(runs / "history.jsonl", "a") as f:  # nothing in the last 5 hours: the run's own calls show
+            for kind, points in (("worker", {"5h": 10, "7d": 2}), ("prep", {"5h": 2, "7d": 1}), ("learn", {"5h": 1, "7d": 0})):
+                row = {"at": "2026-12-21T10:00:00+00:00", "task": None, "epic": None, "event": "window_call", "call": kind,
+                       "provider": "claude", "kind": kind, "model": "claude-sonnet-5-5", "started": now - 5.5 * 3600}
+                f.write(json.dumps(dict(row, pid=1, deadline=now, points={})) + "\n")
+                f.write(json.dumps(dict(row, ended=now - 5.4 * 3600, points=points, unmeasured=[])) + "\n")
         for out in self.both():
             self.assertIn("dispatch  stopped: cap reached", out)
-            self.assertIn("cost $2.75 in this run: automatic steps $0.75 (learn $0.25, prep $0.50), "
-                          "workers and reviews $2.00; budget_cap 20%", out)
+            self.assertIn("use in this run: automatic steps 5h 3%, 7d 1% (learn: 5h 1%, 7d <1%; prep: 5h 2%, 7d 1%); "
+                          "workers and reviews 5h 10%, 7d 2%; budget_cap 20%", out)
             self.assertIn("start it: ergon dispatch --standing", out)
         dead = subprocess.Popen([sys.executable, "-c", "pass"])
         dead.wait()
@@ -4986,14 +4995,16 @@ class TestDispatchOnBoard(Project):
     def test_kinds_partition_the_caps_spend(self):
         from ergon import budget as B, config as C, history as H, status as D, tasks as T
         self.assertEqual(set(T.SPEND_KINDS), set(H.SPEND_EVENTS))
-        self.assertLessEqual(set(T.SPEND_KINDS.values()) | set(T.AUTO_KINDS), set(D.STATUS_KINDS))
+        self.assertLessEqual(set(T.SPEND_KINDS.values()) | set(T.CALL_KINDS.values()) | set(T.AUTO_KINDS),
+                             set(D.STATUS_KINDS))
         self.with_cap()
         C.configure(self.root)
         v = T.dispatch_view()
         self.assertAlmostEqual(v["left"], B.cap_state()["left"])
-        self.assertEqual(v["kinds"], {"workers": 1.0, "reviews": 0.5, "breakdowns": 0.0, "learn": 0.0,
-                                      "prep": 0.25, "diagnose": 0.125})
-        self.assertEqual((v["state"], v["auto"], v["left"]), ("not running", 0.375, 15))
+        self.assertEqual(v["kinds"], {"workers": "5h ≈8%, 7d ≈4%", "reviews": "5h ≈4%, 7d ≈2%",
+                                      "breakdowns": "5h ≈4%, 7d ≈2%", "learn": "not measured",
+                                      "prep": "5h ≈2%, 7d ≈1%", "diagnose": "5h ≈2%, 7d ≈1%"})
+        self.assertEqual((v["state"], v["left"]), ("not running", 15))
 
 
 class TestStanding(DispatchProject):

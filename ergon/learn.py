@@ -36,6 +36,7 @@ import json
 import re
 import secrets
 import sys
+import time
 
 from . import budget as _budget
 from . import concepts as _concepts
@@ -44,6 +45,7 @@ from . import gitops as _gitops
 from . import grade as _grade
 from . import harden as _harden
 from . import history as _history
+from . import limits as _limits
 from . import policies as _policies
 from . import tasks as _tasks
 from . import worker as _worker
@@ -496,10 +498,10 @@ def join(t, ids, inc, options=()):
 
 def run(model="sonnet", budget=None, since=None, by="learn"):
     """One learn run. Returns info: asked, filed [(id, title)], joined {id: [incident ids]},
-    skipped, refused, dropped, cost, ok, warning, record. Asks nothing (asked []) when no
+    skipped, refused, dropped, cost, use (limits.since() of its call), ok, warning, record. Asks nothing (asked []) when no
     incident is new. Raises SystemExit only when the claude call itself fails (grade.call)."""
     info = {"asked": [], "filed": [], "joined": {}, "skipped": [], "refused": [], "dropped": [],
-            "cost": 0, "ok": False, "warning": None, "record": None}
+            "cost": 0, "use": {}, "ok": False, "warning": None, "record": None}
     tasks = _tasks.load(_config.ITEMS)
     inc, new = pending(since, tasks)
     if not new:
@@ -509,8 +511,10 @@ def run(model="sonnet", budget=None, since=None, by="learn"):
     info["asked"] = asked
     print(f"ergon learn: asking {model} about {len(inc)} incident(s) ({len(new)} new)"
         + (f" and {len(offered)} open harden task(s)" if offered else ""), flush=True)
+    t0 = time.time()
     with _budget.tag("learn"):  # one call about the incidents of several tasks: it names no task
         d = _grade.call(prompt(inc, tasks, offered, secrets.token_hex(8)), model, budget, "learn")
+    info["use"] = _limits.since(t0, kinds=("learn",))  # one learn run at a time
     cost = d.get("total_cost_usd")
     info["cost"] = cost if isinstance(cost, (int, float)) else 0
     got = reply_object(d.get("result"))
@@ -566,7 +570,7 @@ def report(info, indent="", err=sys.stderr):
     print(f"{indent}learn: {len(info['asked'])} incident(s) asked, {len(info['filed'])} proposed, "
           f"{sum(map(len, info['joined'].values()))} joined an open task"
           + (f", {len(info['dropped'])} reply incident id(s) dropped" if info["dropped"] else "")
-          + f", ${float(info['cost'] or 0):.2f} (record {info['record']})"
+          + f", {_limits.text(info.get('use'))} (record {info['record']})"
           + (". `ergon review` lists them for your approval" if info["filed"] else ""), flush=True)
 
 

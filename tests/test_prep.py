@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import ERGON, PrepProject, clean_env, sh, skill_docs, stamp  # noqa: E402
+from test_ergon import ERGON, PrepProject, clean_env, sh, skill_docs, stamp, window_call  # noqa: E402
 
 
 class TestPrepFunctions(PrepProject):
@@ -249,11 +249,10 @@ class TestPrep(PrepProject):
         out = self.prep()
         self.assertEqual([who for who, _ in self.calls],
                          ["fill", "grade", "tag", "quiz", "restate", "mock", "mock", "arch"] + ["diagram"] * 5)
-        self.assertIn("fill     wrote T-001 T-002 T-003 T-004; $0.25", out)
-        self.assertIn("restate  wrote T-001 T-002 T-003 T-004; $0.25", out)
-        self.assertIn("mock     wrote T-001 T-003; $0.50", out)
-        self.assertIn("diagram  wrote E-001 T-001 T-002 T-003 T-004; $1.25", out)
-        self.assertIn("total  $3.25", out)
+        # grade.call is stood in for, so no call wrote window rows: nothing is measured (T-821)
+        self.assertIn("fill     wrote T-001 T-002 T-003 T-004; not measured", out)
+        self.assertIn("mock     wrote T-001 T-003; not measured", out)
+        self.assertIn("total  not measured", out)
         rows = self.rows()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["steps"], {"fill": 0.25, "grade": 0.25, "tag": 0.25, "quiz": 0.25,
@@ -270,14 +269,23 @@ class TestPrep(PrepProject):
         self.assertEqual(self.calls[n:], [("grade", self.calls[n][1]), ("tag", ["T-002"]), ("quiz", ["T-002"]),
                                           ("restate", ["T-002"]), ("diagram", ["T-002"])])
 
-    def test_each_dollar_line_shows_its_share_of_the_5_hour_window(self):
-        """T-781: at a measured rate (10 points per $) the lines carry the share; $3.25 is 32.5%."""
-        from unittest import mock
-        from ergon import limits
-        with mock.patch.object(limits, "rate", return_value=(10.0, 3)):
-            out = self.prep()
-        self.assertIn("fill     wrote T-001 T-002 T-003 T-004; $0.25 (≈ 2.5% of the 5-hour limit)", out)
-        self.assertIn("total  $3.25 (≈ 32.5% of the 5-hour limit)", out)
+    def test_each_step_shows_its_share_of_both_limits(self):
+        """T-821: each step's line shows what its own calls took from the 5-hour and weekly limits,
+        read from their window_call rows, and the total sums the steps. No line shows dollars."""
+        import argparse
+        from ergon import prep as P
+
+        def measured(text, model, budget, who="grade", **kw):
+            window_call({"5h": 1, "7d": 0.25})
+            return self.fake(text, model, budget, who, **kw)
+        args = argparse.Namespace(dry_run=False, model="sonnet", budget=None, budget_total=None)
+        with self.patched(measured):
+            out = self.quiet(P.prep, args)[1]
+        self.assertIn("fill     wrote T-001 T-002 T-003 T-004; 5h 1%, 7d <1%", out)
+        self.assertIn("mock     wrote T-001 T-003; 5h 2%, 7d <1%", out)  # two calls
+        self.assertIn("diagram  wrote E-001 T-001 T-002 T-003 T-004; 5h 5%, 7d 1%", out)  # five calls
+        self.assertIn("total  5h 13%, 7d 3%", out)
+        self.assertNotRegex(out, r"\$\d")
 
     def test_a_step_left_out_of_prep_is_skipped_and_dry_run_says_off(self):
         cfg = self.root / ".ergon.toml"
@@ -323,7 +331,7 @@ class TestPrep(PrepProject):
         with self.patched(fake):
             _, out = self.quiet(P.prep, args)
         self.assertTrue(all(value == 3 for _, value in budgets))
-        self.assertIn("total  $3.25", out)
+        self.assertIn("total  not measured", out)
 
     def test_tag_batches_stop_at_total_cap(self):
         import argparse
@@ -570,7 +578,7 @@ class TestDispatchPrep(PrepProject):
         out = self.dispatch()
         self.assertEqual([who for who, _ in self.calls],
                          ["fill", "grade", "tag", "quiz", "restate", "mock", "mock", "arch"] + ["diagram"] * 5)
-        self.assertIn("1 prep run(s), $3.25: wrote E-001, T-001, T-002, T-003, T-004", out)
+        self.assertIn("1 prep run(s), not measured: wrote E-001, T-001, T-002, T-003, T-004", out)
         self.assertEqual(len(self.prepped()), 1)
         n = len(self.calls)
         out = self.dispatch()  # nothing stale: no job, no call
@@ -579,13 +587,14 @@ class TestDispatchPrep(PrepProject):
         self.assertNotIn("would run  prep", self.dispatch(dry_run=True))
 
     def test_the_summary_and_the_prepped_line_show_the_share(self):
-        """T-781: a measured rate adds the 5-hour share to the prepped line and the prep summary."""
-        from unittest import mock
-        from ergon import limits
-        with mock.patch.object(limits, "rate", return_value=(10.0, 3)):
-            out = self.dispatch()
-        self.assertIn("  $3.25 (≈ 32.5% of the 5-hour limit)", out)  # the "prepped" line
-        self.assertIn("1 prep run(s), $3.25 (≈ 32.5% of the 5-hour limit): wrote", out)
+        """T-821: the prepped line and the prep summary show what prep's calls took from both limits.
+        The cap here is 1%, so each call reads 0 points: measured, so "<1%", not free."""
+        def measured(text, model, budget, who="grade", **kw):
+            window_call({"5h": 0, "7d": 0})
+            return self.fake(text, model, budget, who, **kw)
+        out = self.dispatch(measured)
+        self.assertIn("diagram wrote E-001 T-001 T-002 T-003 T-004  5h <1%, 7d <1%", out)  # the "prepped" line
+        self.assertIn("1 prep run(s), 5h <1%, 7d <1%: wrote", out)
 
     def test_its_cost_counts_toward_the_budget_total(self):
         budgets = []
@@ -595,7 +604,7 @@ class TestDispatchPrep(PrepProject):
             return self.fake(text, model, budget, who, **kw)
         out = self.dispatch(fake, budget=5, budget_total=3)
         self.assertTrue(all(value == 3 for _, value in budgets))
-        self.assertIn("1 prep run(s), $3.25", out)
+        self.assertIn("1 prep run(s), not measured", out)
 
     def test_no_prep_when_the_cap_is_spent_the_limit_holds_or_it_is_off(self):
         from unittest import mock
@@ -650,7 +659,7 @@ class TestDispatchPrep(PrepProject):
         self.assertEqual(rows[0]["cost"], 0)
         first = len(calls) // 2
         self.assertEqual(calls[:first], calls[first:])  # the second job asked the same steps again
-        self.assertIn("2 prep run(s), $0.00", out)
+        self.assertIn("2 prep run(s), not measured", out)
 
     def test_docs_say_when_dispatch_runs_prep(self):
         flat = lambda t: " ".join(t.split())

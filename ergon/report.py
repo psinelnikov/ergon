@@ -153,6 +153,31 @@ def aggregate_stats(runs_dir, tasks, since=None, epic=None, until=None, groups=N
             "repeat": {k: v for k, v in sorted(per_task.items()) if v > 1}}
 
 
+def run_use(rows, tasks, since=None, until=None, epic=None, groups=None):
+    """{group: limits use} of the task runs among history rows: workers, fix rounds and reviews,
+    as aggregate_stats counts their logs (T-821). since / until / epic and groups as there."""
+    groups = groups or (lambda t: [t.get("tier") or "?"])
+
+    def key(r):
+        t, d = tasks.get(r.get("task")), str(r.get("at") or "")[:10]
+        if (t is None or _tasks.status_kind(r) not in ("workers", "reviews") or (since and d < since)
+                or (until and d > until) or (epic and t.get("epic") != epic)):
+            return None
+        return groups(t)
+    return _limits.by(rows, key)
+
+
+def epic_use(rows, since=None, until=None, epic=None):
+    """{"breakdown": use, "resolve": use} of the calls an epic makes itself: its breakdowns, and the
+    resolvers and fix workers of its merge conflicts. They name the epic and no task."""
+    def key(r):
+        d = str(r.get("at") or "")[:10]
+        if r.get("task") or not r.get("epic") or (since and d < since) or (until and d > until) or (epic and r["epic"] != epic):
+            return None
+        return {"breakdowns": "breakdown", "workers": "resolve"}.get(_tasks.status_kind(r))
+    return _limits.by(rows, key)
+
+
 NOT_IN_MAP = "not in the map"
 
 
@@ -178,20 +203,22 @@ def component_stats(args, tasks):
     cmap = _concepts.load("ergon stats")
     keys = {tid: _concepts.components_of(t, cmap) or [NOT_IN_MAP] for tid, t in tasks.items()}
     r = aggregate_stats(_config.RUNS, tasks, since=args.since, epic=args.epic, groups=lambda t: keys[t["id"]])
-    raises = tier_raises(_history.read(), since=args.since)
+    rows = _history.read()
+    raises = tier_raises(rows, since=args.since)
+    uses = run_use(rows, tasks, since=args.since, epic=args.epic, groups=lambda t: keys[t["id"]])
     w = max(len(k) for k in [*cmap["components"], NOT_IN_MAP, "component"]) + 2
-    print(f"{'component':<{w}}{'tasks':>6}{'bugfix%':>9}{'runs':>6}{'blocked%':>10}{'fixes':>7}{'cost':>10}"
-          f"{'mean':>9}{'tier':>8}{'raises':>8}")
+    print(f"{'component':<{w}}{'tasks':>6}{'bugfix%':>9}{'runs':>6}{'blocked%':>10}{'fixes':>7}{'tier':>8}{'raises':>8}")
     pc = lambda n, d: f"{100 * n / d:.0f}%" if d else "-"
     for key in [*cmap["components"], NOT_IN_MAP]:
         mine = [t for tid, t in tasks.items() if key in keys[tid] and (not args.epic or t.get("epic") == args.epic)]
-        row = r["tiers"].get(key) or {"runs": 0, "blocked": 0, "fixes": 0, "cost": 0.0}
+        row = r["tiers"].get(key) or {"runs": 0, "blocked": 0, "fixes": 0}
         ended = sorted((t.get("tier") for t in mine if t.get("status") == "done" and t.get("tier") in _tasks.TIERS),
                        key=_tasks.TIERS.index)
         print(f"{key:<{w}}{len(mine):>6}{pc(sum(t.get('category') == 'bugfix' for t in mine), len(mine)):>9}"
-              f"{row['runs']:>6}{pc(row['blocked'], row['runs']):>10}{row['fixes']:>7}{'$%.2f' % row['cost']:>10}"
-              f"{('$%.2f' % (row['cost'] / row['runs'])) if row['runs'] else '-':>9}"
+              f"{row['runs']:>6}{pc(row['blocked'], row['runs']):>10}{row['fixes']:>7}"
               f"{ended[(len(ended) - 1) // 2] if ended else '-':>8}{sum(raises.get(t['id'], 0) for t in mine):>8}")
+    print_use("component", [(k, r["tiers"].get(k, {}).get("runs", 0), uses.get(k))
+                            for k in [*cmap["components"], NOT_IN_MAP] if k in uses])
     print("\nA task counts under each of its components. tier: the median tier of its done tasks.")
     if r["skipped"]:
         print(f"\nskipped {r['skipped']} unreadable or unmatched log(s)")
@@ -230,32 +257,27 @@ def stats(args):
             raise SystemExit("ergon stats: --by doesn't go with --approver or --approvers")
         return component_stats(args, tasks)
     r = aggregate_stats(_config.RUNS, tasks, since=args.since, epic=args.epic)
-    per, measured = _limits.rate()  # percentage points of the 5-hour limit per $, once dispatch has measured it
-    print(f"{'tier':<8}{'runs':>5}{'done':>6}{'blocked':>8}{'block%':>8}{'cost':>10}{'mean':>9}{'timeouts':>9}{'cache/run':>11}"
-          + (f"{'5h%':>8}{'5h%/run':>9}" if per is not None else ""))
-    for tier in [*_tasks.TIERS, *(k for k in r["tiers"] if k not in _tasks.TIERS)]:
+    rows = _history.read()
+    print(f"{'tier':<8}{'runs':>5}{'done':>6}{'blocked':>8}{'block%':>8}{'timeouts':>9}{'cache/run':>11}")
+    order = [*_tasks.TIERS, *(k for k in r["tiers"] if k not in _tasks.TIERS)]
+    for tier in order:
         row = r["tiers"].get(tier)
         if not row:
             continue
         n = row["runs"] or 1  # only reviews: their worker run fell outside --since
         print(f"{tier:<8}{row['runs']:>5}{row['done']:>6}{row['blocked']:>8}{100 * row['blocked'] / n:>7.0f}%"
-              f"{'$%.2f' % row['cost']:>10}{'$%.2f' % (row['cost'] / n):>9}{row['timeouts']:>9}"
-              f"{_tokens(row['cache_read'] / n):>11}"
-              + (f"{_limits.pct(row['cost'], per):>8}{_limits.pct(row['cost'] / n, per):>9}" if per is not None else ""))
+              f"{row['timeouts']:>9}{_tokens(row['cache_read'] / n):>11}")
     if not r["tiers"] and not r["breakdown"]["runs"] and not r["resolve"]["runs"]:
         print("(no runs)")
-    if r["breakdown"]["runs"]:
-        b = r["breakdown"]
-        print(f"\nepic breakdowns: {b['runs']} run{'s' if b['runs'] != 1 else ''}, ${b['cost']:.2f}"
-              + " (not in the tier rows above)")
-    if r["resolve"]["runs"]:
-        b = r["resolve"]
-        print(f"\nepic resolvers: {b['runs']} run{'s' if b['runs'] != 1 else ''}, ${b['cost']:.2f}"
-              + " (not in the tier rows above)")
+    uses = run_use(rows, tasks, since=args.since, epic=args.epic)
+    print_use("tier", [(k, r["tiers"].get(k, {}).get("runs", 0), uses[k]) for k in order if k in uses])
+    epics = epic_use(rows, since=args.since, epic=args.epic)
+    for kind, label in (("breakdown", "epic breakdowns"), ("resolve", "epic resolvers")):
+        b = r[kind]
+        if b["runs"]:
+            print(f"\n{label}: {b['runs']} run{'s' if b['runs'] != 1 else ''}, {_limits.text(epics.get(kind))}"
+                  + " (not in the tier rows above)")
     main_checkout_section(args)
-    if per is not None and r["tiers"]:
-        print(f"\n5h%: share of the 5-hour limit at {per:.1f}% per $, measured by dispatch over its last "
-              f"{measured} run{'s' if measured != 1 else ''} (an upper bound: other use of the plan counts too)")
     from . import metrics as _metrics
     print("\ndone tasks per category: " + "  ".join(
         f"{k} {n}" for k, n in _metrics.done_by_category(tasks, args.epic).items()))
@@ -270,6 +292,19 @@ def stats(args):
     approver_section(tasks, args)
 
 
+def print_use(what, groups):
+    """The share of each provider's limits per group, then per provider and model under it (T-821).
+    groups: [(name, runs, use)]. A mean per run follows a group with runs."""
+    if not groups:
+        return
+    print(f"\nshare of the limits per {what}: workers, fix rounds and reviews"
+          f" ({_limits.ESTIMATE_NOTE})")
+    for name, runs, use in groups:
+        print(f"  {name:<8}{_limits.text(use)}"
+              + (f"  (per run {_limits.text(_limits.add(use, factor=1 / runs))})" if runs else ""))
+        print("\n".join(_limits.lines(use, "    ")))
+
+
 def main_checkout_section(args):
     """One line: interactive sessions in the main checkout. Report only: budget_cap never sees them."""
     from . import transcripts
@@ -278,10 +313,13 @@ def main_checkout_section(args):
     if not m["sessions"]:
         return
     t = m["tokens"]
-    line = (f"\nmain checkout sessions: {m['sessions']}, ${m['cost']:.2f}, cache-read {_tokens(t.get('cache_read', 0))}, "
+    per = _limits.rates()  # a session records only its dollar cost: its share is estimated
+    use = _limits.add(*(_limits.estimate(v, "claude", k, per) for k, v in m["models"].items())) \
+        if m["models"] else _limits.estimate(m["cost"], "claude", None, per)
+    line = (f"\nmain checkout sessions: {m['sessions']}, {_limits.text(use)}, cache-read {_tokens(t.get('cache_read', 0))}, "
             f"output {_tokens(t.get('output', 0))}")
     if len(m["models"]) > 1:
-        line += " (" + ", ".join(f"{k} ${v:.2f}" for k, v in sorted(m["models"].items())) + ")"
+        line += " (" + "; ".join(f"{k} {_limits.pair(b)}" for k, b in sorted(use["claude"]["models"].items())) + ")"
     print(line + " (not counted in budget_cap)")
 
 
@@ -291,14 +329,20 @@ def layer_order(totals):
 
 def prove_section(args):
     """The red-on-base proof's runs, time and the fix rounds it caused. Prints nothing if it never ran."""
-    p = _history.prove_stats(_history.read(), since=args.since, epic=args.epic)
+    rows = _history.read()
+    p = _history.prove_stats(rows, since=args.since, epic=args.epic)
     if not p["runs"] and not p["waived"]:
         return
     mean = p["seconds"] / p["runs"] if p["runs"] else 0
     print(f"\nred-on-base proof (tests run on the base with only the branch's test files)")
     print(f"  runs {p['runs']}  red (proved) {p['red']}  green on the base {p['green']}  waived {p['waived']}")
     print(f"  time {p['seconds']:.1f}s (mean {mean:.1f}s a run)")
-    print(f"  fix rounds it sent back {p['fixes']}: ${p['fix_cost']:.2f}, {p['fix_seconds']:.0f}s")
+    owned, per = _limits.split(rows)[2], _limits.rates(rows)
+    fixes = [r for r in rows if r.get("event") == "worker_end" and r.get("after") == "prove"
+             and (not args.since or str(r.get("at") or "")[:10] >= args.since)
+             and (not args.epic or r.get("epic") == args.epic)]  # as prove_stats counts them
+    use = _limits.add(*(_limits.row_use(r, owned, per) for r in fixes))
+    print(f"  fix rounds it sent back {p['fixes']}: {_limits.text(use)}, {p['fix_seconds']:.0f}s")
 
 
 def pyramid_section(args):
@@ -451,10 +495,14 @@ def report(args):
                                   if t["status"] == "ready" and t.get("tier") == "human"])
     r = aggregate_stats(_config.RUNS, tasks, since=since[:10] if since else None)
     runs = sum(v["runs"] for v in r["tiers"].values())
+    hist = _history.read()
     if runs:
-        section("Spend", [f"  ${sum(v['cost'] for v in r['tiers'].values()):.2f} over {runs} run(s)"]
-                + [f"    {k:<7} ${v['cost']:.2f}  {v['runs']} run(s)" for k, v in r["tiers"].items()])
-    m = epic_merge_stats(_history.read(), since=since[:10] if since else None)
+        uses = run_use(hist, tasks, since=since[:10] if since else None)
+        section("Usage", [f"  {_limits.text(_limits.add(*uses.values()))} over {runs} run(s)"]
+                + [line for k, v in r["tiers"].items()
+                   for line in [f"    {k:<7} {_limits.text(uses.get(k))}  {v['runs']} run(s)"]
+                   + _limits.lines(uses.get(k), "      ")])
+    m = epic_merge_stats(hist, since=since[:10] if since else None)
     if m["runs"]:
         section("Gated epic merges", [f"  {m['runs']} ran, {m['red']} red (feeds the T-438 hold)"])
     print("\n".join(out).rstrip() or "(nothing to report)")

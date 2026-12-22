@@ -21,6 +21,12 @@ tasks it relates to), `/runs/NAME` (one raw file from `<state>/runs/`). It only 
 HEAD, writes nothing, runs no git and launches no agent. Task text is escaped; the Host header must
 be `localhost` or an IP literal.
 
+No page shows a dollar amount. Usage shows as a share of each provider's 5-hour and weekly
+limits, such as `5h 11%, 7d 2%`, with one pair per provider. The task, epic and `/metrics` pages
+split it by provider and model. `/metrics` gives it per tier, and the epic timeline per task.
+An older Claude row with only a dollar cost is estimated and marked `≈`. A row with neither
+shows `not measured`.
+
 Each Codex run card shows the turn time, tool calls, files changed by recorded patches and failed commands.
 It shows turn tokens, peak input as a share of the context window, and the highest recorded usage limit share.
 It includes the last five commands, the full final message and recorded reasoning summaries, with all text escaped.
@@ -106,7 +112,8 @@ commands wrap these functions; their output and exit codes are as before.
 order (fill, grade, tag, quiz, restate, mock, arch, diagram; fill first, since it edits briefs and
 makes the rest stale), each only on what its `due()` calls stale; a step with nothing stale makes no call.
 Each call uses the rolling provider cap. It prints what
-each step wrote and the total cost, and writes one `prepped` history row with each step's cost; a
+each step wrote with its share of the 5-hour and weekly limits, then the total, and writes one
+`prepped` history row with each step's cost; a
 step that warns makes it exit non-zero after the rest run. `--dry-run` lists each step's stale items
 (or says nothing is stale) and asks nothing. `prep = ["fill", "grade", "tag", "quiz", "restate",
 "mock", "arch", "diagram"]` in `.ergon.toml` is the default; leave a step out to turn it off (`--dry-run` says
@@ -115,7 +122,7 @@ prep too: each dispatch scan, plain runs and `--watch` alike, that finds somethi
 prep job in a `--jobs` slot (one at a time). Each call counts toward the rolling provider cap. It doesn't run while the cap is
 spent, while the usage limit holds, or with `prep = []`. A run asks again about an item only once
 its brief changes, so a step whose reply keeps failing isn't asked every scan. `--dry-run` lists it
-as `would run  prep` with each step's stale items, and the run summary prints prep's cost.
+as `would run  prep` with each step's stale items, and the run summary prints prep's share of the limits.
 
 The epic journal comes from `ergon journal [E-NNN ...] [--all] [--model sonnet] [--budget PCT]`, for
 the same reason. One agent call per epic (no tools, empty folder) gets the epic's Why / When it's

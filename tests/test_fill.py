@@ -265,7 +265,7 @@ class TestFill(Project):
         self.assertIn("tier_why: small; raised to hard: touches ergon/gates.py (protect ergon/gates.py)\n", t2)
         self.assertEqual(self.task_file("T-003").read_text(), approved)  # T-649: a ready task's category is a re-plan field
         self.assertIn("T-002  filled Done when, tier, effort, category  (raised to hard", out)
-        self.assertIn("filled 2 task(s); $0.05", out)  # T-649: not the approved T-003
+        self.assertIn("filled 2 task(s); 5h <1%, 7d <1%", out)  # T-649: not the approved T-003; T-821: its call, measured
         self.ergon("check")
 
         rows = [json.loads(l) for l in (self.runs / "history.jsonl").read_text().splitlines()]

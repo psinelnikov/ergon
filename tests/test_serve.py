@@ -30,6 +30,22 @@ def row(at, task, event, **kw):
     return dict({"at": at, "task": task, "epic": "E-001", "event": event}, **kw)
 
 
+# An older dispatch's reading of both windows (limits.rate): 8 points of the 5-hour limit and 4 of
+# the weekly one per dollar, so an older row's cost reads as an estimate (T-821).
+RATE = {"at": "2026-11-16T09:00:00+00:00", "task": None, "epic": None, "event": "window", "before": 0.0, "after": 0.08,
+        "same": True, "week_before": 0.0, "week_after": 0.04, "week_same": True, "cost": 1.0}
+
+
+def call_rows(task, kind, points, model="claude-sonnet-5-5", provider="claude", started=None, epic="E-001"):
+    """The two window_call rows of one finished call (T-820), naming its task or epic and its kind."""
+    started = time.time() if started is None else started
+    base = {"at": "2026-12-21T10:00:00+00:00", "task": task, "epic": epic, "event": "window_call",
+            "call": f"{task}-{kind}-{model}-{started}", "provider": provider, "kind": kind, "model": model,
+            "started": started}
+    return [dict(base, pid=1, deadline=started + 600, points={}),
+            dict(base, ended=started + 60, points=points, unmeasured=[])]
+
+
 class ServeFixture(Project):
     """E-001 with: T-001 done (two review rounds, a run log, a transcript), T-002 doing, T-003 in
     review, T-004 a hostile proposed task, T-005 a human task a blocked worker filed."""
@@ -56,6 +72,7 @@ class ServeFixture(Project):
         wt = ".claude/worktrees/T-001"
         log = "tasks/runs/T-001-20261116-120000.json"
         rows = [
+            RATE,
             row("2026-11-16T12:00:00+00:00", "T-001", "dispatched", tier="medium", worktree=wt, branch="task/T-001"),
             row("2026-11-16T12:05:00+00:00", "T-001", "worker_end", tier="medium", verdict="done", reason="did it",
                 session="s-1", cost=0.5, seconds=300, log=log),
@@ -222,7 +239,7 @@ class TestServe(ServeFixture):
         [doing] = d["doing"]
         self.assertEqual(doing["id"], "T-002")
         self.assertEqual(doing["round"], 2)
-        self.assertEqual(doing["spent"], 1.5)  # its worker and reviewer so far
+        self.assertEqual(doing["spent"], "5h ≈12%, 7d ≈6%")  # its worker and reviewer so far: $1.50, estimated
         self.assertEqual(doing["last"], "dispatched")
         self.assertAlmostEqual(doing["since_ts"], S.parse_at("2026-11-16T13:12:00+00:00"))
 
@@ -236,21 +253,26 @@ class TestServe(ServeFixture):
         now = time.time()
         (d / "status.json").write_text(json.dumps(
             {"pid": os.getpid(), "started": now, "mode": "watch", "interval": 30, "beat": now, "last_scan": now,
-             "state": "paused", "why": "sync failed: " + HOSTILE, "until": None,
-             "spend": {"workers": 1.5, "prep": 0.25, "diagnose": 0.5}, "spent": 2.25, "cap_points": 3}))
+             "state": "paused", "why": "sync failed: " + HOSTILE, "until": None, "cap_points": 30}))
+        with (self.runs / "history.jsonl").open("a") as f:  # calls in the last 5 hours, by kind (T-821)
+            for task, kind, points in (("T-002", "worker", {"5h": 10, "7d": 2}), (None, "prep", {"5h": 2, "7d": 1}),
+                                       ("T-002", "diagnose", {"5h": 3, "7d": 1})):
+                f.write("".join(json.dumps(r) + "\n" for r in call_rows(task, kind, points, started=now - 60)))
         page = self.req("GET", "/")[2]
         sec = page[page.index("id=dispatch>"):page.index("</table>", page.index("id=dispatch>"))]
         self.assertNotIn("<script>", sec)
         self.assertNotIn("<img", sec)
         self.assertIn("dispatch  paused: sync failed: &lt;script&gt;", sec)
-        self.assertIn("automatic steps $0.75 (prep $0.25, diagnose $0.50)", sec)
-        self.assertIn("5h spent 0.0%, left 3.0%", sec)
-        self.assertIn("<tr><td>prep</td><td>automatic</td><td class=num>$0.25</td></tr>", sec)
-        self.assertIn("<tr><td>workers</td><td>worker</td><td class=num>$1.50</td></tr>", sec)
+        self.assertIn("use in the last 5 hours: automatic steps 5h 5%, 7d 2% (prep: 5h 2%, 7d 1%; diagnose: 5h 3%, 7d 1%)"
+                      "; workers and reviews 5h 10%, 7d 2%", sec)
+        self.assertIn("5h spent 15.0%, left 15.0%", sec)
+        self.assertIn("<tr><td>prep</td><td>automatic</td><td class=num>5h 2%, 7d 1%</td></tr>", sec)
+        self.assertIn("<tr><td>workers</td><td>worker</td><td class=num>5h 10%, 7d 2%</td></tr>", sec)
+        self.assertIn("<tr><td>learn</td><td>automatic</td><td class=num>not measured</td></tr>", sec)
         self.assertIn("<p id=dispatch-start hidden>", sec)  # paused: no start command
         v = json.loads(self.req("GET", "/live.json")[2])["dispatch"]
-        self.assertEqual((v["state"], v["start"], v["auto"], v["left"]), ("paused", None, 0.75, 3))
-        self.assertEqual(v["kinds"]["diagnose"], 0.5)
+        self.assertEqual((v["state"], v["start"], v["left"]), ("paused", None, 15))
+        self.assertEqual(v["kinds"]["diagnose"], "5h 3%, 7d 1%")
         self.assertIn("prep", v["auto_kinds"])
 
     def test_questions_in_lens_order_on_review_and_task_page(self):
@@ -267,12 +289,66 @@ class TestServe(ServeFixture):
         self.assertIn("Open questions", self.req("GET", "/t/T-003")[2])
         self.assertNotIn("Open questions", self.req("GET", "/t/T-001")[2])
 
+    def add_rows(self, rows):
+        with (self.runs / "history.jsonl").open("a") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+
+    def shares_fixture(self):
+        """T-003's runs (T-821): an older Claude run with only its cost, an older Codex run with none,
+        then measured calls of two Claude models and one Codex model, each owned by its row."""
+        at = "2026-12-21T10:0{}:00+00:00"
+        self.add_rows([
+            row(at.format(1), "T-003", "worker_end", tier="hard", verdict="blocked", cost=0.5, seconds=60),
+            row(at.format(2), "T-003", "worker_end", tier="hard", verdict="blocked", cli="codex", round=2, seconds=60),
+            *call_rows("T-003", "worker", {"5h": 4, "7d": 1}, model="claude-opus-5-5", started=1000),
+            row(at.format(3), "T-003", "worker_end", tier="hard", verdict="done", cost=0.3, round=3, seconds=60),
+            *call_rows("T-003", "fix", {"5h": 2, "7d": 1}, started=2000),
+            row(at.format(4), "T-003", "worker_end", tier="hard", verdict="done", cost=0.2, round=4, seconds=60),
+            *call_rows("T-003", "review", {"5h": 6, "7d": 2}, model="gpt-6.1-terra", provider="codex", started=3000),
+            row(at.format(5), "T-003", "review", verdict="pass", reviewer="hard", cli="codex", seconds=60, round=4)])
+
+    def test_task_page_shares_by_provider_and_model(self):
+        self.shares_fixture()
+        page = self.req("GET", "/t/T-003")[2]
+        use = page.split("<h2>Usage</h2>")[1].split("<h2")[0]
+        # Claude: two measured models and the older run's $0.50, estimated and marked; Codex apart
+        self.assertEqual(use, "<ul class=use><li>claude 5h ≈10%, 7d ≈4%<ul><li>claude-opus-5-5 5h 4%, 7d 1%</li>"
+                              "<li>claude-sonnet-5-5 5h 2%, 7d 1%</li><li>unknown 5h ≈4%, 7d ≈2%</li></ul></li>"
+                              "<li>codex 5h 6%, 7d 2%<ul><li>gpt-6.1-terra 5h 6%, 7d 2%</li>"
+                              "<li>unknown not measured</li></ul></li></ul>")
+        # a total over both providers: one pair each, never one sum
+        self.assertIn("4 worker run(s), 1 review(s), claude 5h ≈10%, 7d ≈4%; codex 5h 6%, 7d 2%", page)
+        cards = re.findall(r"<b>round (\d)</b>.*?<span class=\"v-\w+\">\w+</span><span>([^<]*)</span>", page)
+        self.assertEqual(cards, [("1", "5h ≈4%, 7d ≈2%"),  # older Claude: estimated from $0.50
+                                 ("2", "not measured"),  # older Codex: no cost, so no estimate
+                                 ("3", "5h 4%, 7d 1%"),  # measured: its own call, not its $0.30
+                                 ("4", "5h 2%, 7d 1%")])
+        self.assertIn('<td class=num>5h 6%, 7d 2%</td>', page)  # the measured Codex review
+
+    def test_no_page_prints_a_dollar_amount(self):
+        """T-821: the pages show shares of the limits, never a dollar amount, for every kind of row."""
+        self.shares_fixture()
+        d = self.runs / "dispatch"
+        d.mkdir()
+        now = time.time()
+        (d / "status.json").write_text(json.dumps({"pid": os.getpid(), "started": now, "mode": "watch",
+                                                   "interval": 30, "beat": now, "last_scan": now, "state": "running"}))
+        self.add_rows(call_rows("T-002", "worker", {"5h": 1, "7d": 1}, started=now - 60))
+        for path in ("/", "/t/T-001", "/t/T-002", "/t/T-003", "/e/E-001", "/metrics", "/review", "/live.json"):
+            code, _, page = self.req("GET", path)
+            self.assertEqual(code, 200, path)
+            self.assertNotRegex(page, r"\$\d", path)
+            self.assertNotIn("cost=", page, path)  # the Journal table leaves the dollar field out
+
     def test_task_page(self):
         code, _, page = self.req("GET", "/t/T-001")
         self.assertEqual(code, 200)
         self.assertIn("Done thing", page)
         self.assertIn("<th>approved</th><td class=why>Tester 2026-01-01</td>", page)  # frontmatter
-        self.assertIn("2 worker run(s), 2 review(s), $1.00 in the journal", page)
+        self.assertIn("2 worker run(s), 2 review(s), 5h ≈8%, 7d ≈4%", page)  # $1.00, estimated
+        self.assertIn("<h2>Usage</h2><ul class=use><li>claude 5h ≈8%, 7d ≈4%<ul><li>unknown 5h ≈8%, 7d ≈4%</li></ul></li></ul>",
+                      page)
+        self.assertIn("<span>5h ≈4%, 7d ≈2%</span>", page)  # round 1's card: $0.50
         self.assertIn('last review <span class="v-pass">pass</span> (round 2)', page)
         self.assertIn("missing &lt;tests&gt;", page)  # the round 1 veto, escaped
         self.assertIn('<a href="/runs/T-001-20261116-120000.json">T-001-20261116-120000.json</a>', page)
@@ -439,11 +515,17 @@ class TestServe(ServeFixture):
         with journal.open("a") as f:
             f.write(json.dumps(row("2026-11-16T10:00:00+00:00", None, "breakdown", verdict="blocked", cost=1.25,
                                    seconds=30, log="tasks/runs/breakdown/E-001-20261116-100000.json")) + "\n")
+            # a newer breakdown: its call's rows name the epic, and its row owns them (T-821)
+            f.write("".join(json.dumps(r) + "\n" for r in call_rows(None, "breakdown", {"5h": 4, "7d": 1}))
+                    + json.dumps(row("2026-12-21T10:01:00+00:00", None, "breakdown", verdict="done", cost=9.0,
+                                     seconds=30)) + "\n")
         code, _, page = self.req("GET", "/e/E-001")
         self.assertEqual(code, 200)
         sec = page.split("<h2>Breakdown runs</h2>")[1].split("<h2")[0]
         self.assertIn('<span class="v-blocked">blocked</span>', sec)
-        self.assertIn("$1.25", sec)
+        self.assertIn("5h ≈10%, 7d ≈5%", sec)  # the older run: $1.25, estimated
+        self.assertIn("5h 4%, 7d 1%", sec)  # the newer run: its call, measured, not its $9.00
+        self.assertIn("2 run(s), 5h ≈14%, 7d ≈6%", sec)
         self.assertIn('<a href="/runs/breakdown/E-001-20261116-100000.json">', sec)
         code, _, body = self.req("GET", "/runs/breakdown/E-001-20261116-100000.json")
         self.assertEqual(code, 200)
@@ -575,7 +657,7 @@ class TestServe(ServeFixture):
         self.assertIn("&lt;b&gt;x&lt;/b&gt; see", prio)
         self.assertNotIn("<b>x</b>", prio)
         self.assertIn("not graded (neutral 50)", prio)  # T-005
-        self.assertIn("last graded 2026-11-17T12:00:00+00:00 by sonnet · 1 task(s) · $0.08", prio)
+        self.assertIn("last graded 2026-11-17T12:00:00+00:00 by sonnet · 1 task(s) · 5h ≈&lt;1%, 7d ≈&lt;1%", prio)
         li = re.search(r'<li><a class=id href="/t/T-004">.*?</li>', board, re.S)[0]
         self.assertIn("p 80", li)
         self.assertIn("cod 80", li)
@@ -1722,6 +1804,7 @@ class TestEpicTimeline(ServeFixture):
     def journal(self):
         a = self.at
         rows = [
+            RATE,
             row(a("10:00"), "T-001", "created"), row(a("10:00"), "T-002", "created"), row(a("10:00"), "T-003", "created"),
             row(a("11:00"), "T-001", "approved"), row(a("10:30"), "T-002", "approved"), row(a("10:30"), "T-003", "approved"),
             row(a("11:30"), "T-001", "dispatched", tier="medium", worktree=".claude/worktrees/T-001"),
@@ -1755,7 +1838,9 @@ class TestEpicTimeline(ServeFixture):
     def test_phases_and_boundaries(self):
         from ergon import timeline as TL
         rows = self.journal()
-        tl = TL.build(rows, {}, "E-001", TL.ts_of(self.at("13:00")))
+        from ergon import limits
+        per = limits.rates(rows)
+        tl = TL.build(rows, {}, "E-001", TL.ts_of(self.at("13:00")), use=lambda r: limits.row_use(r, {}, per))
         self.assertEqual([ln["id"] for ln in tl["lanes"]], ["T-001", "T-002", "T-003"])
         got = {ln["id"]: [(p["kind"], p["label"], p["outcome"], p["human"],
                            (p["start"] - tl["t0"]) / 60, (p["end"] - tl["t0"]) / 60) for p in ln["phases"]]
@@ -1779,8 +1864,11 @@ class TestEpicTimeline(ServeFixture):
         self.assertIn(("asking", True, 65, 90), kinds3)
         self.assertIn(("hold", True, 101, 150), kinds3)
         self.assertEqual(kinds3[-1][0], "landed")
-        self.assertEqual([c[3] for c in tl["costs"]], sorted(c[3] for c in tl["costs"]))
-        self.assertAlmostEqual(tl["costs"][-1][3], 3.75)
+        self.assertEqual([c[4] for c in tl["costs"]], sorted(c[4] for c in tl["costs"]))  # the line only rises
+        self.assertAlmostEqual(tl["costs"][-1][4], 30)  # $3.75 at 8 points per dollar
+        self.assertEqual(limits.text(tl["costs"][-1][3]), "5h ≈30%, 7d ≈15%")
+        self.assertEqual([(c[1], limits.text(c[2])) for c in tl["costs"]][:2],
+                         [("T-003", "5h ≈8%, 7d ≈4%"), ("T-002", "5h ≈2%, 7d ≈1%")])  # each task's own step
 
     def test_page(self):
         self.journal()
@@ -1817,8 +1905,8 @@ class TestEpicTimeline(ServeFixture):
         self.assertEqual(page.count('class="lane'), 2)
         self.assertNotIn('<a href="/t/T-003"><text', page)
         self.assertNotIn("which db?", page)
-        # 10:00 to 12:16, and the cost of T-001 and T-002 only
-        self.assertIn("<p>2 task(s) · 2h 16m end to end · $1.75 · ", page)
+        # 10:00 to 12:16, and the use of T-001 and T-002 only: $1.75, estimated
+        self.assertIn("<p>2 task(s) · 2h 16m end to end · 5h ≈14%, 7d ≈7% · ", page)
 
     def test_page_with_every_task_dropped(self):
         self.journal()
@@ -1930,8 +2018,12 @@ class TestMetrics(ServeFixture):
         self.assertIn("2026-W47", page)
         stats = self.ergon("stats").stdout
         row = next(l for l in stats.splitlines() if l.startswith("medium")).split()
+        share = next(l for l in stats.splitlines() if l.startswith("  medium  "))[len("  medium  "):].split("  (per run")[0]
+        self.assertEqual(share, "5h ≈8%, 7d ≈4%")  # T-001's $1.00, estimated
         self.assertIn(f"<td>medium</td><td class=num>{row[1]}</td><td class=num>{row[2]}</td>"
-                      f"<td class=num>{row[3]}</td><td class=num>{row[4]}</td><td class=num>{row[5]}</td>", page)
+                      f"<td class=num>{row[3]}</td><td class=num>{row[4]}</td><td class=num>{share}</td>", page)
+        self.assertIn("<td>medium</td><td class=num>claude</td><td class=num>all models</td><td class=num>5h ≈8%, 7d ≈4%</td>",
+                      page)  # one row per tier, provider and model
         self.assertIn("<td>medium</td><td class=num>1</td><td class=num>1</td>", page)
         # the same range, filtered: nothing before the fixture's day
         _, _, empty = self.req("GET", "/metrics?until=2020-01-01")
@@ -1957,7 +2049,7 @@ class TestMetricsEmpty(Project):
         from ergon import metrics
         m = metrics.compute({}, [], self.root / "nothing")
         self.assertTrue(m["empty"])
-        body = metrics.render(m, S.esc, S.money, {"epic": None, "since": None, "until": None, "epics": []})
+        body = metrics.render(m, S.esc, {"epic": None, "since": None, "until": None, "epics": []})
         self.assertIn("No runs yet", body)
 
 

@@ -11,10 +11,10 @@ Standard library only: a ThreadingHTTPServer that renders HTML with its CSS and 
                priority ranking with each cod_why, a dependency map (inline SVG), a card per task,
                findings computed from files (missing citations and touches, empty Done when /
                tier_why / touches, dead depends), and the quiz `ergon quiz` last wrote, minus questions whose task has changed since
-  /live.json   tasks `doing`: elapsed time, round, spend so far; the board polls it
+  /live.json   tasks `doing`: elapsed time, round, share of the limits so far; the board polls it
   /e/E-NNN     one epic: a table of its tasks and the quiz on its proposed ones.
                Then its replay timeline: a lane per task, a bar per phase from the journal,
-               human waits hatched, a cost overlay, and a replay player (inline SVG, no libraries);
+               human waits hatched, a usage overlay, and a replay player (inline SVG, no libraries);
                its planned architecture before and after (the newest `ergon arch` file, drawn
                inline; the file itself is never served), as /review's per-epic sections show it too,
                and under Flow its diagrams (the newest `ergon diagram` file, drawn inline)
@@ -91,7 +91,6 @@ EV_NAME = LOG_NAME
 EV_DIR = re.compile(r"T-\d{3,}-evidence")
 TASK_ID = re.compile(r"T-\d{3,}")
 SESSION = re.compile(r"[A-Za-z0-9_-]{1,128}")
-COST_EVENTS = ("worker_end", "review")
 WARNING = ("ergon serve: WARNING: listening on {bind}, not loopback. There is no login: anyone who can "
            "reach this address reads every task brief, run log, cost and session ID. Bind only an "
            "interface you trust (a tailnet IP), never a public or shared network.")
@@ -189,17 +188,16 @@ def latest_grade():
 
 def grade_line():
     """A muted line saying when the newest grade ran, by which model, over how many tasks, at
-    what cost; or how to run one."""
+    what share of the limits (estimated from its cost); or how to run one."""
     name, d = latest_grade()
     if d is None:
         return '<p class=muted>nothing graded yet: <code>ergon grade</code> sets each open task\'s cod</p>'
     scores = d.get("written") if isinstance(d.get("written"), (list, dict)) else d.get("scores")
     n = len(scores) if isinstance(scores, (list, dict)) else None
-    cost = d.get("cost")
     return (f'<p class=muted>last graded {esc(d.get("generated"))}'
             + (f' by {esc(d.get("model"))}' if d.get("model") else "")
             + (f' · {n} task(s)' if n is not None else "")
-            + (f' · {money(cost)}' if isinstance(cost, (int, float)) and not isinstance(cost, bool) else "")
+            + f' · {esc(estimated(d))}'
             + f' · <code>{esc((_config.RUNS / "grade" / name).relative_to(_config.HOME).as_posix())}</code>'
             + ' · <code>ergon grade</code> grades new and changed tasks</p>')
 
@@ -269,11 +267,24 @@ def parse_at(at):
         return None
 
 
-def money(x):
-    try:
-        return f"${float(x or 0):.2f}"
-    except (TypeError, ValueError):
-        return "$?"
+def use_list(use):
+    """limits.items() of a use as a nested list: one item per provider, its models under it (T-821)."""
+    out, open_sub = ["<ul class=use>"], False
+    for depth, text in _limits.items(use):
+        if depth and not open_sub:
+            out[-1] = out[-1][:-len("</li>")] + "<ul>"
+            open_sub = True
+        elif not depth and open_sub:
+            out.append("</ul></li>")
+            open_sub = False
+        out.append(f"<li>{esc(text)}</li>")
+    return "".join(out) + ("</ul></li>" if open_sub else "") + "</ul>"
+
+
+def estimated(d):
+    """limits.text() of a file that records one call's dollar cost and its model (a grade, a
+    journal entry): no window_call row names such a call, so its cost is estimated (T-821)."""
+    return _limits.text(_limits.estimate(d.get("cost"), "claude", d.get("model")))
 
 
 def secs(x):
@@ -497,9 +508,10 @@ def current_dispatch(rows):
 
 def live(tasks, rows):
     """One dict per `doing` task: since_ts (when its current worker or round started), round,
-    spent (finished workers' and reviewers' cost in this dispatch), tokens (its newest
-    transcript so far, or None), last (the latest journal event)."""
+    spent (limits.text() of its finished calls in this dispatch), tokens (its newest
+    transcript so far, or None), last (the latest journal event). rows: the whole history."""
     mine = by_task(rows)
+    per = _limits.rates(rows)
     out = []
     for t in sorted((t for t in tasks.values() if t["status"] == "doing"), key=lambda t: _tasks.id_key(t["id"])):
         trail = mine.get(t["id"], [])
@@ -509,13 +521,7 @@ def live(tasks, rows):
             starts = [r for r in trail if r.get("event") == "status" and r.get("to") == "doing"][-1:]
         since = parse_at(starts[-1].get("at")) if starts else None
         rnd = max([int(r.get("round") or 1) for r in cur if isinstance(r.get("round") or 1, int)] or [1])
-        spent = 0.0
-        for r in cur:
-            if r.get("event") in COST_EVENTS:
-                try:
-                    spent += float(r.get("cost") or 0)
-                except (TypeError, ValueError):
-                    pass
+        spent = _limits.text(_limits.use(cur, per))
         tokens = None
         if cur:
             last_start = starts[-1] if starts else {}
@@ -527,7 +533,7 @@ def live(tasks, rows):
         steps = [r for r in (cur or trail) if r.get("event") != "window_call"]  # a call's window readings (T-820)
         last = steps[-1] if steps else None
         out.append({"id": t["id"], "title": t.get("title", ""), "tier": t.get("tier", ""),
-                    "epic": t.get("epic") or None, "since_ts": since, "round": rnd, "spent": round(spent, 4),
+                    "epic": t.get("epic") or None, "since_ts": since, "round": rnd, "spent": spent,
                     "tokens": tokens,
                     "last": (last["event"] + (f" {last['verdict']}" if last.get("verdict") else "")) if last else None})
     return out
@@ -663,7 +669,7 @@ def live_rows(rows, now):
         el = secs(now - r["since_ts"]) if r["since_ts"] else "—"
         tok = "—" if r["tokens"] is None else format(r["tokens"], ",")
         out.append(f'<tr><td class=id><a href="/t/{esc(r["id"])}">{esc(r["id"])}</a></td><td>{esc(r["tier"])}</td>'
-                   f'<td class=num>{esc(el)}</td><td class=num>{r["round"]}</td><td class=num>{money(r["spent"])}</td>'
+                   f'<td class=num>{esc(el)}</td><td class=num>{r["round"]}</td><td class=num>{esc(r["spent"])}</td>'
                    f'<td class="num hide-narrow">{tok}</td>'
                    f'<td class=hide-narrow>{esc(r["last"] or "—")}</td><td class=why>{esc(r["title"])}</td></tr>')
     return "".join(out)
@@ -700,19 +706,19 @@ def retry_parts(t, hid, tasks):
 
 
 def dispatch_block(v):
-    """The board's Dispatch section from tasks.dispatch_view() `v` (T-331): the state line, the spend
-    and what's left, the start command when it isn't running, and the spend by kind in the period.
+    """The board's Dispatch section from tasks.dispatch_view() `v` (T-331): the state line, the use
+    and what's left, the start command when it isn't running, and the use by kind in the period.
     The ids are what serve.js refreshes from /live.json; every value is escaped (a crash's `why` is
     an exception's text)."""
     auto = set(_tasks.AUTO_KINDS)
     kinds = "".join(f'<tr><td>{esc(k)}</td><td>{"automatic" if k in auto else "worker"}</td>'
-                    f'<td class=num>{money(x)}</td></tr>' for k, x in v["kinds"].items())
+                    f'<td class=num>{esc(x)}</td></tr>' for k, x in v["kinds"].items())
     start = v["start"] or ""
     return (f'<h2 id=dispatch>Dispatch</h2><p><b id=dispatch-line>{esc(v["line"])}</b></p>'
             f'<p id=dispatch-spend class=muted{"" if v["spend_line"] else " hidden"}>{esc(v["spend_line"] or "")}</p>'
             f'<p id=dispatch-start{"" if start else " hidden"}>start it from your own terminal: '
             f'<code id=dispatch-cmd>{esc(start)}</code></p>'
-            f'<div class=table><table><thead><tr><th>kind</th><th>step</th><th>spent in '
+            f'<div class=table><table><thead><tr><th>kind</th><th>step</th><th>used in '
             f'<span id=dispatch-period>{esc(v["period"])}</span></th></tr></thead>'
             f'<tbody id=dispatch-kinds>{kinds}</tbody></table></div>')
 
@@ -763,7 +769,7 @@ def board_page(nonce, query=""):
     b.append('<h2>Live <span id=live-at class=muted></span></h2>'
              f'<p id=live-empty{" hidden" if lv else ""}>no task is doing</p>'
              f'<div class=table><table id=live-table{"" if lv else " hidden"}><thead><tr><th>task</th><th>tier</th>'
-             '<th>elapsed</th><th>round</th><th>spent</th><th class=hide-narrow>tokens</th>'
+             '<th>elapsed</th><th>round</th><th>used</th><th class=hide-narrow>tokens</th>'
              '<th class=hide-narrow>last</th><th>title</th></tr></thead>'
              f'<tbody id=live-body>{live_rows(lv, now)}</tbody></table></div>')
     b.append(dispatch_block(_tasks.dispatch_view(now, rows)))
@@ -838,26 +844,27 @@ def board_page(nonce, query=""):
 
 def journal_block(eid, tasks):
     """The epic's newest journal entry as HTML (model output: escaped like task text), with a
-    muted line saying when, by which model and at what cost; or where to make one."""
+    muted line saying when, by which model and what share of the limits; or where to make one."""
     _, d = _gitops.latest_journal(eid)
     if not d:
         return f'<p class=muted>no journal entry yet: <code>ergon journal {esc(eid)}</code></p>'
-    cost = d.get("cost")
     return (f'<div class=journal>{markdown(d["body"], tasks)}</div>'
             f'<p class=muted>journal generated {esc(d.get("generated"))} by {esc(d.get("model"))}'
-            + (f' · {money(cost)}' if isinstance(cost, (int, float)) and not isinstance(cost, bool) else "") + "</p>")
+            f' · {esc(estimated(d))}</p>')
 
 
 def breakdown_block(eid, e=None):
-    """The epic's breakdown runs (history `breakdown` rows): verdict, cost, time, log link, and for a
+    """The epic's breakdown runs (history `breakdown` rows): verdict, use, time, log link, and for a
     run that didn't file, its reason, the brief's empty sections (`asked`) and the agent's questions
     with their suggestions (T-288). With the epic e given and a run that asked, a line says whether
     the breakdown waits on the brief's empty sections or, answered, runs again by itself (T-289).
     '' if none."""
-    rows = [r for r in _history.read() if r.get("event") == "breakdown" and r.get("epic") == eid]
+    every = _history.read()
+    rows = [r for r in every if r.get("event") == "breakdown" and r.get("epic") == eid]
     if not rows:
         return ""
-    cost = sum(r["cost"] for r in rows if isinstance(r.get("cost"), (int, float)) and not isinstance(r["cost"], bool))
+    owned, per = _limits.split(every)[2], _limits.rates(every)
+    uses = {id(r): _limits.row_use(r, owned, per) for r in rows}
 
     def asking(r):
         out = ""
@@ -873,7 +880,7 @@ def breakdown_block(eid, e=None):
         return out
 
     items = "".join(
-        f'<li><span class="v-{esc(r.get("verdict"))}">{esc(r.get("verdict"))}</span> · {money(r.get("cost"))} · '
+        f'<li><span class="v-{esc(r.get("verdict"))}">{esc(r.get("verdict"))}</span> · {esc(_limits.text(uses[id(r)]))} · '
         f'{esc(secs(r.get("seconds")))} · <span class=muted>{esc(r.get("at"))}</span>'
         + (f' · log {log_link(r["log"])}' if r.get("log") else "") + asking(r) + "</li>" for r in rows)
     state = ""
@@ -883,7 +890,7 @@ def breakdown_block(eid, e=None):
             state = f"<p>waiting on {esc(' / '.join(empty))}: fill {'it' if len(empty) == 1 else 'them'} in the brief</p>"
         elif _breakdown.breakdown_candidates(_tasks.load(_config.ITEMS), {eid: e}, _gitops.approvals()):
             state = "<p>answered: dispatch breaks it down again on its next scan</p>"
-    return f"<h2>Breakdown runs</h2><p>{len(rows)} run(s), {money(cost)}</p>{state}<ul>{items}</ul>"
+    return f"<h2>Breakdown runs</h2><p>{len(rows)} run(s), {esc(_limits.text(_limits.add(*uses.values())))}</p>{state}<ul>{items}</ul>"
 
 
 def epic_dep_map(eid, tasks):
@@ -962,7 +969,9 @@ def epic_page(eid, nonce, now=None):
 
     # A history row names its epic itself, so drop a dropped task's rows: filtering tasks is not enough.
     kept = [r for r in rows if tasks.get(r.get("task"), {}).get("status") != "dropped"]
-    tl = _timeline.build(kept, tasks, eid, now or time.time(), tokens)
+    owned, per = _limits.split(rows)[2], _limits.rates(rows)
+    tl = _timeline.build(kept, tasks, eid, now or time.time(), tokens, lambda r: _limits.row_use(r, owned, per))
+    used = _limits.use([r for r in kept if r.get("epic") == eid or tasks.get(r.get("task"), {}).get("epic") == eid], per)
     b = [f'<div class=top><a href="/">← board</a><span class=crumb>{esc(_config.HOME.name)}</span></div>',
          f'<h1>{esc(eid)} {esc(e.get("title"))}</h1>', epic_file_block(e, tasks), epic_tasks(eid, tasks),
          epic_quiz(eid, tasks), epic_dep_map(eid, tasks), f'<h2>Architecture</h2>{arch_block(eid, e, tasks)}']
@@ -970,16 +979,15 @@ def epic_page(eid, nonce, now=None):
     if flow:
         b.append(f"<h2>Flow</h2>{flow}")
     scripts = ("serve.js", "epic.js")  # each does nothing on a page without its own elements
-    jb = journal_block(eid, tasks) + breakdown_block(eid, e)
+    jb = journal_block(eid, tasks) + breakdown_block(eid, e) + "<h2>Usage</h2>" + use_list(used)
     if not tl["lanes"]:
         b.append(jb)
         b.append("<p class=muted>no task of this epic has a journal yet</p>")
         return page(f"{eid} · {e.get('title', '')}", "".join(b), nonce, script=scripts)
     human, machine = _timeline.totals(tl)
     total = human + machine
-    spent = tl["costs"][-1][3] if tl["costs"] else 0
     b.append(jb)
-    b.append(f'<p>{len(tl["lanes"])} task(s) · {esc(secs(tl["t1"] - tl["t0"]))} end to end · {money(spent)} · '
+    b.append(f'<p>{len(tl["lanes"])} task(s) · {esc(secs(tl["t1"] - tl["t0"]))} end to end · {esc(_limits.text(used))} · '
              f'waiting on a human {esc(secs(human))}'
              + (f' ({round(100 * human / total)}% of lane time)' if total else "") + "</p>")
     b.append('<div class=player><button id=play type=button>▶ replay</button>'
@@ -996,12 +1004,12 @@ def epic_page(eid, nonce, now=None):
     return page(f"{eid} · {e.get('title', '')}", "".join(b), nonce, script=scripts)
 
 
-def run_card(label, r, where, tasks):
-    """One run: tier, verdict, cost, time, reason, log, transcript usage, resume command."""
+def run_card(label, r, where, tasks, use=None):
+    """One run: tier, verdict, use (limits.text()), time, reason, log, transcript usage, resume command."""
     v = str(r.get("verdict") or "")
-    cost = f'<span>{money(r["cost"])}</span>' if "cost" in r else ""
+    shown = f'<span>{esc(use)}</span>' if use else ""
     head = (f'<div class=head><b>{esc(label)}</b><span class=tier>{esc(r.get("tier") or "?")}</span>'
-            f'<span class="v-{esc(v)}">{esc(v)}</span>{cost}'
+            f'<span class="v-{esc(v)}">{esc(v)}</span>{shown}'
             f'<span>{esc(secs(r.get("seconds")))}</span><span class=muted>{esc(r.get("at"))}</span></div>')
     body = ""
     if r.get("reason"):
@@ -1210,19 +1218,14 @@ def task_page(tid, nonce):
     if flow:
         b.append(f"<h2>Flow</h2>{flow}")
 
-    # totals
-    cost = 0.0
-    for r in trail:
-        if r.get("event") in COST_EVENTS:
-            try:
-                cost += float(r.get("cost") or 0)
-            except (TypeError, ValueError):
-                pass
+    # totals, and the share of each provider's limits by model (T-821)
+    owned, per = _limits.split(rows)[2], _limits.rates(rows)
+    used = _limits.use(trail, per)
     reviews = [r for r in trail if r.get("event") == "review"]
     runs = [r for r in trail if r.get("event") == "worker_end"]
     old = unjournaled(tid, trail, t.get("tier"))
-    total = f", {money(cost)} in the journal" if any("cost" in r for r in runs + reviews) else ""
-    b.append(f"<h2>Runs</h2><p>{len(runs)} worker run(s), {len(reviews)} review(s){total}"
+    b.append(f"<h2>Usage</h2>{use_list(used)}")
+    b.append(f"<h2>Runs</h2><p>{len(runs)} worker run(s), {len(reviews)} review(s), {esc(_limits.text(used))}"
              + (f'; last review <span class="v-{esc(reviews[-1].get("verdict"))}">{esc(reviews[-1].get("verdict"))}</span>'
                 f' (round {esc(reviews[-1].get("round") or 1)})' if reviews else "")
              + (f"; {len(old)} older run log(s) the journal doesn't cover" if old else "") + "</p>")
@@ -1233,16 +1236,18 @@ def task_page(tid, nonce):
         if r.get("event") == "dispatched" and r.get("worktree"):
             wt = _config.HOME / str(r["worktree"])
         if r.get("event") == "worker_end":
-            b.append(run_card(f"round {r.get('round') or 1}", r, wt or _config.WORKTREES / tid, tasks))
-    for r in old:
-        b.append(run_card(r["kind"], r, _config.WORKTREES / tid, tasks))
+            b.append(run_card(f"round {r.get('round') or 1}", r, wt or _config.WORKTREES / tid, tasks,
+                              _limits.text(_limits.row_use(r, owned, per))))
+    for r in old:  # a log from before the history: it has only its dollar cost
+        b.append(run_card(r["kind"], r, _config.WORKTREES / tid, tasks,
+                          _limits.text(_limits.estimate(r.get("cost"), "claude", r.get("model"), per))))
 
     if reviews:
         b.append('<h2>Reviews</h2><div class=table><table><thead><tr><th>round</th><th>verdict</th><th>reviewer</th>'
-                 '<th>cost</th><th class=hide-narrow>time</th><th>reason</th><th>log</th></tr></thead><tbody>')
+                 '<th>use</th><th class=hide-narrow>time</th><th>reason</th><th>log</th></tr></thead><tbody>')
         for r in reviews:
             v = str(r.get("verdict") or "")
-            price = money(r["cost"]) if "cost" in r else ""
+            price = esc(_limits.text(_limits.row_use(r, owned, per)))
             b.append(f'<tr><td class=num>{esc(r.get("round") or 1)}</td><td class="v-{esc(v)}">{esc(v)}</td>'
                      f'<td>{esc(r.get("reviewer"))}</td><td class=num>{price}</td>'
                      f'<td class="num hide-narrow">{esc(secs(r.get("seconds")))}</td>'
@@ -1252,7 +1257,7 @@ def task_page(tid, nonce):
     if trail:
         b.append('<h2>Journal</h2><div class=table><table><thead><tr><th>at</th><th>event</th><th>round</th>'
                  '<th>detail</th></tr></thead><tbody>')
-        skip = {"at", "task", "epic", "event", "round", "log"}
+        skip = {"at", "task", "epic", "event", "round", "log", "cost"}  # T-821: the Usage section prints no dollars
         for r in trail:
             detail = "; ".join(f"{k}={json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v}"
                                for k, v in r.items() if k not in skip and v not in (None, "", [], {}))
@@ -2465,7 +2470,7 @@ def metrics_page(query, nonce):
     rows = _history.read()
     m = _metrics.compute(tasks, rows, _config.RUNS, f["since"], f["until"], f["epic"], summary, worktree_of)
     head = f'<div class=top><span class=crumb>{esc(_config.HOME.name)}</span></div>'
-    return page("ergon · metrics", head + _metrics.render(m, esc, money, f), nonce)
+    return page("ergon · metrics", head + _metrics.render(m, esc, f), nonce)
 
 
 # ---------- HTTP ----------

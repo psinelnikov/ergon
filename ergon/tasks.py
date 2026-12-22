@@ -2529,13 +2529,16 @@ def _epic_checkout(e):
 
 
 # ---------- dispatch's state and spend, for `ergon board`, `ergon review` and serve (T-331) ----------
-# Read-only: dispatch_status() (dispatch/status.json) for the state, the history (as budget_cap
-# counts it) for the spend. Invariants, checked in tests: SPEND_KINDS maps every history.SPEND_EVENTS
-# event to one of status.STATUS_KINDS, so the kinds partition the cap's spend and sum to
-# cap_state()'s `spent`; AUTO_KINDS are the steps dispatch takes on its own, beside the workers it
-# runs and their reviews. A new kind of automatic call needs a row here, or its spend isn't shown.
+# Read-only: dispatch_status() (dispatch/status.json) for the state, the history for the use.
+# Invariants, checked in tests: SPEND_KINDS maps every history.SPEND_EVENTS event, and CALL_KINDS
+# every window_call kind, to one of status.STATUS_KINDS, so the kinds partition the use. AUTO_KINDS
+# are the steps dispatch takes on its own, beside the workers it runs and their reviews. A new kind
+# of automatic call needs a row here, or its use isn't shown.
 SPEND_KINDS = {"worker_end": "workers", "review": "reviews", "breakdown": "breakdowns", "learned": "learn",
                "prepped": "prep", "diagnosed": "diagnose", "diagnose_failed": "diagnose"}
+# T-821: limits.OWNS gives each SPEND_KINDS event the call kinds that CALL_KINDS maps to its own kind.
+CALL_KINDS = {"worker": "workers", "fix": "workers", "reader": "workers", "resolve": "workers", "review": "reviews",
+              "breakdown": "breakdowns", "learn": "learn", "prep": "prep", "diagnose": "diagnose"}
 AUTO_KINDS = ("breakdowns", "learn", "prep", "diagnose")
 
 
@@ -2544,17 +2547,18 @@ def dispatch_start_cmd():
     return "ergon dispatch --standing"
 
 
-def _usd(x):
-    return f"${float(x or 0):.2f}"
+def status_kind(r):
+    """The status kind of a history row that limits.split() reads: a call or a row with a cost."""
+    return CALL_KINDS.get(r.get("kind")) if r.get("event") == "window_call" else SPEND_KINDS.get(r.get("event"))
 
 
 def dispatch_view(now=None, rows=None):
-    """Dispatch's state and spend as board, review and serve show them (JSON-safe): {"state":
-    running | paused | stopped | not running, "line": the state line, "spend_line": spend and what's
+    """Dispatch's state and use as board, review and serve show them (JSON-safe): {"state":
+    running | paused | stopped | not running, "line": the state line, "spend_line": the use and what's
     left (None when nothing tells), "start": the command that starts it (None while it runs),
-    "period": what the spend covers, "kinds": {kind: USD}, "auto_kinds", "auto": AUTO_KINDS' sum, "spent", "left":
-    points (None: the cap is off)}. With budget_cap the spend is the cap's period,
-    from the history, whichever runs made it; without it, the status file's run."""
+    "period": what the use covers, "kinds": {kind: limits.text()}, "auto_kinds", "left":
+    points (None: the cap is off)}. The use is the last 5 hours of the history, whichever runs
+    made it; with none there, this run's, since status.json's `started`."""
     now = time.time() if now is None else now
     rec = _status.dispatch_status(now=now)
     clock = lambda t: _limits.clock(t, now) if isinstance(t, (int, float)) and not isinstance(t, bool) else None
@@ -2574,26 +2578,25 @@ def dispatch_view(now=None, rows=None):
     budget = rec.get("cap_points") if state in ("running", "paused") else None
     budget = _config.CAP_OFF if budget == "off" else budget
     states = [_budget.cap_state(provider, budget, rows=rows, now=now) for provider in sorted(providers)]
-    kinds = {k: 0.0 for k in _status.STATUS_KINDS}
-    for row in rows:
-        kind = SPEND_KINDS.get(row.get("event"))
-        if kind:
-            kinds[kind] += sum(x for _, x in _history.spend([row], since=now - 5 * 3600))
-    period = "the last 5 hours"
-    if not any(kinds.values()) and isinstance(rec.get("spend"), dict):
-        period = "this run"
-        for k, v in rec["spend"].items():
-            if k in kinds and isinstance(v, (int, float)):
-                kinds[k] = v
-    spent, auto = round(sum(kinds.values()), 4), round(sum(kinds[k] for k in AUTO_KINDS), 4)
-    parts = ", ".join(f"{k} {_usd(kinds[k])}" for k in AUTO_KINDS if kinds[k])
-    spend_line = (f"cost {_usd(spent)} in {period}: automatic steps {_usd(auto)}"
-                  + (f" ({parts})" if parts else "") + f", workers and reviews {_usd(spent - auto)}; "
+
+    def kinds_since(t0):
+        def key(r):
+            at = r.get("started") if r.get("event") == "window_call" else _history.epoch(r.get("at"))
+            return status_kind(r) if isinstance(at, (int, float)) and at >= t0 else None
+        return _limits.by(rows, key)
+    period, kinds = "the last 5 hours", kinds_since(now - 5 * 3600)
+    if not kinds and isinstance(rec.get("started"), (int, float)):
+        period, kinds = "this run", kinds_since(rec["started"])
+    auto = _limits.add(*(kinds.get(k) for k in AUTO_KINDS))
+    parts = "; ".join(f"{k}: {_limits.text(kinds[k])}" for k in AUTO_KINDS if k in kinds)
+    spend_line = (f"use in {period}: automatic steps {_limits.text(auto)}"
+                  + (f" ({parts})" if parts else "")
+                  + f"; workers and reviews {_limits.text(_limits.add(kinds.get('workers'), kinds.get('reviews')))}; "
                   + "; ".join(_budget.cap_line(cap) for cap in states))
     return {"state": state, "line": line, "spend_line": spend_line,
             "start": None if state in ("running", "paused") else dispatch_start_cmd(),
-            "period": period, "kinds": kinds, "auto_kinds": list(AUTO_KINDS), "auto": auto, "spent": spent,
-            "left": None if states[0]["off"] else min(cap["left"] for cap in states)}
+            "period": period, "kinds": {k: _limits.text(kinds.get(k)) for k in _status.STATUS_KINDS},
+            "auto_kinds": list(AUTO_KINDS), "left": None if states[0]["off"] else min(cap["left"] for cap in states)}
 
 
 def print_dispatch(now=None):

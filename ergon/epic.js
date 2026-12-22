@@ -20,7 +20,7 @@
     return { el: r, s: +r.getAttribute("data-s"), e: +r.getAttribute("data-e"), w: +r.getAttribute("data-w") };
   });
   var steps = [].slice.call(svg.querySelectorAll("path.cost")).map(function (p) {
-    return { el: p, s: +p.getAttribute("data-s"), c: +p.getAttribute("data-c") };
+    return { el: p, s: +p.getAttribute("data-s"), c: +p.getAttribute("data-c"), u: p.getAttribute("data-u") };
   });
   var head = document.getElementById("head");
   var costNow = document.getElementById("cost-now");
@@ -50,13 +50,14 @@
       g.el.setAttribute("visibility", "visible");
       g.el.setAttribute("width", String(w));
     });
-    var cost = 0;
+    // The epic's use so far, as timeline.py printed it (limits.text): the last step shown.
+    var used = null;
     steps.forEach(function (p) {
       var on = !replaying || T >= p.s;
       p.el.setAttribute("visibility", on ? "visible" : "hidden");
-      if (on && p.c > cost) cost = p.c;
+      if (on && (used === null || p.s >= used.s)) used = p;
     });
-    if (costNow) costNow.textContent = "$" + cost.toFixed(2);
+    if (costNow) costNow.textContent = used ? used.u : "—";
     head.setAttribute("visibility", replaying ? "visible" : "hidden");
     var hx = x0 + (T / span) * plot;
     head.setAttribute("x1", String(hx));

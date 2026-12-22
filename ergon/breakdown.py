@@ -412,11 +412,11 @@ def checkout_state():
 
 def run_breakdown(e, args, by="breakdown", gate=None, sync=None):
     """One breakdown of epic e: run the agent, then file what passes. Returns info: verdict
-    (`done` / `blocked`), reason, cost, seconds, log, filed [(id, title)], refused [(n, title,
-    why)]. Records the `breakdown` history row. Never raises. sync(), if given, runs just before
+    (`done` / `blocked`), reason, cost, use (limits.since() of its call), seconds, log, filed
+    [(id, title)], refused [(n, title, why)]. Records the `breakdown` history row. Never raises. sync(), if given, runs just before
     the state lock is taken to file; gate(), if given, runs under it and returns why not to file
     anything, or None."""
-    start = time.monotonic()
+    start, t0 = time.monotonic(), time.time()
     info = {"epic": e["id"], "filed": [], "refused": [], "cost": 0}
     folder = _config.RUNS / "breakdown"
     folder.mkdir(parents=True, exist_ok=True)
@@ -426,7 +426,8 @@ def run_breakdown(e, args, by="breakdown", gate=None, sync=None):
         verdict, why = _run_breakdown(e, args, log, info, gate, sync)
     except Exception as err:  # noqa: BLE001 - a breakdown never takes dispatch down
         verdict, why = "blocked", f"breakdown crashed: {err}"
-    info.update(verdict=verdict, reason=why, seconds=round(time.monotonic() - start, 1))
+    info.update(verdict=verdict, reason=why, seconds=round(time.monotonic() - start, 1),
+                use=_limits.since(t0, kinds=("breakdown",), item=e["id"]))
     extra = {}
     try:  # the brief this run read: an answered epic is broken down again once per new brief (T-289)
         extra["digest"] = _tasks.brief_digest(e)
@@ -546,7 +547,7 @@ def print_breakdown(info, indent="  "):
     for n, title, why in info["refused"]:
         print(f"{indent}warning: breakdown {eid} block {n} refused ({title}): {why}")
     print(f"{indent}breakdown {eid}  {info['verdict']}: {len(info['filed'])} proposed, {len(info['refused'])} refused, "
-          f"${info['cost']:.2f}{share(info['cost'])}" + (f"; {info['reason']}" if info.get("reason") else "") + f" (log {info['log']})",
+          f"{_limits.text(info.get('use'))}" + (f"; {info['reason']}" if info.get("reason") else "") + f" (log {info['log']})",
           flush=True)
     if info.get("asked"):
         print(f"{indent}  empty in the brief: {', '.join(info['asked'])}. Fill them in {eid}'s brief (and approve it "
@@ -578,31 +579,6 @@ def breakdown(args):
         print(f"review and approve them from your own terminal: ergon review, then ergon approve {args.id}")
     if info["verdict"] != "done":
         sys.exit(1)
-
-
-def share(cost, per=None):
-    """' (≈ 6.3% of the 5-hour limit)' for a cost at the pooled rate (limits.rate()); '' before any
-    measurement. Every line that prints a spend in dollars appends this."""
-    per = _limits.rate()[0] if per is None else per
-    return "" if per is None else f" (≈ {_limits.pct(cost, per)} of the 5-hour limit)"
-
-
-def print_limit(results, window):
-    """Each task's cost as a share of the 5-hour limit, at the pooled rate (limits.rate()), after
-    this run's own reading of the window. Nothing before any measurement (an API key, probes off)."""
-    per, runs = _limits.rate()
-    if window:
-        moved = round(100 * (window["after"] - window["before"]))
-        print(f"5-hour limit: {100 * window['before']:.0f}% → {100 * window['after']:.0f}% over this run"
-              + (f" (+{moved} points, with anything else on your plan meanwhile)" if window["same"]
-                 else " (the window reset during the run, so this run gives no rate)"))
-    claude = [row for row in results if row[3].get("cli", "claude") == "claude"]
-    if per is None or not claude:
-        return
-    print(f"each task's share at {per:.1f}% per $ (measured over {runs} run{'s' if runs != 1 else ''}):")
-    for t, verdict, _, info in sorted(claude, key=lambda r: -r[3].get("cost", 0)):
-        cost = info.get("cost", 0)
-        print(f"  {t['id']}  {verdict:<8}{'$%.2f' % cost:>8}  ≈ {_limits.pct(cost, per):>6} of the 5-hour limit  {t['title']}")
 
 
 def obsidian_write_back(dry=False):

@@ -57,7 +57,8 @@
     return sec + "s";
   }
 
-  function money(x) { return "$" + (Number(x) || 0).toFixed(2); }
+  // A share of the limits arrives as text that limits.text() built (T-821): shown as it is.
+  function use(x) { return typeof x === "string" && x ? x : "not measured"; }
 
   function draw() {
     var body = document.getElementById("live-body");
@@ -76,7 +77,7 @@
       tr.appendChild(el("td", r.tier));
       tr.appendChild(el("td", r.since_ts ? dur(now - r.since_ts) : "—", "num"));
       tr.appendChild(el("td", r.round > 1 ? r.round : "1", "num"));
-      tr.appendChild(el("td", money(r.spent), "num"));
+      tr.appendChild(el("td", use(r.spent), "num"));
       tr.appendChild(el("td", r.tokens === null || r.tokens === undefined ? "—" : Number(r.tokens).toLocaleString(), "num hide-narrow"));
       tr.appendChild(el("td", r.last || "—", "hide-narrow"));
       tr.appendChild(el("td", r.title, "why"));
@@ -86,7 +87,7 @@
     if (empty) empty.hidden = rows.length !== 0;
   }
 
-  // The Dispatch section (T-331): state line, spend, start command and spend by kind.
+  // The Dispatch section (T-331): state line, use, start command and use by kind.
   function drawDispatch(v) {
     function set(id, text) {
       var e = document.getElementById(id);
@@ -107,7 +108,7 @@
       var tr = document.createElement("tr");
       tr.appendChild(el("td", k));
       tr.appendChild(el("td", auto.indexOf(k) >= 0 ? "automatic" : "worker"));
-      tr.appendChild(el("td", money(v.kinds[k]), "num"));
+      tr.appendChild(el("td", use(v.kinds[k]), "num"));
       body.appendChild(tr);
     });
   }

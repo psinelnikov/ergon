@@ -148,7 +148,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     prove_tiers` (default every worker tier; `[]` turns it off), a harden task (its own proof
     replays its incidents), and a project with no runtime gate. Each run records a `prove` history
     row and writes `<state>/runs/<ID>-<time>-prove.log`; a green-on-base run counts as a `prove`
-    catch in the trust pyramid, and `stats` prints the proof's runs, time and the cost of the fix
+    catch in the trust pyramid, and `stats` prints the proof's runs, time and the share of the limits of the fix
     rounds it sent back. The worker prompt says the proof will run, and `--dry-run` names it.
   - **Learn.** `ergon learn [--since YYYY-MM-DD] [--model sonnet] [--budget PCT] [--dry-run]` turns
     recurring incidents into proposed harden tasks. It sends one agent call without tools, from an
@@ -429,7 +429,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     <cause>` and exactly one of `NEXT: fix` (followed by one TASK block in the breakdown's format,
     checked by the same rules), `NEXT: retry — <the cause, which has passed>`, `NEXT: replan —
     <what a human must change>` or `NEXT: close — done | dropped — <evidence>`. ergon writes one Notes line, `diagnose: diagnosis: <cause>; next:
-    <step> (block of <the blocked row's at>, $<cost>, log <path>)`, and a `diagnosed` history row.
+    <step> (block of <the blocked row's at>, <share>, log <path>)`, and a `diagnosed` history row.
     The checked TASK block is kept on the row. A reply with no NEXT line, more than one, a
     refused fix block, or a close with no evidence or with neither word is written as `next: none` with a `warning:`. A refused replan block files a fallback. Then, under the same
     state lock, ergon takes the next step and writes a `diagnose: diagnosis next: <what it did>`

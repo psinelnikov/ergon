@@ -1,8 +1,8 @@
 """The epic replay timeline behind `ergon serve`'s /e/E-NNN: one lane per task, time across.
 
 `build` turns the history journal into phases per task; `svg` draws them as one inline SVG
-with data attributes that epic.js reads for hover and replay. Pure functions, standard library
-only, nothing here reads a file or the clock: serve.py passes the rows and `now`.
+with data attributes that epic.js reads for hover and replay. Pure functions: nothing here reads
+a file or the clock. serve.py passes the rows, `now` and each row's use (limits.row_use).
 
 Phases (kind: what the task was doing):
   approval  created -> approved                    HUMAN: waiting for approval
@@ -18,6 +18,8 @@ A phase still going when the journal ends runs to `now` and is marked open.
 """
 import datetime
 import html
+
+from . import limits as _limits
 
 HUMAN = ("approval", "asking", "blocked", "hold")
 COST_EVENTS = ("worker_end", "review")
@@ -49,10 +51,11 @@ def rnd(r):
     return v if isinstance(v, int) and v > 0 else 1
 
 
-def phases(rows, now, tokens=None):
+def phases(rows, now, tokens=None, use=None):
     """The phases of one task from its journal rows: dicts with kind, start, end (epoch
     seconds), label, outcome (ok / fail / ask / wait / retry), human, open, and, where the
-    journal has them, cost, tokens, reason, tier, verdict."""
+    journal has them, use (use(row), a limits use), tokens, reason, tier, verdict."""
+    use = use or (lambda r: None)
     rows = sorted(((ts_of(r.get("at")), i, r) for i, r in enumerate(rows)), key=lambda x: (x[0] is None, x[0], x[1]))
     out, cur = [], None
 
@@ -89,7 +92,7 @@ def phases(rows, now, tokens=None):
                 c = begin("worker", ts - num(r.get("seconds")), f"fix round {rnd(r)}" if rnd(r) > 1 else "worker")
                 cur = close(cur, c["start"], outcome="ok")
             cur = close(c, ts, outcome={"done": "ok", "asking": "ask"}.get(verdict, "fail"), verdict=verdict,
-                        cost=num(r.get("cost")), tokens=tokens(r) if tokens else None, reason=r.get("reason"),
+                        use=use(r), tokens=tokens(r) if tokens else None, reason=r.get("reason"),
                         tier=r.get("tier") or c.get("tier"))
             if verdict == "blocked":
                 cur = begin("blocked", ts, "blocked", reason=r.get("reason"))
@@ -117,7 +120,7 @@ def phases(rows, now, tokens=None):
                 kw = dict(outcome="ok" if r.get("ok") else "fail", reason=None if r.get("ok") else f"exit {r.get('exit')}")
             else:
                 kw = dict(outcome="ok" if r.get("verdict") == "pass" else "fail", reason=r.get("reason"),
-                          cost=num(r.get("cost")), verdict=r.get("verdict"), tier=r.get("reviewer"))
+                          use=use(r), verdict=r.get("verdict"), tier=r.get("reviewer"))
             label = ev + (f" {rnd(r)}" if rnd(r) > 1 else "")
             out.append(dict(begin(ev, max(ts - sec, 0), label), end=ts, open=False, **kw))
         elif ev == "review_hold":
@@ -142,9 +145,12 @@ def phases(rows, now, tokens=None):
     return out
 
 
-def build(rows, tasks, eid, now, tokens=None):
-    """{'lanes': [{id, title, phases}], 't0', 't1', 'costs': [(ts, task, cost, cumulative)]}
-    for epic eid: every task of the epic with at least one phase. `tokens(row)` -> int or None."""
+def build(rows, tasks, eid, now, tokens=None, use=None):
+    """{'lanes': [{id, title, phases}], 't0', 't1', 'costs': [(ts, task, use, cumulative use, height)]}
+    for epic eid: every task of the epic with at least one phase. `tokens(row)` -> int or None;
+    `use(row)` -> the limits use of a worker_end or review row, or None.
+    A step's height adds the 5-hour points of every provider: the line draws a shape and prints
+    no number. Every printed total keeps the providers apart (limits.text)."""
     mine = {}
     for r in rows:
         tid = r.get("task")
@@ -152,19 +158,22 @@ def build(rows, tasks, eid, now, tokens=None):
             mine.setdefault(tid, []).append(r)
     lanes = []
     for tid in sorted(mine):
-        ph = phases(mine[tid], now, tokens)
+        ph = phases(mine[tid], now, tokens, use)
         if ph:
             lanes.append({"id": tid, "title": (tasks.get(tid) or {}).get("title", ""), "phases": ph})
     if not lanes:
         return {"lanes": [], "t0": now, "t1": now, "costs": []}
     t0 = min(p["start"] for ln in lanes for p in ln["phases"])
     t1 = max(p["end"] for ln in lanes for p in ln["phases"])
-    events = sorted((ts_of(r.get("at")), r["task"], num(r.get("cost"))) for rs in mine.values() for r in rs
-                    if r.get("event") in COST_EVENTS and num(r.get("cost")) and ts_of(r.get("at")) is not None)
-    costs, total = [], 0.0
-    for ts, tid, c in events:
-        total += c
-        costs.append((ts, tid, c, total))
+    events = sorted(((ts_of(r.get("at")), i, r["task"], use(r)) for rs in mine.values() for i, r in enumerate(rs)
+                     if use and r.get("event") in COST_EVENTS and ts_of(r.get("at")) is not None), key=lambda e: e[:2])
+    costs, total, height = [], {}, 0.0
+    for ts, _, tid, u in events:
+        if _limits.text(u) == _limits.NOT_MEASURED:
+            continue
+        total = _limits.add(total, u)
+        height += sum(b["5h"]["points"] for b in u.values())
+        costs.append((ts, tid, u, total, height))
     return {"lanes": lanes, "t0": t0, "t1": max(t1, t0 + 1), "costs": costs}
 
 
@@ -172,10 +181,6 @@ def dur(s):
     s = int(max(s, 0))
     h, m = s // 3600, s % 3600 // 60
     return f"{h}h {m:02d}m" if h else f"{m}m {s % 60:02d}s" if m else f"{s}s"
-
-
-def money(x):
-    return f"${x:.2f}"
 
 
 def tip(lane, p):
@@ -187,8 +192,8 @@ def tip(lane, p):
     for key in ("verdict", "tier"):
         if p.get(key):
             bits.append(str(p[key]))
-    if p.get("cost"):
-        bits.append(money(p["cost"]))
+    if p.get("use"):
+        bits.append(_limits.text(p["use"]))
     if p.get("tokens"):
         bits.append(f"{p['tokens']:,} tokens")
     if p.get("reason"):
@@ -199,7 +204,8 @@ def tip(lane, p):
 def svg(tl):
     """The SVG for build()'s result. Every phase is a <rect class="seg ..."> with data-s / data-e
     (seconds from the start), data-w (its full width) and data-tip; the cost line is one <path
-    class=cost> per step with data-s and data-c, so epic.js can reveal them as the replay goes."""
+    class=cost> per step with data-s, data-c (its height) and data-u (the epic's use so far, as
+    limits.text() prints it), so epic.js can reveal them as the replay goes."""
     lanes, t0, t1 = tl["lanes"], tl["t0"], tl["t1"]
     span = t1 - t0
     plot = W - LEFT - RIGHT
@@ -213,20 +219,22 @@ def svg(tl):
          f'aria-label="epic timeline" data-span="{span:.1f}">',
          '<defs><pattern id=hatch width=6 height=6 patternUnits=userSpaceOnUse patternTransform="rotate(45)">'
          '<rect class=hatchbg width=6 height=6 /><line class=hatchline x1=0 y1=0 x2=0 y2=6 /></pattern></defs>']
-    peak = tl["costs"][-1][3] if tl["costs"] else 0
+    peak = tl["costs"][-1][4] if tl["costs"] else 0
+    total = _limits.text(tl["costs"][-1][3]) if tl["costs"] else "—"
     base = COST_H - 6
     scale = (COST_H - 18) / peak if peak else 0
     o.append(f'<line class=axis x1={LEFT} x2={W - RIGHT} y1={base} y2={base} />')
-    o.append(f'<text class=small x=2 y=12>cost</text><text class=small x=2 y=26 id=cost-now>{money(peak)}</text>')
+    o.append(f'<text class=small x=2 y=12>use</text><text class=small x=2 y=26 id=cost-now>{esc(total)}</text>')
     px, py = LEFT, base
-    for ts, tid, c, cum in tl["costs"]:
-        nx, ny = x(ts), base - cum * scale
-        o.append(f'<path class=cost d="M{px:.1f} {py:.1f}H{nx:.1f}V{ny:.1f}" data-s="{ts - t0:.1f}" data-c="{cum:.4f}" '
-                 f'data-tip="{esc(f"{tid} +{money(c)} · epic total {money(cum)}")}" />')
+    for ts, tid, u, cum, h in tl["costs"]:
+        nx, ny = x(ts), base - h * scale
+        o.append(f'<path class=cost d="M{px:.1f} {py:.1f}H{nx:.1f}V{ny:.1f}" data-s="{ts - t0:.1f}" data-c="{h:.4f}" '
+                 f'data-u="{esc(_limits.text(cum))}" '
+                 f'data-tip="{esc(f"{tid}: {_limits.text(u)} · epic total {_limits.text(cum)}")}" />')
         px, py = nx, ny
     if tl["costs"]:
         o.append(f'<path class=cost d="M{px:.1f} {py:.1f}H{x(t1):.1f}" data-s="{tl["costs"][-1][0] - t0:.1f}" '
-                 f'data-c="{peak:.4f}" />')
+                 f'data-c="{peak:.4f}" data-u="{esc(total)}" />')
     for i in range(6):
         ts = t0 + span * i / 5
         label = datetime.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")

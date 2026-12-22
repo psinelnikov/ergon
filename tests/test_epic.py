@@ -1049,7 +1049,7 @@ class TestBreakdown(DispatchProject):
         self.assertIn("block 6 refused (Something vague): empty or missing `## Done when`", out)
         self.assertIn("block 7 refused (Guess the owner): unknown field `owner:`", out)
         self.assertIn("block 8 refused (Cut off mid-block): no END TASK line", out)
-        self.assertIn("1 breakdown(s), $0.05: 3 task(s) proposed (T-001, T-002, T-003), 5 block(s) refused", out)
+        self.assertIn("1 breakdown(s), 5h <1%, 7d <1%: 3 task(s) proposed (T-001, T-002, T-003), 5 block(s) refused", out)
         row = [r for r in history(self.root) if r["event"] == "breakdown"]
         self.assertEqual(len(row), 1)
         row = row[0]
@@ -1437,7 +1437,7 @@ class TestBreakdown(DispatchProject):
         approve_epic(self)
         self.env["FAKE_BREAKDOWN"] = "QUESTION: What should be true?\nOPTIONS: a | b\nRESULT: asking\n"
         r = self.ergon("breakdown", "E-001", check=False)
-        self.assertIn("blocked: 0 proposed, 0 refused, $0.05; 1 question(s) for a human", r.stdout)
+        self.assertIn("blocked: 0 proposed, 0 refused, 5h <1%, 7d <1%; 1 question(s) for a human", r.stdout)
         row = [r for r in history(self.root) if r["event"] == "breakdown"][-1]
         self.assertEqual((row["asked"], row["questions"]), (["When it's done"], [{"text": "What should be true?",
                                                                                   "options": ["a", "b"]}]))

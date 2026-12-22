@@ -3,7 +3,9 @@
 The runner reads the subscription windows before and after each call.
 The probe uses a small internal dollar limit. It reports no window on an API key.
 Historical window rows remain readable for reports that estimate past costs as window shares.
+The shares section formats every display of what calls took from the limits.
 """
+import os
 import re
 import time
 
@@ -78,10 +80,196 @@ def rate(rows=None, window="5h"):
     return points / dollars, len(got)
 
 
-def pct(cost, per_dollar):
-    """'6.3%' for a cost at a rate, '<0.1%' for a sliver."""
-    p = cost * per_dollar
-    return "<0.1%" if 0 < p < 0.05 else f"{p:.1f}%"
+def rates(rows=None):
+    """{window: rate()'s points per USD, or None before any measurement}, for each window."""
+    rows = _history.read() if rows is None else rows
+    return {w: rate(rows, w)[0] for w in WINDOWS}
+
+
+# ---------- shares of the provider limits (T-821) ----------
+# Every display shows what calls took from each provider's limits in one format, `5h 11%, 7d 2%`,
+# and never a dollar amount. A "use" is {provider: bucket}, the shape budget.usage() gives one ID:
+# a bucket is {"calls", "shared", "5h", "7d", "models": {model: bucket}}, and each window is
+# {"points", "measured", "unmeasured"}, plus "estimated": the rows priced from their dollar cost.
+# Invariants, checked in tests:
+# - Measured points come from T-820's window_call rows, read by budget.usage() only.
+# - A row that records a cost and owns no window_call row is from before T-820. A Claude row with a
+#   cost is estimated at rate() and marked ≈. Any other row is not measured.
+# - A window that nothing measured or estimated prints "not measured", never 0%.
+# - Two providers' points never add up: a use that covers several prints each one apart.
+WINDOWS = ("5h", "7d")
+# The window_call kinds (budget.tag) that end in each row that records a cost: history.SPEND_EVENTS.
+OWNS = {"worker_end": ("worker", "fix", "reader", "resolve"), "review": ("review",), "breakdown": ("breakdown",),
+        "diagnosed": ("diagnose",), "diagnose_failed": ("diagnose",), "prepped": ("prep",), "learned": ("learn",)}
+NOT_MEASURED = "not measured"
+ESTIMATE_NOTE = "≈: estimated from an older call's dollar cost"
+
+
+def _bucket():
+    return {"calls": 0, "shared": 0,
+            **{w: {"points": 0.0, "measured": 0, "unmeasured": 0, "estimated": 0} for w in WINDOWS}}
+
+
+def _add_bucket(into, b, factor=1):
+    into["calls"] += b.get("calls", 0)
+    into["shared"] += b.get("shared", 0)
+    for w in WINDOWS:
+        into[w]["points"] += b[w].get("points", 0) * factor
+        for k in ("measured", "unmeasured", "estimated"):
+            into[w][k] += b[w].get(k, 0)
+
+
+def add(*uses, factor=1):
+    """One use that sums several, each provider and model apart. `factor` scales the points,
+    so add(use, factor=1 / n) is the mean of n runs."""
+    out = {}
+    for use in uses:
+        for provider, b in (use or {}).items():
+            into = out.setdefault(provider, dict(_bucket(), models={}))
+            _add_bucket(into, b, factor)
+            for model, m in (b.get("models") or {}).items():
+                _add_bucket(into["models"].setdefault(model, _bucket()), m, factor)
+    return out
+
+
+def estimate(cost, provider="claude", model=None, per=None):
+    """The use of one call that recorded only its dollar cost: a Claude cost at rates() `per`,
+    marked as estimated. A row with no cost, any other provider, or a window with no rate yet
+    is not measured."""
+    from . import budget as _budget
+    per = rates() if per is None else per
+    b = _bucket()
+    b["calls"] = 1
+    priced = provider == "claude" and isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0
+    for w in WINDOWS:
+        if priced and per.get(w) is not None:
+            b[w].update(points=cost * per[w], estimated=1)
+        else:
+            b[w]["unmeasured"] = 1
+    return add({provider: dict(b, models={_budget.launched_model(provider, model): b})})
+
+
+def _owner(r, kind):
+    return r.get("task") or r.get("epic"), kind
+
+
+def split(rows):
+    """(calls, older, owned) of history rows in file order. calls: T-820's window_call rows. older:
+    the rows that record a cost (OWNS) and own no call. owned: {id(row): its finished calls}.
+    A row owns the finished calls of its task or epic and its kinds since the last such row, as
+    a call's last row is written before the row that reports it."""
+    calls, older, owned, pending = [], [], {}, {}
+    for r in rows:
+        ev = r.get("event")
+        if ev == "window_call":
+            if r.get("kind"):  # a row from before T-820 names no kind and no task: it is not read
+                calls.append(r)
+                if "ended" in r:
+                    pending.setdefault(_owner(r, r["kind"]), []).append(r)
+        elif ev in OWNS:
+            mine = [c for k in OWNS[ev] for c in pending.pop(_owner(r, k), [])]
+            if mine:
+                owned[id(r)] = mine
+            else:
+                older.append(r)
+    return calls, older, owned
+
+
+def _use(calls, older, per=None):
+    from . import budget as _budget
+    out = add(*_budget.usage(calls).values())
+    if older:
+        per = rates() if per is None else per
+        out = add(out, *(estimate(r.get("cost"), r.get("cli") or "claude", r.get("model"), per) for r in older))
+    return out
+
+
+def use(rows, per=None):
+    """The use of history rows: their window_call rows as budget.usage() sums them, plus an
+    estimate of each older row. Pass `per` (rates()) when rows is not the whole history."""
+    return _use(*split(rows)[:2], per)
+
+
+def by(rows, key, per=None):
+    """{group: use} of history rows. key(row) names a row's group, a list of groups, or None to
+    leave it out. split() runs over all the rows first, so a call and its row never count twice."""
+    calls, older, _ = split(rows)
+    groups = {}
+    for i, part in enumerate((calls, older)):
+        for r in part:
+            got = key(r)
+            for g in (got if isinstance(got, (list, tuple, set)) else [] if got is None else [got]):
+                groups.setdefault(g, ([], []))[i].append(r)
+    per = rates() if per is None and any(o for _, o in groups.values()) else per
+    return {g: _use(c, o, per) for g, (c, o) in groups.items()}
+
+
+def row_use(r, owned, per=None):
+    """The use of one row that records a cost: its own calls (split()'s owned), else its estimate."""
+    from . import budget as _budget
+    if id(r) in owned:
+        return add(*_budget.usage(owned[id(r)]).values())
+    return estimate(r.get("cost"), r.get("cli") or "claude", r.get("model"), per)
+
+
+def since_calls(t0, kinds=None, item=None, pid=None, rows=None):
+    """The IDs of the calls that this process, or `pid`, started at epoch t0 or later. Only a call's
+    first row names its pid. `kinds` and `item`, a task or epic ID, narrow them: dispatch runs
+    calls for several tasks in one process."""
+    rows = _history.read() if rows is None else rows
+    pid = os.getpid() if pid is None else pid
+    return {r.get("call") for r in rows if r.get("event") == "window_call" and r.get("kind") and r.get("pid") == pid
+            and isinstance(r.get("started"), (int, float)) and r["started"] >= t0
+            and (kinds is None or r["kind"] in kinds) and (item is None or (r.get("task") or r.get("epic")) == item)}
+
+
+def since(t0, kinds=None, item=None, pid=None, rows=None):
+    """The use of since_calls(), as budget.usage() sums them."""
+    from . import budget as _budget
+    rows = _history.read() if rows is None else rows
+    ids = since_calls(t0, kinds, item, pid, rows)
+    return add(*_budget.usage([r for r in rows if r.get("event") == "window_call" and r.get("call") in ids]).values())
+
+
+def _window(w):
+    if not (w["measured"] or w["estimated"]):
+        return NOT_MEASURED
+    # Codex reports whole points, so a measured call can read 0: that is "<1%", not free (T-820).
+    return ("≈" if w["estimated"] else "") + ("<1%" if w["points"] < 1 else f"{w['points']:.0f}%")
+
+
+def pair(b):
+    """`5h 11%, 7d 2%` for one bucket, `5h ≈11%, ...` where estimated, or "not measured"."""
+    if not any(b[w]["measured"] or b[w]["estimated"] for w in WINDOWS):
+        return NOT_MEASURED
+    return ", ".join(f"{w} {_window(b[w])}" for w in WINDOWS)
+
+
+def text(use):
+    """The one-line form: `5h 11%, 7d 2%`; over several providers, one pair each:
+    `claude 5h 11%, 7d 2%; codex 5h 3%, 7d 1%`; "not measured" for no call."""
+    if not use:
+        return NOT_MEASURED
+    if len(use) == 1:
+        return pair(next(iter(use.values())))
+    return "; ".join(f"{p} {pair(b)}" for p, b in sorted(use.items()))
+
+
+def items(use):
+    """The split form as [(depth, text)]: one item per provider at depth 0, with one per model under it."""
+    if not use:
+        return [(0, NOT_MEASURED)]
+    out = []
+    for p, b in sorted(use.items()):
+        out.append((0, f"{p} {pair(b)}" + (f" ({b['shared']} of {b['calls']} calls overlapped others, "
+                                           "so their points are shared)" if b.get("shared") else "")))
+        out += [(1, f"{m} {pair(mb)}") for m, mb in sorted((b.get("models") or {}).items())]
+    return out
+
+
+def lines(use, indent=""):
+    """items() as text lines, a model's two spaces in from its provider's."""
+    return [indent + "  " * depth + t for depth, t in items(use)]
 
 
 # ---------- limit stops ----------

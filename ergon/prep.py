@@ -14,12 +14,13 @@ Nothing here touches an approved brief's digest: fill writes only proposed brief
 arch and diagram write files under <state>/runs.
 """
 import sys
+import time
 
-from . import breakdown as _breakdown
 from . import budget as _budget
 from . import config as _config
 from . import grade as _grade
 from . import history as _history
+from . import limits as _limits
 from . import runner as _runner
 from . import worker as _worker
 
@@ -55,12 +56,12 @@ def due():
 
 def run(model=None, budget=None, cap=None, *, allowed=None):
     """Run each step that is on and has something stale, in order. `budget` and `cap` are
-    percentage overrides of the rolling cap. Returns {steps: {step: its run's info}, skipped: {step: why}, cost,
-    warnings: [..]}. A step's failure is a warning; the next step still runs. After a usage limit
+    percentage overrides of the rolling cap. Returns {steps: {step: its run's info, with its use},
+    skipped: {step: why}, cost, use (limits.add() of the steps'), warnings: [..]}. A step's failure is a warning; the next step still runs. After a usage limit
     or an outage the later steps on that provider wait; after a kill no later step runs."""
     medium = _runner.resolve("medium", model=model)
     fns = functions()
-    out = {"steps": {}, "skipped": {}, "cost": 0.0, "warnings": []}
+    out = {"steps": {}, "skipped": {}, "cost": 0.0, "use": {}, "warnings": []}
     stopped, killed = set(), False  # providers a step found limited or offline; a second Ctrl-C
     try:
         for s in STEPS:
@@ -83,6 +84,7 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
                 out["skipped"][s] = _budget.cap_line(state)
                 continue
             print(f"ergon prep: {s}", flush=True)
+            t0 = time.time()
             try:
                 step_model = medium.model if medium.cli == route.cli == "claude" else route.model
                 with _budget.tag("prep"):  # a batch for several tasks: its calls name no task
@@ -92,8 +94,11 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
                         info = fns[s][1](step_model, call_budget)
             except SystemExit as err:  # a step's own refusal: a warning, the next step still runs
                 info = {"ran": [], "wrote": {}, "cost": 0, "warning": str(err)}
+            # one prep job at a time: its "prep" calls since t0 are this step's (budget.tag above)
+            info["use"] = _limits.since(t0, kinds=("prep",))
             out["steps"][s] = info
             out["cost"] += info.get("cost") or 0
+            out["use"] = _limits.add(out["use"], info["use"])
             if info.get("warning"):
                 out["warnings"].append(info["warning"])
                 if stop := _grade.stop_of(info["warning"]):
@@ -133,12 +138,12 @@ def prep(args):
         if s in got["steps"]:
             info = got["steps"][s]
             wrote = " ".join(sorted(info.get("wrote") or {})) or "nothing"
-            print(f"  {s:<{width}}  wrote {wrote}; ${info.get('cost') or 0:.2f}{_breakdown.share(info.get('cost') or 0)}"
+            print(f"  {s:<{width}}  wrote {wrote}; {_limits.text(info.get('use'))}"
                   + ("  (warning)" if info.get("warning") else ""))
         else:
             why = got["skipped"].get(s, "")
             print(f"  {s:<{width}}  {'off (left out of prep in .ergon.toml)' if why == 'off' else why}")
-    print(f"  total  ${got['cost']:.2f}{_breakdown.share(got['cost'])}")
+    print(f"  total  {_limits.text(got['use'])}")
     for w in got["warnings"]:
         print(f"warning: {w}", file=sys.stderr)
     if got["warnings"]:

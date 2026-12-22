@@ -15,7 +15,7 @@ from . import budget as _budget
 from . import config as _config
 from . import runner as _runner
 from . import gates as _gates
-from . import breakdown as _breakdown
+from . import history as _history
 from . import limits as _limits
 from . import status as _status
 
@@ -231,11 +231,16 @@ def standing_status(args):
     if rec.get("mode"):
         print(f"  {rec['mode']}, pid {rec.get('pid')}, started {when(rec.get('started'))}, last scan "
               f"{when(rec.get('last_scan'))}, beat {when(rec.get('beat'))}, every {rec.get('interval')}s")
-    spend = rec.get("spend") or {}
-    if spend:
-        parts = ", ".join(f"{k} ${v:.2f}" for k, v in spend.items() if v)
-        print(f"  spent ${rec.get('spent', 0):.2f}{_breakdown.share(rec.get('spent', 0))} this run" + (f" ({parts})" if parts else "")
-              + ("" if rec.get("cap_left") is None else f"; cap left ${rec['cap_left']:.2f}"))
+    if isinstance(rec.get("started"), (int, float)) and isinstance(rec.get("pid"), int):
+        # T-821: the run's calls, read back from their window_call rows by its pid
+        from . import tasks as _tasks
+        rows = _history.read()
+        kinds = _limits.by([r for r in rows if r.get("event") == "window_call"
+                            and r.get("call") in _limits.since_calls(rec["started"], pid=rec["pid"], rows=rows)],
+                           _tasks.status_kind)
+        parts = "; ".join(f"{k}: {_limits.text(kinds[k])}" for k in _status.STATUS_KINDS if k in kinds)
+        print(f"  used {_limits.text(_limits.add(*kinds.values()))} this run" + (f" ({parts})" if parts else "")
+              + ("" if rec.get("cap_left") is None else f"; cap left {rec['cap_left']:.1f}% of the tightest window"))
     if rec.get("restarts"):
         print(f"  restarted {rec['restarts']} time(s) after a crash")
     if rec.get("code_changed") and rec.get("state") != "stopped":  # T-524: it runs older code than ergon/'s

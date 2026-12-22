@@ -37,10 +37,59 @@ class TestStats(Project):
         (runs / "notes.json").write_text("not json")  # neither a log's name nor its shape: ignored
         out = self.ergon("stats", "--since", "2026-11-01").stdout
         rows = {l.split()[0]: l.split() for l in out.splitlines() if l.split()[:1] in (["medium"], ["easy"])}
-        self.assertEqual(rows["medium"], ["medium", "3", "1", "2", "67%", "$2.00", "$0.67", "0", "0"])
-        self.assertEqual(rows["easy"], ["easy", "2", "1", "1", "50%", "$0.25", "$0.12", "1", "0"])
+        self.assertEqual(rows["medium"], ["medium", "3", "1", "2", "67%", "0", "0"])
+        self.assertEqual(rows["easy"], ["easy", "2", "1", "1", "50%", "1", "0"])
         self.assertIn("T-001 x2", out)
         self.assertIn("skipped 2", out)
+        self.assertNotIn("share of the limits", out)  # no history row: nothing to show
+
+    def test_stats_and_report_share_per_tier_provider_and_model(self):
+        """T-821: `ergon stats` and `ergon report` show the share of both limits per tier, with one
+        line per provider and model: measured calls, an older Claude run estimated from its cost
+        (≈), and an older Codex run that is not measured. No dollar amount."""
+        self.ergon("new", "task", "A", "--tier", "sonnet")
+        self.ergon("new", "task", "B", "--tier", "haiku")
+        runs = self.root / "tasks" / "runs"
+        (runs / "T-001-20261101-100000.json").write_text(json.dumps({"result": "RESULT: done", "total_cost_usd": 1}))
+        (runs / "T-002-20261101-100000.json").write_text(json.dumps({"result": "RESULT: done"}))
+
+        def call(task, kind, points, model, provider, started):
+            base = {"at": "2026-11-01T10:00:00+00:00", "task": task, "epic": None, "event": "window_call",
+                    "call": f"{task}-{started}", "provider": provider, "kind": kind, "model": model, "started": started}
+            return [dict(base, pid=1, deadline=started + 600, points={}),
+                    dict(base, ended=started + 60, points=points, unmeasured=[])]
+        end = lambda task, **kw: {"at": "2026-11-01T10:00:00+00:00", "task": task, "epic": None,
+                                  "event": "worker_end", "verdict": "done", **kw}
+        rows = [{"at": "2026-10-01T10:00:00+00:00", "task": None, "epic": None, "event": "window", "same": True,
+                 "before": 0.0, "after": 0.08, "week_same": True, "week_before": 0.0, "week_after": 0.04, "cost": 1.0},
+                end("T-001", cost=0.5),  # older Claude: 8 and 4 points per dollar
+                end("T-002", cli="codex"),  # older Codex: no cost
+                *call("T-001", "worker", {"5h": 4, "7d": 1}, "claude-opus-5-5", "claude", 1000), end("T-001", cost=0.3),
+                *call("T-001", "fix", {"5h": 2, "7d": 1}, "claude-sonnet-5-5", "claude", 2000), end("T-001", cost=0.2),
+                *call("T-002", "review", {"5h": 6, "7d": 2}, "gpt-6.1-terra", "codex", 3000),
+                {"at": "2026-11-01T10:00:00+00:00", "task": "T-002", "epic": None, "event": "review", "verdict": "pass",
+                 "cli": "codex"}]
+        with open(runs / "history.jsonl", "a") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+        out = self.ergon("stats").stdout
+        self.assertIn("\n  easy    5h 6%, 7d 2%  (per run 5h 6%, 7d 2%)\n"
+                      "    codex 5h 6%, 7d 2%\n"
+                      "      gpt-6.1-terra 5h 6%, 7d 2%\n"
+                      "      unknown not measured\n"
+                      "  medium  5h ≈10%, 7d ≈4%  (per run 5h ≈10%, 7d ≈4%)\n"
+                      "    claude 5h ≈10%, 7d ≈4%\n"
+                      "      claude-opus-5-5 5h 4%, 7d 1%\n"
+                      "      claude-sonnet-5-5 5h 2%, 7d 1%\n"
+                      "      unknown 5h ≈4%, 7d ≈2%\n", out)
+        self.assertNotRegex(out, r"\$\d")
+        report = self.ergon("report").stdout
+        # a total over both providers keeps one pair each
+        self.assertIn("Usage\n  claude 5h ≈10%, 7d ≈4%; codex 5h 6%, 7d 2% over 2 run(s)\n"
+                      "    medium  5h ≈10%, 7d ≈4%  1 run(s)\n"
+                      "      claude 5h ≈10%, 7d ≈4%\n"
+                      "        claude-opus-5-5 5h 4%, 7d 1%\n", report)
+        self.assertIn("    easy    5h 6%, 7d 2%  1 run(s)\n      codex 5h 6%, 7d 2%\n", report)
+        self.assertNotRegex(report, r"\$\d")
 
 
     def test_stats_main_checkout_sessions(self):  # T-407
@@ -55,9 +104,9 @@ class TestStats(Project):
             (cfg / "projects" / folder).mkdir(parents=True, exist_ok=True)
             (cfg / "projects" / folder / f"{sid}.jsonl").write_text(line("m" + sid, ts, out) + "\n")
         pick = lambda *a: [l for l in self.ergon("stats", *a).stdout.splitlines() if l.startswith("main checkout sessions:")]
-        self.assertEqual(pick(), ["main checkout sessions: 2, $0.00, cache-read 1K, output 150 (not counted in budget_cap)"])
+        self.assertEqual(pick(), ["main checkout sessions: 2, not measured, cache-read 1K, output 150 (not counted in budget_cap)"])
         self.assertEqual(pick("--since", "2026-11-01"),
-                         ["main checkout sessions: 1, $0.00, cache-read 500, output 100 (not counted in budget_cap)"])
+                         ["main checkout sessions: 1, not measured, cache-read 500, output 100 (not counted in budget_cap)"])
 
     def test_stats_mean_cache_read_per_tier(self):  # T-406
         self.ergon("new", "task", "A", "--tier", "opus")
@@ -152,13 +201,21 @@ terms = ["db"]
         self.log("T-001-20261102-110000-fix1.json", "RESULT: done", 0.5)
         self.log("T-003-20261001-100000.json", "RESULT: done", 4.0)
         rows, out = self.rows()
-        # tasks, bugfix%, runs, blocked%, fixes, cost, mean, tier, raises
-        self.assertEqual(rows["c.web"], ["2", "50%", "2", "50%", "1", "$3.50", "$1.75", "medium", "1"])
-        self.assertEqual(rows["c.db"], ["1", "0%", "0", "-", "0", "$0.00", "-", "-", "0"])
-        self.assertEqual(rows["not in the map"], ["1", "0%", "1", "0%", "0", "$4.00", "$4.00", "-", "0"])
+        # tasks, bugfix%, runs, blocked%, fixes, tier, raises
+        self.assertEqual(rows["c.web"], ["2", "50%", "2", "50%", "1", "medium", "1"])
+        self.assertEqual(rows["c.db"], ["1", "0%", "0", "-", "0", "-", "0"])
+        self.assertEqual(rows["not in the map"], ["1", "0%", "1", "0%", "0", "-", "0"])
         self.assertIn("A task counts under each of its components.", out)
         rows = self.rows("--since", "2026-11-03")[0]
-        self.assertEqual(rows["c.web"], ["2", "50%", "0", "-", "0", "$0.00", "-", "medium", "0"])
+        self.assertEqual(rows["c.web"], ["2", "50%", "0", "-", "0", "medium", "0"])
+        # T-821: a task's runs count their share under each of its components
+        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
+            f.write(json.dumps({"at": "2026-11-02T10:00:00+00:00", "task": "T-001", "epic": None, "event": "window_call",
+                                "call": "c", "provider": "claude", "kind": "worker", "model": "claude-opus-5-5",
+                                "started": 1000, "ended": 1060, "points": {"5h": 3, "7d": 1}, "unmeasured": []}) + "\n")
+        out = self.rows()[1]
+        self.assertIn("share of the limits per component", out)
+        self.assertIn("\n  c.web   5h 3%, 7d 1%  (per run 5h 2%, 7d <1%)\n    claude 5h 3%, 7d 1%\n", out)
 
     def work(self, subject, *files):
         for f in files:
@@ -237,9 +294,13 @@ class TestTrustPyramid(Project):
         (runs / "E-002-20261105-100000.json").write_text(json.dumps({"total_cost_usd": 2}))
         (runs / "E-001-20261001-100000.json").write_text(json.dumps({"total_cost_usd": 9}))
         out = self.ergon("stats", "--since", "2026-11-01").stdout
-        self.assertIn("epic breakdowns: 2 runs, $3.50", out)
+        self.assertIn("epic breakdowns: 2 runs, not measured", out)  # logs only: no history row to read
+        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
+            f.write(json.dumps({"at": "2026-11-05T10:00:00+00:00", "task": None, "epic": "E-001", "event": "window_call",
+                                "call": "b", "provider": "claude", "kind": "breakdown", "model": "claude-opus-5-5",
+                                "started": 1000, "ended": 1060, "points": {"5h": 3, "7d": 1}, "unmeasured": []}) + "\n")
         out = self.ergon("stats", "--since", "2026-11-01", "--epic", "E-001").stdout
-        self.assertIn("epic breakdowns: 1 run, $1.50", out)
+        self.assertIn("epic breakdowns: 1 run, 5h 3%, 7d 1%", out)
 
     def test_stats_counts_epic_resolvers(self):
         self.ergon("new", "epic", "Big")
@@ -248,9 +309,9 @@ class TestTrustPyramid(Project):
         (runs / "E-001-20261105-100000.json").write_text(json.dumps({"total_cost_usd": 1.25}))
         (runs / "E-002-20261105-100000.json").write_text(json.dumps({"total_cost_usd": 2}))
         out = self.ergon("stats", "--since", "2026-11-01").stdout
-        self.assertIn("epic resolvers: 2 runs, $3.25", out)
+        self.assertIn("epic resolvers: 2 runs, not measured", out)
         out = self.ergon("stats", "--since", "2026-11-01", "--epic", "E-001").stdout
-        self.assertIn("epic resolvers: 1 run, $1.25", out)
+        self.assertIn("epic resolvers: 1 run, not measured", out)
 
     def test_stats_prints_section(self):
         runs = self.root / "tasks" / "runs"
@@ -384,7 +445,7 @@ class TestReport(Project):
         self.assertEqual(out.count("T-003"), 2)  # its row and its reply hint, not under Blocked
         self.assertRegex(out, r"Awaiting approval\n  1 proposed\n    -\s+medium\s+1")
         self.assertNotIn("Human tasks", out)
-        self.assertNotIn("Spend", out)
+        self.assertNotIn("\nUsage\n", out)
         self.assertTrue((self.root / "tasks" / ".report-last").exists())
         self.assertNotIn("Landed", self.ergon("report", "--since", "last").stdout)
 

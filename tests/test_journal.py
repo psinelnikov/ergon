@@ -80,7 +80,8 @@ class TestJournalPage(JournalMixin, ServeFixture):
         page = self.req("GET", "/e/E-001")[2]
         self.assertIn("Went fine &lt;script&gt;alert(1)&lt;/script&gt; <strong>bold</strong>", page)
         self.assertNotIn("<script>alert(1)", page)
-        self.assertRegex(page, r"journal generated \d{4}-\d\d-\d\dT[\d:+-]+ by sonnet · \$0\.07")
+        # its $0.07, estimated at the fixture's rate (T-821)
+        self.assertRegex(page, r"journal generated \d{4}-\d\d-\d\dT[\d:+-]+ by sonnet · 5h ≈&lt;1%, 7d ≈&lt;1%")
         self.assertLess(page.index("Went fine"), page.index("<svg id=tl"))  # above the timeline
 
         # an epic with no task history still shows its entry

@@ -33,6 +33,7 @@ from . import config as _config
 from . import runner as _runner
 from . import gitops as _gitops
 from . import history as _history
+from . import limits as _limits
 from . import tasks as _tasks
 
 OPEN = ("proposed", "ready", "blocked")
@@ -400,9 +401,10 @@ def write_record(out, kind="grade"):
 PER = 4  # comparisons per task: `ergon grade --per`'s default
 
 
-def money(cost):
-    """`; $1.23` for a numeric cost, '' when claude gave none: how the commands end a summary."""
-    return f"; ${float(cost):.2f}" if isinstance(cost, (int, float)) else ""
+def used(t0):
+    """`; 5h 1%, 7d <1%`: the share of the limits that this command's calls took since epoch t0
+    (limits.since), as the commands end a summary (T-821)."""
+    return "; " + _limits.text(_limits.since(t0))
 
 
 def info_of(ran=(), raw_cost=None):
@@ -526,13 +528,14 @@ def grade(args):
         for a, b in pairs:
             print(f"  {a} vs {b}  ({ask[a]['title']}  |  {ask[b]['title']})")
         return
+    t0 = time.time()
     info = run(args.model, args.budget, args.per, args.epic, p)
     if info["warning"]:
         raise SystemExit(info["warning"])
     graded = info["wrote"]
     ungraded = [i for i in info["scope"] if i not in info["scores"]]
     print(f"graded {len(graded)} task(s): " + (", ".join(f"{i} {s}" for i, s in graded.items()) or "none")
-          + f"; {info['dropped']} reply row(s) dropped" + money(info["raw_cost"]))
+          + f"; {info['dropped']} reply row(s) dropped" + used(t0))
     if ungraded:
         print(f"no surviving comparison, left ungraded: {' '.join(ungraded)}")
     if info["skipped"]:

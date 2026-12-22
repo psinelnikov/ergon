@@ -41,6 +41,7 @@ and what was written go to <state>/runs/fill/, and one `filled` row to the histo
 import re
 import secrets
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -503,12 +504,13 @@ def fill(args):
             where = base_of(tasks[i], epics)
             print(f"  {i}  {', '.join(want)}  ({tasks[i]['title']})" + (f"  on {where}" if where else ""))
         return
+    t0 = time.time()
     info = run(args.model, args.budget, todo)
     rows, written = info["rows"], info["wrote"]
     if rows:
         left = [i for r in rows for i in r["tasks"] if i not in written]
         skip = [i for r in rows for i in r["skipped"]]
-        print(f"filled {len(written)} task(s); ${info['cost']:.2f}")
+        print(f"filled {len(written)} task(s)" + _grade.used(t0))
         if left:
             print(f"claude left these as they were (nothing it could work out, or changed meanwhile): {' '.join(left)}")
         if skip:

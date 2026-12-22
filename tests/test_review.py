@@ -114,9 +114,12 @@ class TestReview(DispatchProject):
                 self.assertIn("Never touch prod.", prompt)
                 reviews = list((self.root / "tasks" / "runs").glob("T-001-*-review.json"))
                 self.assertEqual(len(reviews), 1)
-                cost = "$0.03 (reviews $0.02 of it)" if review is not None else "$0.01"
+                # the share of both limits, and one pair per model: the haiku worker and the sonnet reviewer
                 self.assertIn(f"1 done, " if want == "done" else "0/1 done, ", out)
-                self.assertIn(cost, out)
+                self.assertIn("done, 5h <1%, 7d <1% (reviews 5h <1%, 7d <1% of it). Logs in tasks/runs/\n"
+                              "by provider and model:\n  claude 5h <1%, 7d <1%\n"
+                              "    claude-haiku-5-5 5h <1%, 7d <1%\n    claude-sonnet-5-5 5h <1%, 7d <1%\n", out)
+                self.assertNotRegex(out, r"\$\d")
                 if want == "done":
                     self.assertTrue((self.root / "T-001.txt").exists())
                     self.assertIn("review   T-001  medium: pass", out)
@@ -158,7 +161,8 @@ class TestReview(DispatchProject):
         stats = self.ergon("stats").stdout
         hard = [l.split() for l in stats.splitlines() if l.startswith("hard")][0]
         self.assertEqual(hard[:4], ["hard", "2", "2", "0"])  # reviews aren't runs
-        self.assertEqual(hard[5], "$0.06")  # two worker runs + two reviews
+        self.assertNotRegex(" ".join(hard), r"\$\d")  # no cost column: the shares follow in their own section
+        self.assertIn("\n  hard    5h <1%, 7d <1%  (per run 5h <1%, 7d <1%)\n", stats)
 
     def test_review_sees_companion_diff(self):
         self.ergon("new", "task", "Touch public", "--tier", "haiku", "--touches", "acme/public")
@@ -343,10 +347,11 @@ class TestReviewRounds(DispatchProject):
         self.assertEqual(self.rows("resumed")[0]["session"], "s-1")
         self.assertRegex(self.rows("worker_end")[1]["log"], r"-fix2\.json$")
         self.assertRegex(self.rows("review")[1]["log"], r"-review2\.json$")
-        self.assertIn("1/1 done, $0.06 (reviews $0.04 of it)", out)
-        easy = [l.split() for l in self.ergon("stats").stdout.splitlines() if l.startswith("easy")][0]
+        self.assertIn("1/1 done, 5h <1%, 7d <1% (reviews 5h <1%, 7d <1% of it)", out)
+        stats = self.ergon("stats").stdout
+        easy = [l.split() for l in stats.splitlines() if l.startswith("easy")][0]
         self.assertEqual(easy[:4], ["easy", "1", "1", "0"])  # a fix round isn't another run
-        self.assertEqual(easy[5], "$0.06")
+        self.assertIn("\n  easy    5h <1%, 7d <1%  (per run 5h <1%, 7d <1%)\n", stats)
 
     @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_fails_every_round_then_blocks_with_all_reasons(self):

@@ -256,10 +256,12 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
   ergon stats [--since DATE] [--epic E] [--approver NAME | --approvers]
   ergon stats --by component [--since DATE] [--epic E]
                                read-only: per concept map component, tasks, runs, blocks, fix
-                               rounds, cost and tiers
-                               read-only: per tier, runs / done / blocked / block rate / cost /
-                               timeouts from <state>/runs/*.json, epic breakdown runs and cost from
-                               <state>/runs/breakdown/, and tasks that blocked twice+
+                               rounds, tiers and the share of the limits
+                               read-only: per tier, runs / done / blocked / block rate / timeouts
+                               from <state>/runs/*.json, epic breakdown runs from
+                               <state>/runs/breakdown/, and tasks that blocked twice+. The share
+                               of the 5-hour and weekly limits per tier, provider and model,
+                               as `5h 11%, 7d 2%`: ≈ marks an estimate from an older run's cost
   ergon serve [PATH] [--port N] [--bind 127.0.0.1]
                                read-only web board, task pages (brief, runs, reviews, logs, resume
                                commands) and live dispatch state. GET/HEAD only; writes nothing.
@@ -370,8 +372,8 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                restate, mock, arch, diagram (fill first: it edits briefs,
                                making the others stale). A stale step uses the rolling cap.
                                Prints what each step
-                               wrote and the total cost, and writes a `prepped` history row with
-                               each step's cost. --dry-run lists, per step, what is stale. `prep`
+                               wrote and its share of the 5-hour and weekly limits, then the total,
+                               and writes a `prepped` history row. --dry-run lists, per step, what is stale. `prep`
                                in .ergon.toml lists the steps that run (default all eight): leave
                                one out to turn it off, `prep = []` turns prep off. Never touches
                                an approved brief's digest. Dispatch runs it too: each scan that
@@ -420,6 +422,7 @@ from . import gates as _gates
 from . import gitops as _gitops
 from . import grade as _grade
 from . import history as _history
+from . import limits as _limits
 from . import learn as _learn
 from . import mock as _mock
 from . import diagram as _diagram
@@ -623,13 +626,14 @@ def quiz(args):
     if not ask:
         print("every proposed task already has current questions in the newest quiz; --all to write them again")
         return
+    t0 = time.time()
     info = quiz_run(args.model, args.budget, args.per, args.all)
     if info["warning"]:
         raise SystemExit(info["warning"])
     new, keep = sum(map(len, info["wrote"].values())), info["kept"]
     print(f"wrote {info['path'].relative_to(_config.HOME)}: {new} new question(s)"
           + (f", {keep} kept" if keep else "") + (f", {info['dropped']} unusable dropped" if info["dropped"] else "")
-          + _grade.money(info["raw_cost"]) + ". Open /review in `ergon serve`.")
+          + _grade.used(t0) + ". Open /review in `ergon serve`.")
     if info["missed"]:
         print(f"no usable question on {' '.join(info['missed'])}: run `ergon quiz` again for them")
 
@@ -733,6 +737,7 @@ def restate(args):
     if not ask:
         print("every proposed task already has a current restatement; --all to write them again")
         return
+    t0 = time.time()
     info = restate_run(args.model, args.budget, args.all)
     for i, why in info["refused"].items():
         if info["path"]:
@@ -740,10 +745,24 @@ def restate(args):
     if info["warning"]:
         raise SystemExit(info["warning"])
     print(f"wrote {info['path'].relative_to(_config.HOME)}: {len(info['wrote'])} restatement(s)"
-          + _grade.money(info["raw_cost"]) + ". `ergon review` and /review in `ergon serve` show them.")
+          + _grade.used(t0) + ". `ergon review` and /review in `ergon serve` show them.")
     missed = [i for i in ask if i not in info["wrote"]]
     if missed:
         print(f"no restatement stored for {' '.join(missed)}: run `ergon restate` again for them")
+
+
+def with_use(command):
+    """A command that prints no summary of its own, such as `ergon mock`, then prints what its calls
+    took from the limits (limits.since, T-821). A run that made no call prints nothing more."""
+    def run(args):
+        t0 = time.time()
+        try:
+            return command(args)
+        finally:
+            used = _limits.since(t0)
+            if used:
+                print(f"used {_limits.text(used)}")
+    return run
 
 
 def journal(args):
@@ -1191,7 +1210,7 @@ def run(args):
         # write, not the questions it asks a person
         {"new": _tasks.new, "next": _tasks.nxt, "review": _tasks.review, "show": _tasks.show, "approve": _gates.approve, "reject": _gates.reject, "close": _gates.close, "accept": _gates.accept, "order": _gates.order, "answer": _gates.answer, "choose": _gates.choose,
          "audit": _tasks.audit, "stats": _report.stats, "report": _report.report, "check": _tasks.check, "dispatch": _dispatch.dispatch, "breakdown": _breakdown.breakdown, "diagnose": _diagnose.diagnose, "rules": rules,
-         "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "restate": restate, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "seed": _seed.seed, "arch": _concepts.arch, "mock": _mock.mock, "diagram": _diagram.diagram, "narrow": _narrow.narrow_cmd, "prep": _prep.prep, "sync": _shared.sync}[args.cmd](args)
+         "import": _tasks.import_issue, "obsidian": _obsidian.obsidian, "serve": _serve.serve, "quiz": quiz, "restate": restate, "grade": _grade.grade, "fill": _fill.fill, "tag": _concepts.tag, "related": _concepts.related, "learn": _learn.learn, "journal": journal, "seed": _seed.seed, "arch": _concepts.arch, "mock": with_use(_mock.mock), "diagram": with_use(_diagram.diagram), "narrow": _narrow.narrow_cmd, "prep": _prep.prep, "sync": _shared.sync}[args.cmd](args)
 
 
 if __name__ == "__main__":

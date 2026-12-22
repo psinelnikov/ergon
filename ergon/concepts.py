@@ -671,14 +671,15 @@ def tag(args):
             was = ", ".join(tags(t)) or "untagged"
             print(f"  {i}  {t.get('status', ''):<8}  {t.get('title', '')}  (now: {was})")
         return
+    t0 = time.time()
     info = run(args.model, args.budget, todo, cmap, budget_total=args.budget_total)
     rows = info["rows"]
     if rows:
         dropped = sum(r["dropped"] for r in rows)
         left = [i for r in rows for i in r["tasks"] if i not in r["written"] and i not in r["skipped"]]
         skip = [i for r in rows for i in r["skipped"]]
-        print(f"tagged {len(info['wrote'])} task(s); {dropped} reply entr{'y' if dropped == 1 else 'ies'} dropped; "
-              f"${info['cost']:.2f}")
+        print(f"tagged {len(info['wrote'])} task(s); {dropped} reply entr{'y' if dropped == 1 else 'ies'} dropped"
+              + _grade.used(t0))
         if left:
             print(f"no usable answer, left as they were: {' '.join(left)}")
         if skip:
@@ -872,11 +873,11 @@ def arch_epic(e, tasks, cmap, raw, model="sonnet", budget=None):
     return path, diff, d.get("total_cost_usd")
 
 
-def arch_line(path, diff, cost):
+def arch_line(path, diff, t0):
     return (f"wrote {path.relative_to(_config.HOME)}: "
             + ("; ".join(f"{kind}s " + ", ".join(f"{k} {' '.join(v)}" for k, v in ch.items() if v)
                          for kind, ch in diff.items()) if diff else "the epic plans no architecture change")
-            + _grade.money(cost))
+            + _grade.used(t0))
 
 
 def arch_run(model="sonnet", budget=None, todo=None):
@@ -921,10 +922,11 @@ def arch_run(model="sonnet", budget=None, todo=None):
 
 def arch(args):
     """`ergon arch E-NNN`: write the epic's planned concept map, or exit non-zero writing nothing."""
+    t0 = time.time()
     info = arch_run(args.model, args.budget, [args.id])
     if info["warning"]:
         raise SystemExit(info["warning"])
-    print(arch_line(info["wrote"][args.id], info["diffs"][args.id], info["raw_cost"]))
+    print(arch_line(info["wrote"][args.id], info["diffs"][args.id], t0))
 
 
 # ---------- scheduling (T-144) ----------

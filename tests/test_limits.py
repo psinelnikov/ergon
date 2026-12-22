@@ -476,6 +476,83 @@ class TestTaskUsage(DispatchProject):
         self.assertEqual(budget.usage_lines(sums["T-002"])[-1], "  1 of 1 call overlapped other calls, so their points are shared")
 
 
+class TestShares(unittest.TestCase):
+    """T-821: one format, `5h 11%, 7d 2%`, for every display of what calls took from the limits.
+    Pure: the rows and the rate are passed in, so nothing reads the history."""
+    PER = {"5h": 8.0, "7d": 4.0}  # points per dollar of an older dispatch's measurement
+
+    @staticmethod
+    def call(task, kind, points, model="claude-sonnet-5-5", provider="claude", started=1000, pid=1, epic=None):
+        base = {"at": "2026-12-21T10:00:00+00:00", "task": task, "epic": epic, "event": "window_call",
+                "call": f"{task}-{kind}-{started}", "provider": provider, "kind": kind, "model": model, "started": started}
+        return [dict(base, pid=pid, deadline=started + 600, points={}),
+                dict(base, ended=started + 60, points=points, unmeasured=[])]
+
+    @staticmethod
+    def end(task, event="worker_end", **kw):
+        return {"at": "2026-12-21T10:00:00+00:00", "task": task, "epic": None, "event": event, **kw}
+
+    def test_a_measured_call_an_older_claude_row_and_an_older_codex_row(self):
+        from ergon import limits
+        rows = [self.end("T-1", cost=0.5),  # older Claude: only its dollar cost
+                self.end("T-1", cli="codex"),  # older Codex: no cost at all
+                *self.call("T-1", "worker", {"5h": 4, "7d": 1}, model="claude-opus-5-5"),
+                self.end("T-1", cost=0.3)]  # owns the call above: its cost is not added again
+        owned = limits.split(rows)[2]
+        self.assertEqual([limits.text(limits.row_use(r, owned, self.PER)) for r in rows if r["event"] == "worker_end"],
+                         ["5h ≈4%, 7d ≈2%", "not measured", "5h 4%, 7d 1%"])
+        use = limits.use(rows, self.PER)
+        self.assertEqual(limits.text(use), "claude 5h ≈8%, 7d ≈3%; codex not measured")
+        self.assertEqual(limits.lines(use), ["claude 5h ≈8%, 7d ≈3%", "  claude-opus-5-5 5h 4%, 7d 1%",
+                                             "  unknown 5h ≈4%, 7d ≈2%", "codex not measured", "  unknown not measured"])
+
+    def test_never_zero_percent_and_never_dollars(self):
+        from ergon import limits
+        self.assertEqual(limits.text({}), "not measured")
+        self.assertEqual(limits.text(limits.estimate(0.5, "claude", None, {"5h": None, "7d": None})), "not measured")
+        self.assertEqual(limits.text(limits.estimate(0.5, "claude", None, {"5h": 8.0, "7d": None})),
+                         "5h ≈4%, 7d not measured")
+        self.assertEqual(limits.text(limits.estimate(0, "claude", None, self.PER)), "not measured")
+        self.assertEqual(limits.text(limits.estimate(0.5, "codex", None, self.PER)), "not measured")
+        # Codex reports whole points: a measured call can read 0, which is "<1%", not free
+        self.assertEqual(limits.text(limits.use(self.call("T-1", "worker", {"5h": 0, "7d": 0}))), "5h <1%, 7d <1%")
+
+    def test_a_total_over_two_providers_keeps_one_pair_each(self):
+        from ergon import limits
+        rows = [*self.call("T-1", "worker", {"5h": 30, "7d": 5}, started=1000),
+                *self.call("T-1", "review", {"5h": 7, "7d": 1}, model="gpt-6.1-terra", provider="codex", started=2000)]
+        use = limits.use(rows)
+        self.assertEqual(limits.text(use), "claude 5h 30%, 7d 5%; codex 5h 7%, 7d 1%")  # never 37%
+
+    def test_two_models_of_one_provider(self):
+        from ergon import limits
+        rows = [*self.call("T-1", "worker", {"5h": 4, "7d": 1}, model="claude-opus-5-5", started=1000),
+                *self.call("T-1", "fix", {"5h": 2, "7d": 1}, model="claude-haiku-5-5", started=2000)]
+        self.assertEqual(limits.lines(limits.use(rows), "  "),
+                         ["  claude 5h 6%, 7d 2%", "    claude-haiku-5-5 5h 2%, 7d 1%",
+                          "    claude-opus-5-5 5h 4%, 7d 1%"])
+        self.assertEqual(limits.text(limits.add(limits.use(rows), factor=1 / 2)), "5h 3%, 7d 1%")  # a mean of two runs
+
+    def test_since_reads_this_process_calls_by_kind_and_item(self):
+        from ergon import limits
+        rows = [*self.call("T-1", "worker", {"5h": 4, "7d": 1}, started=1000, pid=7),
+                *self.call("T-2", "diagnose", {"5h": 2, "7d": 1}, started=1100, pid=7),
+                *self.call("T-1", "worker", {"5h": 9, "7d": 9}, started=1200, pid=8),  # another process
+                *self.call("T-1", "worker", {"5h": 9, "7d": 9}, started=900, pid=7)]  # before t0
+        self.assertEqual(limits.text(limits.since(1000, pid=7, rows=rows)), "5h 6%, 7d 2%")
+        self.assertEqual(limits.text(limits.since(1000, kinds=("diagnose",), pid=7, rows=rows)), "5h 2%, 7d 1%")
+        self.assertEqual(limits.text(limits.since(1000, item="T-1", pid=7, rows=rows)), "5h 4%, 7d 1%")
+
+    def test_every_row_with_a_cost_owns_the_calls_of_its_kind(self):
+        """limits.OWNS names the call kinds each SPEND_EVENTS row owns; tasks.CALL_KINDS and
+        tasks.SPEND_KINDS put a row and its calls under the same status kind."""
+        from ergon import history, limits, tasks
+        self.assertEqual(set(limits.OWNS), set(history.SPEND_EVENTS))
+        for event, kinds in limits.OWNS.items():
+            for kind in kinds:
+                self.assertEqual(tasks.CALL_KINDS[kind], tasks.SPEND_KINDS[event], (event, kind))
+
+
 class TestUsageLimitShapes(unittest.TestCase):
     """T-166: the shapes a stop by the plan's usage limit takes in `claude -p --output-format json`."""
     LISBON = "You've hit your 5-hour limit · resets 10pm (Europe/Lisbon)"

@@ -1009,7 +1009,7 @@ class TestProve(DispatchProject):
         stats = self.ergon("stats").stdout
         self.assertIn("red-on-base proof", stats)
         self.assertIn("runs 2  red (proved) 0  green on the base 2  waived 0", stats)
-        self.assertIn("fix rounds it sent back 1: $0.01", stats)
+        self.assertIn("fix rounds it sent back 1: 5h <1%, 7d <1%", stats)
         self.assertRegex(stats, r"time \d+\.\d+s \(mean \d+\.\d+s a run\)")
         pyramid = stats.split("trust pyramid", 1)[1]
         self.assertIn("prove", pyramid)

@@ -18,7 +18,7 @@ ergon dispatch --watch --budget 20% --interval 30   # keep running; pick up task
 ergon dispatch --standing                # HUMAN ONLY: --watch detached from the terminal, under budget_cap and [standing]
 ergon dispatch --status                  # what dispatch is doing now;  --stop (HUMAN ONLY) stops a standing one
 ergon dispatch --unit launchd|systemd [--write]   # a login unit running --standing --foreground; --write (HUMAN ONLY) saves it, never loads it
-ergon board / ergon review               # both start with dispatch's state line (running since HH:MM / paused until HH:MM: why / stopped: why / not running), its spend and the automatic steps' share, what's left of the cap, and the start command when stopped
+ergon board / ergon review               # both start with dispatch's state line (running since HH:MM / paused until HH:MM: why / stopped: why / not running), the share of the limits by kind and the automatic steps' total, what's left of the cap, and the start command when stopped
 ```
 
 - **Approved meanwhile:** any run, `--watch` or not, rescans every `--interval` seconds while a
@@ -30,7 +30,8 @@ ergon board / ergon review               # both start with dispatch's state line
 - **Drain (no `--max`, no `--watch`).** Plain `ergon dispatch` works the queue until it is empty:
   every eligible task, human-approved and auto-approved follow-ups alike (including those filed
   during the run), with no `--max` count and `follow_ups` ignored. It needs no `--budget-total`;
-  with none it prints at the start that spend is uncapped, and the summary prints the total spent.
+  with none it prints at the start that spend is uncapped. The summary prints the run's share of the
+  limits, as `5h 11%, 7d 2%`, then one line per provider and model.
   `--budget-total`, `follow_up_depth`, `overlap`/holds, the usage-limit pause and Ctrl-C still
   apply. The run ends by itself when nothing is running and a scan finds no launchable task; a task
   held behind a running one, or `limited` before its reset, keeps it alive (it waits for the reset),
@@ -114,9 +115,9 @@ ergon board / ergon review               # both start with dispatch's state line
   another's live claim prints `claimed  breakdown E-NNN  another dispatcher holds it (…)` and leaves
   it, and the claim comes off when the run ends, so a blocked run on one clone doesn't stop another
   clone from trying once. Logs go in `<state>/runs/breakdown/`. `ergon serve`'s epic page lists the
-  epic's breakdown runs (verdict, cost, time, log link, and for a run that filed nothing its reason,
+  epic's breakdown runs (verdict, share of the limits, time, log link, and for a run that filed nothing its reason,
   the empty sections and the questions with their suggestions), and `ergon stats` prints their runs
-  and cost on a line of their own (`--epic E` limits it to that epic).
+  and share of the limits on a line of their own (`--epic E` limits it to that epic).
 - **Per task:** a worktree at `<worktrees>/<ID>` on branch `task/<ID>`, cut from the epic branch
   (created as a ref if needed, never checked out) or from the trunk. A headless agent works the task there. The tier selects the worker CLI and model.
   Put project overrides in `.ergon/agents/`. Ergon falls back to `.claude/agents/`, then to the
@@ -334,7 +335,7 @@ ergon board / ergon review               # both start with dispatch's state line
   A run that isn't `--watch` stops launching when the cap is spent. A watch waits for old spend to leave the span.
   Codex worker calls stop in mid-call at their share. Claude calls do not: the cap acts between them, and one Claude call can exceed its remaining points. See [Spending caps](../../docs/dispatch.md#spending-caps).
 - **Approver signals.** `ergon stats` prints a `red-on-base proof` section once the proof has run
-  (runs, red, green on the base, waived, its time, and the count, cost and time of the fix rounds it
+  (runs, red, green on the base, waived, its time, and the count, share of the limits and time of the fix rounds it
   sent back; a branch that changes only test files skips the proof, and that skip counts as waived),
   then a `trust pyramid` section (catches per layer per week from the history: failed
   `verify` rows by their `layer`, old rows with none counting as `runtime`, failed `prove` rows as

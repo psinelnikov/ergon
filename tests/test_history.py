@@ -95,7 +95,8 @@ class TestHistory(DispatchProject):
         rows_by_tier = {l.split()[0]: l.split() for l in stats.splitlines()
                         if l.split()[:1] in (["medium"], ["hard"], ["easy"])}
         self.assertEqual(rows_by_tier["easy"][:4], ["easy", "1", "1", "0"])
-        self.assertEqual(rows_by_tier["easy"][5], "$0.03")  # the run and its review
+        self.assertNotRegex(" ".join(rows_by_tier["easy"]), r"\$\d")  # no cost column (T-821)
+        self.assertIn("\n  easy    5h <1%, 7d <1%  (per run 5h <1%, 7d <1%)\n", stats)  # the run and its review
         self.assertEqual(rows_by_tier["hard"][:4], ["hard", "1", "0", "1"])
         self.assertNotIn("skipped", stats)
 

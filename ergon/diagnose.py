@@ -88,6 +88,7 @@ from . import runner as _runner
 from . import found as _found
 from . import gitops as _gitops
 from . import history as _history
+from . import limits as _limits
 from . import nested as _nested
 from . import shared as _shared
 from . import tasks as _tasks
@@ -583,24 +584,26 @@ def note_text(info, row):
         step = f"{nxt} — {info['note']}"
     else:
         step = f"none ({info['warning']})"
-    return (f"diagnosis: {info['diagnosis']}; next: {step} (block of {row.get('at')}, ${info['cost']:.2f}, "
-            f"log {info['log']})")
+    return (f"diagnosis: {info['diagnosis']}; next: {step} (block of {row.get('at')}, "
+            f"{_limits.text(info.get('use'))}, log {info['log']})")
 
 
 def run(t, row, args):
     """One diagnosis of task t's block `row`. Returns info: ok, reason (why nothing was written),
-    diagnosis, next, note, block, warning, cost, seconds, log, where. Records the `diagnosed` row
-    (or `diagnose_failed`). Never raises."""
+    diagnosis, next, note, block, warning, cost, use (limits.since() of its call), seconds, log,
+    where. Records the `diagnosed` row (or `diagnose_failed`). Never raises."""
     start = time.monotonic()
     folder = _config.RUNS / "diagnose"
     folder.mkdir(parents=True, exist_ok=True)
     log = folder / f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}.json"
     info = {"ok": False, "cost": 0, "log": log.relative_to(_config.HOME), "next": "none", "warning": None,
-            "start": start, "step": None}
+            "start": start, "t0": time.time(), "step": None}
     try:
         info["reason"] = _run(t, row, args, log, info)
     except Exception as err:  # noqa: BLE001 - a diagnosis is advice, never a traceback
         info["reason"] = f"diagnose crashed: {err}"
+    if "use" not in info:
+        info["use"] = _limits.since(info["t0"], kinds=("diagnose",), item=t["id"])
     if not info["ok"]:
         info["seconds"] = round(time.monotonic() - start, 1)
         _history.record("diagnose_failed", t, **block_fields(row), reason=info["reason"], cost=info["cost"],
@@ -629,7 +632,9 @@ def _run(t, row, args, log, info):
                                agents={AGENT: agent()}, name=AGENT, permission="dontAsk",
                                allow=ALLOW, deny=DENY, settings=_worker.worker_settings(read_only=True),
                                budget=_budget.call_budget(args), route=_runner.resolve("hard"))
-    info.update(offline=result.offline, limited=result.limited)
+    # the call's window_call rows are written by now: the note below names its use
+    info.update(offline=result.offline, limited=result.limited,
+                use=_limits.since(info["t0"], kinds=("diagnose",), item=t["id"]))
     if result.killed or result.invalid:
         return result.failure
     info.update(cost=result.cost or 0, session=result.session)
@@ -1064,7 +1069,7 @@ def diagnose(args):
           f"block of {row.get('at')}, rolling cap {_budget.cap_text(_budget.amount(_budget.call_budget(args)))}", flush=True)
     info = run(t, row, args)
     if not info["ok"]:
-        print(f"diagnose {args.id} failed: {info['reason']} (${info['cost']:.2f}, log {info['log']})")
+        print(f"diagnose {args.id} failed: {info['reason']} ({_limits.text(info['use'])}, log {info['log']})")
         sys.exit(1)
     if info["warning"]:
         print(f"warning: {info['warning']}; " + ("a fallback task will be filed" if info["next"] == "replan"
@@ -1077,6 +1082,6 @@ def diagnose(args):
         print(f"next: {info['next']} — {info['note']}")
     else:
         print("next: none")
-    print(f"written to {args.id}'s Notes and a `diagnosed` history row (${info['cost']:.2f}, log {info['log']})")
+    print(f"written to {args.id}'s Notes and a `diagnosed` history row ({_limits.text(info['use'])}, log {info['log']})")
     if info.get("step"):
         print(f"diagnosis next: {info['step']['text']}")

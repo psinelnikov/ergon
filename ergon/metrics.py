@@ -1,7 +1,8 @@
 """The numbers and inline SVG charts behind `ergon serve`'s /metrics page.
 
 compute() reads the run logs (aggregate_stats, so the per-tier figures are the ones `ergon stats`
-prints for the same range), the history journal and the transcripts; render() turns that into
+prints for the same range, and report.run_use for the share of the limits per tier), the history
+journal and the transcripts; render() turns that into
 HTML. Charts are plain SVG with classes (no style attributes: the CSP forbids them); colours
 live in serve.css, so light and dark both work.
 """
@@ -9,6 +10,7 @@ import datetime
 import statistics
 
 from . import history as _history
+from . import limits as _limits
 from . import report as _report
 from . import tasks as _tasks
 
@@ -110,7 +112,7 @@ def compute(tasks, rows, runs_dir, since=None, until=None, epic=None, summary=No
             continue
         weeks[f"{y}-W{w:02d}"] = weeks.get(f"{y}-W{w:02d}", 0) + 1
 
-    tokens, denials, rebuilds = {}, {}, {"n": 0, "tokens": 0, "usd": 0.0}
+    tokens, denials, rebuilds = {}, {}, {"n": 0, "tokens": 0, "usd": 0.0}  # usd: at REBUILD_USD_PER_MTOK
     seen = set()
     for tid, trail in by.items():
         for r in trail:
@@ -130,7 +132,8 @@ def compute(tasks, rows, runs_dir, since=None, until=None, epic=None, summary=No
                 rebuilds["tokens"] += wrote
                 rebuilds["usd"] += wrote / 1e6 * REBUILD_USD_PER_MTOK.get(tier_of(tid), 0)
     return {
-        "stats": stats, "categories": done_by_category(tasks, epic), "escalations": esc, "veto": veto, "fixed": fixed,
+        "stats": stats, "use": _report.run_use(rows, tasks, since=since, until=until, epic=epic),
+        "categories": done_by_category(tasks, epic), "escalations": esc, "veto": veto, "fixed": fixed,
         "landed": len(landed), "rounds": rounds,
         "latency": {"proposed → approved": spread(gap(("created",), ("approved",))),
                     "asking → answered": spread(gap(("question",), ("answered",))),
@@ -230,7 +233,17 @@ def section(title, chart, tbl):
     return f"<h2>{title}</h2><div class=pair><div>{chart}</div><div>{tbl}</div></div>"
 
 
-def render(m, esc, money, filters):
+def use_table(groups, esc, what="tier"):
+    """One row per group, provider and model, each with its limits.pair() (T-821). groups: [(name, use)]."""
+    rows = []
+    for name, use in groups:
+        for provider, b in sorted((use or {}).items()):
+            rows.append((name, provider, "all models", _limits.pair(b)))
+            rows += [(name, provider, model, _limits.pair(mb)) for model, mb in sorted(b["models"].items())]
+    return table([what, "provider", "model", "share of the limits"], rows, esc) if rows else ""
+
+
+def render(m, esc, filters):
     """The page body. filters: {epic, since, until, epics: [ids]}."""
     opts = "".join(f'<option value="{esc(e)}"{" selected" if e == filters["epic"] else ""}>{esc(e)}</option>'
                    for e in ["", *filters["epics"]])
@@ -245,13 +258,16 @@ def render(m, esc, money, filters):
         return "".join(b)
     tiers = [(k, v) for k in [*_tasks.TIERS, *m["stats"]["tiers"]] if (v := m["stats"]["tiers"].get(k))]
     tiers = list(dict(tiers).items())
+    use = m.get("use") or {}
     rows = [(k, v["runs"], v["done"], v["blocked"], f"{100 * v['blocked'] / (v['runs'] or 1):.0f}%",
-             money(v["cost"]), money(v["cost"] / (v["runs"] or 1))) for k, v in tiers]
-    b.append(section("Runs and cost per tier",
-                     bars([(k, v["cost"]) for k, v in tiers], esc, money, "b1", "cost per tier")
-                     + bars([(f"{k} block%", 100 * v["blocked"] / (v["runs"] or 1)) for k, v in tiers], esc,
-                            lambda v: f"{v:.0f}%", "b2", "block rate per tier"),
-                     table(["tier", "runs", "done", "blocked", "block%", "cost", "mean"], rows, esc)
+             _limits.text(use.get(k)), _limits.text(_limits.add(use.get(k), factor=1 / (v["runs"] or 1))))
+            for k, v in tiers]
+    b.append(section("Runs and share of the limits per tier",
+                     bars([(f"{k} block%", 100 * v["blocked"] / (v["runs"] or 1)) for k, v in tiers], esc,
+                          lambda v: f"{v:.0f}%", "b2", "block rate per tier"),
+                     table(["tier", "runs", "done", "blocked", "block%", "share of the limits", "mean"], rows, esc)
+                     + use_table([(k, use.get(k)) for k, _ in tiers], esc)
+                     + f"<p>{esc(_limits.ESTIMATE_NOTE)}</p>"
                      + (table(["escalation", "n"], sorted(m["escalations"].items()), esc) if m["escalations"] else "")))
     b.append(section("Done tasks per category", bars(list(m["categories"].items()), esc, str, "b1", "done per category"),
                      table(["category", "done"], list(m["categories"].items()), esc)))
@@ -294,8 +310,8 @@ def render(m, esc, money, filters):
     if tk:
         b.append(section("Tokens", bars(list(tk.items()), esc, lambda x: f"{x:,}", "b1", "tokens by kind"),
                          table(["kind", "tokens"], [(k, f"{x:,}") for k, x in tk.items()], esc)
-                         + table(["cache rebuilds", "tokens rewritten", "est. cost"],
-                                 [(rb["n"], f"{rb['tokens']:,}", money(rb["usd"]))], esc)))
+                         + table(["cache rebuilds", "tokens rewritten", "est. share of the limits"],
+                                 [(rb["n"], f"{rb['tokens']:,}", _limits.text(_limits.estimate(rb["usd"])))], esc)))
     else:
         b.append("<h2>Tokens</h2><p>No transcripts found for these runs.</p>")
     d = m["denials"]

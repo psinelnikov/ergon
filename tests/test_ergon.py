@@ -1044,6 +1044,22 @@ def events(root, tid):
     return [r["event"] for r in history(root) if r["task"] == tid and r["event"] != "window_call"]
 
 
+def window_call(points, provider="claude", model="claude-sonnet-5-5", kind=None, item=None, started=None):
+    """Record the two window_call rows that budget.reserve writes for one finished call (T-820), as
+    this process. The kind and the task or epic come from budget.tag() when one is active, as there.
+    Configure the project first: history.record writes to its state directory."""
+    import os
+    import time
+    import uuid
+    from ergon import budget, history as H
+    tagged = budget.call_for.get() or {}
+    kind, item = tagged.get("kind") or kind or "helper", tagged.get("item") if item is None else item
+    now = time.time() if started is None else started
+    fields = dict(call=uuid.uuid4().hex, provider=provider, kind=kind, started=now, model=model)
+    H.record("window_call", item, **fields, pid=os.getpid(), deadline=now + 600, before={}, points={})
+    H.record("window_call", item, **fields, ended=now + 1, before={}, after={}, points=points, unmeasured=[])
+
+
 ARGV_LOG_CLAUDE = r"""#!PYTHON
 '''Logs every `claude` call (argv and the start of stdin) to $ARGV_LOG, then runs the fake claude
 next to it with the same arguments and input, and relays what it prints.'''

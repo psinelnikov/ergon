@@ -103,7 +103,7 @@ class TestDiagnose(DispatchProject):
         self.assertTrue((self.root / row["log"]).exists())
         text = self.task_file("T-001").read_text()
         self.assertIn(f"diagnose: diagnosis: the test database was down during the run; next: retry — the "
-                      f"database is back up (block of {blocked['at']}, $0.05, log {row['log']})", text)
+                      f"database is back up (block of {blocked['at']}, 5h <1%, 7d <1%, log {row['log']})", text)  # its call, measured (T-821)
         # the retry (T-336): approved by a human, the brief as it was launched, no retry before; the
         # status is all it changed, and the human task the block filed (T-002) is still open
         waits = ("retry — moved to ready; it waits on T-002, the human task its block filed, and runs only once a "
