@@ -73,3 +73,4 @@ The final run repeated that result with the checked-in catalog.
 T-751 can use the tested launch settings with Codex CLI 0.178.0 on macOS arm64 and GPT-6.2 Sol.
 Pin the catalog and all tool settings shown above.
 The trace option provided diagnostic evidence for this run.
+See [zero-tool-models.md](zero-tool-models.md) for the other listed models.
