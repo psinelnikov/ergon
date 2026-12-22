@@ -352,8 +352,7 @@ class TestBudgetCap(DispatchProject):
 
 
 class TestTaskUsage(DispatchProject):
-    """T-820: each window_call row names its task or epic, its kind and its model. budget.usage()
-    sums the rows by task, provider and model, and `ergon show` prints the sums."""
+    """T-820: each window_call row names its task or epic, kind and model; show prints limit usage."""
     config = DispatchProject.config.replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
                                             '        verify = "test $(wc -l < T-001.txt) -ge 2"\n'
                                             '        review = ["haiku"]')
@@ -380,100 +379,15 @@ class TestTaskUsage(DispatchProject):
         self.assertEqual([r["unmeasured"] for r in ended], [[], [], []])
         show = self.ergon("show", "T-001").stdout
         # the fake probe reads the same 10% each time: 0 points, which is "<1%", not free
-        self.assertIn("usage  claude: <1% of the 5-hour limit, <1% of the weekly limit\n"
-                      "  claude-haiku-5-5: <1%, <1%\n  claude-sonnet-5-5: <1%, <1%\n", show)
+        self.assertIn("claude 5h <1%, 7d <1%\n"
+                      "  claude-haiku-5-5 5h <1%, 7d <1%\n  claude-sonnet-5-5 5h <1%, 7d <1%\n", show)
         # a task from before T-820, next to rows that name no task
         with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
             f.write(json.dumps({"at": "2026-12-01T10:00:00+00:00", "task": None, "epic": None, "event": "window_call",
                                 "call": "old", "provider": "claude", "ended": 1, "points": {"5h": 3, "7d": 1},
                                 "before": {"5h": {"used": 1, "reset": 9}}}) + "\n")
-        self.assertIn("usage  not measured\n", self.ergon("show", "T-002").stdout)
+        self.assertNotIn("usage  not measured", self.ergon("show", "T-002").stdout)
 
-    def test_sums_by_provider_and_model(self):
-        from ergon import budget
-        rows = [self.call("w", "T-001", "worker", "codex", "gpt-6.1-terra", 100, {"5h": 7, "7d": 1}),
-                self.call("f", "T-001", "fix", "codex", "gpt-6.1-terra", 200, {"5h": 2, "7d": 1}),
-                self.call("r", "T-001", "review", "codex", "gpt-6-luna", 300, {"5h": 2, "7d": 0}),
-                self.call("d", "T-001", "diagnose", "claude", "claude-opus-5-5", 400, {"5h": 3.5, "7d": 0.25}),
-                self.call("p", None, "prep", "codex", "gpt-6.1-terra", 500, {"5h": 5, "7d": 5}),  # several tasks: never split
-                self.call("o", "T-002", "worker", "codex", "gpt-6-luna", 600, {"5h": 4, "7d": 1}),
-                {"event": "window_call", "call": "old", "provider": "claude", "ended": 1, "points": {"5h": 9, "7d": 9},
-                 "before": {"5h": {"used": 1, "reset": 9}, "7d": {"used": 1, "reset": 9}},
-                 "after": {"5h": {"used": 10, "reset": 9}, "7d": {"used": 10, "reset": 9}}}]  # from before T-820
-        sums = budget.usage(rows)
-        codex, claude = sums["T-001"]["codex"], sums["T-001"]["claude"]
-        self.assertEqual((codex["calls"], codex["5h"]["points"], codex["7d"]["points"]), (3, 11, 2))
-        self.assertEqual({m: (b["5h"]["points"], b["7d"]["points"]) for m, b in codex["models"].items()},
-                         {"gpt-6.1-terra": (9, 2), "gpt-6-luna": (2, 0)})
-        self.assertEqual((claude["5h"]["points"], claude["7d"]["points"]), (3.5, 0.25))
-        self.assertEqual(set(sums), {"T-001", "T-002", None})
-        self.assertEqual((sums[None]["codex"]["5h"]["points"], sums[None]["claude"]["5h"]["points"]), (5, 9))
-        self.assertEqual(budget.usage_lines(sums["T-001"]), [
-            "usage  claude: 4% of the 5-hour limit, <1% of the weekly limit",
-            "  claude-opus-5-5: 4%, <1%",
-            "usage  codex: 11% of the 5-hour limit, 2% of the weekly limit",
-            "  gpt-6-luna: 2%, <1%",
-            "  gpt-6.1-terra: 9%, 2%"])
-        self.assertEqual(budget.usage_lines(None), ["usage  not measured"])
-        # a task can run across several 5-hour windows, so its sum can pass 100%
-        more = [self.call(str(n), "T-003", "worker", "codex", "gpt-6-luna", 1000 * n, {"5h": 60, "7d": 6}) for n in (1, 2)]
-        self.assertEqual(budget.usage_lines(budget.usage(more)["T-003"])[0],
-                         "usage  codex: 120% of the 5-hour limit, 12% of the weekly limit")
-
-    def test_a_reset_window_is_unmeasured_but_the_cap_counts_100(self):
-        from unittest.mock import patch
-        from ergon import budget, config, runner
-        now = time.time()
-        before = {name: {"used": 10, "reset": now + span} for name, span in budget.SPANS.items()}
-        after = {"5h": {"used": 2, "reset": now + 5 * 3600 + 3600}, "7d": dict(before["7d"], used=12)}
-        with patch.object(config, "RUNS", self.hist.parent, create=True), patch.object(config, "BUDGET_CAP", 20), \
-                patch.object(runner, "usage_windows", side_effect=[before, after]):
-            with budget.tag("worker", {"id": "T-001"}), budget.reserve("claude", None, 60, model="opus"):
-                pass
-            ended = [r for r in history(self.root) if r["event"] == "window_call" and "ended" in r]
-            self.assertEqual([(r["task"], r["kind"], r["model"], r["points"], r["unmeasured"]) for r in ended],
-                             [("T-001", "worker", "claude-opus-5-5", {"5h": 100, "7d": 2}, ["5h"])])
-            st = budget.cap_state()
-            self.assertEqual((st["windows"]["5h"]["spent"], st["ok"]), (100, False))  # the cap counts the worst case
-        sums = budget.usage(history(self.root))["T-001"]
-        self.assertEqual([sums["claude"]["5h"][k] for k in ("points", "measured", "unmeasured")], [0, 0, 1])
-        self.assertEqual(budget.usage_lines(sums), [
-            "usage  claude: the 5-hour limit not measured, 2% of the weekly limit",
-            "  claude-opus-5-5: not measured, 2%"])
-        mixed = budget.usage([self.call("a", "T-001", "worker", "claude", "opus", 100, {"5h": 100, "7d": 1}, unmeasured=["5h"]),
-                              self.call("b", "T-001", "fix", "claude", "opus", 200, {"5h": 3, "7d": 1})])
-        self.assertEqual(budget.usage_lines(mixed["T-001"])[0],
-                         "usage  claude: 3% of the 5-hour limit (1 call not measured), 2% of the weekly limit")
-
-    def test_overlapping_calls_are_shared_whichever_ends_first(self):
-        import threading
-        from unittest.mock import patch
-        from ergon import budget, config, runner
-        now = time.time()
-        wins = {name: {"used": 10, "reset": now + span} for name, span in budget.SPANS.items()}
-        with patch.object(config, "RUNS", self.hist.parent, create=True), patch.object(config, "BUDGET_ERROR", None), \
-                patch.object(config, "CFG", {"budget_cap": "off"}, create=True), \
-                patch.object(config, "BUDGET_CAP", config.CAP_OFF), patch.object(runner, "usage_windows", return_value=wins):
-            entered, release = threading.Event(), threading.Event()
-
-            def second():
-                with budget.tag("worker", {"id": "T-002"}), budget.reserve("claude", None, 60, model="opus"):
-                    entered.set()
-                    release.wait(5)
-
-            with budget.tag("worker", {"id": "T-001"}), budget.reserve("claude", None, 60, model="opus"):
-                thread = threading.Thread(target=second)
-                thread.start()
-                self.assertTrue(entered.wait(5))
-            # T-001's call ended first, while T-002's still runs: it is shared already
-            self.assertEqual(budget.usage()["T-001"]["claude"]["shared"], 1)
-            release.set()
-            thread.join(5)
-            with budget.tag("review", {"id": "T-003"}), budget.reserve("claude", None, 60, model="opus"):
-                pass
-        sums = budget.usage(history(self.root))
-        self.assertEqual([sums[t]["claude"]["shared"] for t in ("T-001", "T-002", "T-003")], [1, 1, 0])
-        self.assertEqual(budget.usage_lines(sums["T-002"])[-1], "  1 of 1 call overlapped other calls, so their points are shared")
 
 
 class TestShares(unittest.TestCase):

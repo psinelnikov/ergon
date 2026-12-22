@@ -185,19 +185,6 @@ def _share(w, name=None):
     return text + (f" ({_calls(w['unmeasured'])} not measured)" if w["unmeasured"] else "")
 
 
-def usage_lines(sums):
-    """The lines for one ID's entry of usage(): one per provider, with one per model under it."""
-    if not sums:
-        return ["usage  not measured"]
-    out = []
-    for provider, b in sorted(sums.items()):
-        out.append(f"usage  {provider}: " + ", ".join(_share(b[name], name) for name in SPANS))
-        out += [f"  {model}: " + ", ".join(_share(m[name]) for name in SPANS) for model, m in sorted(b["models"].items())]
-        if b["shared"]:
-            out.append(f"  {b['shared']} of {_calls(b['calls'])} overlapped other calls, so their points are shared")
-    return out
-
-
 class Refused(Exception):
     def __init__(self, message, resets_at=None):
         super().__init__(message)

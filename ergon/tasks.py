@@ -2864,7 +2864,9 @@ def show(args):
                 print(f"  {c['id']}  {c['status']:<8}  {category(c):<8}  {c['title']}")
         _print_labels(t)
         _print_run_usage(args.id)
-        print("\n".join(_budget.usage_lines(_budget.usage().get(args.id))))
+        rows = _history.read()
+        usage = _limits.by(rows, lambda row: row.get("task"))
+        print("\n".join(_limits.lines(usage.get(args.id, {}))))
     if args.id in epics:
         where = _epic_checkout(epics[args.id])
         if where:
