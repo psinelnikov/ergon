@@ -360,6 +360,13 @@ class TestServe(ServeFixture):
         self.assertEqual(self.req("GET", "/t/T-999")[0], 404)
         self.assertEqual(self.req("GET", "/t/E-001")[0], 404)
 
+    def test_task_page_folds_window_call_rows(self):
+        self.add_rows(call_rows("T-001", "worker", {"5h": 4, "7d": 1}, started=1000))
+        page = self.req("GET", "/t/T-001")[2]
+        journal = page.split("<h2>Journal</h2>")[1].split("</tbody>")[0]
+        self.assertEqual(journal.count("<td>window_call</td>"), 1)
+        self.assertIn("kind=worker; model=claude-sonnet-5-5; points={&quot;5h&quot;: 4, &quot;7d&quot;: 1}", journal)
+
     def test_task_page_evidence(self):
         d = self.runs / "T-001-evidence"
         d.mkdir()

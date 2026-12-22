@@ -1259,6 +1259,13 @@ def task_page(tid, nonce):
                  '<th>detail</th></tr></thead><tbody>')
         skip = {"at", "task", "epic", "event", "round", "log", "cost"}  # T-821: the Usage section prints no dollars
         for r in trail:
+            if r.get("event") == "window_call":
+                if r.get("ended") is None:  # Each call has a start row and an end row.
+                    continue
+                detail = f"kind={r.get('kind', '')}; model={r.get('model', '')}; points={json.dumps(r.get('points', {}), ensure_ascii=False)}"
+                b.append(f'<tr><td class="muted mono">{esc(r.get("at"))}</td><td>window_call</td>'
+                         f'<td class=num>{esc(r.get("round") or "")}</td><td class=why>{esc(detail)}</td></tr>')
+                continue
             detail = "; ".join(f"{k}={json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v}"
                                for k, v in r.items() if k not in skip and v not in (None, "", [], {}))
             log = f" · {log_link(r['log'])}" if r.get("log") else ""
