@@ -42,7 +42,7 @@ class TestDiagnose(DispatchProject):
 
     def block(self, *titles):
         """File, approve and dispatch one task per title; each worker commits, leaves T-NNN.txt
-        changed but uncommitted, and ends RESULT: blocked."""
+        changed but uncommitted, and ends RESULT: blocked. Its quit round (T-828) does the same again."""
         for n, title in enumerate(titles or ("Make the thing",), 1):
             self.ergon("new", "task", title, "--tier", "haiku")
             stamp(self.task_file(f"T-{n:03d}"))
@@ -141,7 +141,8 @@ class TestDiagnose(DispatchProject):
         self.assertIn("title: Make the thing", prompt)  # the brief
         self.assertIn("did it", prompt)  # the run log's tail
         self.assertIn("Do the thing (T-001)", prompt)  # git log of the branch against its base
-        self.assertIn("+++ b/T-001.txt\n@@ -0,0 +1 @@\n+work", prompt)  # its diff
+        # its diff: the quit round committed the first run's work, its uncommitted line and its own work
+        self.assertIn("+++ b/T-001.txt\n@@ -0,0 +1,3 @@\n+work\n+more\n+work", prompt)
         self.assertIn(" M T-001.txt", prompt)  # what the worker left uncommitted
         self.assertIn("Never touch prod.", prompt)  # the worker rules
         fence = re.search(r"^<<<reason (\w+)>>>$", prompt, re.M).group(1)
@@ -523,7 +524,7 @@ class TestDiagnose(DispatchProject):
         self.assertIn("retried once since its approval", second["refused"])
         self.assertEqual(len(self.rows("status")), 1)  # the first retry's, no second
         # a human's new approval (an `approved` row, after the retry) earns one more retry
-        digest = self.rows("dispatched")[-1]["digest"]
+        digest = [r for r in self.rows("dispatched") if not r.get("after")][-1]["digest"]  # not a quit round's
         path = self.root / "tasks" / "runs" / "history.jsonl"
         with path.open("a") as h:
             h.write(json.dumps(dict(at=second["at"], task="T-001", epic=None, event="approved", by="Tester",

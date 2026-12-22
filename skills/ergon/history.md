@@ -67,7 +67,7 @@ commits are).
 - **`resumed`**: when a fix or conflict round, a launch carrying an answer, or a restart after the
   usage limit resumes the worker's own session. Fields beyond at / task / epic: `session`, `round`
   (fix, conflict, quit and until-done rounds), `tier`, `after`: `"answer"` (an answer), `"conflict"` (a
-  conflict round), `"until_done"` (an `--until-done` round), `"quit"` (a block without changes), `"limit"` (after the usage limit's
+  conflict round), `"until_done"` (an `--until-done` round), `"quit"` (a quit round after a worker's own block), `"limit"` (after the usage limit's
   reset, with `step`) or `"outage"` (after an API outage, with `step`)
 - **`worker_end`**: when a worker run ends, each run of an escalation and each fix round included,
   and an epic's resolver (`task` null, `after: "conflict"`). Fields beyond at / task / epic: `tier`,

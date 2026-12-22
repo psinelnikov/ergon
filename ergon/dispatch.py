@@ -1033,7 +1033,7 @@ def run_dispatch(args):
             info.update(log=finfo["log"], session=finfo.get("session") or info.get("session"),
                         asked=finfo.get("asked"), questions=finfo.get("questions"),
                         stopped=finfo.get("stopped"), limited=finfo.get("limited"),
-                        offline=finfo.get("offline"), cli=finfo.get("cli", "claude"), unchanged=finfo.get("unchanged"))
+                        offline=finfo.get("offline"), cli=finfo.get("cli", "claude"))
             with live_lock:
                 live[t["id"]] = info["cost"]
             if v == "blocked":
@@ -1225,7 +1225,7 @@ def run_dispatch(args):
         info.update(log=finfo["log"], session=finfo.get("session") or session,
                     asked=finfo.get("asked"), questions=finfo.get("questions"),
                     stopped=finfo.get("stopped"), limited=finfo.get("limited"),
-                    offline=finfo.get("offline"), cli=finfo.get("cli", "claude"), unchanged=finfo.get("unchanged"))
+                    offline=finfo.get("offline"), cli=finfo.get("cli", "claude"))
         with live_lock:
             live[t["id"]] = info["cost"]
         if v == "blocked":
@@ -1350,10 +1350,12 @@ def run_dispatch(args):
         resumed if resume_choice() allows, else a fresh worker. Also used for a fix-round or
         conflict-round worker that stopped short. A stop by the usage limit isn't one: it ends the
         loop as verdict `limited`, and uses up no round. On the task's own tier, also allow one retry
-        of a worker's own block if it changed nothing. Its result stands. Returns (verdict, reason)."""
+        of a worker's own block (`asked`), whether or not the run left edits or commits. Its result
+        stands. Returns (verdict, reason)."""
         halts, tier, limit = [], tier or t["tier"], args.until_done
         while verdict == "blocked":
-            quit = (allow_quit and t["id"] not in quit_retried and info.get("asked") and info.get("unchanged")
+            # Invariant: the quit round never looks at the worktrees. Partial work is no obstacle (T-828).
+            quit = (allow_quit and t["id"] not in quit_retried and info.get("asked")
                     and not why.startswith(("re-plan:", "outside:")) and not _fix_rounds.report_only(t))
             if not quit and not (limit and info.get("stopped")):
                 break
@@ -1408,7 +1410,7 @@ def run_dispatch(args):
                 info[k] = (info.get(k) or []) + (finfo.get(k) or [])
             info.update(log=finfo["log"], session=finfo.get("session") or session, asked=finfo.get("asked"),
                         questions=finfo.get("questions"), stopped=finfo.get("stopped"), limited=finfo.get("limited"),
-                        offline=finfo.get("offline"), cli=finfo.get("cli", "claude"), unchanged=finfo.get("unchanged"))
+                        offline=finfo.get("offline"), cli=finfo.get("cli", "claude"))
             with live_lock:
                 live[t["id"]] = info["cost"]
             verdict, why = v, w
@@ -2014,7 +2016,7 @@ def run_dispatch(args):
                   + (f", {crounds} if its branch conflicts" if cr else "")
                   + (", gates rerun on its merge if its base moves" if _config.REMERGE_ROUNDS
                      else ", blocks if its base moves (remerge_rounds = 0)")
-                  + (", one quit round if blocked without changes" if not _fix_rounds.report_only(t) else "")
+                  + (", one quit round if the worker blocks" if not _fix_rounds.report_only(t) else "")
                   + (f", escalates to {_config.WORKER_TIERS[_config.WORKER_TIERS.index(t['tier']) + 1]} if blocked"
                      if args.escalate and t["tier"] in _config.WORKER_TIERS[:-1] else "")
                   + (", held for your accept" if _tasks.needs_accept(t) else "")
@@ -2129,7 +2131,7 @@ def run_dispatch(args):
                             + (" and its fix rounds" if rr else "") + " each, if the merge goes red; "
                             "a fix call that uses no round, an `outside:` answer or a prove waiver, is not counted)"),
                 ("until-done", f"up to {args.until_done} until-done rounds (a worker each) if it stops short"),
-                ("quit", "one quit round if the worker blocks without changes"),
+                ("quit", "one quit round if the worker blocks"),
                 ("resolver", f"{resolvers} epic resolver call{'s' if resolvers != 1 else ''} "
                              "(one per epic whose last task lands, if its branch conflicts)"))
                 if k in counted]

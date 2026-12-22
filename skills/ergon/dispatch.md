@@ -208,13 +208,13 @@ ergon board / ergon review               # both start with dispatch's state line
   out, the task blocks with each stop's reason in Notes, last first. `--dry-run` says `up to N
   until-done rounds` and counts N more worker calls per task in its estimate. A round's log is
   `<ID>-<time>-fix<N>.json`.
-- **Quit round.** Dispatch retries a worker's own block once before `--escalate` if it changed nothing.
-  Each branch tip and Git status, companions included, must match its state at launch.
-  This applies to a kept worktree with earlier commits or edits too.
+- **Quit round.** Dispatch retries a worker's own block once before `--escalate`.
+  It does so whether or not the run left edits or commits, companions included.
   Blocks with `re-plan:` or `outside:` reasons and `report_only` tasks are exempt.
   The task has one quit round per dispatch, for workers on its original tier, including fix and conflict rounds.
 
-  The prompt quotes the block reason and asks the worker to finish or name the exact obstacle.
+  The prompt quotes the block reason and asks the worker to keep the work already there.
+  The worker must then finish the task or name the exact obstacle.
   Dispatch uses the same session choice as until-done rounds. The round's result stands, even with `--until-done`.
   Caps, the usage limit and a human's close can stop the round. `--dry-run` counts one extra call per eligible task.
 - **Keep-awake and low battery.** While a dispatch loop has running slots (tasks, breakdowns, learn,

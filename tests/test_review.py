@@ -177,9 +177,10 @@ class TestReview(DispatchProject):
         self.env["FAKE_RESULT_EASY"] = "RESULT: blocked \u2014 too hard"
         out = self.ergon("dispatch", "--escalate").stdout
         self.assertEqual(self.status("T-001"), "done", out)  # medium isn't listed, easy is
+        # the easy worker blocks twice: its own run, then its quit round (T-828)
         self.assertEqual([(c["agent"], c["model"]) for c in self.calls()],
-                         [("EASY", "haiku"), ("MEDIUM", "sonnet"), ("REVIEW", "opus")])
-        self.assertIn("A medium-tier worker says", self.calls()[2]["prompt"])
+                         [("EASY", "haiku"), ("EASY", "haiku"), ("MEDIUM", "sonnet"), ("REVIEW", "opus")])
+        self.assertIn("A medium-tier worker says", self.calls()[3]["prompt"])
 
     def test_both_tier_spellings_choose_the_same_agents(self):
         cfg = self.root / ".ergon.toml"

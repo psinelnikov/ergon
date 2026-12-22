@@ -390,8 +390,9 @@ UNTIL_DONE_LINES = ("The earlier run on this task stopped before it finished (un
                     "{why}.\nIts commits are on this branch: carry on from where it was and finish the task.\n"
                     + UNTIL_DONE_TAIL)
 
-QUIT_PROMPT = ("Your work on {id} ended blocked without changing the worktrees. Your reason was: {why}.\n"
-               "Unfinished work is not an obstacle. Finish the task on this branch.\n"
+QUIT_PROMPT = ("Your work on {id} ended blocked. Your reason was: {why}.\n"
+               "Unfinished work is not an obstacle. Check `git status` and `git log` on branch `{branch}` in {wt}.\n"
+               "Keep the work that is already there, and finish the task on this branch.\n"
                "If you cannot proceed, name the exact command, file or rule that stops you.\n"
                + UNTIL_DONE_TAIL)
 
