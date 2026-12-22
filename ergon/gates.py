@@ -35,6 +35,17 @@ from . import weakening as _weakening
 from . import worker as _worker
 
 
+def release_waiting():
+    """Release eligible tasks while the caller holds the state lock."""
+    from . import diagnose
+    tasks = _tasks.load(_config.ITEMS)
+    blocked = {i for i, t in tasks.items() if t.get("status") == "blocked"}
+    diagnose.release_blocked(tasks)
+    for i in sorted(blocked):
+        if tasks[i]["status"] == "ready":
+            print(f"  ready    {i}  dependencies {', '.join(tasks[i]['depends'])} are done")
+
+
 def setf(args):
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
     item = tasks.get(args.id) or epics.get(args.id)
@@ -191,6 +202,8 @@ def setf(args):
     if new_status and new_status != old_status:  # work moved outside dispatch leaves a row too
         _history.record("status", item, by=approver(), agent=in_agent_shell(),
                         **{"from": old_status, "to": new_status})
+    if is_task and new_status == "done":
+        release_waiting()
     if freed:
         print(f"{args.id}: dropped `answered: {freed}`; any clone may start it afresh")
     if unparked:
@@ -471,6 +484,8 @@ def stamp_approved(todo, me=None, ratify=frozenset()):
             _tasks.dump(t, _tasks.TASK_KEYS)
             if old == "ready" and t["status"] == "proposed":
                 _history.record("status", t, by=me, **{"from": old, "to": t["status"]})
+        if any(t.get("status") == "blocked" for t in todo):
+            release_waiting()
     waiting = []
     if signed:  # e.g. a key user.signingkey didn't name, so approve_ready couldn't check it
         for t in todo:
@@ -1302,6 +1317,7 @@ def accept(args):
                     _worker.put_status(tid, "done", f"accepted by {who}: {why}", who="accept")
                     if sign:  # landed already, so a failure to sign only warns
                         _gitops.sign_state("accept", [f"{_gitops.ACCEPT_TRAILER}: {tid}"], undo=False)
+                    release_waiting()
                     print(f"  done     {tid}  {why}")
                     e = epics.get(t.get("epic"))
                     if e and e["status"] == "open" and _gitops.epic_complete(e["id"], _tasks.load(_config.ITEMS)):
@@ -1572,6 +1588,8 @@ def close(args):
                                [t["_path"] for t in todo])
         for t in todo:
             _history.record("closed", t, by=approver(), reason=args.reason, **{"as": args.as_}, **sig)
+        if todo and args.as_ == "done":
+            release_waiting()
     print(f"closed {len(todo)} as {args.as_}")
     # finish_epic() expects state_lock (like accept and dispatch's scan); the shared-mode
     # sync below must stay outside it.

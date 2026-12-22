@@ -1628,6 +1628,24 @@ class TestSignedLocal(DispatchProject):
         out = self.ergon("check", check=False).stdout
         self.assertNotIn("T-001:", out)
 
+    def test_close_and_reapproval_verify_after_release(self):
+        self.ergon("new", "task", "Dependency", "--tier", "haiku")
+        self.ergon("set", "T-001", "depends=T-002")
+        self.approve("T-001", "T-002")
+        self.edit_status("T-001", "blocked")
+        with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as f:
+            f.write(json.dumps({"event": "blocked", "task": "T-001", "id": "abcdefabcdef",
+                                "reason": "needs dependency", "at": "2026-01-01T00:00:00Z"}) + "\n")
+        self.ergon("set", "T-001", "touches=tests/test_db.py")
+        self.ergon("close", "T-002", "--as", "done", "--reason", "prepared", inp="y\n")
+        self.assertEqual(self.status("T-001"), "blocked")
+        out = self.approve("T-001").stdout
+        self.assertEqual(self.status("T-001"), "ready", out)
+        self.assertIn("T-001  dependencies T-002 are done", out)
+        check = self.ergon("check", check=False)
+        self.assertNotIn("T-001:", check.stdout)
+        self.assertNotIn("T-002:", check.stdout)
+
     def test_review_i_closes_a_suggested_task_with_one_signature(self):
         """T-733: a close from the interactive review is `ergon close` itself: one confirmation, one signed
         decision, and it verifies."""

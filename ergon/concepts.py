@@ -599,12 +599,13 @@ def due(tasks=None):
     return pick(_tasks.load(_config.ITEMS) if tasks is None else tasks, cmap=cmap)[0]
 
 
-def run(model="sonnet", budget=None, todo=None, cmap=None):
+def run(model="sonnet", budget=None, todo=None, cmap=None, *, budget_total=None):
     """One tag run over `todo` (task IDs, default `due()`), one claude call per batch of BATCH.
     Returns {ran, wrote {id: [component ids]}, cost, warning} and, for `ergon tag`'s summary,
     rows and record. A failed call or an unreadable reply stops the run there with the warning;
     the batches before it stay written and recorded."""
-    info = dict(_grade.info_of(), rows=[], record=None)
+    info = dict(_grade.info_of(), rows=[], record=None, capped=False)
+    budget = min((v for v in (budget, budget_total) if v is not None), default=None)
     if cmap is None:
         try:
             cmap = load("ergon tag")
@@ -621,8 +622,13 @@ def run(model="sonnet", budget=None, todo=None, cmap=None):
     try:
         for n in range(0, len(todo), size):
             try:
+                # Each batch reserves against the same rolling cap, including other runs' usage.
                 row = run_batch({i: tasks[i] for i in todo[n:n + size]}, cmap, model, budget)
             except SystemExit as err:
+                if budget_total is not None and isinstance(err, _grade.CapExhausted):
+                    info["capped"] = True
+                    print(str(err))
+                    break
                 info["warning"] = str(err)
                 return info
             rows.append(row)
@@ -642,6 +648,8 @@ def run(model="sonnet", budget=None, todo=None, cmap=None):
 
 
 def tag(args):
+    if args.all and args.budget_total is not None:
+        raise SystemExit("ergon tag: --all cannot be used with --budget-total")
     cmap = load("ergon tag")
     if not cmap["components"]:
         raise SystemExit("ergon tag: the concept map has no components to tag with")
@@ -652,15 +660,18 @@ def tag(args):
     if not todo:
         print("ergon tag: nothing to tag" if args.ids else
               "ergon tag: every task's tags are current (--all retags them all)")
+        if args.budget_total is not None:
+            print(f"{len(due())} task(s) still stale")
         return
     if args.dry_run:
-        print(f"would ask {args.model} to tag {len(todo)} task(s), up to {BATCH} per call:")
+        print(f"would ask {args.model} to tag {len(todo)} task(s) in {-(-len(todo) // BATCH)} call(s), "
+              f"up to {BATCH} per call:")
         for i in todo:
             t = tasks[i]
             was = ", ".join(tags(t)) or "untagged"
             print(f"  {i}  {t.get('status', ''):<8}  {t.get('title', '')}  (now: {was})")
         return
-    info = run(args.model, args.budget, todo, cmap)
+    info = run(args.model, args.budget, todo, cmap, budget_total=args.budget_total)
     rows = info["rows"]
     if rows:
         dropped = sum(r["dropped"] for r in rows)
@@ -675,6 +686,11 @@ def tag(args):
         print(f"record: {info['record'].relative_to(_config.HOME)}")
     if info["warning"]:
         raise SystemExit(info["warning"])
+    if args.budget_total is not None:
+        print(f"{len(due())} task(s) still stale")
+        if info["capped"]:
+            print("Run the same command when the rolling cap has room again."
+                  if not args.ids else "Run without IDs when the rolling cap has room again.")
 
 
 # ---------- planned architecture (T-306) ----------

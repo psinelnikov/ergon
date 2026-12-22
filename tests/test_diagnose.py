@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import DIAGNOSE_FIX, DIAGNOSE_OPTIONS, DispatchProject, history, sh, stamp  # noqa: E402
+from test_ergon import DIAGNOSE_FIX, DIAGNOSE_OPTIONS, DispatchProject, end, history, sh, stamp  # noqa: E402
 from test_shared import throwaway_keys  # noqa: E402
 
 # A fix that is other work than DIAGNOSE_FIX: another title, file and text (found.arbitrate, T-613).
@@ -831,6 +831,74 @@ exec "{shutil.which("git")}" "$@"
         result = parse_reply(reply, {})
         self.assertEqual(result["next"], "none")
         self.assertIn("only for human", result["warning"])
+
+
+class TestDependencyRelease(DispatchProject):
+    def block(self, reason="the db is down"):
+        self.ergon("dispatch", "--ids", "T-001", env=dict(self.env, FAKE_RESULT=f"RESULT: blocked — {reason}"))
+        self.assertEqual(self.status("T-001"), "blocked")
+
+    def setUp(self):
+        super().setUp()
+        self.ergon("new", "task", "Make the thing", "--tier", "haiku")
+        stamp(self.task_file("T-001"))
+        self.f = self.task_file("T-001")
+
+    def scan(self):
+        self.ergon("dispatch", "--ids", "T-002")
+
+    def assert_held(self):
+        before = self.f.read_text()
+        rows = [r for r in history(self.root) if r["task"] == "T-001"]
+        self.scan()
+        self.assertEqual(self.status("T-001"), "blocked")
+        self.assertEqual(self.f.read_text(), before)
+        self.assertEqual([r for r in history(self.root) if r["task"] == "T-001"], rows)
+
+    def test_parks_close_suggestions_and_dropped_dependencies_hold_the_block(self):
+        self.block()
+        dep = self.task_file("T-002")
+        end(dep, "dropped")
+        self.assert_held()
+        end(dep, "done")
+        original = self.f.read_text()
+        for mark in ("limited: 2099-01-01T00:00:00Z worker", "asking: yes"):
+            with self.subTest(mark=mark):
+                self.f.write_text(original.replace("status: blocked\n", f"status: blocked\n{mark}\n"))
+                self.assert_held()
+        self.f.write_text(original)
+        self.ergon("diagnose", "T-001", env=dict(self.env, FAKE_DIAGNOSE=
+                   "DIAGNOSIS: the work already landed\nNEXT: close — done — T-002 did it"))
+        self.assert_held()
+
+    def test_a_dependency_done_before_the_newest_block_does_not_release_it(self):
+        self.block()
+        end(self.task_file("T-002"), "done")
+        self.scan()
+        self.assertEqual(self.status("T-001"), "ready")
+        self.block("another fault")
+        # Ignore the new human task to isolate the old, already done dependency.
+        self.ergon("set", "T-001", "depends=T-002")
+        self.assert_held()
+
+    def test_release_does_not_spend_or_reset_the_retry_cap(self):
+        self.block()
+        retry = dict(self.env, FAKE_DIAGNOSE="DIAGNOSIS: transient fault\nNEXT: retry — it has passed")
+        self.ergon("diagnose", "T-001", env=retry)
+        self.assertEqual(self.status("T-001"), "ready")
+        end(self.task_file("T-002"), "done")
+        self.block("the fixtures need editing")
+        end(self.task_file("T-003"), "done")
+        self.scan()
+        self.assertEqual(self.status("T-001"), "ready")
+        self.block("a third fault")
+        out = self.ergon("diagnose", "T-001", env=retry).stdout
+        self.assertIn("retried once since its approval", out)
+        self.assertEqual(self.status("T-001"), "blocked")
+        steps = [r for r in history(self.root) if r["task"] == "T-001" and r["event"] == "diagnosis_next"]
+        self.assertEqual(len(steps), 2)
+        self.assertTrue(steps[0]["moved"])
+        self.assertNotIn("moved", steps[1])
 
 
 class TestBaseRedVictims(DispatchProject):

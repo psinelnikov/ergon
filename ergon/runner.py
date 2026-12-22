@@ -194,6 +194,22 @@ def codex_last_request(cwd, session):
     return _codex_worker.last_request(codex_home(cwd), session)
 
 
+def codex_run_usage(cwd, run):
+    """Read the turn of a journaled Codex worker. Failed runs may only name a thread in the log."""
+    session = run.get("session")
+    if not session and run.get("log"):
+        try:
+            path = (_config.HOME / run["log"]).resolve()
+            if path.parent == _config.RUNS.resolve():
+                with path.open() as log:
+                    first = _decode(log.readline())
+                if first and first.get("type") == "thread.started":
+                    session = first.get("thread_id")
+        except (OSError, ValueError, TypeError):
+            pass
+    return _codex_worker.run_usage(codex_home(cwd), session, run.get("at"), run.get("seconds"))
+
+
 def codex_interruption(text, status=None, retry_after=None):
     """Classify terminal provider failures without using token counts."""
     code = re.search(r"\b(?:status|HTTP)[: ]+(\d{3})\b", text, re.I)
@@ -522,6 +538,7 @@ class Result:
     killed: bool = False
     metadata: Optional[dict] = None
     fresh_because: Optional[str] = None
+    refusal: Optional[Exception] = None
 
 
 def _decode(out):
@@ -737,8 +754,9 @@ def agent(role, prompt, cwd, timeout, log, *, budget, route=None, **kwargs):
 
 def _cap_failure(provider, err):
     if err.resets_at:
-        return Result(failure=str(err), limited={"cli": provider, "text": str(err), "resets_at": err.resets_at})
-    return Result(failure=str(err), invalid=True)
+        return Result(failure=str(err), limited={"cli": provider, "text": str(err), "resets_at": err.resets_at},
+                      refusal=err)
+    return Result(failure=str(err), invalid=True, refusal=err)
 
 
 def _agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings, budget,

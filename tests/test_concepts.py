@@ -5,13 +5,16 @@ import os
 import re
 import sys
 import textwrap
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_ergon import fake_claude, DispatchProject, Project, clean_env, end, events, history, sh, stamp, stamped, today  # noqa: E402
 from ergon import concepts as C  # noqa: E402
+from ergon import budget, runner  # noqa: E402
 from ergon import config as _config  # noqa: E402
 from ergon import tasks as T  # noqa: E402
 
@@ -921,6 +924,7 @@ class TestTag(ConceptProject):
         before = {p.name: p.read_text() for p in (self.root / "tasks").rglob("T-*.md")}
         out = self.ergon("tag", "--dry-run").stdout
         self.assertIn("would ask sonnet to tag 6 task(s)", out)  # nobody ran `ergon tag` on any of them yet
+        self.assertIn("in 1 call(s)", out)
         self.assertIn("T-004  done      Signed stamps  (now: approval.guard, approval.stamp)", out)
         self.assertFalse(list(Path(self.tmp.name).glob("tag-prompt*")))
         self.assertEqual({p.name: p.read_text() for p in (self.root / "tasks").rglob("T-*.md")}, before)
@@ -967,6 +971,75 @@ class TestTag(ConceptProject):
         out = self.ergon("tag", "T-404", "E-404", "--dry-run").stdout
         self.assertIn("skip T-404: no such task", out)
         self.assertIn("skip E-404: no tasks in that epic", out)
+
+    def test_all_and_total_cap_are_incompatible(self):
+        result = self.ergon("tag", "--all", "--budget-total", "2%", env=self.env, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--all cannot be used with --budget-total", result.stderr)
+        self.assertFalse(list(Path(self.tmp.name).glob("tag-prompt*")))
+
+    def capped_runs(self, provider, short_cap, total_cap, window):
+        configure(self)
+        set_field(self.task_file("T-006"), "source", "gh#42")
+        ids = C.due()
+        before = {i: T.parse(self.task_file(i)) for i in ids}
+        clock = time.time()
+        used = 10
+        batches = []
+
+        def windows(cli, **kwargs):
+            self.assertEqual(cli, provider)
+            return {name: {"used": used if name == window else 10, "reset": clock + span}
+                    for name, span in budget.SPANS.items()}
+
+        def answer(prompt, route, *args, **kwargs):
+            nonlocal used
+            self.assertEqual(route.cli, provider)
+            batch = re.findall(r"<<<brief (T-\d+) ", prompt)
+            batches.append(batch)
+            used += 2
+            return runner.Result(text=json.dumps({"tasks": {i: ["ui.board"] for i in batch}}))
+
+        args = SimpleNamespace(ids=[], all=False, dry_run=False, model=None,
+                               budget=short_cap, budget_total=total_cap)
+        with mock.patch.object(C, "BATCH", 3), \
+                mock.patch.object(runner, "resolve", return_value=runner.Route(provider, "test")), \
+                mock.patch.object(runner, "usage_windows", side_effect=windows), \
+                mock.patch.object(runner, "_helper", side_effect=answer), \
+                mock.patch.object(budget.time, "time", side_effect=lambda: clock), \
+                mock.patch.object(C, "print") as output:
+            C.tag(args)
+            self.assertEqual(batches, [ids[:3]])
+            self.assertEqual(C.due(), ids[3:])
+            output.assert_any_call("3 task(s) still stale")
+            output.assert_any_call("Run the same command when the rolling cap has room again.")
+            C.tag(args)  # already spent; no model call
+            self.assertEqual(batches, [ids[:3]])
+            with mock.patch.object(_config, "BUDGET_CAP", 2.5):
+                with self.assertRaises(SystemExit):
+                    C.tag(SimpleNamespace(**{**vars(args), "budget": None, "budget_total": None}))
+            clock += budget.SPANS["7d"] + 1
+            with mock.patch.object(runner, "usage_windows", return_value=None):
+                with self.assertRaisesRegex(SystemExit, "no verified usage window"):
+                    C.tag(args)
+            self.assertEqual(batches, [ids[:3]])
+            C.tag(args)
+            self.assertEqual(batches, [ids[:3], ids[3:]])
+            self.assertEqual(C.due(), [])
+            output.assert_any_call("0 task(s) still stale")
+            C.tag(args)
+            self.assertEqual(len(batches), 2)
+        for i, old in before.items():
+            new = T.parse(self.task_file(i))
+            self.assertEqual(T.brief_digest(new), T.brief_digest(old))
+            for field in ("approved", "status"):
+                self.assertEqual(new.get(field), old.get(field))
+
+    def test_claude_total_cap_and_resume(self):
+        self.capped_runs("claude", 10, 2.5, "5h")
+
+    def test_codex_smaller_budget_and_resume(self):
+        self.capped_runs("codex", 2.5, 10, "7d")
 
 
 FAKE_ARCH_CLAUDE = r'''#!PYTHON

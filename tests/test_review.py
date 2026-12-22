@@ -42,15 +42,16 @@ class TestReview(DispatchProject):
         # T-001: its worker + 2 verify fixes = 3; T-002 (opus): worker + review + 2 verify fixes
         # (a weakening veto needs no gate command) = 4; each + 1 conflict round, which is a worker
         # and then those verify fixes and that review again (T-111): 3 + 3 and 4 + 4.
+        # Each task can also have one quit round.
         dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%").stdout
-        self.assertIn("estimated at most 14 calls for 2 task(s)", dry)
+        self.assertIn("estimated at most 16 calls for 2 task(s)", dry)
         self.assertIn("plus the review and no fix rounds for a reviewed tier, "
                       "plus up to 2 verify fix rounds (a fix each) (with or without a verify: a weakening veto or failed harden proof takes one too)", dry)
         # --escalate: T-001 may finish as opus, which is reviewed: 2 workers + review + 2 verify fixes
         # + 1 conflict round (worker + review + 2 verify fixes) = 9. T-002 (opus: 8) is already opus,
         # so nothing escalates it.
         dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%", "--escalate").stdout
-        self.assertIn("estimated at most 17 calls for 2 task(s)", dry)
+        self.assertIn("estimated at most 19 calls for 2 task(s)", dry)
         self.assertEqual(self.calls(), [])
 
     def test_dry_run_estimate_counts_verify_fix_rounds_without_a_gate(self):
@@ -61,7 +62,7 @@ class TestReview(DispatchProject):
         dry = self.ergon("dispatch", "--dry-run", "--budget", "1%", "--budget-total", "50%").stdout
         self.assertIn("up to 2 verify fix rounds", dry)
         self.assertIn("no gate command set", dry)
-        self.assertIn("estimated at most 3 calls for 1 task(s)", dry)
+        self.assertIn("estimated at most 4 calls for 1 task(s)", dry)
         self.assertIn("up to 2 verify fix rounds (a fix each)", dry)
 
     def test_review_prompt_keeps_notes_out_of_the_task_part(self):
@@ -261,14 +262,15 @@ class TestReviewRounds(DispatchProject):
         # verify = "true": T-001: worker + review + 2 x (fix + review) + 2 verify fixes = 8, and 1
         # conflict round = its worker and those 7 again = 16 calls; T-002: its worker + 2 verify
         # fixes = 3, and 1 conflict round = its worker and the 2 verify fixes again = 6.
-        self.assertIn("estimated at most 22 calls for 2 task(s), counting a task as its "
+        # Add one quit round per task to these counts.
+        self.assertIn("estimated at most 24 calls for 2 task(s), counting a task as its "
                       "worker plus the review and up to 2 fix rounds (a fix and a review each) for a reviewed tier, "
                       "plus up to 2 verify fix rounds (a fix each) (with or without a verify: a weakening veto or failed harden proof takes one too)", dry)
         dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%", "--max", "1").stdout
-        self.assertIn("estimated at most 16 calls for 1 task(s)", dry)  # the costliest one
-        # --escalate adds a second worker a tier up: T-001 17 calls, T-002 (sonnet → opus, unreviewed) 7.
+        self.assertIn("estimated at most 17 calls for 1 task(s)", dry)  # the costliest one
+        # --escalate adds a worker a tier up: T-001 18 calls, T-002 (sonnet → opus, unreviewed) 8.
         dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%", "--escalate").stdout
-        self.assertIn("estimated at most 24 calls for 2 task(s), counting a task as its "
+        self.assertIn("estimated at most 26 calls for 2 task(s), counting a task as its "
                       "worker plus a second worker if --escalate retries it a tier up, plus the review", dry)
         self.assertEqual(self.calls(), [])  # a dry run runs nothing
 
@@ -281,18 +283,18 @@ class TestReviewRounds(DispatchProject):
                                       self.ergon("dispatch", "--dry-run", "--budget-total", "100%",
                                                  "--budget", "1%").stdout)[1])
         # T-001 (haiku, reviewed): worker + review + 2 x (fix + review) = 6, then the conflict round's
-        # worker + review + 2 x (fix + review) = 6 more: 12, where it was 7 before T-111.
-        self.assertEqual(est(), 12.0)
+        # worker + review + 2 x (fix + review) = 6 more. Add one quit round per task to these counts.
+        self.assertEqual(est(), 13.0)
         dry = self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%").stdout
         self.assertIn("plus up to 1 conflict round (a worker each, then the review and its fix rounds again) "
                       "if the branch conflicts", dry)
         self.ergon("new", "task", "Unreviewed", "--tier", "sonnet")
         stamp(self.task_file("T-002"))
         # T-002 (sonnet, unreviewed): its worker + the conflict round's worker = 2, as before T-111.
-        self.assertEqual(est(), 14.0)
+        self.assertEqual(est(), 16.0)
         # with verify fix rounds, those rerun on the merge too: T-001 is (1 + 7) x 2 = 16, T-002 (1 + 2) x 2 = 6
         toml.write_text(toml.read_text().replace("verify_rounds = 0", "verify_rounds = 2", 1))
-        self.assertEqual(est(), 22.0)
+        self.assertEqual(est(), 24.0)
         self.assertIn("(a worker each, then the verify fix rounds and the review and its fix rounds again)",
                       self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%").stdout)
         self.assertEqual(self.calls(), [])
@@ -304,13 +306,13 @@ class TestReviewRounds(DispatchProject):
         toml.write_text("verify_rounds = 0\nconflict_rounds = 0\nremerge_rounds = 2\n" + toml.read_text())
         dry = lambda: self.ergon("dispatch", "--dry-run", "--budget-total", "100%", "--budget", "1%").stdout
         est = lambda: float(re.search(r"estimated at most (\d+) calls", dry())[1])
-        # T-001 (haiku, reviewed): worker + review + 2 x (fix + review) = 6, plus 2 passes x 5 = 16.
-        self.assertEqual(est(), 16.0)
+        # T-001 (haiku, reviewed): worker + review + 2 x (fix + review) = 6, plus 2 passes x 5 and a quit round.
+        self.assertEqual(est(), 17.0)
         self.assertIn("up to 2 merge passes (the review and its fix rounds each, if the merge goes red; "
                       "a fix call that uses no round, an `outside:` answer or a prove waiver, is not counted)", dry())
         self.ergon("new", "task", "Unreviewed", "--tier", "sonnet")
         stamp(self.task_file("T-002"))
-        self.assertEqual(est(), 17.0)  # T-002 (unreviewed) adds only its worker
+        self.assertEqual(est(), 19.0)  # T-002 (unreviewed) adds its worker and quit round
         self.assertEqual(self.calls(), [])
 
     @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
@@ -1050,6 +1052,70 @@ class TestReviewBlocked(Project):
         got = self.section()
         self.assertIn("next: fix T-002 (ready)", got)
         self.assertIn("act: ergon dispatch (runs T-002, then T-001)", got)
+
+    def release_case(self, edit, done=True):
+        f = self.task_file("T-001")
+        self.set("T-001", "proposed")
+        self.ergon("approve", "T-001", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        self.rows = history(self.root) + self.rows
+        self.set("T-001", "blocked")
+        f.write_text(f.read_text().replace("depends: []", "depends: [T-002]"))
+        self.diagnosed(next="fix")
+        self.add("diagnosis_next", step="fix", block=self.AT, filed="T-002")
+        self.set("T-002", "done" if done else "ready")
+        if done:
+            self.rows.append(dict(task="T-002", event="status", to="done"))
+        f.write_text(edit(f.read_text()))
+        return f
+
+    def test_release_refusal_and_read_only(self):
+        f = self.release_case(lambda s: s.replace("## What", "## What\nChanged."))
+        before = f.read_bytes()
+        got = self.section()
+        path = self.root / "tasks" / "runs" / "history.jsonl"
+        history_before = path.read_bytes()
+        self.ergon("review")
+        self.assertEqual(f.read_bytes(), before)
+        self.assertEqual(path.read_bytes(), history_before)
+        self.assertIn("release refused: its brief changed since it was approved", got)
+        self.assertIn("act: ergon set T-001 status=ready", got)
+
+    def test_release_refusal_added_touch(self):
+        self.release_case(lambda s: s.replace("touches: []", "touches: [extra.py]"))
+        got = self.section()
+        self.assertIn("release refused: its brief changed since it was approved", got)
+        self.assertIn("act: ergon approve T-001", got)
+
+    def test_release_refusal_without_diagnosis(self):
+        self.release_case(lambda s: s.replace("## What", "## What\nChanged."))
+        self.rows = [r for r in self.rows if r.get("event") not in ("diagnosed", "diagnosis_next")]
+        got = self.section()
+        self.assertIn("diagnosis pending", got)
+        self.assertIn("next: release refused: its brief changed", got)
+
+    def test_open_dependency_keeps_lines(self):
+        self.release_case(lambda s: s.replace("## What", "## What\nChanged."), done=False)
+        got = self.section()
+        self.assertIn("next: fix T-002 (ready)", got)
+        self.assertIn("act: ergon dispatch (runs T-002, then T-001)", got)
+        self.assertNotIn("release refused:", got)
+
+    def test_signed_release_refusal(self):
+        from test_shared import throwaway_keys
+        keys = Path(self.tmp.name) / "keys"
+        shutil.copytree(throwaway_keys(), keys)
+        (self.root / ".ergon").mkdir(exist_ok=True)
+        (self.root / ".ergon" / "approvers").write_text(
+            f'a@example.com namespaces="ergon" {(keys / "a.pub").read_text().strip()}\n')
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + '\n[signing]\napprovers = ".ergon/approvers"\n')
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "approvers", cwd=self.root)
+        sh("git", "config", "user.signingkey", str(keys / "a.pub"), cwd=self.root)
+        self.release_case(lambda s: s.replace("## What", "## What\nChanged."))
+        got = self.section()
+        self.assertIn("release refused: its approval doesn't verify", got)
+        self.assertIn("act: ergon approve T-001", got)
 
     def test_retried(self):
         self.diagnosed(next="retry")
