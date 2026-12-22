@@ -1745,6 +1745,22 @@ class TestEpicAnswers(Project):
         self.assertNotIn("## When it's done", journal(one))
         self.assertIn("## Why\nPlanning takes a day.\n## When it's done\n- An hour.\n## Goal\nShip the big thing.\n", journal(both))
 
+    def test_journal_renders_limit_shares_without_dollars(self):
+        from ergon import gitops
+        base = {"epic": "E-042", "task": "T-1"}
+        call = dict(base, event="window_call", call="c1", kind="worker", provider="claude",
+                    started=1000, ended=1060, points={"5h": 4, "7d": 1}, unmeasured=[])
+        rows = [{"event": "window", "before": 0, "after": 0.08, "same": True, "cost": 1},
+                dict(base, event="worker_end", cost=0.5),
+                dict(base, event="worker_end", cli="codex"), call,
+                dict(base, event="worker_end", cost=0.3)]
+        prompt = gitops.JOURNAL_PROMPT.format(inputs=gitops.journal_inputs(
+            "E-042", {}, {"E-042": self.epic()}, rows))
+        self.assertIn('"limit_share": "5h ≈4%, 7d not measured"', prompt)
+        self.assertIn('"limit_share": "not measured"', prompt)
+        self.assertIn('"limit_share": "5h 4%, 7d 1%"', prompt)
+        self.assertNotRegex(prompt, r"\$\d")
+
     def test_an_empty_section_right_above_the_next_heading_reads_as_empty(self):
         """A `## Goal` with `## Out of scope` on the very next line is an empty Goal, not the
         Out of scope text, in the merge message and the journal inputs alike (T-293)."""

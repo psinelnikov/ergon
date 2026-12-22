@@ -21,6 +21,7 @@ from . import config as _config
 from . import runner as _runner
 from . import harden as _harden
 from . import history as _history
+from . import limits as _limits
 from . import shared as _shared
 from . import tasks as _tasks
 
@@ -394,7 +395,8 @@ JOURNAL_QUEUE = []
 JOURNAL_PROMPT = """You are writing a journal entry for one epic of a software project, kept in an \
 AI-agent task tracker. Tell what the epic set out to do, what landed, and how the work went: fix \
 rounds and what the reviewer vetoed, red verifies, questions and answers, blocks, escalations, \
-drops, time spent waiting on a human, and cost. Write a few hundred words of markdown, in plain \
+drops, time spent waiting on a human, and provider limit shares. Shares marked ≈ are estimates. \
+Write a few hundred words of markdown, in plain \
 prose, past tense. Use only what the inputs say; invent no facts, numbers or causes, and say \
 nothing about what the inputs don't cover.
 
@@ -471,10 +473,14 @@ def journal_inputs(eid, tasks, epics, rows):
         out.append(f"--- {t['id']} {t['title']}\ntier: {t.get('tier')}  status: {t.get('status')}  "
                    f"depends: {', '.join(t.get('depends') or []) or '-'}\n{what}")
     out.append("=== history rows (one JSON object per line) ===")
-    keys = ("event", "at", "task", "round", "tier", "verdict", "reason", "cost", "seconds")
+    keys = ("event", "at", "task", "round", "tier", "verdict", "reason", "seconds")
+    owned, per = _limits.split(rows)[2], _limits.rates(rows)
     for r in rows:
         if r.get("epic") == eid:
-            out.append(json.dumps({k: r[k] for k in keys if r.get(k) is not None}, ensure_ascii=False))
+            row = {k: r[k] for k in keys if r.get(k) is not None}
+            if r.get("event") in _limits.OWNS:
+                row["limit_share"] = _limits.text(_limits.row_use(r, owned, per))
+            out.append(json.dumps(row, ensure_ascii=False))
     out.append("=== commits citing the tasks ===")
     ids = [t["id"] for t in kids]
     seen = set()
