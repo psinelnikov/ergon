@@ -489,6 +489,8 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     `--dry-run` lists `would run  diagnose T-NNN`.
 
     **Release:** each dispatch scan checks blocked tasks before it selects tasks to launch.
+    `ergon set`, `ergon close --as done` and `ergon accept` check after they finish a task.
+    `ergon approve` checks after it approves a blocked task again. Each command prints the releases.
     All dependencies must be done, and at least one must have become done after the newest block.
     A question, a usage-limit park, an open close suggestion or a `base_red` row prevents release.
     The task must pass the retry approval and brief checks. A dropped dependency prevents release.

@@ -3215,6 +3215,22 @@ class TestAccept(DispatchProject):
     def on(self, branch, path):
         return sh("git", "cat-file", "-e", f"{branch}:{path}", cwd=self.root, check=False).returncode == 0
 
+    def test_accept_releases_a_waiting_task(self):
+        self.ergon("new", "task", "Held", "--tier", "opus")
+        stamp(self.task_file("T-001"))
+        self.ergon("dispatch", "--ids", "T-001")
+        self.assertEqual(self.status("T-001"), "review")
+        self.ergon("new", "task", "Waiting", "--tier", "haiku")
+        self.ergon("set", "T-002", "depends=T-001")
+        self.ergon("approve", "T-002", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        self.ergon("set", "T-002", "status=blocked")
+        with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as f:
+            f.write(json.dumps({"event": "blocked", "task": "T-002", "id": "abcdefabcdef",
+                                "reason": "needs dependency", "at": "2026-01-01T00:00:00Z"}) + "\n")
+        out = self.ergon("accept", "T-001", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1")).stdout
+        self.assertEqual(self.status("T-002"), "ready", out + self.ergon("review").stdout)
+        self.assertIn("T-002  dependencies T-001 are done", out)
+
     def test_review_holds_then_accept_lands_and_closes_epic(self):
         self.ergon("new", "epic", "Big thing")
         approve_epic(self)  # a human approves the brief, which opens it (T-098)
@@ -3860,6 +3876,32 @@ class TestDispatchDiagnose(DispatchProject):
         self.assertIn("released: dependencies T-002 are done", self.task_file("T-001").read_text())
         self.assertEqual(len(self.rows("diagnosis_next")), 1)
 
+    def test_set_done_releases_the_waiting_task(self):
+        self.ergon("dispatch", "--ids", "T-001")
+        self.ergon("set", "T-002", "status=doing")
+        out = self.ergon("set", "T-002", "status=done").stdout
+        self.assertEqual(self.status("T-001"), "ready", out)
+        self.assertIn("T-001  dependencies T-002 are done", out)
+
+    def test_close_done_releases_the_waiting_task(self):
+        self.ergon("dispatch", "--ids", "T-001")
+        out = self.ergon("close", "T-002", "--as", "done", "--reason", "prepared", inp="y\n",
+                         env=dict(self.env, ERGON_ASK_STDIN="1")).stdout
+        self.assertEqual(self.status("T-001"), "ready", out)
+        self.assertIn("T-001  dependencies T-002 are done", out)
+
+    def test_close_dropped_does_not_release_the_waiting_task(self):
+        self.ergon("dispatch", "--ids", "T-001")
+        out = self.ergon("close", "T-002", "--as", "dropped", "--reason", "moot", inp="y\n",
+                         env=dict(self.env, ERGON_ASK_STDIN="1")).stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+
+    def test_approval_waits_for_open_dependency(self):
+        self.ergon("dispatch", "--ids", "T-001")
+        self.ergon("set", "T-001", "touches=tests/test_db.py")
+        self.ergon("approve", "T-001", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        self.assertEqual(self.status("T-001"), "blocked")
+
     def test_a_closed_replan_releases_only_when_all_dependencies_and_approval_are_done(self):
         self.env["FAKE_DIAGNOSE"] = "DIAGNOSIS: the test db was down\nNEXT: replan — a human picks a db"
         self.ergon("dispatch", "--ids", "T-001")
@@ -3868,11 +3910,11 @@ class TestDispatchDiagnose(DispatchProject):
         self.ergon("set", "T-001", "depends=T-002,T-003")
         for tid in ("T-002", "T-003"):
             stamp(self.task_file(tid))
-            self.ergon("close", tid, "--as", "done", "--reason", "prepared", inp="y\n",
-                       env=dict(self.env, ERGON_ASK_STDIN="1"))
             if tid == "T-003":
                 f.write_text(f.read_text().replace("## What\n", "## What\nUse sqlite.\n", 1))
                 self.ergon("set", "T-001", "touches=tests/test_db.py")
+            self.ergon("close", tid, "--as", "done", "--reason", "prepared", inp="y\n",
+                       env=dict(self.env, ERGON_ASK_STDIN="1"))
             before = f.read_text()
             self.ergon("dispatch", "--ids", "T-002")
             self.assertEqual(self.status("T-001"), "blocked")

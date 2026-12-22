@@ -195,6 +195,8 @@ human. [Isolation evidence](../tests/fixtures/codex/isolation.md)
 
   Before each dispatch scan selects tasks, it releases blocked tasks whose dependencies are all done. At least one dependency must have become done after the newest block. The task's approval and brief must pass the retry checks. A usage-limit park, a question, an open close suggestion or a block with a `base_red` row prevents release. A dropped dependency also prevents release.
 
+  `ergon set`, `ergon close --as done` and `ergon accept` also check for releases after they finish a task. `ergon approve` checks after it approves a blocked task again. These commands print each release and its dependencies.
+
   A release writes a `status` row and one Notes line naming the dependencies. The task can launch in the same run. Release leaves the retry count as it was. A refused release leaves the task blocked and writes nothing.
 
   When all dependencies are done, `ergon review` shows a release refusal in the blocked task's `next:` line. The board and task page show it too. For an approval or brief refusal, `act:` suggests approval if `ergon approve` accepts the task. Otherwise, `act:` keeps its usual command.
