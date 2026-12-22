@@ -26,6 +26,61 @@ import test_shared  # noqa: E402  (a module, not its classes: their tests stay t
 from test_ergon import fake_claude, DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_CLAUDE, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, has_pty, has_repro_sandbox, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
 
 
+class TestWorkerReleaseLock(unittest.TestCase):
+    def test_release_waits_for_worker_and_recovers_after_exit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        from ergon import config, diagnose, gitops
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(config, "RUNS", Path(directory), create=True), \
+             patch.object(config, "LOCK", Path(directory) / "state.lock", create=True), \
+             patch.object(config, "SHARED", False, create=True):
+            task = {"id": "T-001", "status": "blocked", "depends": ["T-002"]}
+            tasks = {"T-001": task}
+            marker = gitops.worker_lock("T-001")
+            with patch.object(diagnose._history, "read", return_value=[]), \
+                 patch.object(diagnose, "release_problem", return_value=None), \
+                 patch.object(diagnose._worker, "add_note"), \
+                 patch.object(diagnose._tasks, "dump"), \
+                 patch.object(diagnose._history, "record") as record:
+                def release():
+                    with gitops.state_lock():
+                        diagnose.release_blocked(tasks)
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    list(pool.map(lambda _: release(), range(8)))
+                self.assertEqual(task["status"], "blocked")
+                record.assert_not_called()
+                marker.close()
+                release()
+                self.assertEqual(task["status"], "ready")
+                record.assert_called_once()
+
+    def test_marker_survives_process_exit_without_blocking_release(self):
+        from unittest.mock import patch
+        from ergon import config, gitops
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(config, "RUNS", Path(directory), create=True):
+            script = ("from pathlib import Path; from ergon import config, gitops; "
+                      f"config.RUNS = Path({directory!r}); marker = gitops.worker_lock('T-001'); "
+                      "print('locked', flush=True); input()")
+            proc = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), "locked")
+                self.assertTrue(gitops.worker_active("T-001"))
+                proc.kill()
+                proc.wait()
+                self.assertFalse(gitops.worker_active("T-001"))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                proc.stdin.close()
+                proc.stdout.close()
+
+
 class TestDispatchHelp(Project):
     def test_help_mentions_conflict_rounds(self):
         help_text = self.ergon("dispatch", "--help").stdout

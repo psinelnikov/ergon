@@ -885,7 +885,8 @@ def release_problem(t, tasks, rows=None):
 
 def release_blocked(tasks, active=()):
     """Release tasks with finished dependencies under the caller's state lock."""
-    blocked = [t for t in tasks.values() if t["id"] not in active and _tasks.is_blocked(t) and t.get("depends")]
+    blocked = [t for t in tasks.values() if t["id"] not in active and _tasks.is_blocked(t)
+               and t.get("depends") and not _gitops.worker_active(t["id"])]
     if not blocked:
         return
     rows = _history.read()

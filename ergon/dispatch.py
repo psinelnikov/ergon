@@ -2163,6 +2163,7 @@ def run_dispatch(args):
                     print(f"  overlap    {a['id']} and {b['id']} ({b['status']}) {why_shared(a, b)}")
     else:
         running, launched, active = {}, 0, {}  # active: running task id -> task
+        worker_locks = {}
         fu_launched = 0  # auto-approved follow-ups launched, bounded by follow_ups
         limit_wait = offline_wait = False
         awake = _awake.WakeHold()  # the device stays awake exactly while `running` is non-empty (T-400)
@@ -2477,6 +2478,7 @@ def run_dispatch(args):
                                       + f"  {t['title']}"
                                       + ("" if follow or lim or off or t["id"] in first_ready else "  (approved during this run)"))
                                 row = (_usage_limit.limited_row(t) or {"step": lim[1]}) if lim else off
+                                worker_locks[t["id"]] = _gitops.worker_lock(t["id"])
                                 running[pool.submit(slot, in_line, t, base, wt, branch, pubs, answered, row)] = t["id"]
                                 active[t["id"]] = t
                                 if follow:
@@ -2638,8 +2640,12 @@ def run_dispatch(args):
                                 trip(res["reason"])
                             scan = True
                             continue
-                        active.pop(tid, None)
-                        res = f.result()
+                        try:
+                            res = f.result()
+                        finally:
+                            with _gitops.state_lock("dispatch"):
+                                worker_locks.pop(tid).close()
+                                active.pop(tid, None)
                         with live_lock:  # the cost moves from live to results in one step
                             results.append(res)
                             live.pop(tid, None)
@@ -2675,6 +2681,9 @@ def run_dispatch(args):
             put_state("stopped", why=f"crashed: {type(err).__name__}: {err}"[:300])
             raise
         finally:
+            with _gitops.state_lock("dispatch"):
+                for marker in worker_locks.values():
+                    marker.close()
             awake.release()  # normal end, --stop and a crash; a SIGKILL ends the helper by its pid binding
             signal.signal(signal.SIGINT, old_handler)
         stopped = bool(stops)
