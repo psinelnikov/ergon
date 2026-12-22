@@ -3218,7 +3218,9 @@ def _file_new(args, why, when_done):
                 "epic": args.epic or "", "depends": [], "touches": args.touches.split(",") if args.touches else [],
                 "source": args.source or "", "created": today(), "approved": "", "tier_why": "",
                 "_path": home / f"{tid}-{slug(args.title)}.md",
-                "_body": TASK_BODY.replace("\n## Notes", section + "\n## Notes") if section else TASK_BODY}
+                "_body": TASK_BODY.replace("\n## Notes", section +
+                                           ("\n## Commands\n" if args.tier == "human" else "") +
+                                           "\n## Notes")}
         if single:
             meta[SINGLE_KEY] = single
         preset_follow_ups(meta, opt_out=getattr(args, "no_follow_ups", False))

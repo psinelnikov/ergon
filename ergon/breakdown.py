@@ -44,7 +44,7 @@ BLOCK_START = re.compile(r"^\W*TASK:[ \t]*(.*?)[ \t*`]*$")
 BLOCK_END = re.compile(r"^\W*END TASK\W*$")
 BLOCK_FIELDS = ("tier", "tier_why", "effort", "category", "single", "touches", "depends")
 BLOCK_OPTIONAL = ("category", "single", "effort")
-BLOCK_SECTIONS = ("what", "done when", "options", "notes")
+BLOCK_SECTIONS = ("what", "done when", "commands", "options", "notes")
 BLOCK_OPTIONS = (2, 4)  # a feature block's number of options, at least and at most
 BLOCK_TITLE_MAX = 120  # a TASK block's title, in characters; agents/task-breakdown.md states it (T-308)
 
@@ -61,6 +61,9 @@ depends: <comma-separated numbers of earlier blocks in this reply, or existing T
 <the change, citing file:line>
 ## Done when
 <outcomes a reviewer can check>
+
+## Commands   (human tier only; omit for other tiers)
+<human tier only: one fenced shell block with a comment above each command, or one sentence if none apply>
 ## Options   (a feature only, and only when two or more variants meet the rule; else leave it out)
 Crux: <one line: what the choice turns on; it names no option>
 - minimal: <the smallest change that meets the goal, one line>
@@ -329,6 +332,11 @@ def check_block(n, f, tasks, ids, refused):
         return "empty or missing `## What`"
     if not f.get("done when"):
         return "empty or missing `## Done when`"
+    # Commands belong only to human briefs; they are advice, never executable input.
+    if f["tier"] == "human" and not f.get("commands"):
+        return "empty or missing `## Commands`"
+    if f["tier"] != "human" and "commands" in f:
+        return "`## Commands` is only for human tasks"
     cat = f.get("category", "").strip().lower() or "feature"
     if cat not in _tasks.CATEGORIES:
         return f"category {f['category']!r} not in {_tasks.CATEGORIES}"
@@ -509,6 +517,7 @@ def file_blocks(e, blocks, info):
             continue
         tid = _tasks.next_id(_config.ITEMS, "T")
         body = (f"\n## What\n{f['what']}\n\n## Done when\n{f['done when']}\n"
+                + (f"\n## Commands\n{f['commands']}\n" if f.get("commands") else "")
                 + (_tasks.lens_section(*f["_lens"]) if f["_lens"] else "") + "\n## Notes\n"
                 + (f"{f['notes']}\n" if f.get("notes") else ""))
         source = BREAKDOWN_SOURCE.format(eid=e["id"])

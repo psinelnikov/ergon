@@ -55,8 +55,8 @@ and a `diagnosis_next` history row for it:
   diagnosis doesn't close a question dispatch handed to a human). It names that task on the row
   (`human`) and in its Notes line, which say plainly it waits; `ergon review` lists it, and
   `ergon reject <that task>` drops the question and the dependency with it, so the retry runs.
-- replan: a proposed human-tier task is filed, as found.file_human does, and the blocked task
-  depends on it.
+- replan: a checked human TASK block is filed as a proposed task. A missing or refused block
+  files a fallback task. The blocked task depends on it.
 - close (T-733): a suggestion only. It files nothing, adds no dependency and leaves the task blocked.
   The Notes line and the row (`as`, `evidence`) carry it. Invariant: a diagnosis never closes a task.
   Only a human does, with `ergon close` or with `ergon review -i`, which takes the same path. While
@@ -168,17 +168,15 @@ NEXT: <exactly one of the four below>
 - `NEXT: retry — <the cause, and why it has passed>` when the cause was outside the task and is gone
   now (a flaky test, an outage, a usage limit, a base since fixed), so running the task again as it is
   would get past it.
-- `NEXT: replan — <what a human must change>` when only a human can settle it: the task's tier,
-  touches:, scope or a design decision. After the NEXT line, add one `COMMAND: <command>` line for
-  each `ergon` command a human can run to unblock it, such as a touches: or tier edit. Add none if
-  you know none.
+- `NEXT: replan — <what a human must change>` when only a human can settle it. Follow it with
+  exactly one TASK block in the format above, with tier: human and a Commands section.
 - `NEXT: close — done — <evidence>` or `NEXT: close — dropped — <evidence>` only when closing {id} is the
   whole answer. Use done when its work already landed elsewhere, and dropped when it no longer applies.
   The evidence names the task or commit that did the work, and its branch. It becomes the close's default
   reason. If a human could also narrow or widen the task, write `NEXT: replan` instead. You only suggest
   the close: a human decides.
 
-Write one DIAGNOSIS line, one NEXT line and any COMMAND lines, nothing after the TASK block's END TASK line.
+Write one DIAGNOSIS line and one NEXT line. Write nothing after the TASK block's END TASK line.
 """
 
 
@@ -536,20 +534,24 @@ def parse_reply(text, tasks):
     kind, note = m.group(1).lower(), one_line(m.group(2))
     # T-462: a replan's note becomes a human task's What, so it is kept whole (still one line)
     full = one_line(m.group(2), 10**9)
-    if kind == "fix":
+    if kind in ("fix", "replan"):
         blocks = _breakdown.parse_blocks(text)
         if len(blocks) != 1:
-            out["warning"] = f"NEXT: fix needs exactly one TASK block, the reply has {len(blocks)}"
-            return out
-        n, f, why = blocks[0]
-        why = why or _breakdown.check_block(1, f, tasks, {}, set())
+            why, f = f"needs exactly one TASK block, the reply has {len(blocks)}", {}
+        else:
+            n, f, why = blocks[0]
+            why = why or _breakdown.check_block(1, f, tasks, {}, set())
+            if not why and kind == "replan" and f["tier"] != "human":
+                why = "tier must be human"
         if why:
-            out["warning"] = f"NEXT: fix's TASK block ({one_line(f.get('title'), 80)}) is refused: {why}"
-            return out
-        out["block"] = {"title": f["title"], "tier": f["tier"], "tier_why": f["tier_why"],
+            out["warning"] = f"NEXT: {kind}'s TASK block ({one_line(f.get('title'), 80)}) is refused: {why}"
+            if kind == "fix":
+                return out
+        else:
+            out["block"] = {"title": f["title"], "tier": f["tier"], "tier_why": f["tier_why"],
                         "category": f["_category"], "touches": f["_touches"], "depends": f["_depends"],
                         "what": f["what"], "done_when": f["done when"], "options": f.get("options") or "",
-                        "notes": f.get("notes") or ""}
+                        "notes": f.get("notes") or "", "commands": f.get("commands") or ""}
     elif kind == "close":
         # One of the two words, set off from the evidence by a dash or a colon. `done | dropped — x` and
         # `done or dropped` name no single outcome, so they suggest nothing.
@@ -567,19 +569,7 @@ def parse_reply(text, tasks):
         out["warning"] = f"NEXT: {kind} gives no {'cause' if kind == 'retry' else 'note'}"
         return out
     out.update(next=kind, note=note, full=full)
-    if kind == "replan":  # the commands stay whole, one per line, and go into the human task's What
-        cmds = [c.strip(" `") for c in re.findall(r"^\W*COMMAND:\s*(.*?)\s*$", text, re.M)]
-        out["commands"] = [c for c in cmds if c]
     return out
-
-
-def replan_title(note, n=100):
-    """A short title for the human task a replan files: the note's first sentence, else its first
-    words, cut at a word boundary. Invariant: never cuts a word."""
-    first = re.split(r"(?<=[.!?])\s", note, 1)[0].rstrip(".:;")
-    if len(first) <= n:
-        return first
-    return first[:n - 1].rsplit(" ", 1)[0].rstrip(",;:- ") + "…"
 
 
 def note_text(info, row):
@@ -818,7 +808,8 @@ def leads_to(start, target, tasks):
 def fix_draft(t, b):
     """The task a fix's checked TASK block files, as a dict with no id yet (arbitrate reads it)."""
     lens = _tasks.lens_section(*_tasks.parse_lens(b["options"])) if b.get("options") else ""
-    body = (f"\n## What\n{b['what']}\n\n## Done when\n{b['done_when']}\n" + lens + "\n## Notes\n"
+    commands = f"\n## Commands\n{b['commands']}\n" if b.get("commands") else ""
+    body = (f"\n## What\n{b['what']}\n\n## Done when\n{b['done_when']}\n" + lens + commands + "\n## Notes\n"
             + (f"{b['notes']}\n" if b.get("notes") else ""))
     return {"title": b["title"], "tier": b["tier"], "category": b["category"], "status": "proposed",
             "epic": t.get("epic") or "", "depends": list(b["depends"]), "touches": list(b["touches"]),
@@ -938,13 +929,20 @@ def next_step(t, row, info, gate, epics):
             out["human"] = human
         text = f"close — {_tasks.close_text(out, tasks)}; a human decides (`ergon review` shows the command)"
     else:
-        note = info.get("full") or info["note"]
-        title = replan_title(note)
-        if info.get("commands"):
-            note += "\n\nSuggested commands:\n" + "\n".join(info["commands"])
-        hid, _ = _found.file_human(t, note, epics, by="diagnose", title=title)
+        note = info.get("full") or info["note"] or info.get("diagnosis") or row.get("reason") or ""
+        b = info.get("block")
+        why = info.get("warning")
+        if b and leads_to(b["depends"], tid, tasks):
+            why = "its depends: leads back to the blocked task, a cycle"
+            b = None
+        if b:
+            hid, _, _ = file_fix(t, b, epics, tasks)
+        else:
+            hid, _ = _found.file_human(t, note, epics, by="diagnose")
+        if why:
+            out["refused"] = why
         out.update(filed=hid, status="proposed")
-        text = f"replan — filed {hid} (human, proposed); {tid} now depends on it"
+        text = f"replan — filed {hid} (human, proposed); {tid} now depends on it" + (f"; block refused: {why}" if why else "")
     cur = _tasks.load(_config.ITEMS)[tid]
     _worker.add_note(cur, f"diagnosis next: {text}", who="diagnose")
     _tasks.dump(cur, _tasks.TASK_KEYS)
@@ -970,7 +968,8 @@ def diagnose(args):
         print(f"diagnose {args.id} failed: {info['reason']} (${info['cost']:.2f}, log {info['log']})")
         sys.exit(1)
     if info["warning"]:
-        print(f"warning: {info['warning']}; written as next: none")
+        print(f"warning: {info['warning']}; " + ("a fallback task will be filed" if info["next"] == "replan"
+                                               else "written as next: none"))
     print(f"diagnosis: {info['diagnosis']}")
     if info["next"] == "fix":
         b = info["block"]

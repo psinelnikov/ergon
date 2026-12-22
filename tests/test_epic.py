@@ -556,6 +556,18 @@ class TestEpicApproval(Project):
             self.assertIn("for `ergon new epic` only", r.stderr)
         self.assertEqual(list((self.root / "tasks" / "items").glob("T-*.md")), [])
 
+    def test_new_human_task_has_commands_heading(self):
+        for tier in ("human", "easy"):
+            self.ergon("new", "task", f"Task {tier}", "--tier", tier)
+        files = list((self.root / "tasks" / "items").glob("T-*.md"))
+        for path in files:
+            text = path.read_text()
+            if "tier: human" in text:
+                self.assertIn("## Done when\n\n## Commands\n\n## Notes", text)
+            else:
+                self.assertNotIn("## Commands", text)
+        self.assertEqual(len(files), 2)
+
     def test_skill_core_is_short_and_names_each_reference_file(self):  # T-405
         """Every session loads SKILL.md, so it stays under 40,000 bytes; the rest lives in
         reference files it names, and short lines keep one grep hit from dumping a paragraph."""
@@ -1069,6 +1081,16 @@ class TestBreakdown(DispatchProject):
         self.assertIn("two `## What` sections", got[3][2])
         self.assertEqual(got[0][1]["title"], "T")
 
+    def test_commands_section_is_only_for_human_blocks(self):
+        from ergon import breakdown as D
+        head = "TASK: T\ntier: {}\ntier_why: w\ncategory: chore\ntouches:\ndepends:\n## What\nx\n## Done when\ny\n"
+        def check(tier, commands):
+            _, fields, why = D.parse_blocks(head.format(tier) + commands + "END TASK\n")[0]
+            return why or D.check_block(1, fields, {}, {}, set())
+        self.assertIn("missing `## Commands`", check("human", ""))
+        self.assertIn("only for human", check("easy", "## Commands\nNo command applies.\n"))
+        self.assertIsNone(check("human", "## Commands\nNo command applies.\n"))
+
     def test_feature_blocks_need_a_valid_lens_section_and_a_known_category(self):
         from ergon import breakdown as D
         head = "TASK: T\ntier: easy\ntier_why: w\n%stouches:\ndepends:\n## What\nx\n## Done when\n- y\n"
@@ -1138,6 +1160,8 @@ class TestBreakdown(DispatchProject):
             "effort must be a level name": "a lowercase effort level name",
             "empty or missing `## What`": "both there and not empty",
             "empty or missing `## Done when`": "both there and not empty",
+            "empty or missing `## Commands`": "A human task must have `## Commands`",
+            "`## Commands` is only for human tasks": "Other tiers must not have `## Commands`",
             "category {} not in": "one of `feature`, `bugfix`, `refactor`, `chore`",
             "`## Options` has a `Chosen:`": "no `Chosen:` line",
             "`## Options` is not in lens format": "no numbered list",

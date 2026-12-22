@@ -431,7 +431,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     <what a human must change>` or `NEXT: close — done | dropped — <evidence>`. ergon writes one Notes line, `diagnose: diagnosis: <cause>; next:
     <step> (block of <the blocked row's at>, $<cost>, log <path>)`, and a `diagnosed` history row.
     The checked TASK block is kept on the row. A reply with no NEXT line, more than one, a
-    refused TASK block, or a close with no evidence or with neither word is still written, as `next: none` with a `warning:`. Then, under the same
+    refused fix block, or a close with no evidence or with neither word is written as `next: none` with a `warning:`. A refused replan block files a fallback. Then, under the same
     state lock, ergon takes the next step and writes a `diagnose: diagnosis next: <what it did>`
     Notes line and a `diagnosis_next` history row. **fix:** the block is filed as a task in the
     blocked task's epic with `source: <blocked ID>`, and the blocked task's `depends:` gains it, as
@@ -455,8 +455,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     the question still proposed and in its `depends:`) with that `act:`. Rejecting the question
     (`reject` or `review -i`) takes it out of the retried task's `depends:` with a Notes line, so
     the retry runs at the next dispatch; any other task that depends on a dropped one is left as it
-    is. **replan:** a proposed human-tier task is filed with the note, `source:` the blocked task,
-    and the blocked task depends on it, as `file_human` does for a worker's `RESULT: blocked`.
+    is. **replan:** a checked human TASK block is filed as a proposed task. A missing or refused block files a fallback task. The blocked task depends on it.
     **close:** a suggestion only, for a block where closing the task is the whole answer. It files no
     task, adds no dependency and leaves the task `blocked`. The Notes line and the row (`as`,
     `evidence`) carry it, and a human decides. If dispatch already filed a human task for the same
@@ -550,3 +549,5 @@ From "One branch per epic" in `SKILL.md`:
 - **What the epic resolver is shown** of the trunk side: the same list of tasks that landed on the
   trunk since the epic's fork (title, What, Done when, quoted, capped), beside the epic's own brief
   and tasks; it must keep each listed Done when true.
+
+A replan supplies one human TASK block with a Commands section. Missing or refused blocks file a fallback task.

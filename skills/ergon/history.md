@@ -156,8 +156,8 @@ commits are).
 - **`diagnosed`**: when `ergon diagnose` wrote a blocked task's diagnosis to its Notes. Fields
   beyond at / task / epic: `block` (the `at` of the `blocked` row it read), `block_id` (its `id`,
   when the row has one), `diagnosis`, `next` (`fix` / `retry` / `replan` / `close` /
-  `none`), `note` (retry's cause, replan's note, or a close's `done — <evidence>`), `task_block` (for `fix`: the checked TASK block's `title`, `tier`,
-  `tier_why`, `category`, `touches`, `depends`, `what`, `done_when`, `options`, `notes`), `warning`
+  `none`), `note` (retry's cause, replan's note, or a close's `done — <evidence>`), `task_block` (for `fix` or `replan`: the checked TASK block's `title`, `tier`,
+  `tier_why`, `category`, `touches`, `depends`, `what`, `done_when`, `options`, `notes`, `commands`), `warning`
   (why `next` is `none`), `cost`, `seconds`, `log`, `session`, `where` (`worktree` / `main
   checkout`)
 - **`diagnosis_next`**: when `ergon diagnose` acted on a diagnosis's NEXT (or refused to). Fields
@@ -220,3 +220,5 @@ fix round (review round N+1 is fix round N), of an `--until-done` round (its wor
 follows it and the verify and review rows after that. It numbers worker runs on the branch in order,
 whatever the kind of round. A row without `round` is round 1. Other loops are to mark their rounds
 the same way.
+
+A replan records its checked human TASK block. Its Commands section contains suggestions, which ergon never runs.

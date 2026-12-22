@@ -541,8 +541,11 @@ def file_human(t, why, epics, by="blocked", title=None):
     file a proposed human-tier task for what it asked for and make the blocked task depend on it.
     An open task that is exactly the same (arbitrate's join: same title and What) is reused
     instead: the blocked task depends on it. Caller holds the state lock."""
-    title = title or (why if len(why) <= 100 else why[:97].rstrip() + "...")
+    title = title or f"Settle what blocks {t['id']}"
     body = _tasks.TASK_BODY.replace("## What\n", f"## What\n{why}\n", 1)
+    body = body.replace("## Done when\n", f"## Done when\nThe cause is settled and {t['id']} can run again.\n", 1)
+    body = body.replace("## Notes", f"## Commands\n```sh\n# Show the blocked task.\nergon show {t['id']}\n"
+                        f"# Make the task ready.\nergon set {t['id']} status=ready\n```\n\n## Notes", 1)
     a = arbitrate({"title": title, "touches": [], "_body": body}, _tasks.load(_config.ITEMS), exclude=(t["id"],))
     if a.outcome == "join":  # only an exact open duplicate; anything else is filed as before
         tid = a.ids[0]

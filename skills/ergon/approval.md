@@ -344,3 +344,5 @@ and bare scalars. No nested maps, no multi-line strings. `ergon check` fails a l
 naming the file and line.
 
 The body sections stay short. Cite `file:line`. Don't restate the spec.
+
+Human TASK blocks include a Commands section with suggested shell commands. Ergon never runs them.
