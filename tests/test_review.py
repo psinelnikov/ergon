@@ -1053,6 +1053,70 @@ class TestReviewBlocked(Project):
         self.assertIn("next: fix T-002 (ready)", got)
         self.assertIn("act: ergon dispatch (runs T-002, then T-001)", got)
 
+    def release_case(self, edit, done=True):
+        f = self.task_file("T-001")
+        self.set("T-001", "proposed")
+        self.ergon("approve", "T-001", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        self.rows = history(self.root) + self.rows
+        self.set("T-001", "blocked")
+        f.write_text(f.read_text().replace("depends: []", "depends: [T-002]"))
+        self.diagnosed(next="fix")
+        self.add("diagnosis_next", step="fix", block=self.AT, filed="T-002")
+        self.set("T-002", "done" if done else "ready")
+        if done:
+            self.rows.append(dict(task="T-002", event="status", to="done"))
+        f.write_text(edit(f.read_text()))
+        return f
+
+    def test_release_refusal_and_read_only(self):
+        f = self.release_case(lambda s: s.replace("## What", "## What\nChanged."))
+        before = f.read_bytes()
+        got = self.section()
+        path = self.root / "tasks" / "runs" / "history.jsonl"
+        history_before = path.read_bytes()
+        self.ergon("review")
+        self.assertEqual(f.read_bytes(), before)
+        self.assertEqual(path.read_bytes(), history_before)
+        self.assertIn("release refused: its brief changed since it was approved", got)
+        self.assertIn("act: ergon set T-001 status=ready", got)
+
+    def test_release_refusal_added_touch(self):
+        self.release_case(lambda s: s.replace("touches: []", "touches: [extra.py]"))
+        got = self.section()
+        self.assertIn("release refused: its brief changed since it was approved", got)
+        self.assertIn("act: ergon approve T-001", got)
+
+    def test_release_refusal_without_diagnosis(self):
+        self.release_case(lambda s: s.replace("## What", "## What\nChanged."))
+        self.rows = [r for r in self.rows if r.get("event") not in ("diagnosed", "diagnosis_next")]
+        got = self.section()
+        self.assertIn("diagnosis pending", got)
+        self.assertIn("next: release refused: its brief changed", got)
+
+    def test_open_dependency_keeps_lines(self):
+        self.release_case(lambda s: s.replace("## What", "## What\nChanged."), done=False)
+        got = self.section()
+        self.assertIn("next: fix T-002 (ready)", got)
+        self.assertIn("act: ergon dispatch (runs T-002, then T-001)", got)
+        self.assertNotIn("release refused:", got)
+
+    def test_signed_release_refusal(self):
+        from test_shared import throwaway_keys
+        keys = Path(self.tmp.name) / "keys"
+        shutil.copytree(throwaway_keys(), keys)
+        (self.root / ".ergon").mkdir(exist_ok=True)
+        (self.root / ".ergon" / "approvers").write_text(
+            f'a@example.com namespaces="ergon" {(keys / "a.pub").read_text().strip()}\n')
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + '\n[signing]\napprovers = ".ergon/approvers"\n')
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "approvers", cwd=self.root)
+        sh("git", "config", "user.signingkey", str(keys / "a.pub"), cwd=self.root)
+        self.release_case(lambda s: s.replace("## What", "## What\nChanged."))
+        got = self.section()
+        self.assertIn("release refused: its approval doesn't verify", got)
+        self.assertIn("act: ergon approve T-001", got)
+
     def test_retried(self):
         self.diagnosed(next="retry")
         self.add("diagnosis_next", at="2026-11-28T10:07:00+00:00", step="retry", block=self.AT, moved=True)
