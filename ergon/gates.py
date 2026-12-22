@@ -5602,9 +5602,14 @@ def _codex_patch_calls(patch, cwd):
     def absolute(name):
         return str(Path(cwd, name.strip()))
 
-    calls, i = [], 1
+    calls, i, ended = [], 1, False
     while i < len(lines):
-        if lines[i].strip() in ("*** End Patch", ""):
+        if lines[i].strip() == "*** End Patch":
+            ended = True
+            if any(line.strip() for line in lines[i + 1:]):
+                return None
+            break
+        if lines[i] == "":
             i += 1
             continue
         m = _PATCH_FILE.match(lines[i])
@@ -5633,26 +5638,57 @@ def _codex_patch_calls(patch, cwd):
             before = Path(path).read_text(errors="replace")
         except OSError:
             return None
-        edits, hunk = [], []
+        original = before.splitlines(keepends=True)
+        result, hunk, cursor = [], [], 0
         for b in body + ["@@"]:
             if b.startswith(("@@", "*** End of File")):
                 if hunk:
-                    old = "\n".join(x[1:] for x in hunk if x[0] in " -")
-                    if old not in before:
+                    old = [x[1:] for x in hunk if x[0] in " -"]
+                    # Match whole lines in order, as apply_patch does, including whitespace fallback.
+                    pos = None
+                    for normalize in (lambda s: s, str.rstrip, str.strip):
+                        start = len(original) - len(old) if b.startswith("*** End of File") else cursor
+                        for n in range(max(cursor, start), len(original) - len(old) + 1):
+                            if all(normalize(original[n + j].rstrip("\r\n")) == normalize(line)
+                                   for j, line in enumerate(old)):
+                                pos = n
+                                break
+                        if pos is not None:
+                            break
+                    if pos is None:
                         return None
-                    edits.append({"old_string": old, "new_string": "\n".join(x[1:] for x in hunk if x[0] in " +")})
+                    result.extend(original[cursor:pos])
+                    cursor = pos
+                    for line in hunk:
+                        if line[0] == " ":
+                            result.append(original[cursor])
+                            cursor += 1
+                        elif line[0] == "-":
+                            cursor += 1
+                        else:
+                            result.append(line[1:] + "\n")
                 hunk = []
+                if b.startswith("@@ "):
+                    anchor = b[3:]
+                    found = None
+                    for normalize in (lambda s: s, str.strip):
+                        found = next((n for n in range(cursor, len(original))
+                                      if normalize(original[n].rstrip("\r\n")) == normalize(anchor)), None)
+                        if found is not None:
+                            break
+                    if found is None:
+                        return None
+                    result.extend(original[cursor:found + 1])
+                    cursor = found + 1
             elif b == "" or b[0] in " -+":
                 hunk.append(b or " ")
             else:
                 return None
-        calls.append(("MultiEdit", {"file_path": path, "edits": edits or [{}]}))
+        after = "".join(result + original[cursor:])
+        calls.append(("Write", {"file_path": path, "content": "" if move else after}))
         if move:
-            after = before
-            for e in edits:
-                after = after.replace(e["old_string"], e["new_string"], 1)
             calls.append(("Write", {"file_path": move, "content": after}))
-    return calls or None
+    return calls if ended and calls else None
 
 
 def _codex_map(tool, inp):
