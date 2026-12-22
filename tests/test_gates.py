@@ -73,6 +73,18 @@ class TestGateLayers(DispatchProject):
 
 
 class TestWeakening(DispatchProject):
+    def test_local_reapproval_of_edited_brief(self):
+        self.ergon("new", "task", "Make the thing", "--tier", "haiku")
+        env = dict(self.env, ERGON_ASK_STDIN="1")
+        self.ergon("approve", "T-001", env=env, inp="y\n")
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("## What\n", "## What\nChange the parser.\n", 1))
+        out = self.ergon("approve", "T-001", env=env, inp="y\n").stdout
+        self.assertIn("its brief changed", out)
+        self.assertEqual(self.status("T-001"), "ready")
+        result = self.ergon("approve", "T-001", env=env, inp="y\n", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("brief changed", result.stderr)
     """The weakening check (T-101): a branch that changes a gate file goes back to its worker, then
     blocks, unless the task's touches: (as at launch) names the file; one that adds a suppression
     marker does too, in any file, unless it is a harden task whose touches: names the file (T-118)."""

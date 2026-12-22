@@ -587,9 +587,7 @@ def approve(args):
     again = {t["id"]: why for t in named if apr and t["id"] in args.ids and t["status"] in ("ready", "blocked")
              and (why := apr.approval_problem(t))}
     again.update((e["id"], apr.approval_problem(e)) for e in briefs if e["status"] == "open")
-    # local mode: no digest, so an approved task whose touches:, harden: or suppress_ok: gained an
-    # entry since its approval (a hand edit) is approved again by naming it, or the weakening check
-    # won't count the entry
+    # Local approvals can renew a changed brief or newly added permission entries.
     if not apr:
         rows = _history.read()
         for t in named:
@@ -598,6 +596,10 @@ def approve(args):
                        for k, new in (("touches", _weakening.unapproved_touches(t, rows)),
                                       ("harden", _weakening.unapproved_harden(t, rows)),
                                       ("suppress_ok", _weakening.unapproved_suppress_ok(t, rows))) if new]
+                from . import diagnose as _diagnose
+                rec = _diagnose.approved_digest(t)
+                if rec and rec[1] != _tasks.brief_digest(t):
+                    why.append("its brief changed since its approval")
                 if why:
                     again[t["id"]] = "; ".join(why)
     ratify = ratify_due(named, args.ids)
@@ -612,7 +614,7 @@ def approve(args):
     if not todo:
         raise SystemExit("nothing in `proposed` among those ids" + (
             ", nor an approved task or epic whose approval doesn't verify" if apr else
-            ", nor an approved task whose touches:, harden: or suppress_ok: gained an entry since its approval")
+            ", nor an approved task whose brief changed or touches:, harden: or suppress_ok: gained an entry since its approval")
             + ", nor a done or dropped task whose approval has no record")
     # shared mode: an unpublished ID can still be renumbered, so sync first (or refuse)
     _shared.ensure_published([t["id"] for t in todo] + [i for i in args.ids if i in epics])
