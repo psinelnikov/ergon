@@ -1976,7 +1976,7 @@ def close_command(tid, s):
     return f"ergon close {tid} --as {s['as']} --reason {shlex.quote(s['evidence'])}"
 
 
-def blocked_view(t, tasks, rows):
+def _blocked_view(t, tasks, rows):
     """What `ergon review`, the board and /t/T-NNN say about blocked task t (T-338), from the
     history `rows`: the newest `blocked` row and the `diagnosed` / `diagnose_failed` /
     `diagnosis_next` rows naming it (diagnose.py). Returns {diagnosis (None when there is none),
@@ -2041,6 +2041,28 @@ def blocked_view(t, tasks, rows):
     else:
         why = step.get("refused") or step.get("error") or "no step taken"
         out.update(step=f"waits for you ({why})", act=wait)
+    return out
+
+
+def blocked_view(t, tasks, rows):
+    out = _blocked_view(t, tasks, rows)
+    tid = t["id"]
+    if t.get("depends") and deps_done(t, tasks):
+        from . import diagnose as _diagnose
+        why = _diagnose.release_problem(t, tasks, rows)
+        if why:
+            if out["diagnosis"] is None:
+                out["diagnosis"] = out["pending"] + (f" (log {out['log']})" if out["log"] else "")
+            out["step"] = (f"{out['step']}; " if out["step"] else "") + f"release refused: {why}"
+            # Approval accepts a blocked task only when its own approval needs renewal.
+            apr = _gitops.approvals()
+            renewable = (apr.approval_problem(t) if apr else
+                         any(check(t, rows) for check in (_weakening.unapproved_touches,
+                             _weakening.unapproved_harden, _weakening.unapproved_suppress_ok)))
+            if (why.startswith(("its approval doesn't hold:", "its approval doesn't verify:",
+                                "its brief changed since it was approved"))
+                    and renewable and not choice_problem(t)):
+                out["act"] = f"ergon approve {tid}"
     return out
 
 
@@ -2531,7 +2553,7 @@ def dispatch_view(now=None, rows=None):
     running | paused | stopped | not running, "line": the state line, "spend_line": spend and what's
     left (None when nothing tells), "start": the command that starts it (None while it runs),
     "period": what the spend covers, "kinds": {kind: USD}, "auto_kinds", "auto": AUTO_KINDS' sum, "spent", "left":
-    USD (None: no cap, or a % cap with no rate yet)}. With budget_cap the spend is the cap's period,
+    points (None: the cap is off)}. With budget_cap the spend is the cap's period,
     from the history, whichever runs made it; without it, the status file's run."""
     now = time.time() if now is None else now
     rec = _status.dispatch_status(now=now)
@@ -2550,6 +2572,7 @@ def dispatch_view(now=None, rows=None):
     rows = _history.read() if rows is None else rows
     providers = {_runner.resolve(tier).cli for tier in _config.WORKER_TIERS}
     budget = rec.get("cap_points") if state in ("running", "paused") else None
+    budget = _config.CAP_OFF if budget == "off" else budget
     states = [_budget.cap_state(provider, budget, rows=rows, now=now) for provider in sorted(providers)]
     kinds = {k: 0.0 for k in _status.STATUS_KINDS}
     for row in rows:
@@ -2570,7 +2593,7 @@ def dispatch_view(now=None, rows=None):
     return {"state": state, "line": line, "spend_line": spend_line,
             "start": None if state in ("running", "paused") else dispatch_start_cmd(),
             "period": period, "kinds": kinds, "auto_kinds": list(AUTO_KINDS), "auto": auto, "spent": spent,
-            "left": min(cap["left"] for cap in states)}
+            "left": None if states[0]["off"] else min(cap["left"] for cap in states)}
 
 
 def print_dispatch(now=None):
@@ -2755,7 +2778,7 @@ def review(args):
 
 
 def _print_run_usage(tid):
-    """Tokens, top tools and denials of each run of tid whose transcript still exists."""
+    """Recorded usage of each run of tid."""
     from . import transcripts
     branch = _config.TASK_BRANCH + tid
     try:
@@ -2764,7 +2787,20 @@ def _print_run_usage(tid):
         wt = None
     wt = str(wt or _config.WORKTREES / tid)
     rows = []
+    codex_logs = set()
+    where = wt
+    for run in _history.read():
+        if run.get("task") != tid:
+            continue
+        if run.get("event") == "dispatched" and run.get("worktree"):
+            where = _config.HOME / run["worktree"]
+        if run.get("event") == "worker_end" and run.get("cli") == "codex":
+            name = Path(run.get("log") or "").stem
+            codex_logs.add(name)
+            rows.append((name or run.get("at", "Codex run"), _runner.codex_run_usage(where, run)))
     for log in sorted(_config.RUNS.glob(f"{tid}-*.json")):
+        if log.stem in codex_logs:
+            continue
         try:
             d = json.loads(log.read_text())
         except (OSError, ValueError):
@@ -2776,13 +2812,13 @@ def _print_run_usage(tid):
             if s:
                 break
         if s:
-            rows.append((log.stem, s))
+            rows.append((log.stem, transcripts.describe(s)))
     if rows:
         print("RUNS")
-        for stem, s in rows:
+        for stem, lines in sorted(rows, key=lambda row: row[0]):
             print(f"  {stem}")
-            for l in transcripts.describe(s):
-                print(f"    {l}")
+            for l in lines:
+                print("    " + l.replace("\n", "\n    "))
 
 
 def _print_labels(t):

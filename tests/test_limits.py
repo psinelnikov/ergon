@@ -71,12 +71,21 @@ class TestBudgetCap(DispatchProject):
     def statuses(self, n):
         return [self.status(f"T-{i:03d}") for i in range(1, n + 1)]
 
+    def keep_config(self):
+        """Put the config module back after the test, so a cap it read doesn't reach another test."""
+        from unittest.mock import patch
+        from ergon import config as C
+        kept = patch.dict(vars(C))
+        kept.start()
+        self.addCleanup(kept.stop)
+
     def test_budget_cap_reads(self):
         from ergon import config as C
         self.assertEqual(C.budget_cap("20%"), 20)
         self.assertEqual(C.budget_cap("12.5%"), 12.5)
         self.assertEqual(C.budget_cap(None), 20)
-        for bad in (20, 0, -1, True, "20", "$20", "120%", "0%", "20%/7d", "abc"):
+        self.assertEqual(C.budget_cap("off"), C.CAP_OFF)
+        for bad in (20, 0, -1, True, False, "20", "$20", "120%", "0%", "20%/7d", "abc", "", "inf%", "none"):
             with self.assertRaises(C.NotConfigured, msg=bad):
                 C.budget_cap(bad)
         self.cfg('budget_cap = "lots"')
@@ -227,6 +236,119 @@ class TestBudgetCap(DispatchProject):
             with patch.object(runner, "usage_windows", return_value=snapshot):
                 with self.assertRaisesRegex(budget.Refused, "less than one point"), budget.reserve("claude", None, 60):
                     self.fail("the provider has insufficient verified headroom")
+
+    def test_cap_off_passes_a_spent_cap_and_a_percentage_refuses(self):
+        from unittest.mock import patch
+        from ergon import budget, config, runner
+        from ergon import history as H
+        C, now = config, time.time()
+        wins = {name: {"used": 50, "reset": now + span} for name, span in budget.SPANS.items()}
+        with patch.object(C, "RUNS", self.hist.parent, create=True), patch.object(C, "BUDGET_ERROR", None), \
+                patch.object(C, "CFG", {"budget_cap": "off"}, create=True), \
+                patch.object(runner, "usage_windows", return_value=wins):
+            H.record("window_call", call="old", ended=now, provider="claude", points={"5h": 90, "7d": 90})
+            with patch.object(C, "BUDGET_CAP", C.CAP_OFF):
+                with budget.reserve("claude", None, 60):
+                    st = budget.cap_state()
+                    self.assertEqual((st["off"], st["ok"], st["left"], st["frees"]), (True, True, C.CAP_OFF, None))
+                    self.assertEqual(st["windows"]["5h"]["held"], C.CAP_OFF)  # a Codex call's share: no mid-call stop
+                    budget.verify("claude", wins, st)
+                self.assertEqual(budget.cap_line(budget.cap_state()),
+                                 "budget_cap off (claude, rolling): 5h spent 90.0%, 7d spent 90.0%")
+                with self.assertRaises(budget.Refused), budget.reserve("claude", 20.0, 60):
+                    self.fail("a percentage on the call wins over off")
+                with self.assertRaisesRegex(budget.Refused, "no verified usage window"):
+                    budget.verify("claude", None, budget.cap_state())
+                full = {name: dict(w, used=99.5) for name, w in wins.items()}
+                with self.assertRaisesRegex(budget.Refused, "less than one point"):
+                    budget.verify("claude", full, budget.cap_state())
+            with patch.object(C, "BUDGET_CAP", 20.0):
+                self.assertFalse(budget.cap_state(budget=C.CAP_OFF)["off"])  # --budget off keeps the file's cap
+                with self.assertRaisesRegex(budget.Refused, "budget_cap 20%"), budget.reserve("claude", None, 60):
+                    self.fail("a spent percentage cap must refuse")
+        self.assertNotIn("Infinity", self.hist.read_text())
+
+    def test_reserve_parallel_only_with_cap_off(self):
+        import threading
+        from unittest.mock import patch
+        from ergon import budget, config, runner
+
+        now = time.time()
+        wins = {name: {"used": 10, "reset": now + span} for name, span in budget.SPANS.items()}
+        with patch.object(config, "RUNS", self.hist.parent, create=True), patch.object(config, "BUDGET_ERROR", None), \
+                patch.object(config, "CFG", {"budget_cap": "off"}, create=True), \
+                patch.object(runner, "usage_windows", return_value=wins):
+            for cap, overlaps in ((config.CAP_OFF, True), (20, False)):
+                with self.subTest(cap=cap), patch.object(config, "BUDGET_CAP", cap):
+                    entered, release, started = threading.Event(), threading.Event(), threading.Event()
+                    errors = []
+
+                    def second():
+                        started.set()
+                        try:
+                            with budget.reserve("claude", None, 60):
+                                entered.set()
+                                release.wait(5)
+                        except Exception as exc:
+                            errors.append(exc)
+
+                    with budget.reserve("claude", None, 60):
+                        thread = threading.Thread(target=second)
+                        thread.start()
+                        self.assertTrue(started.wait(2))
+                        self.assertEqual(entered.wait(0.5), overlaps)
+                        release.set()
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive())
+                    self.assertFalse(errors)
+                    self.assertTrue(entered.is_set())
+
+    def test_cap_off_dispatches_past_spent_points(self):
+        self.tasks(1)
+        self.cfg('budget_cap = "off"')
+        self.rows((0, "window_call", {"provider": "claude", "call": "old", "ended": time.time(),
+                                      "points": {"5h": 90, "7d": 90}}))
+        out = self.ergon("dispatch").stdout
+        self.assertIn("budget_cap off (claude, rolling): 5h spent 90.0%", out)
+        self.assertEqual(self.status("T-001"), "done")
+        status = (self.hist.parent / "dispatch" / "status.json").read_text()
+        self.assertNotIn("Infinity", status)  # not JSON
+        rec = json.loads(status)
+        self.assertEqual((rec["cap_left"], rec["cap_points"]), (None, "off"))
+
+    def test_cap_off_reaches_the_standing_loop_and_the_board(self):
+        from unittest.mock import patch
+        from ergon import budget, config as C, status, tasks as T
+        self.cfg('budget_cap = "off"')
+        (self.root / ".ergon.toml").write_text((self.root / ".ergon.toml").read_text() + '\n[standing]\nbudget = "off"\n')
+        self.keep_config()
+        C.configure(self.root)
+        self.assertIsNone(C.BUDGET_ERROR)
+        self.assertEqual((C.BUDGET_CAP, C.STANDING["budget"]), (C.CAP_OFF, C.CAP_OFF))
+        # standing.py hands the loop cap_text() as --budget: it must read back as the same cap
+        self.assertEqual([C.budget_cap(budget.cap_text(v)) for v in (C.CAP_OFF, 12.5)], [C.CAP_OFF, 12.5])
+        for rec in ({"state": "running", "cap_points": "off"}, {"state": "stopped"}):
+            with patch.object(status, "dispatch_status", return_value=rec):
+                v = T.dispatch_view()
+            json.dumps(v, allow_nan=False)
+            self.assertIsNone(v["left"])
+            self.assertIn("budget_cap off", v["spend_line"])
+
+    def test_a_bad_cap_sets_the_error_and_stops_calls_even_with_budget_off(self):
+        from unittest.mock import patch
+        from ergon import budget, config as C
+        self.tasks(1)
+        self.cfg('budget_cap = "of"')
+        self.keep_config()
+        C.configure(self.root)
+        self.assertIn("explicit percentage", C.BUDGET_ERROR)
+        with patch.object(budget._runner, "usage_windows") as read:
+            for value in (None, C.CAP_OFF):
+                with self.assertRaisesRegex(budget.Refused, "explicit percentage"), budget.reserve("claude", value, 60):
+                    self.fail("a bad budget_cap must stop calls")
+            read.assert_not_called()
+        self.assertNotEqual(self.ergon("dispatch", "--budget", "off", check=False).returncode, 0)
+        self.assertEqual(self.status("T-001"), "ready")
 
 
 class TestUsageLimitShapes(unittest.TestCase):

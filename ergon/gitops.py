@@ -56,6 +56,32 @@ def state_lock(label=None):
             _shared.commit_on_release(label)
 
 
+def worker_lock(tid):
+    """Hold a worker marker until its verdict is recorded. Caller holds state_lock."""
+    directory = _config.RUNS / "workers"
+    directory.mkdir(parents=True, exist_ok=True)
+    f = open(directory / tid, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        f.close()
+        raise
+    return f
+
+
+def worker_active(tid):
+    """Check the stable marker without removing it. Caller holds state_lock."""
+    path = _config.RUNS / "workers" / tid
+    if not path.exists():
+        return False
+    with open(path, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
 def git(*args, raw=False, cwd=None):
     r = subprocess.run(["git", "-C", str(cwd or _config.REPO), *args], capture_output=True, text=True)
     if r.returncode:

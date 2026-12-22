@@ -19,6 +19,28 @@ from test_ergon import ERGON, FAKE_GH, Project, approve_epic, clean_env, end, gi
 
 
 class TestBasics(Project):
+    def test_show_codex_run_usage(self):
+        from test_runner import USAGE_FACTS, USAGE_SESSION, write_usage_rollout
+
+        self.ergon("new", "task", "A Codex run", "--tier", "medium")
+        runs = self.root / "tasks/runs"
+        where = self.root / "custom-worktrees/T-001"
+        path = write_usage_rollout(runs, where)
+        name = "T-001-20261220-084052.json"
+        (runs / name).write_text(json.dumps(dict(type="thread.started", thread_id=USAGE_SESSION)) + "\n")
+        with (runs / "history.jsonl").open("a") as f:
+            for row in (dict(event="dispatched", task="T-001", worktree=str(where)),
+                        dict(event="worker_end", task="T-001", cli="codex", session=USAGE_SESSION,
+                             seconds=342.2, at="2026-12-20T13:46:34+00:00", log=f"tasks/runs/{name}")):
+                f.write(json.dumps(row) + "\n")
+        output = self.ergon("show", "T-001").stdout
+        self.assertIn("RUNS", output)
+        self.assertIn(Path(name).stem, output)
+        for fact in USAGE_FACTS:
+            self.assertIn(fact.replace("\n", "\n    "), output)
+        path.unlink()
+        self.assertIn("Codex session file missing or unreadable", self.ergon("show", "T-001").stdout)
+
     def test_init_writes_config_and_gitignore(self):
         self.assertTrue((self.root / ".ergon.toml").exists())
         gi = (self.root / ".gitignore").read_text()

@@ -487,6 +487,18 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     it on, a worker's `RESULT: blocked` files no human task: the diagnosis's replan does
     (`file_human` stays for `diagnose = false`); a red gate on the base still files its gate fix.
     `--dry-run` lists `would run  diagnose T-NNN`.
+
+    **Release:** each dispatch scan checks blocked tasks before it selects tasks to launch.
+    `ergon set`, `ergon close --as done` and `ergon accept` check after they finish a task.
+    `ergon approve` checks after it approves a blocked task again. Each command prints the releases.
+    All dependencies must be done, and at least one must have become done after the newest block.
+    A question, a usage-limit park, an open close suggestion or a `base_red` row prevents release.
+    The task must pass the retry approval and brief checks. A dropped dependency prevents release.
+    Release writes one `status` row and one Notes line naming the done dependencies. It leaves the
+    retry count as it was, and the task can launch in the same run. A refused release writes nothing.
+    In shared mode, the local history row must identify the current block on the state branch.
+    A synced completion counts if its state commit descends from the block's commit.
+    A block with no recorded state parent needs a human to release it in shared mode.
   - **Blocked, in review.** `ergon review` has a BLOCKED section: each blocked task that isn't
     `asking` or `limited`, one line each for its newest block's `diagnosis:`, the `next:` step filed
     for it and the `act:` command. The step reads `fix T-NNN (<its status now>)`, `re-plan T-NNN

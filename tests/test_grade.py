@@ -19,7 +19,8 @@ class TestGradeUnits(unittest.TestCase):
         from ergon import codex, config, grade, runner
 
         with patch.object(config, "TIER_SETTINGS", {"medium": {"cli": "codex", "model": "test-model"}}), \
-                patch.object(config, "BUDGET_CAP", None), patch.object(codex, "text") as request, \
+                patch.object(config, "BUDGET_CAP", None), patch.object(config, "RUNS", Path("/tmp/ergon-grade-budget-test"), create=True), \
+                patch.object(config, "BUDGET_ERROR", None), patch.object(codex, "text") as request, \
                 patch.object(runner, "available") as claude, patch.object(runner, "usage_windows", return_value=None):
             with self.assertRaisesRegex(SystemExit, "codex reports no verified usage window"):
                 grade.call("Compare the tasks", "test-model", 1)

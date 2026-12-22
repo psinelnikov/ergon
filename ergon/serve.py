@@ -79,6 +79,7 @@ from . import metrics as _metrics
 from . import priority as _priority
 from . import questions as _questions
 from . import report as _report
+from . import runner as _runner
 from . import tasks as _tasks
 from . import timeline as _timeline
 from . import transcripts as _transcripts
@@ -1007,8 +1008,10 @@ def run_card(label, r, where, tasks):
     if r.get("log"):
         body += f"<div>log {log_link(r['log'])}</div>"
     sid = r.get("session")
-    if sid and r.get("cli") == "codex":
-        body += f'<div>Codex session {esc(sid)}</div>'
+    if r.get("cli") == "codex":
+        if sid:
+            body += f'<div>Codex session {esc(sid)}</div>'
+        body += "<pre>" + esc("\n".join(_runner.codex_run_usage(where, r))) + "</pre>"
     elif sid:
         s = summary(sid, where)
         if s:

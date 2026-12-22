@@ -21,6 +21,11 @@ tasks it relates to), `/runs/NAME` (one raw file from `<state>/runs/`). It only 
 HEAD, writes nothing, runs no git and launches no agent. Task text is escaped; the Host header must
 be `localhost` or an IP literal.
 
+Each Codex run card shows the turn time, tool calls, files changed by recorded patches and failed commands.
+It shows turn tokens, peak input as a share of the context window, and the highest recorded usage limit share.
+It includes the last five commands, the full final message and recorded reasoning summaries, with all text escaped.
+If the session file is missing or unreadable, the card says so. If no reasoning text is recorded, it says so too.
+
 The change picture on a `/review` card shows where a task's `touches:` fall in the concept map.
 In it, an arrow goes from a component to each drawn one it `uses`. It also draws,
 faded, the components that use the changed ones, directly or through others.

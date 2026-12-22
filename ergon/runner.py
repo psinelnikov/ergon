@@ -24,6 +24,7 @@ from . import limits as _limits
 
 # Model defaults can change independently of the tier names in signed digests.
 DEFAULT_MODELS = {"easy": "haiku", "medium": "sonnet", "hard": "opus"}
+CODEX_DEFAULT_MODELS = {"easy": "gpt-6-luna", "medium": "gpt-6.1-terra", "hard": "gpt-6.2-sol"}
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,8 @@ def resolve(tier, *, model=None, fallback=None):
     chosen = model if model is not None else settings.get("model")
     if chosen is None and cli == "claude":
         chosen = fallback or DEFAULT_MODELS[tier]
+    elif chosen is None and cli == "codex":
+        chosen = CODEX_DEFAULT_MODELS[tier]
     return Route(cli, chosen)
 
 
@@ -80,6 +83,8 @@ CLAUDE_EFFORT = {
 # T-752 verified these entries with codex debug models --bundled on 0.178.0.
 CODEX_EFFORT = {
     "gpt-6.2-sol": ("low", "medium", "high", "xhigh", "max", "ultra"),
+    "gpt-6.1-terra": ("low", "medium", "high", "xhigh", "max", "ultra"),
+    "gpt-6-luna": ("low", "medium", "high", "xhigh", "max"),
     "gpt-5.5": ("low", "medium", "high", "xhigh"),
 }
 
@@ -187,6 +192,22 @@ def codex_session(cwd, session):
 
 def codex_last_request(cwd, session):
     return _codex_worker.last_request(codex_home(cwd), session)
+
+
+def codex_run_usage(cwd, run):
+    """Read the turn of a journaled Codex worker. Failed runs may only name a thread in the log."""
+    session = run.get("session")
+    if not session and run.get("log"):
+        try:
+            path = (_config.HOME / run["log"]).resolve()
+            if path.parent == _config.RUNS.resolve():
+                with path.open() as log:
+                    first = _decode(log.readline())
+                if first and first.get("type") == "thread.started":
+                    session = first.get("thread_id")
+        except (OSError, ValueError, TypeError):
+            pass
+    return _codex_worker.run_usage(codex_home(cwd), session, run.get("at"), run.get("seconds"))
 
 
 def codex_interruption(text, status=None, retry_after=None):
@@ -549,7 +570,11 @@ def _codex_worker_result(out, err, resume):
         return Result(failure=KILLED_WHY, killed=True)
     if err.startswith("timed out"):
         return Result(failure=err.splitlines()[0], invalid=True)
-    events = [_decode(line) for line in out.splitlines()]
+    # JSON strings may contain Unicode line separators; JSONL records end at LF.
+    lines = out.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    events = [_decode(line) for line in lines]
     if not events or any(event is None for event in events):
         interruption = codex_interruption(err)
         if interruption:

@@ -94,6 +94,8 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 # budget_cap = "20%"            # rolling points of each provider window, from history (default 20%)
 #                               # Each call reserves the remaining points. A Codex worker call
 #                               # stops when it has used them. Claude calls can exceed the cap.
+#                               # "off": no cap. Calls stop only when the provider's own window
+#                               # has less than one point left
 # budget_call = "20%"           # legacy alias for the rolling cap; explicit percentages only
 # follow_up_depth = 3           # a worker's FOUND follow-up that is a bugfix, refactor or chore, not
 #                               # tier human, with touches: none under [[protect]], goes straight to
@@ -141,7 +143,7 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 # [standing]
 # jobs = 3                      # tasks worked at once
 # interval = 30                 # seconds between scans
-# budget = "20%"                # rolling cap for standing calls (default: budget_cap)
+# budget = "20%"                # rolling cap for standing calls, or "off" (default: budget_cap)
 # restarts = 5                  # crashes in a row after which it stays stopped (0: never restart)
 # backoff = 10                  # seconds before the first restart, doubling each time
 
@@ -238,7 +240,10 @@ TWO_PERSON = []  # [[two_person]] rules: {tiers, touches}; shared mode only
 FOLLOW_UP_DEPTH = 3  # follow_up_depth: see tasks.decide_inheritance
 FOLLOW_UPS = 10  # follow_ups: auto-approved follow-ups one dispatch run works
 FOLLOW_UPS_DEFAULT = []  # follow_ups_default: the `follow_ups:` a new feature task is filed with (T-498)
-BUDGET_CAP = 20.0  # percentage points of each provider window
+# The cap that "off" gives. It is infinite, so min() lets any percentage win over it: "off" never lifts
+# a percentage set elsewhere. It is not valid JSON: write budget.cap_text() or None to a file instead.
+CAP_OFF = float("inf")
+BUDGET_CAP = 20.0  # percentage points of each provider window, or CAP_OFF
 BUDGET_CALL = None  # legacy spelling for the rolling cap
 BUDGET_ERROR = None  # migration error; spending calls refuse until the setting is fixed
 STANDING = None  # [standing], as standing() reads it: what `ergon dispatch --standing` runs with (T-332)
@@ -465,10 +470,12 @@ def tier_settings(tables):
 
 
 def budget_cap(v, name="budget_cap"):
-    """Read explicit percentage points. Old dollar amounts need an explicit migration."""
+    """Read explicit percentage points, or "off" as CAP_OFF. Old dollar amounts need an explicit migration."""
     if v is None:
         return 20.0
-    bad = NotConfigured(f'{CONFIG_FILE}: {name} needs an explicit percentage, like "20%", for each provider window')
+    if v == "off":
+        return CAP_OFF
+    bad = NotConfigured(f'{CONFIG_FILE}: {name} needs an explicit percentage, like "20%", for each provider window, or "off"')
     m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*%\s*", v) if isinstance(v, str) else None
     if not m or not 1 <= float(m[1]) <= 100:
         raise bad
@@ -477,14 +484,14 @@ def budget_cap(v, name="budget_cap"):
 
 def standing(v):
     """[standing] read, defaults filled in: {"jobs", "interval", "budget", "restarts", "backoff"}.
-    jobs and interval are what `dispatch --jobs/--interval` take; budget is a rolling percentage.
+    jobs and interval are what `dispatch --jobs/--interval` take; budget is a rolling percentage or "off".
     restarts is how many crashes in a row the standing
     dispatch restarts its loop after (0: none), backoff the seconds before the first restart (each
     next one waits twice as long). Anything else raises NotConfigured."""
     v = {} if v is None else v
     num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
     bad = NotConfigured(f"{CONFIG_FILE}: [standing] takes jobs (a whole number, 1 or more), interval and backoff "
-                        f"(seconds above 0), budget (percentage) and restarts (a whole number, 0 or more)")
+                        f"(seconds above 0), budget (percentage or \"off\") and restarts (a whole number, 0 or more)")
     if not isinstance(v, dict) or any(k not in ("jobs", "interval", "budget", "restarts", "backoff") for k in v):
         raise bad
     out = {"jobs": v.get("jobs", 3), "interval": v.get("interval", 30), "budget": v.get("budget"),

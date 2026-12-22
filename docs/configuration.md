@@ -48,7 +48,7 @@ review_resume_secs = 3300          # a fix round resumes the worker's session on
 review_resume_tokens = 80000       # and its context smaller than this; otherwise a fresh worker on the same branch
 codex_compact_tokens = 150000      # a Codex worker compacts its context at this many tokens; 0 keeps the Codex default
 limit_probe = true                 # required for Claude's window readings
-budget_cap = "20%"                 # rolling allowance of each provider window, default 20%; a Codex worker call stops at its share
+budget_cap = "20%"                 # rolling allowance of each provider window, default 20%, or "off" for no cap; a Codex worker call stops at its share
 budget_call = "20%"                # legacy alias for the same rolling cap
 journal = true                     # when an epic finishes, an agent writes its journal entry (shown on /e/E-NNN); false: only `ergon journal` does
 prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram"]  # the steps `ergon prep` runs, in order; leave one out to turn it off, [] turns prep off
@@ -106,7 +106,7 @@ For example, `[tiers.easy]` and `[tiers.haiku]` conflict even if they agree. The
 
 An explicit `--model` overrides the table. Model names are literal. Ergon never translates them into difficulty names.
 Without a configured model, Claude Code workers use the project agent's model or the bundled default.
-Codex workers use the Codex CLI default.
+Codex uses `gpt-6-luna` for easy, `gpt-6.1-terra` for medium, and `gpt-6.2-sol` for hard.
 The reviewer uses the next tier above the worker, up to `hard`. Its default is that tier's Claude model.
 Run `ergon dispatch --dry-run` to see the worker and reviewer choices.
 

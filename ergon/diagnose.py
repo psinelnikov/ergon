@@ -254,9 +254,11 @@ def refusal(t, tid):
 # once the fix is closed (a retry through the same checks and once-only caps as a diagnosis's, or a
 # refusal that waits for a human). A block with no `base_red` row keeps the agent path.
 
-def base_red_of(tid, row):
+def base_red_of(tid, row, rows=None):
     """The `base_red` row dispatch wrote for task tid's blocked row `row`, or None."""
-    return next((r for r in reversed(rows_of(tid, "base_red")) if row.get("id") and names_block(r, row)), None)
+    rows = rows_of(tid, "base_red") if rows is None else rows
+    return next((r for r in reversed(rows) if r.get("task") == tid and r.get("event") == "base_red"
+                 and row.get("id") and names_block(r, row)), None)
 
 
 def base_red_stage(t, tasks):
@@ -801,6 +803,102 @@ def retry_problem(t, tasks, gate):
     return None
 
 
+def shared_release_problem(t, tasks, row, finished):
+    """Use state commits to prove a synced completion follows this clone's block."""
+    # History stays local. The block's state parent identifies the commit dispatch wrote
+    # under the lock. A later block from another clone must not reuse that history row.
+    def transition(task, status, *args):
+        path = task["_path"].relative_to(_config.STATE).as_posix()
+        result = _shared.git("log", "-1", "--format=%H %P", "--name-only", *args, "--follow",
+                             "-G", f"^status: {status}$", "--", path).splitlines()
+        if not result:
+            return []
+        commits = result[0].split()
+        if len(commits) != 2:
+            return []
+        path = result[-1]
+        before, after = (_shared.status_of(_shared.blob(c, path)) for c in reversed(commits))
+        # A status: line in the brief or Notes is not a status change.
+        return commits if before and before != status and after == status else []
+
+    try:
+        block = transition(t, "blocked", "--first-parent", "-m")
+        if not row.get("state_parent") or len(block) != 2 or block[1] != row["state_parent"]:
+            return "the current shared block cannot be matched to its history row"
+        path = t["_path"].relative_to(_config.STATE).as_posix()
+        if _shared.git("log", "-1", "--format=%H", "--full-history", "--no-merges",
+                       "-G", "^status: blocked$", f"{block[0]}..HEAD", "--", path):
+            return "the shared task changed its blocked status since its history row"
+        if finished:
+            return None
+        # An ancestor proves order across clones without comparing their clocks. A merge
+        # of a completion from before the block cannot itself count as the completion.
+        for d in t["depends"]:
+            done = transition(tasks[d], "done", "--no-merges")
+            if done and done[0] != block[0] and _shared.is_ancestor(block[0], done[0]):
+                return None
+    except _gitops.GitError:
+        return "the shared state history could not be read"
+    return "no dependency completion can be proved to follow its newest block"
+
+
+def release_problem(t, tasks, rows=None):
+    """Why a blocked task must stay blocked, or None if its dependencies release it."""
+    if t.get("status") != "blocked":
+        return "it is not blocked"
+    if t.get(_usage_limit.LIMITED):
+        return "it is parked by the usage limit"
+    if _tasks.is_asking(t):
+        return "it waits on an answer"
+    deps = set(t.get("depends") or [])
+    if not deps:
+        return "it has no dependencies"
+    if not _tasks.deps_done(t, tasks):
+        return "its dependencies are not all done"
+    rows = _history.read() if rows is None else rows
+    tid = t["id"]
+    if _tasks.close_suggestion(t, rows):
+        return "it has an open close suggestion"
+    # The log is ordered, even for events in the same second. A later manual status move
+    # ends the block too, so an old completion cannot release a task blocked by hand.
+    for i in range(len(rows) - 1, -1, -1):
+        r = rows[i]
+        if r.get("task") == tid and r.get("event") in ("blocked", "status", "dispatched"):
+            break
+    else:
+        return "it has no blocked history row"
+    if r["event"] != "blocked":
+        return "it has no current blocked history row"
+    if base_red_of(tid, r, rows):
+        return "its base gate must be checked"
+    finished = any(s.get("task") in deps and (s["event"] == "landed"
+                   or (s["event"] == "closed" and s.get("as") == "done")
+                   or (s["event"] == "status" and s.get("to") == "done")) for s in rows[i + 1:])
+    if _config.SHARED:
+        why = shared_release_problem(t, tasks, r, finished)
+        if why:
+            return why
+    elif not finished:
+        return "no dependency became done after its newest block"
+    return retry_problem(t, tasks, None)
+
+
+def release_blocked(tasks, active=()):
+    """Release tasks with finished dependencies under the caller's state lock."""
+    blocked = [t for t in tasks.values() if t["id"] not in active and _tasks.is_blocked(t)
+               and t.get("depends") and not _gitops.worker_active(t["id"])]
+    if not blocked:
+        return
+    rows = _history.read()
+    for t in blocked:
+        if release_problem(t, tasks, rows):
+            continue
+        t["status"] = "ready"
+        _worker.add_note(t, f"released: dependencies {', '.join(t['depends'])} are done")
+        _tasks.dump(t, _tasks.TASK_KEYS)
+        _history.record("status", t, by="dispatch", **{"from": "blocked", "to": "ready"})
+
+
 def leads_to(start, target, tasks):
     """Does any task in `start` depend on `target`, directly or through other tasks?"""
     seen, todo = set(), list(start)
@@ -964,7 +1062,7 @@ def diagnose(args):
     where, wt, _ = places(t, branch)
     print(f"diagnose {args.id}: asking {agent()['model']} (read-only, in "
           + (f"its worktree {wt}" if wt else f"the main checkout {where}: its worktree is gone") + ") about the "
-          f"block of {row.get('at')}, {_budget.amount(_budget.call_budget(args)):g}% rolling cap", flush=True)
+          f"block of {row.get('at')}, rolling cap {_budget.cap_text(_budget.amount(_budget.call_budget(args)))}", flush=True)
     info = run(t, row, args)
     if not info["ok"]:
         print(f"diagnose {args.id} failed: {info['reason']} (${info['cost']:.2f}, log {info['log']})")

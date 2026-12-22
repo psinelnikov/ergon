@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import budget as _budget
 from . import config as _config
 from . import runner as _runner
 from . import gates as _gates
@@ -168,8 +169,9 @@ def standing_start(args):
     sc = _config.STANDING
     print(f"standing dispatch started: pid {p.pid}, log {rel}\n"
           f"  jobs {sc['jobs']}, every {sc['interval']:g}s, "
-          + f"budget_cap {_config.BUDGET_CAP:g}% per window"
-          + (f", standing budget {sc['budget']:g}%" if sc["budget"] else "")
+          + f"budget_cap {_budget.cap_text(_config.BUDGET_CAP)}"
+          + ("" if _config.BUDGET_CAP == _config.CAP_OFF else " per window")
+          + (f", standing budget {_budget.cap_text(sc['budget'])}" if sc["budget"] else "")
           + f"; a crashed loop restarts up to {sc['restarts']} "
           f"time{'' if sc['restarts'] == 1 else 's'} in a row\n"
           f"  `ergon dispatch --status` says what it does, `ergon dispatch --stop` stops it", flush=True)
@@ -299,7 +301,7 @@ def standing_supervise(args):
     while not stop.is_set():
         argv = (_ergon_argv() + ["dispatch", "--watch", "--standing-role", "loop", "--standing-restarts", str(restarts),
                                  "--jobs", str(sc["jobs"]), "--interval", str(sc["interval"])]
-                + (["--budget", f"{sc['budget']:g}%"] if sc["budget"] else []) + _standing_passthrough(args))
+                + (["--budget", _budget.cap_text(sc["budget"])] if sc["budget"] else []) + _standing_passthrough(args))
         began = time.monotonic()
         fp = code_fingerprint()  # T-524: taken before the loop reads its code, so never newer than it
         child[0] = subprocess.Popen(argv, cwd=_config.HOME, stdin=subprocess.DEVNULL,  # output: this log

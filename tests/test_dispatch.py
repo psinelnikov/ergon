@@ -26,6 +26,61 @@ import test_shared  # noqa: E402  (a module, not its classes: their tests stay t
 from test_ergon import fake_claude, DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_CLAUDE, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, has_pty, has_repro_sandbox, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
 
 
+class TestWorkerReleaseLock(unittest.TestCase):
+    def test_release_waits_for_worker_and_recovers_after_exit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        from ergon import config, diagnose, gitops
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(config, "RUNS", Path(directory), create=True), \
+             patch.object(config, "LOCK", Path(directory) / "state.lock", create=True), \
+             patch.object(config, "SHARED", False, create=True):
+            task = {"id": "T-001", "status": "blocked", "depends": ["T-002"]}
+            tasks = {"T-001": task}
+            marker = gitops.worker_lock("T-001")
+            with patch.object(diagnose._history, "read", return_value=[]), \
+                 patch.object(diagnose, "release_problem", return_value=None), \
+                 patch.object(diagnose._worker, "add_note"), \
+                 patch.object(diagnose._tasks, "dump"), \
+                 patch.object(diagnose._history, "record") as record:
+                def release():
+                    with gitops.state_lock():
+                        diagnose.release_blocked(tasks)
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    list(pool.map(lambda _: release(), range(8)))
+                self.assertEqual(task["status"], "blocked")
+                record.assert_not_called()
+                marker.close()
+                release()
+                self.assertEqual(task["status"], "ready")
+                record.assert_called_once()
+
+    def test_marker_survives_process_exit_without_blocking_release(self):
+        from unittest.mock import patch
+        from ergon import config, gitops
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(config, "RUNS", Path(directory), create=True):
+            script = ("from pathlib import Path; from ergon import config, gitops; "
+                      f"config.RUNS = Path({directory!r}); marker = gitops.worker_lock('T-001'); "
+                      "print('locked', flush=True); input()")
+            proc = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), "locked")
+                self.assertTrue(gitops.worker_active("T-001"))
+                proc.kill()
+                proc.wait()
+                self.assertFalse(gitops.worker_active("T-001"))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                proc.stdin.close()
+                proc.stdout.close()
+
+
 class TestDispatchHelp(Project):
     def test_help_mentions_conflict_rounds(self):
         help_text = self.ergon("dispatch", "--help").stdout
@@ -1494,9 +1549,10 @@ class TestVerifyRounds(DispatchProject):
                                            "RESULT: blocked \u2014 premise: the gate counts lines of the wrong file")
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "blocked", out)
-        self.assertEqual(len([c for c in self.calls() if c["agent"] == "EASY"]), 3)
+        self.assertEqual(len([c for c in self.calls() if c["agent"] == "EASY"]), 4)
         self.assertIn("premise: the gate counts lines of the wrong file", self.notes())
-        self.assertEqual(self.rows("worker_end")[-1].get("premise"), True)
+        self.assertEqual(self.rows("worker_end")[-2].get("premise"), True)
+        self.assertEqual(self.rows("worker_end")[-1]["after"], "quit")
 
     def test_zero_rounds_blocks_at_once(self):
         (self.root / ".ergon.toml").write_text("verify_rounds = 0\n" + (self.root / ".ergon.toml").read_text())
@@ -1596,6 +1652,124 @@ class TestVerifyRounds(DispatchProject):
         self.assertIn("depends: [T-002]", self.task_file("T-001").read_text())
 
 
+class TestQuitRound(DispatchProject):
+    def setUp(self):
+        super().setUp()
+        home = Path(self.tmp.name) / "home"
+        home.mkdir()
+        self.seen = Path(self.tmp.name) / "seen.jsonl"
+        self.env.update(FAKE_SEEN=str(self.seen), HOME=str(home), FAKE_TRANSCRIPT_AGE="0",
+                        FAKE_STOPS_FILE=str(Path(self.tmp.name) / "stops"))
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
+        # Extend the existing fake worker's sequence with a block that can leave work behind.
+        fake = Path(self.tmp.name) / "bin" / "claude"
+        fake.write_text(fake.read_text().replace('    if kind == "nojson":', r'''    mode, _, why = kind.partition(":")
+    if mode in ("block", "edit", "commit", "pubedit", "pubcommit"):
+        where = "pub/src" if mode.startswith("pub") else "."
+        if mode.endswith("edit"):
+            open(os.path.join(where, "README.md"), "a").write("work\n")
+        if mode.endswith("commit"):
+            subprocess.run(["git", "-C", where, "commit", "-qm", "Work", "--allow-empty"], check=True)
+        print(json.dumps({"result": "RESULT: blocked — " + why, "session_id": "s-1", "total_cost_usd": 0.01}))
+        sys.exit()
+    if kind == "nojson":'''))
+        self.ergon("new", "task", "Job", "--tier", "easy", "--touches", "acme/public")
+        stamp(self.task_file("T-001"))
+
+    def rows(self, event):
+        return [r for r in history(self.root) if r["task"] == "T-001" and r["event"] == event]
+
+    def run_it(self, sequence, *args, **env):
+        self.env.update(FAKE_STOPS=sequence, **env)
+        return self.ergon("dispatch", *args).stdout
+
+    def test_quit_then_done_resumes_without_diagnosis(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text().replace("diagnose = false", "diagnose = true"))
+        diagnosis = Path(self.tmp.name) / "diagnosis"
+        out = self.run_it("block:still have work to do|ok", FAKE_DIAGNOSE_SEEN=str(diagnosis))
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertTrue((self.root / "T-001.txt").exists())
+        self.assertFalse(diagnosis.exists())
+        self.assertEqual([(r["after"], r["round"]) for r in self.rows("resumed")], [("quit", 2)])
+        calls = [json.loads(l) for l in self.seen.read_text().splitlines()]
+        self.assertIn("still have work to do", calls[1]["prompt"])
+        self.assertIn("Unfinished work is not an obstacle", calls[1]["prompt"])
+
+    def test_two_quits_block_with_second_reason(self):
+        out = self.run_it("block:first reason|block:second reason|ok", "--until-done", "3", FAKE_TRANSCRIPT_AGE="999999")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual(len(self.rows("worker_end")), 2)
+        self.assertEqual(self.rows("blocked")[0]["reason"], "second reason")
+        fresh = [r for r in self.rows("dispatched") if r.get("after") == "quit"]
+        self.assertEqual([r["round"] for r in fresh], [2])
+
+    def test_quit_round_result_stands_even_without_result_line(self):
+        out = self.run_it("block:first reason|noresult|ok", "--until-done", "3")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual(len(self.rows("worker_end")), 2)
+        self.assertEqual(self.rows("blocked")[0]["reason"], "worker ended without a RESULT line")
+
+    def test_until_done_stop_then_quit_then_done(self):
+        out = self.run_it("noresult|block:need help|ok", "--until-done", "1")
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual([r.get("after") for r in self.rows("worker_end")], [None, "until_done", "quit"])
+
+    def test_quit_during_verify_fix(self):
+        cfg = self.root / ".ergon.toml"
+        flag = Path(self.tmp.name) / "red-once"
+        cfg.write_text(f'verify = "test -e {flag} || {{ touch {flag}; exit 1; }}"\n' + cfg.read_text())
+        out = self.run_it("ok|block:need help|ok")
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual([r.get("after") for r in self.rows("worker_end")], [None, "verify", "quit"])
+
+    def test_quit_round_is_shared_with_verify_fixes(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text('verify = "false"\n' + cfg.read_text())
+        out = self.run_it("block:first|ok|block:second|ok")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual([r.get("after") for r in self.rows("worker_end")], [None, "quit", "verify"])
+
+    def test_no_retry_for_excluded_blocks_or_changes(self):
+        for mode in ("block:re-plan: widen touches", "block:outside: trunk is red", "edit:dirty", "commit:work",
+                     "pubedit:dirty", "pubcommit:work"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                out = self.run_it(mode + "|ok", "--until-done", "2")
+                self.assertEqual(self.status("T-001"), "blocked", out)
+                self.assertEqual(len(self.rows("worker_end")), 1)
+
+    def test_no_retry_for_report_only(self):
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("\ntier:", "\nreport_only: yes\ntier:", 1))
+        out = self.run_it("block:need help|ok")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual(len(self.rows("worker_end")), 1)
+
+    def test_quit_on_kept_worktree_with_old_edit(self):
+        wt = self.root / ".claude" / "worktrees" / "T-001"
+        sh("git", "worktree", "add", "-qb", "task/T-001", str(wt), "main", cwd=self.root)
+        (wt / "README.md").write_text("old edit\n")
+        out = self.run_it("block:need help|ok")
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual((self.root / "README.md").read_text(), "old edit\n")
+        self.assertEqual(len(self.rows("worker_end")), 2)
+
+    def test_budget_cap_stops_quit_round(self):
+        out = self.run_it("block:need help|ok", "--budget", "1%", "--escalate", FAKE_WINDOW_STEP="0.01")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual(len(self.rows("worker_end")), 1)
+        self.assertIn("no quit round 1: budget_cap 1%", self.rows("blocked")[0]["reason"])
+
+    def test_quit_round_precedes_escalation_and_escalated_block_stands(self):
+        out = self.run_it("block:first|block:second|block:third|ok", "--escalate")
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual([(r["tier"], r.get("after")) for r in self.rows("worker_end")],
+                         [("easy", None), ("easy", "quit"), ("medium", None)])
+        self.assertEqual(self.rows("escalated")[0]["reason"], "second")
+        self.assertEqual(self.rows("blocked")[0]["reason"], "third")
+
+
 class TestUntilDone(DispatchProject):
     """--until-done N: a worker that stops short runs again on the same branch."""
 
@@ -1686,7 +1860,7 @@ class TestUntilDone(DispatchProject):
         self.assertIn("worker ended without a RESULT line", self.notes())
         self.assertEqual(len(self.rows("worker_end")), 1)
 
-    def test_workers_own_block_is_not_retried(self):
+    def test_workers_own_block_after_a_commit_is_not_retried(self):
         out = self.run_it("ok", 2, FAKE_RESULT="RESULT: blocked \u2014 rotate the key")
         self.assertEqual(self.status("T-001"), "blocked", out)
         self.assertEqual(len(self.rows("worker_end")), 1)
@@ -3041,6 +3215,22 @@ class TestAccept(DispatchProject):
     def on(self, branch, path):
         return sh("git", "cat-file", "-e", f"{branch}:{path}", cwd=self.root, check=False).returncode == 0
 
+    def test_accept_releases_a_waiting_task(self):
+        self.ergon("new", "task", "Held", "--tier", "opus")
+        stamp(self.task_file("T-001"))
+        self.ergon("dispatch", "--ids", "T-001")
+        self.assertEqual(self.status("T-001"), "review")
+        self.ergon("new", "task", "Waiting", "--tier", "haiku")
+        self.ergon("set", "T-002", "depends=T-001")
+        self.ergon("approve", "T-002", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        self.ergon("set", "T-002", "status=blocked")
+        with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as f:
+            f.write(json.dumps({"event": "blocked", "task": "T-002", "id": "abcdefabcdef",
+                                "reason": "needs dependency", "at": "2026-01-01T00:00:00Z"}) + "\n")
+        out = self.ergon("accept", "T-001", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1")).stdout
+        self.assertEqual(self.status("T-002"), "ready", out + self.ergon("review").stdout)
+        self.assertIn("T-002  dependencies T-001 are done", out)
+
     def test_review_holds_then_accept_lands_and_closes_epic(self):
         self.ergon("new", "epic", "Big thing")
         approve_epic(self)  # a human approves the brief, which opens it (T-098)
@@ -3670,6 +3860,73 @@ class TestDispatchDiagnose(DispatchProject):
         self.ergon("dispatch")
         self.assertEqual(len(self.lines(self.seen)), 2)
 
+    def test_a_landed_fix_releases_its_blocked_task_in_the_same_run(self):
+        self.ergon("dispatch", "--ids", "T-001")
+        self.assertEqual(self.status("T-001"), "blocked")
+        out = self.ergon("dispatch", env=dict(self.env, FAKE_RESULT="RESULT: done")).stdout
+        self.assertEqual((self.status("T-002"), self.status("T-001")), ("done", "done"), out)
+        rows = history(self.root)
+        fix = next(i for i, r in enumerate(rows) if r["task"] == "T-002" and r["event"] == "landed")
+        release = next(i for i, r in enumerate(rows) if r["task"] == "T-001" and r["event"] == "status"
+                       and r.get("from") == "blocked" and r.get("to") == "ready")
+        launches = [i for i, r in enumerate(rows) if r["task"] == "T-001" and r["event"] == "dispatched"]
+        self.assertLess(fix, release)
+        self.assertLess(release, launches[-1])
+        self.assertEqual(len(launches), 2)
+        self.assertIn("released: dependencies T-002 are done", self.task_file("T-001").read_text())
+        self.assertEqual(len(self.rows("diagnosis_next")), 1)
+
+    def test_set_done_releases_the_waiting_task(self):
+        self.ergon("dispatch", "--ids", "T-001")
+        self.ergon("set", "T-002", "status=doing")
+        out = self.ergon("set", "T-002", "status=done").stdout
+        self.assertEqual(self.status("T-001"), "ready", out)
+        self.assertIn("T-001  dependencies T-002 are done", out)
+
+    def test_close_done_releases_the_waiting_task(self):
+        self.ergon("dispatch", "--ids", "T-001")
+        out = self.ergon("close", "T-002", "--as", "done", "--reason", "prepared", inp="y\n",
+                         env=dict(self.env, ERGON_ASK_STDIN="1")).stdout
+        self.assertEqual(self.status("T-001"), "ready", out)
+        self.assertIn("T-001  dependencies T-002 are done", out)
+
+    def test_close_dropped_does_not_release_the_waiting_task(self):
+        self.ergon("dispatch", "--ids", "T-001")
+        out = self.ergon("close", "T-002", "--as", "dropped", "--reason", "moot", inp="y\n",
+                         env=dict(self.env, ERGON_ASK_STDIN="1")).stdout
+        self.assertEqual(self.status("T-001"), "blocked", out)
+
+    def test_approval_waits_for_open_dependency(self):
+        self.ergon("dispatch", "--ids", "T-001")
+        self.ergon("set", "T-001", "touches=tests/test_db.py")
+        self.ergon("approve", "T-001", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        self.assertEqual(self.status("T-001"), "blocked")
+
+    def test_a_closed_replan_releases_only_when_all_dependencies_and_approval_are_done(self):
+        self.env["FAKE_DIAGNOSE"] = "DIAGNOSIS: the test db was down\nNEXT: replan — a human picks a db"
+        self.ergon("dispatch", "--ids", "T-001")
+        self.ergon("new", "task", "Prepare the db", "--tier", "human")
+        f = self.task_file("T-001")
+        self.ergon("set", "T-001", "depends=T-002,T-003")
+        for tid in ("T-002", "T-003"):
+            stamp(self.task_file(tid))
+            if tid == "T-003":
+                f.write_text(f.read_text().replace("## What\n", "## What\nUse sqlite.\n", 1))
+                self.ergon("set", "T-001", "touches=tests/test_db.py")
+            self.ergon("close", tid, "--as", "done", "--reason", "prepared", inp="y\n",
+                       env=dict(self.env, ERGON_ASK_STDIN="1"))
+            before = f.read_text()
+            self.ergon("dispatch", "--ids", "T-002")
+            self.assertEqual(self.status("T-001"), "blocked")
+            self.assertEqual(f.read_text(), before)
+            self.assertEqual(self.rows("status"), [])
+        self.ergon("approve", "T-001", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        self.ergon("dispatch", "--ids", "T-002")
+        self.assertEqual(self.status("T-001"), "ready")
+        self.assertIn("released: dependencies T-002, T-003 are done", f.read_text())
+        [release] = self.rows("status")
+        self.assertEqual((release["from"], release["to"]), ("blocked", "ready"))
+
     def test_off_runs_no_diagnosis_and_files_the_human_task(self):
         cfg = self.root / ".ergon.toml"
         cfg.write_text("diagnose = false\n" + cfg.read_text())
@@ -3738,6 +3995,55 @@ class TestDispatchDiagnose(DispatchProject):
         self.assertNotIn("\ndiagnosing:", self.task_file("T-001").read_text())  # released as it ended
         self.ergon("dispatch", "--ids", "T-001")  # diagnosed now: no dispatch runs it again
         self.assertEqual(len(self.lines(self.seen)), 1)
+
+
+class TestDependencyReleaseShared(test_shared.Shared):
+    def setUp(self):
+        super().setUp()
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        bindir = Path(self.tmp.name) / "bin"
+        bindir.mkdir()
+        fake = bindir / "claude"
+        fake.write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+        fake.chmod(0o755)
+        self.worker_env = dict(self.env, PATH=f"{bindir}:{os.environ['PATH']}",
+                               FAKE_RESULT="RESULT: blocked — the db is down",
+                               FAKE_DIAGNOSE="DIAGNOSIS: the db is down\nNEXT: replan — a human picks a db")
+        out = self.ergon(self.a, "dispatch", env=self.worker_env).stdout
+        self.assertIn("replan — filed T-002", out)
+        self.ergon(self.b, "sync")
+        self.ergon(self.b, "approve", "T-002", inp="y\n")
+        self.ergon(self.b, "close", "T-002", "--as", "done", "--reason", "prepared", inp="y\n")
+
+    def test_a_synced_replan_completion_releases_the_local_block(self):
+        self.assertIn("status: proposed", self.task(self.a, "T-002").read_text())
+        self.assertFalse(any(r["task"] == "T-002" and r["event"] == "closed" for r in history(self.a)))
+        self.ergon(self.a, "dispatch", "--ids", "T-002", env=self.worker_env)
+        self.assertIn("status: ready", self.task(self.a, "T-001").read_text())
+        self.assertIn("released: dependencies T-002 are done", self.task(self.a, "T-001").read_text())
+
+    def test_a_new_block_in_another_clone_does_not_reuse_local_history(self):
+        self.ergon(self.b, "set", "T-001", "status=ready")
+        self.ergon(self.b, "dispatch", env=dict(self.worker_env, FAKE_RESULT="RESULT: blocked — a new fault",
+                   FAKE_DIAGNOSE="DIAGNOSIS: already done\nNEXT: close — done — T-002 did it"))
+        self.assertIn("status: blocked", self.task(self.b, "T-001").read_text())
+        self.ergon(self.a, "dispatch", "--ids", "T-002", env=self.worker_env)
+        self.assertIn("status: blocked", self.task(self.a, "T-001").read_text())
+        self.assertFalse(any(r["task"] == "T-001" and r["event"] == "status" for r in history(self.a)))
+
+    def test_a_synced_note_on_an_already_done_dependency_is_not_a_completion(self):
+        self.ergon(self.a, "dispatch", env=dict(self.worker_env, FAKE_RESULT="RESULT: blocked — a new fault",
+                   FAKE_DIAGNOSE="DIAGNOSIS: a new fault"))
+        self.assertIn("status: blocked", self.task(self.a, "T-001").read_text())
+        self.ergon(self.b, "sync")
+        dep = self.task(self.b, "T-002")
+        body = dep.read_text()
+        dep.write_text(body + ("\n## Notes\n" if "## Notes\n" not in body else "\n") + "status: done\n")
+        self.ergon(self.b, "sync")
+        self.ergon(self.a, "dispatch", "--ids", "T-002", env=self.worker_env)
+        self.assertIn("status: blocked", self.task(self.a, "T-001").read_text())
+        self.assertEqual(sum(r["task"] == "T-001" and r["event"] == "status" for r in history(self.a)), 1)
 
 
 class TestCommitHook(DispatchProject):
@@ -5721,7 +6027,7 @@ limits.resets_at = fixture_reset
         self.assertEqual([call["provider"] for call in self.calls()], ["codex", "snapshot"])
         run, = self.rows("worker_end")
         review, = self.rows("review")
-        self.assertEqual((run["model"], run["effort"], review["verdict"]), ("fixture-default", "low", "pass"))
+        self.assertEqual((run["model"], run["effort"], review["verdict"]), ("gpt-6-luna", "low", "pass"))
         for row in (run, review):
             self.assertEqual(row["cli"], "codex")
             self.assertNotIn("cost", row)
@@ -5758,8 +6064,8 @@ limits.resets_at = fixture_reset
         self.add_task()
         result = self.run_dispatch("--max", "1", "--escalate", mode="escalate")
         self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
-        self.assertEqual([row["cli"] for row in self.rows("worker_end")], ["codex", "claude"])
-        self.assertFalse(self.rows("resumed"))
+        self.assertEqual([row["cli"] for row in self.rows("worker_end")], ["codex", "codex", "claude"])
+        self.assertEqual(self.rows("worker_end")[1]["after"], "quit")
 
     def test_answered_question_resumes_with_the_saved_model(self):
         self.configure()
@@ -5839,7 +6145,8 @@ limits.resets_at = fixture_reset
                 task.write_text(task.read_text().replace("status: ready", f"status: ready\neffort: {task_level}"))
             result = self.run_dispatch("--max", "1", "--escalate", mode="escalate")
             self.assertEqual(self.status(f"T-{number:03}"), "done", result.stdout + result.stderr)
-            self.assertEqual(tuple(row["effective_effort"] for row in self.rows("worker_end")[-2:]), expected)
+            self.assertEqual(tuple(row["effective_effort"] for row in self.rows("worker_end")[-3:]),
+                             (expected[0], *expected))
 
     def test_conflict_round_resumes_the_codex_thread(self):
         self.configure()
