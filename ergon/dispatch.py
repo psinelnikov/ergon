@@ -1787,6 +1787,7 @@ def run_dispatch(args):
                     _history.record("blocked", t, id=info["block_id"], reason=why, log=info.get("log"),
                                     session=info.get("session"),
                                     asked=bool(info.get("asked")),  # gate: the layer a red gate blocked it on
+                                    **({"state_parent": _gitops.tip("HEAD", _config.STATE)} if claims else {}),
                                     **({"gate": gate[1]} if gate else {}))
                     print(f"  blocked  {t['id']}  {why}")
                 if info.get("policy"):
@@ -2335,6 +2336,9 @@ def run_dispatch(args):
                             limited_until.clear()
                             codex_waiting.clear()
                             state = _tasks.load(_config.ITEMS)
+                            if not unsynced:
+                                # Let a worker finish recording its verdict before releasing its block.
+                                _diagnose.release_blocked(state, active)
                             if not (held_by_cap or unsynced or battery_wait):
                                 readied(state)
                             queue = []
