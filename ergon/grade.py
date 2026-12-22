@@ -367,6 +367,8 @@ def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
     tier = "easy" if who in ("intent", "restate") else "medium"
     route = _runner.resolve(tier, model=None if who == "intent" else model,
                             fallback=model if who == "intent" else None)
+    if who == "intent" and route.cli == "codex":
+        route = _runner.Route(route.cli, "gpt-6.2-sol")
     dispatch = _budget.dispatch_args.get()
     if who == "intent" and dispatch is not None and route.cli == "claude":
         budget = _budget.call_budget(dispatch)

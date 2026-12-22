@@ -15,6 +15,20 @@ from test_ergon import Project, clean_env, grade_bin, sh, stamp, stamped, today,
 
 
 class TestGradeUnits(unittest.TestCase):
+    def test_intent_routes_use_supported_models(self):
+        from types import SimpleNamespace
+        from ergon import config, grade, runner
+
+        for cli, configured, expected in (("codex", "gpt-6-luna", "gpt-6.2-sol"),
+                                           ("claude", "haiku-custom", "haiku-custom")):
+            with self.subTest(cli=cli), \
+                    patch.object(config, "TIER_SETTINGS", {"easy": {"cli": cli, "model": configured}}), \
+                    patch.object(runner, "helper", return_value=SimpleNamespace(
+                        failure=None, text="ok", cost=0)) as helper:
+                self.assertEqual(grade.call("classify", "sonnet", 1, "intent")["result"], "ok")
+                route = helper.call_args.args[1]
+                self.assertEqual((route.cli, route.model), (cli, expected))
+
     def test_grade_uses_the_configured_cli_for_budget_refusal(self):
         from ergon import codex, config, grade, runner
 

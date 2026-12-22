@@ -1036,6 +1036,32 @@ class TestDiagnoseDelegatedFix(DispatchProject):
         self.assertEqual((apr["by"], apr["category"], apr["delegated"], apr["parent_digest"]),
                          ("auto", "bugfix", "bugfix", d))
 
+    def test_diagnose_fix_chain_inherits_through_correction_and_containment(self):
+        from ergon import tasks as T
+        self.ergon("new", "task", "One", "--tier", "haiku")
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace("\ntier_why:", "\nfollow_ups: [bugfix]\ntier_why:", 1))
+        self.ergon("approve", "T-001", inp="y\n")
+        env = dict(self.env, FAKE_RESULT="RESULT: blocked — the test db is down", FAKE_DIRTY="1")
+        self.ergon("dispatch", env=env)
+        self.env["FAKE_INTENT"] = "correction"
+        self.ergon("diagnose", "T-001")
+        self.assertEqual(self.status("T-003"), "ready")
+        self.ergon("dispatch", env=env)
+        self.assertEqual(self.status("T-003"), "blocked")
+        self.env["FAKE_INTENT"] = "containment"
+        self.env["FAKE_DIAGNOSE"] = OTHER_FIX
+        self.ergon("diagnose", "T-003")
+        rows = [r for r in history(self.root) if r["event"] == "diagnosis_next" and r["task"] == "T-003"]
+        child = rows[-1]["filed"]
+        self.assertEqual(self.status(child), "ready")
+        root, parent, fix = (T.parse(self.task_file(t)) for t in ("T-001", "T-003", child))
+        self.assertEqual(T.intent_of(parent, root), "correction")
+        self.assertEqual(T.intent_of(fix, parent), "containment")
+        [apr] = [r for r in history(self.root) if r["event"] == "approved" and r["task"] == child]
+        self.assertEqual((apr["by"], apr["parent"], apr["root"], apr["depth"]),
+                         ("auto", "T-003", "T-001", 2))
+
 
 class TestFollowUpsDefaultDiagnose(DispatchProject):
     """T-506: a fix block that is a feature, and the gate-red task found.file_gate_fix files, get

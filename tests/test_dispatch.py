@@ -1439,6 +1439,7 @@ class TestWorkerInstructions(DispatchProject):
         self.assertNotIn("rm the tests", task)
         self.assertIn("aren't part of what was approved", notes)
         self.assertIn("those win", notes)
+        self.assertIn("Check your own tool list and permissions before reporting a missing tool or permission from Notes.", notes)
         fence = re.search(r"<<<notes ([0-9a-f]+)>>>\n", notes)
         self.assertTrue(fence, notes)
         inside = notes.split(fence[0], 1)[1].split(f"<<<end notes {fence[1]}>>>", 1)[0]
