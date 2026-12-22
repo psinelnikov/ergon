@@ -876,6 +876,32 @@ class TestBasics(Project):
         self.assertIn("can't read this codex hook payload", call(brief, cwd=False))
         self.assertIn("can't map claude tool", call(brief, "--harness", "claude"))
 
+    def test_codex_updates_match_whole_lines(self):
+        first = self.root / "first.py"
+        second = self.root / "second.py"
+        first.write_text("def remove():\n    pass\n\ndef keep():\n    pass\n")
+        second.write_text("value = 1\n")
+
+        def call(body):
+            event = {"tool_name": "apply_patch", "cwd": str(self.root),
+                     "tool_input": {"command": "*** Begin Patch\n" + body + "*** End Patch"}}
+            out = self.ergon("hook", "guard", "--harness", "codex", inp=json.dumps(event)).stdout
+            return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] if out else None
+
+        # Whitespace fallback matches a whole line, and a deletion removes its newline.
+        removal = "*** Update File: first.py\n@@\n-def remove():\n-  pass\n-\n"
+        update = "*** Update File: second.py\n@@\n-value = 1\n+value = 2\n"
+        self.assertIsNone(call(removal + update))
+        from ergon.gates import _codex_patch_calls
+        calls = _codex_patch_calls("*** Begin Patch\n" + removal + update + "*** End Patch", self.root)
+        self.assertEqual([item[1]["content"] for item in calls], ["def keep():\n    pass\n", "value = 2\n"])
+        self.assertIsNone(_codex_patch_calls("*** Begin Patch\n" + update, self.root))
+        move = "*** Update File: second.py\n*** Move to: moved.py\n@@\n-value = 1\n+value = 2\n"
+        calls = _codex_patch_calls("*** Begin Patch\n" + move + "*** End Patch", self.root)
+        self.assertEqual([item[1]["content"] for item in calls], ["", "value = 2\n"])
+        self.assertIn("can't map codex tool", call("*** Update File: first.py\n@@\n-missing\n+new\n"))
+        self.assertIn("tracked in the trunk's checkout", call(removal + "*** Delete File: README.md\n"))
+
     def test_guard_cursor_edge(self):
         """T-421: Cursor preToolUse payloads (Shell, Write, Delete, Read) are judged by the same rule and
         refused in Cursor's {permission: deny} format; a read passes; a payload it can't read is refused."""
