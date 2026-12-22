@@ -338,7 +338,7 @@ class TestReviewRounds(DispatchProject):
                          ["created", "dispatched", "worker_end", "verify", "review", "incident", "resumed",
                           "worker_end", "verify", "review", "landed"])
         check_incident(self, self.rows("incident")[0], "review", "no test for the empty list")
-        self.assertEqual([r.get("round") for r in history(self.root) if r["task"] == "T-001"],
+        self.assertEqual([r.get("round") for r in history(self.root) if r["task"] == "T-001" and r["event"] != "window_call"],
                          [None] * 6 + [2] * 4 + [None])
         self.assertEqual(self.rows("resumed")[0]["session"], "s-1")
         self.assertRegex(self.rows("worker_end")[1]["log"], r"-fix2\.json$")

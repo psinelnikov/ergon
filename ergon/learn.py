@@ -37,6 +37,7 @@ import re
 import secrets
 import sys
 
+from . import budget as _budget
 from . import concepts as _concepts
 from . import config as _config
 from . import gitops as _gitops
@@ -508,7 +509,8 @@ def run(model="sonnet", budget=None, since=None, by="learn"):
     info["asked"] = asked
     print(f"ergon learn: asking {model} about {len(inc)} incident(s) ({len(new)} new)"
         + (f" and {len(offered)} open harden task(s)" if offered else ""), flush=True)
-    d = _grade.call(prompt(inc, tasks, offered, secrets.token_hex(8)), model, budget, "learn")
+    with _budget.tag("learn"):  # one call about the incidents of several tasks: it names no task
+        d = _grade.call(prompt(inc, tasks, offered, secrets.token_hex(8)), model, budget, "learn")
     cost = d.get("total_cost_usd")
     info["cost"] = cost if isinstance(cost, (int, float)) else 0
     got = reply_object(d.get("result"))

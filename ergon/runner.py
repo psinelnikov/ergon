@@ -667,7 +667,7 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
             cmd.extend(["resume", resume])
         text = ("Tracker state is read-only. Send FOUND and QUESTION lines to the dispatcher.\n\n"
                 + instructions + "\n\n" + prompt)
-        with caps.reserve("codex", budget, timeout, binary=binary, env=env):
+        with caps.reserve("codex", budget, timeout, kind="worker", model=model, binary=binary, env=env) as call:
             held = caps.cap_state("codex", budget)  # "held" is what reserve() just took for this call
             watch = _codex_worker.CapWatch(
                 home, {name: w["held"] for name, w in held["windows"].items()},
@@ -677,6 +677,9 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
             out, err = run_proc([*cmd, "--", text], cwd, timeout, isolated_env=env, watch=watch.check)
             stop = watch.stop
             watch.finish()
+            if not model:  # the launch named none: the thread's rollout reports the one Codex chose
+                thread = (_decode(out.split("\n", 1)[0]) or {}).get("thread_id")
+                call["model"] = (_codex_worker._turn_context(home, cwd, str(thread)) or {}).get("model")
     except (_codex_worker.PolicyError, _gitops.GitError, OSError, ValueError) as error:
         if route.effort is not None and not isinstance(error, EffortError):
             values = ", ".join(CODEX_EFFORT[route.model])
@@ -725,7 +728,7 @@ def _codex_reader(route, prompt, cwd, timeout, log=None, budget=None):
             cmd = [binary, "exec", "--json", "--ephemeral", "--strict-config", "--ignore-rules", "-C", str(cwd)]
             if route.model:
                 cmd.extend(["--model", route.model])
-            with caps.reserve("codex", budget, timeout, binary=binary, env=env):
+            with caps.reserve("codex", budget, timeout, kind="reader", model=route.model, binary=binary, env=env):
                 out, err = run_proc([*cmd, "--", prompt], cwd, timeout, isolated_env=env)
     except (_codex_worker.PolicyError, _gitops.GitError, OSError, ValueError) as error:
         reason = f'cli = "codex" read-only helper launch refused: {error}'
@@ -745,11 +748,27 @@ def agent(role, prompt, cwd, timeout, log, *, budget, route=None, **kwargs):
     try:
         if provider == "codex":
             return _agent(role, prompt, cwd, timeout, log, budget=budget, route=route, **kwargs)
-        with caps.reserve(provider, budget, timeout):
-            return _agent(role, prompt, cwd, timeout, log, budget=None, route=route, **kwargs)
+        # The agent definition names the model it launches with; a worker's --model is the same route.
+        model = (kwargs.get("agents") or {}).get(kwargs.get("name"), {}).get("model") or (route and route.model)
+        with caps.reserve(provider, budget, timeout, kind=role, model=model) as call:
+            result = _agent(role, prompt, cwd, timeout, log, budget=None, route=route, **kwargs)
+            if not model:
+                call["model"] = reported_model(log)
+            return result
     except caps.Refused as err:
         log.write_text(json.dumps({"error": str(err)}))
         return _cap_failure(provider, err)
+
+
+def reported_model(log):
+    """The model that a `claude -p` JSON log reports, or None. When subagents used other models
+    too, the first one is the call's own: all its points go to that one."""
+    try:
+        data = _decode(Path(log).read_text())
+    except OSError:
+        return None
+    used = (data or {}).get("modelUsage")
+    return next(iter(used), None) if isinstance(used, dict) else None
 
 
 def _cap_failure(provider, err):
@@ -870,7 +889,7 @@ def helper(prompt, model, budget, timeout, **kwargs):
     try:
         if provider == "codex" and kwargs.get("read_only_in") is not None:
             return _helper(prompt, model, budget, timeout, **kwargs)
-        with caps.reserve(provider, budget, timeout):
+        with caps.reserve(provider, budget, timeout, kind="helper", model=model.model if isinstance(model, Route) else model):
             return _helper(prompt, model, None, timeout, **kwargs)
     except Killed:
         return Result(failure=KILLED_WHY, killed=True)

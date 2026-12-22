@@ -148,6 +148,23 @@ class TestRunner(unittest.TestCase):
                     self.assertEqual(caught.exception.__cause__.resets_at, reset)
                     model_call.assert_not_called()
 
+    def test_window_call_names_the_launched_model_else_the_reported_one(self):  # T-820
+        from ergon import history
+
+        def call(role, prompt, cwd, timeout, log, **kwargs):
+            log.write_text(json.dumps({"result": "ok", "modelUsage": {"claude-fable-5-2": {}, "claude-haiku-5-5": {}}}))
+            return runner.Result(text="ok")
+
+        with patch.object(runner, "_agent", side_effect=call):
+            # a subagent's model in modelUsage never takes the call's points
+            for agent, model in (({"model": "sonnet"}, "claude-sonnet-5-5"), ({}, "claude-fable-5-2")):
+                runner.agent("worker", "p", self.cwd, 30, self.log, budget=None, agents={"a": agent}, name="a")
+                self.assertEqual({k: history.read()[-1][k] for k in ("task", "kind", "model")},
+                                 {"task": None, "kind": "worker", "model": model})
+        self.log.write_text("not JSON")
+        self.assertIsNone(runner.reported_model(self.log))
+        self.assertEqual(budget_rules.launched_model("codex", None), "unknown")
+
     def test_missing_usage_is_not_rolling_cap_exhaustion(self):
         with patch.object(runner, "usage_windows", return_value=None), \
                 patch.object(runner, "_helper") as model_call:

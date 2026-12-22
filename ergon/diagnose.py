@@ -624,10 +624,11 @@ def _run(t, row, args, log, info):
     info["where"] = "worktree" if wt else "main checkout"
     text = prompt(t, row, base, branch, where, wt, pubs, secrets.token_hex(8))
     before = tree_state(wt, pubs, branch)
-    result = _runner.agent("diagnose", text, where, args.timeout * 60, log,
-                           agents={AGENT: agent()}, name=AGENT, permission="dontAsk",
-                           allow=ALLOW, deny=DENY, settings=_worker.worker_settings(read_only=True),
-                           budget=_budget.call_budget(args), route=_runner.resolve("hard"))
+    with _budget.tag("diagnose", t):
+        result = _runner.agent("diagnose", text, where, args.timeout * 60, log,
+                               agents={AGENT: agent()}, name=AGENT, permission="dontAsk",
+                               allow=ALLOW, deny=DENY, settings=_worker.worker_settings(read_only=True),
+                               budget=_budget.call_budget(args), route=_runner.resolve("hard"))
     info.update(offline=result.offline, limited=result.limited)
     if result.killed or result.invalid:
         return result.failure

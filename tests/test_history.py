@@ -45,7 +45,7 @@ class TestHistory(DispatchProject):
                         "landed"]])
         self.assertEqual(events(self.root, "T-004"), ["created"])  # the human task T-002 asked for
         # the epic verifies again when it merges main in first (T-196), so both orders are fine
-        # window_call rows belong to a provider call, not to the epic (T-757)
+        # an epic's own window_call rows hold its calls' window readings, not its steps (T-757, T-820)
         self.assertIn([r["event"] for r in rows if r["task"] is None and r["event"] != "window_call"],
                       [["created", "approved", "epic_finished"],
                        ["created", "approved", "verify", "epic_finished"]])
@@ -53,7 +53,9 @@ class TestHistory(DispatchProject):
         one = lambda tid, ev: next(r for r in rows if r["task"] == tid and r["event"] == ev)
         for r in rows:
             self.assertRegex(r["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$")
-        self.assertEqual([r["epic"] for r in rows if r["task"] == "T-001"], ["E-001"] * 7)
+        # a task's window_call rows name its epic too (T-820)
+        self.assertEqual([r["epic"] for r in rows if r["task"] == "T-001" and r["event"] != "window_call"], ["E-001"] * 7)
+        self.assertEqual({r["epic"] for r in rows if r["task"] == "T-001"}, {"E-001"})
         self.assertEqual({r["epic"] for r in rows if r["task"] in ("T-002", "T-003")}, {None})
         self.assertEqual(one("T-003", "created")["source"], "TODO.md:3")
         self.assertEqual(one("T-001", "approved")["by"], "Tester")
@@ -135,7 +137,7 @@ class TestHistory(DispatchProject):
         self.assertIn("6/6 done", out)
         for n in range(1, 7):
             own = [r["event"] for r in history(self.root) if r["task"] == f"T-00{n}"
-                   and r["event"] != "merged_base" and not r.get("merged")]
+                   and r["event"] not in ("merged_base", "window_call") and not r.get("merged")]
             self.assertEqual(own, ["created", "dispatched", "worker_end", "verify", "landed"], out)
         self.assertEqual(sum(r["event"] == "created" and r.get("by") == "found" for r in history(self.root)), 18)
 

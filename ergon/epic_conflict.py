@@ -152,7 +152,8 @@ def resolve_epic(e, args, info=None):
     start = time.monotonic()
     tt = dict(e, tier=EPIC_AGENT_TIER)
     try:
-        verdict, why, finfo = _worker._run_worker(tt, wt, args, _worker.worker_agents(), _worker.worker_settings(), prompt, logs=resolve_dir())
+        verdict, why, finfo = _worker._run_worker(tt, wt, args, _worker.worker_agents(), _worker.worker_settings(), prompt,
+                                                  logs=resolve_dir(), kind="resolve")
     except KeyboardInterrupt:  # `finish --resolve` in a terminal (dispatch's own SIGINT handler never raises this)
         _runner.kill_workers()  # the resolver runs in its own session, so the Ctrl-C didn't reach it
         raise SystemExit(f"{eid} not merged: interrupted. {put_back(wt, branch, old)}")
@@ -255,7 +256,7 @@ def gate_epic(e, args, info=None, agent=False):
         start = time.monotonic()
         try:
             verdict, why, finfo = _worker._run_worker(tt, wt, args, _worker.worker_agents(), _worker.worker_settings(), prompt,
-                                                      logs=resolve_dir())
+                                                      logs=resolve_dir(), kind="fix")
         except KeyboardInterrupt:
             _runner.kill_workers()
             raise SystemExit(f"{eid} not merged: interrupted. {put_back(wt, branch, old)}")

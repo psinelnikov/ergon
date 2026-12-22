@@ -2879,9 +2879,9 @@ class TestEpicConflict(DispatchProject):
         return [c for c in rows if "work on E-001" in c["prompt"]]
 
     def epic_rows(self):
-        """The epic's own rows since it was approved (no task's)."""
+        """The epic's own rows since it was approved (no task's), without its calls' window readings."""
         return [r for r in history(self.root) if r["epic"] == "E-001" and r["task"] is None
-                and r["event"] not in ("created", "approved", "status")]
+                and r["event"] not in ("created", "approved", "status", "window_call")]
 
     def test_finish_resolve_refuses_a_cap_for_the_configured_codex_worker(self):
         cfg = self.root / ".ergon.toml"
@@ -4279,7 +4279,7 @@ class TestAsking(DispatchProject):
         self.assertEqual(events(self.root, "T-001"),
                          ["created", "dispatched", "worker_end", "question", "answered", "dispatched", "resumed",
                           "worker_end", "landed"])
-        rows = [r for r in history(self.root) if r["task"] == "T-001"]
+        rows = [r for r in history(self.root) if r["task"] == "T-001" and r["event"] != "window_call"]
         self.assertEqual(rows[2]["verdict"], "asking")
         self.assertTrue(rows[5]["answered"])
         self.assertEqual((rows[6]["session"], rows[6]["after"]), ("s-1", "answer"))

@@ -123,11 +123,27 @@ commits are).
   was fixing), `found`, `evidence` and `decided` (the run's FOUND, EVIDENCE and DECIDED lines so
   far, carried to the restart), `escalated` (why the lower tier blocked, after an escalation)
 - **`window_call`**: two rows for each provider call that the percentage cap holds. The first row is
-  written at launch and holds the points left. The second is written when the call ends. Both have
-  `task` and `epic` null. Fields: `call` (one id for both rows), `provider`, `before` (each window's
-  `used` and `reset`), `points` (per window: held at launch, used at the end). The first row also
-  has `pid` and `deadline`. The second has `ended` and `after`. A missing or reset window counts as
-  100 points. The exception is a call that starts an idle window: it pays what it used. A restarted dispatch reads these rows to keep the rolling cap.
+  written at launch and holds the points left. The second is written when the call ends. `task` and
+  `epic` name what the call was for. A call for several tasks, such as a prep batch, names neither.
+  Rows from before T-820 name neither too. Fields: `call` (one id for both rows), `provider`, `kind`,
+  `model`, `started`, `before` (each window's `used` and `reset`), `points` (per window: held at
+  launch, used at the end). The first row also has `pid` and `deadline`. The second has `ended`,
+  `after` and `unmeasured`. A restarted dispatch reads these rows to keep the rolling cap.
+  - `kind`: `worker`, `fix` (a fix, verify or conflict round), `review`, `diagnose`, `breakdown`,
+    `resolve` (an epic's resolver), `prep` or `learn`. A call that nothing tags has its runner's
+    kind: `worker`, `reviewer`, `breakdown`, `diagnose`, `reader` or `helper`.
+  - `model`: the model that the call launched with. A Claude alias reads as its model ID, such as
+    `claude-opus-5-5` for `opus`. When the launch names no model, the model the CLI reports. Else
+    `unknown`. A Claude call's subagents never add a model: all its points go to this one.
+  - `started` and `ended`: epoch seconds of the before-reading and of the end. Calls that overlap
+    count the same usage more than once. That happens only with `budget_cap = "off"` (T-789).
+  - `unmeasured`: the windows that reset during the call or have no second reading. Each counts as
+    100 points for the cap. That is a worst case, not usage. The exception is a call that starts an
+    idle window: it pays what it used.
+  - `budget.usage()` sums the second rows by task or epic, provider and model, and `ergon show`
+    prints the sums. An unmeasured window adds no points. Overlapping calls count as `shared`. A
+    reading covers the whole plan, so other use of the plan during the call is in its points. A
+    Claude point and a Codex point are different amounts, so the sums of two providers never add up.
 - **`offline`**: when an API outage stopped a worker, fix or conflict round, or reviewer: dispatch
   couldn't reach the API (or held the step back during the outage pause). The task goes back to
   `ready` with no fault, no human task and no round used; its worktree, branch and `approved:`

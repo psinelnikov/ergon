@@ -515,18 +515,19 @@ def call_log(folder, tid, suffix, route):
 
 
 def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, logs=None, *, fresh_prompt=None,
-                route=None, on_launch=None):
+                route=None, on_launch=None, kind=None):
     # A fix round's log is <ID>-<time>-fix<N>.json: `stats` counts its cost, not another run.
     suffix = f"-fix{rnd}" if rnd and rnd > 1 else ("-" + t["tier"] if t.get("escalated") else "")
     logs = logs or _config.RUNS  # an epic's resolver logs apart (resolve_dir()), as breakdowns do
     logs.mkdir(parents=True, exist_ok=True)
     route = route or worker_route(t["tier"], agents)
     log = call_log(logs, t["id"], suffix, route)
-    result = _runner.agent("worker", prompt, wt, args.timeout * 60, log, agents=agents, name=f"task-{t['tier']}",
-                           permission=args.permission_mode, settings=settings, resume=resume,
-                           budget=_budget.call_budget(args),
-                           route=route, fresh_prompt=fresh_prompt,
-                           on_launch=on_launch)
+    with _budget.tag(kind or ("fix" if rnd and rnd > 1 else "worker"), t):
+        result = _runner.agent("worker", prompt, wt, args.timeout * 60, log, agents=agents, name=f"task-{t['tier']}",
+                               permission=args.permission_mode, settings=settings, resume=resume,
+                               budget=_budget.call_budget(args),
+                               route=route, fresh_prompt=fresh_prompt,
+                               on_launch=on_launch)
     info = {"log": log.relative_to(_config.HOME), **_runner.route_fields(route), **_runner.effort_fields(route),
             **(result.metadata or {})}
     if result.fresh_because:
