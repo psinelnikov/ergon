@@ -1877,12 +1877,107 @@ def epic_of(t, epics):
 
 def deps_done(t, tasks):
     """Is every task t depends on done? With [signing] (T-229), a done one whose acceptance or
-    close doesn't verify (written by hand) isn't."""
+    close doesn't verify (written by hand) isn't. In shared mode (T-887), a done one whose landed
+    code this clone lacks isn't either (code_holds)."""
     deps = [tasks.get(d, {}) for d in t.get("depends") or []]
     if not all(d.get("status") == "done" for d in deps):
         return False
     apr = _gitops.approvals() if _config.SIGNING and any(needs_accept(d) for d in deps) else None
-    return not (apr and any(apr.decision_problem(d) for d in deps))
+    if apr and any(apr.decision_problem(d) for d in deps):
+        return False
+    return not code_holds(t, tasks)
+
+
+# ---------- where a dependency's code landed (T-887) ----------
+# In shared mode a task's status travels with the state branch at once. Its code moves only when
+# a human pulls it. So land() writes `landed: <commit> <branch>` on the task file (record_landing),
+# and the record travels with the state branch. In shared mode a done dependency with a record
+# counts only once its code is on a local branch here (code_holds).
+# Invariants:
+# - A clone never launches a task whose recorded dependency code it lacks. deps_done is False
+#   while code_holds names a dependency. Next, the board, dispatch and its --dry-run, serve and
+#   the release of blocked tasks all read deps_done.
+# - A dependency with no record is judged by its status alone, as before. That covers human and
+#   report_only tasks, tasks closed by hand and tasks that landed before T-887.
+# - The record is outside the brief digest (_digest_fields lists what the digest covers), so
+#   writing it never un-approves a task. Only land() writes it; `set` and the guard refuse it.
+# - Local mode reads no record, so it launches what it did before.
+# - Only this repo's commit is recorded and checked. A companion repo's trunk is not.
+LANDED_KEY = "landed"
+LANDED = re.compile(r"([0-9a-f]{40}(?:[0-9a-f]{24})?) (\S+)")  # `<commit> <branch>`: a full sha-1 or sha-256
+_CODE_SEEN = {}  # (dependency id, commit, branch tip) -> code there?: a tip that didn't move gives the same answer
+
+
+def record_landing(tid, commit, branch):
+    """Write `landed: <commit> <branch>` on tid's task file. Caller holds the state lock."""
+    t = load(_config.ITEMS)[tid]
+    t[LANDED_KEY] = f"{commit} {branch}"
+    dump(t, TASK_KEYS)
+
+
+def code_holds(t, tasks):
+    """Shared mode: [(dependency id, why)] for each done dependency of t whose landed code this
+    clone lacks. Two local branches count: t's base, and the branch the dependency landed on. A
+    record that can't be read holds t too. Always empty in local mode."""
+    if not _config.SHARED:
+        return []
+    out, base = [], None
+    for did in t.get("depends") or []:
+        d = tasks.get(did) or {}
+        rec = " ".join(str(d.get(LANDED_KEY) or "").split())
+        if d.get("status") != "done" or not rec:
+            continue
+        m = LANDED.fullmatch(rec)
+        if not m:
+            out.append((did, f"{did}'s landing record `{LANDED_KEY}: {rec}` can't be read. A human fixes it "
+                             f"to `<commit> <branch>`, or removes the line to judge {did} by its status"))
+            continue
+        commit, branch = m.groups()
+        if _code_on(did, commit, branch):
+            continue
+        base = base or _base_here(t)
+        if base != branch and _code_on(did, commit, base):
+            continue
+        where = branch if base == branch else f"{branch} or {base}"
+        out.append((did, f"waits for {did}'s code, which landed on {branch} as {commit[:12]} and isn't on "
+                         f"this clone's {where}: pull {branch}"))
+    return out
+
+
+def code_hold(t, tasks):
+    """Why t waits only for its dependencies' code, or "" when it waits for no code, or for a
+    dependency that isn't done as well."""
+    if any((tasks.get(d) or {}).get("status") != "done" for d in t.get("depends") or []):
+        return ""
+    return "; ".join(why for _, why in code_holds(t, tasks))
+
+
+def _base_here(t):
+    """t's base branch as dispatch would cut it: its epic's branch if this clone has one, else the
+    trunk. Dispatch cuts a missing epic branch from the trunk."""
+    e = load(_config.EPICS).get(t.get("epic")) if t.get("epic") else None
+    b = _gitops.epic_branch(e) if e else _config.MAIN
+    return b if _gitops.branch_exists(b) else _config.MAIN
+
+
+def _code_on(did, commit, branch):
+    """Is did's code, landed as commit, on the local branch? Yes when the branch holds the commit,
+    or holds a commit that cites did, since a rebase or a squash makes a new commit. The state
+    branch cites task IDs too, so a commit on it never counts. A git error counts as no."""
+    tip = _gitops.tip(f"refs/heads/{branch}")
+    if not tip:
+        return False
+    key = (did, commit, tip)
+    if key not in _CODE_SEEN:
+        state = [r for r in (f"refs/heads/{_shared.branch()}", _shared.remote_ref()) if _gitops.tip(r)]
+        cites = f"(^|[^A-Za-z0-9_]){did}($|[^A-Za-z0-9_])"  # the ID alone, as TRACKER_ID's \b reads it
+        try:
+            _CODE_SEEN[key] = _gitops.is_ancestor(commit, tip) or bool(
+                _config.TRACKER_ID.fullmatch(did)  # a task ID has no ERE special character in it
+                and _gitops.git("log", "-n1", "--format=%H", "-E", f"--grep={cites}", tip, "--not", *state))
+        except _gitops.GitError:
+            return False
+    return _CODE_SEEN[key]
 
 
 def order_text(t):
@@ -1902,8 +1997,8 @@ def line(t, tasks):
     if who := held_elsewhere(t) or _claims.parked_elsewhere(t):
         flags.append(f"held on {who}")
     if t["status"] == "ready" and not deps_done(t, tasks):
-        flags.append("waits on " + ",".join(d for d in t["depends"]
-                                             if tasks.get(d, {}).get("status") != "done"))
+        left = [d for d in t["depends"] if tasks.get(d, {}).get("status") != "done"]
+        flags.append("waits on " + ",".join(left or [f"{d}'s code" for d, _ in code_holds(t, tasks)]))
     from . import priority as _pri
     n = _pri.unblocks(t, tasks)
     flags.append(f"p={_pri.score(t, tasks):.1f}")

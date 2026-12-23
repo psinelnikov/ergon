@@ -401,6 +401,7 @@ def run_dispatch(args):
     bheld = {}  # shared mode: epic id -> the other dispatcher's breakdown claim last reported
     dheld = {}  # task id -> the other dispatcher's diagnosis claim last reported (T-373; local mode too, T-377)
     pheld = {}  # shared mode: task id -> the other clone a parked task is held on, last reported (T-526)
+    cheld = {}  # shared mode: task id -> why it waits for a dependency's code, last reported (T-887)
     learns, learn_asked = [], set()  # this run's learn runs (their info), and the incidents they sent
     diags, diag_asked = [], set()  # this run's diagnoses (their info), and the blocks (diag_key) sent to one
     preps, prep_asked = [], set()  # this run's prep runs (their info), and the (step, id, brief digest) they saw stale
@@ -608,10 +609,19 @@ def run_dispatch(args):
         now = time.time()
         for t in sorted(tasks.values(), key=lambda t: _priority.sort_key(t, tasks)):
             lim = _tasks.limited(t)  # blocked by the usage limit: back in once it has reset
-            if (t["id"] in tried or (t["status"] != "ready" and not lim) or not _tasks.deps_done(t, tasks)
+            if (t["id"] in tried or (t["status"] != "ready" and not lim)
                     or (ids and t["id"] not in ids) or (args.tier and t["tier"] != args.tier)
                     or (args.epic and t.get("epic") != args.epic)):
                 continue
+            if not _tasks.deps_done(t, tasks):
+                # T-887: shared mode, every dependency done but this clone lacks one's landed code.
+                # A human pulls it; dispatch never fetches or merges code itself.
+                why = _tasks.code_hold(t, tasks)
+                if why and cheld.get(t["id"]) != why:  # once per hold, not per scan
+                    print(f"  held     {t['id']}  {why}", flush=True)
+                cheld[t["id"]] = why
+                continue
+            cheld.pop(t["id"], None)
             who = _claims.parked_elsewhere(t)
             if who:  # T-526: parked or asked on another clone, which keeps what its resume needs
                 why = _claims.held_text(t, who)

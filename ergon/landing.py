@@ -10,6 +10,7 @@ from . import fix_rounds as _fix_rounds
 from . import gitops as _gitops
 from . import history as _history
 from . import nested as _nested
+from . import tasks as _tasks
 from . import weakening as _weakening
 from . import worker as _worker
 
@@ -268,14 +269,22 @@ def land(t, base, wt, branch, pubs=(), accepted=None):
             return "blocked", (f"the gitlink {c['rel']} on {branch} ({(link or 'none')[:12]}) isn't on {c['name']}'s "
                                f"{c['trunk']} after its merge, so {branch} wasn't merged into {base}. {kept}. "
                                f"Already landed: {', '.join(landed)}")
+    before = _gitops.tip(base)
     try:
         _gitops.merge_into(base, branch, f"Merge {t['id']}: {t['title']}"
                    + (f"\n\nAccepted by {accepted}" if accepted else ""), no_ff=bool(accepted))
     except _gitops.GitError as err:
         return "blocked", (f"{err}. {kept}: merge by hand"
                            + (f". Already landed: {', '.join(landed)}" if landed else ""))
-    _history.record("landed", t, base=base, branch=branch, commit=_gitops.tip(base),
+    commit = _gitops.tip(base)
+    _history.record("landed", t, base=base, branch=branch, commit=commit,
                     accepted_by=accepted, companions=tips)
+    # T-887: the landing record goes on the task file, and in shared mode with the state branch.
+    # Another clone's dispatch reads it and holds t's dependants until that clone has the code.
+    # A merge that moved nothing brought no code, so it records none. A report_only task that
+    # committed nothing is one: its dependants go by its status.
+    if commit and commit != before:
+        _tasks.record_landing(t["id"], commit, base)
     # A companion worktree sits inside the task's own, and removing that would take it along
     # and leave the companion a stale entry: remove those first.
     left = ""

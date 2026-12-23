@@ -103,6 +103,9 @@ def setf(args):
                              "won't write it: dispatch classifies it when it files a follow-up")
         if is_task and key in ("asking", "answered"):
             raise SystemExit(f"`{key}:` is written by dispatch and a human's `ergon answer` only")
+        if is_task and key == _tasks.LANDED_KEY:  # T-887: another clone holds its dependants on this record
+            raise SystemExit(f"`{key}:` records where a task's code landed, and only ergon's landing writes it "
+                             "(dispatch or `accept`)")
         if is_task and key == "limited":
             raise SystemExit("`limited:` is written by dispatch only: it parks a task the usage limit stopped and "
                              "resumes it after the reset")
@@ -812,7 +815,8 @@ def commands_wait(t, tasks):
     """What t waits for before its commands may run, or ""."""
     if t["status"] != "blocked" and _tasks.deps_done(t, tasks):
         return ""
-    left = [d for d in t.get("depends") or [] if tasks.get(d, {}).get("status") != "done"]
+    left = ([d for d in t.get("depends") or [] if tasks.get(d, {}).get("status") != "done"]
+            or [f"{d}'s code" for d, _ in _tasks.code_holds(t, tasks)])
     return f"waits for {', '.join(left) or 'its dependencies'}"
 
 
@@ -5658,6 +5662,10 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
     if fb.get("limited", "") != fa.get("limited", ""):
         return ("`limited:` is written by dispatch only: it parks a task the usage limit stopped and resumes it "
                 "after the reset")
+    # T-887: in shared mode another clone holds the task's dependants until it has this code
+    if fb.get(_tasks.LANDED_KEY, "") != fa.get(_tasks.LANDED_KEY, ""):
+        return (f"`{_tasks.LANDED_KEY}:` records where a task's code landed, and only ergon's landing writes it "
+                "(dispatch or `accept`)")
     if fb.get("accept", "").lower() in _tasks.YES and fa.get("accept", "").lower() not in _tasks.YES:
         return "only a human takes `accept:` off a task (it holds the task's landing for their review)"
     return None

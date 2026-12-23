@@ -133,6 +133,18 @@ Why "remote wins" and not something smarter: the remote side is what the team ha
 - **Held for review on someone else's machine.** `task/<ID>` branches stay local, so only the clone that ran dispatch can `accept`. `check`'s "in review but branch is gone" error should apply only in that clone. Dispatch records which clone holds the branch (for example `held: <user>@<host>` in the Note it already writes), and other clones show "held on dana@laptop". Pushing task branches so anyone can accept would be a separate decision. It would push code, so it is out of scope here.
 - Epic branches are code branches and still shared through the team's normal git flow. `set`'s "status changes only from the epic's branch" check only sees local branches. A teammate without that branch isn't stopped. That stays a speed bump, and it is noted in the docs.
 
+### A dependency's code (T-887)
+
+A task's status travels on the state branch at once, but its code moves only when a human pulls it. A trial with two clones showed the gap. Clone A landed T-001 on its own `main` and pushed only the state branch. Clone B synced, launched T-002, which depends on T-001, from a `main` without T-001, and landed it. Nothing warned.
+
+- **The landing record.** When dispatch or `accept` lands a task, `land()` writes `landed: <commit> <branch>` on the task file. The commit is the branch's tip after the merge. The field travels with the state branch and merges three-way like any other field. It is outside the brief digest, so writing it never un-approves the task. Only ergon's landing writes it: `set` refuses it, and the guard refuses an agent's edit of it.
+- **The hold.** In shared mode a done dependency with a record counts only once its code is in this clone. Two local branches count: the dependent task's base and the branch the dependency landed on. The code is there when the branch contains the recorded commit. It is also there when a commit on the branch cites the dependency's ID, because a rebase or a squash makes a new commit. Commits on the state branch never count, though they cite task IDs too.
+- **A human pulls the code.** Dispatch never fetches or merges code. It checks the hold on each scan, and prints `held  T-002  waits for T-001's code, which landed on main as …: pull main` once per hold. A fetch alone does not lift the hold, since the code must be on a local branch. After a human pulls it, the next scan launches the task.
+- **Every reader agrees.** The check is in `deps_done`, so `next`, `board`, `dispatch --dry-run`, `ergon serve` and the release of blocked tasks all see the same hold. `board` marks the task `waits on T-001's code`.
+- **No record, no hold.** A dependency with no record is judged by its status, as before. That covers human tasks, `report_only` tasks, tasks closed by hand and tasks that landed before T-887. A record that can't be read holds the task until a human fixes it or removes the line.
+- **Companion repos are not checked.** Only this repo's commit is recorded. A task that also landed in a companion repo records no companion commit, so a human pulls the companion's trunk as before.
+- **Local mode** writes the record but never reads it, so it launches what it launched before.
+
 ### Trusting approval stamps
 
 Today `approved: <git user.name> <date>` is free text. On one machine the trust boundary is "my machine, my agents", and the CLI, guard, lint and commit hook are speed bumps inside it. Once shared, a stamp on my machine may have been written on yours. `user.name` is self-asserted, and push access doesn't tell a human from an agent, because agents run with the human's credentials.
@@ -242,9 +254,9 @@ tiers = ["opus"]                 # and/or touches = [...]; both given means both
 | `new`, `import`, `set`, `tidy` | commit locally; IDs over local ∪ remote |
 | `approve`, `review -i` | sync, refuse unpublished, sign, check the two-person rule, sync |
 | `accept`, `reject`, `close` | sync, sign, sync |
-| `next`, `board`, `show` | read local state; `next` hides tasks whose approval doesn't verify; `board` shows the time of the last sync |
+| `next`, `board`, `show` | read local state; `next` hides tasks whose approval doesn't verify; `board` shows the time of the last sync; `next` leaves out a task whose dependency's landed code this clone lacks, and `board` marks it |
 | `check`, Stop hook | also: approvals verify, no unresolved renumbering, review-branch check only in the holding clone |
-| `dispatch` | claims via push; `--watch` syncs per scan; refuses inside agent shells |
+| `dispatch` | claims via push; `--watch` syncs per scan; refuses inside agent shells; holds a task until this clone has its dependencies' landed code |
 | commit-msg hook | unchanged rule, except a stamped `proposed` task is unapproved |
 | guard | refuses `ergon sync`, git writes in the state worktree, and git commands that repoint the `[shared]` remote or the remote the trunk tracks (`git remote set-url`, `remote.<name>.url`, `url.<base>.insteadOf`, also by `-c`, `--config-env` or `GIT_CONFIG_*`), or change `branch.<trunk>.remote` / `merge` (`git branch -u`, `git push -u`, `git config`, `-c` / `GIT_CONFIG_*`), from agents. A speed bump: the approvers file is read from the trunk fetched from that remote, and a write straight into `.git/config` still gets past it |
 

@@ -726,9 +726,8 @@ class TestIdAllocation(Shared):
         self.assertIn("epic: E-002", self.task(self.b, "T-002").read_text())
 
 
-class TestDispatchClaims(Shared):
-    """Dispatch claims a task by pushing ready -> doing before its worker launches (T-019). Two
-    clones, the fake `claude` on PATH, and each clone a different person (`held:` names them)."""
+class Dispatching(Shared):
+    """Two clones, the fake `claude` on PATH, and each clone a different person (`held:` names them)."""
 
     def setUp(self):
         super().setUp()
@@ -752,6 +751,10 @@ class TestDispatchClaims(Shared):
 
     def status(self, where, tid):
         return re.search(r"^status: (\S+)", self.task(where, tid).read_text(), re.M).group(1)
+
+
+class TestDispatchClaims(Dispatching):
+    """Dispatch claims a task by pushing ready -> doing before its worker launches (T-019)."""
 
     def ready_in_both(self):
         self.start()
@@ -1287,6 +1290,109 @@ Add a `widgets` table to db/schema.sql:1.
 END TASK
 RESULT: done
 """
+
+
+class TestDependencyCode(Dispatching):
+    """T-887: a task's status travels with the state branch at once, but its code doesn't. The trial: A lands
+    T-001 on its own main and pushes only the state branch; B must not launch T-002, which depends on T-001,
+    until B's own main has T-001's code. B's origin is A, so `git fetch origin` brings A's code."""
+
+    def landed_on_a(self):
+        """A files T-001 and T-002 (depends on T-001), approves and publishes both, then lands T-001 alone on its
+        main. B syncs: T-001 is done there, with A's landing record, and B's main lacks its code."""
+        self.ergon(self.a, "new", "task", "One", "--tier", "haiku")
+        self.ergon(self.a, "new", "task", "Two", "--tier", "haiku")
+        self.ergon(self.a, "set", "T-002", "depends=T-001")
+        self.ergon(self.a, "sync", "--init", inp="y\n")
+        self.ergon(self.b, "sync", "--join")
+        self.ergon(self.a, "approve", "T-001", "T-002", inp="y\ny\n", env=self.env_a)
+        r = self.ergon(self.a, "dispatch", "--ids", "T-001", env=self.env_a)
+        self.assertIn("done     T-001", r.stdout)
+        self.ergon(self.b, "sync", env=self.env_b)
+        self.assertEqual(self.status(self.b, "T-001"), "done")
+        self.assertEqual(self.status(self.b, "T-002"), "ready")
+        tip = sh("git", "rev-parse", "main", cwd=self.a).stdout.strip()
+        for where in (self.a, self.b):  # written as it landed, and travelled with the state branch
+            self.assertIn(f"\nlanded: {tip} main\n", self.task(where, "T-001").read_text())
+        self.assertFalse((self.b / "T-001.txt").exists())
+        return tip
+
+    def test_a_dependant_waits_for_its_dependencys_code_and_launches_once_it_is_merged(self):
+        tip = self.landed_on_a()
+        # the record is outside the brief digest: T-001's signed approval still verifies in B
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from ergon import config, gitops, tasks; "
+                "config.configure(sys.argv[2]); a = gitops.approvals(); "
+                "print(a.approval_problem(tasks.load(config.ITEMS)['T-001']))")
+        r = sh(sys.executable, "-c", code, str(ERGON.parent), str(self.b), cwd=self.b, env=self.env_b)
+        self.assertEqual(r.stdout.strip(), "None")
+        # fetched but not merged: B's own main still lacks the code, so T-002 is held
+        sh("git", "fetch", "-q", "origin", cwd=self.b)
+        self.assertEqual(sh("git", "rev-parse", "origin/main", cwd=self.b).stdout.strip(), tip)
+        self.assertIn("nothing approved and unblocked", self.ergon(self.b, "next", env=self.env_b).stdout)
+        board = self.ergon(self.b, "board", env=self.env_b).stdout
+        self.assertRegex(board, r"T-002 .*waits on T-001's code")
+        held = f"held     T-002  waits for T-001's code, which landed on main as {tip[:12]}"
+        r = self.ergon(self.b, "dispatch", "--dry-run", env=self.env_b)
+        self.assertIn(held, r.stdout)
+        self.assertIn(": pull main", r.stdout)
+        self.assertNotIn("would run  T-002", r.stdout)
+        p = subprocess.Popen([sys.executable, str(ERGON), "dispatch", "--watch", "--budget-total", "5%",
+                              "--interval", "0.3", "--max", "1"], cwd=self.b, env=self.env_b,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            scans, end = set(), time.time() + 30
+            while len(scans) < 3 and time.time() < end and p.poll() is None:
+                rec = dispatch_json(self.b)
+                if rec and rec.get("last_scan"):
+                    scans.add(rec["last_scan"])
+                time.sleep(0.05)
+            self.assertGreaterEqual(len(scans), 3)
+            self.assertIsNone(p.poll())
+            self.assertEqual(self.workers(), ["T-001"])  # A's only: B launched nothing
+            sh("git", "merge", "-q", "--no-ff", "--no-edit", "origin/main", cwd=self.b)  # a human pulls the code
+            out, err = p.communicate(timeout=60)  # --max 1: it stops once T-002 is through
+        finally:
+            if p.poll() is None:
+                p.kill()
+        self.assertEqual(p.returncode, 0, out + err)
+        self.assertEqual(out.count("held     T-002"), 1, out)  # once per hold, not on each scan
+        self.assertIn(held, out)
+        self.assertIn("doing    T-002", out)
+        self.assertEqual(self.workers(), ["T-001", "T-002"])
+
+    def test_a_squash_that_cites_the_dependency_brings_its_code(self):
+        self.landed_on_a()
+        sh("git", "fetch", "-q", "origin", cwd=self.b)
+        sh("git", "merge", "-q", "--squash", "origin/main", cwd=self.b)
+        sh("git", "commit", "-qm", "Squash in One (T-001)", cwd=self.b)
+        self.assertTrue((self.b / "T-001.txt").exists())
+        r = self.ergon(self.b, "dispatch", env=self.env_b)
+        self.assertNotIn("held     T-002", r.stdout)
+        self.assertIn("doing    T-002", r.stdout)
+        self.assertEqual(self.workers(), ["T-001", "T-002"])
+
+    def test_a_dependency_with_no_landing_record_is_judged_by_its_status(self):
+        self.ergon(self.a, "new", "task", "One", "--tier", "human")
+        self.ergon(self.a, "new", "task", "Two", "--tier", "haiku")
+        self.ergon(self.a, "set", "T-002", "depends=T-001")
+        self.ergon(self.a, "sync", "--init", inp="y\n")
+        self.ergon(self.b, "sync", "--join")
+        self.ergon(self.a, "approve", "T-001", "T-002", inp="y\ny\n", env=self.env_a)
+        self.ergon(self.a, "close", "T-001", "--as", "done", "--reason", "done by hand", inp="y\n", env=self.env_a)
+        self.ergon(self.b, "sync", env=self.env_b)
+        self.assertEqual(self.status(self.b, "T-001"), "done")
+        self.assertNotIn("landed:", self.task(self.b, "T-001").read_text())
+        self.assertRegex(self.ergon(self.b, "next", env=self.env_b).stdout, r"T-002 .*Two")
+        self.assertIn("would run  T-002", self.ergon(self.b, "dispatch", "--dry-run", env=self.env_b).stdout)
+        # and no agent writes a record: `set` and the guard refuse it
+        r = self.ergon(self.b, "set", "T-001", f"landed={'0' * 40} main", check=False, env=self.env_b)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("only ergon's landing writes it", r.stdout + r.stderr)
+        path = self.task(self.b, "T-001")
+        event = json.dumps({"tool_name": "Edit", "cwd": str(self.b), "tool_input": {
+            "file_path": str(path), "old_string": "\nstatus: done\n", "new_string": f"\nstatus: done\nlanded: {'0' * 40} main\n"}})
+        out = self.ergon(self.b, "hook", "guard", inp=event, env=self.env_b).stdout
+        self.assertIn("only ergon's landing writes it", json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
 
 
 class TestBreakdownClaims(Shared):

@@ -302,6 +302,7 @@ cod_why: one line       # optional, why that grade: written by `ergon grade`
 graded: 2026-11-17 3f9a0c1d2e4b   # optional, `ergon grade` stamp: day and brief-hash prefix; stale once the brief changes
 concepts: [approval.guard]   # optional, component ids from the concept map: written by `ergon tag`
 tagged: 2026-11-18 3f9a0c1d2e4b   # optional, `ergon tag` stamp: day and brief-hash prefix; stale once the brief changes
+landed: 9c1e5a2f0b7d4e3c8a6f1b2d3e4f5a6b7c8d9e0f main   # written by ergon's landing only: the commit and the branch it landed on; in shared mode its dependants wait for that code (shared.md)
 ---
 ## What
 ## Done when
