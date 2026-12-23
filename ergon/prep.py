@@ -114,6 +114,13 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
 
 def prep(args):
     """`ergon prep [--dry-run] [--budget PCT] [--budget-total PCT] [--model M]`."""
+    try:
+        _command(args)
+    except _runner.NoProvider as err:  # an unknown --model: one line that names each provider's reason
+        raise SystemExit(f"ergon prep: {err}")
+
+
+def _command(args):
     if not _config.PREP:
         print("ergon prep: off (prep = [] in .ergon.toml)")
         return

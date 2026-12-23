@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import ERGON, PrepProject, clean_env, sh, skill_docs, stamp, window_call  # noqa: E402
+from test_ergon import ERGON, PrepProject, clean_env, fake_lookups, sh, skill_docs, stamp, window_call  # noqa: E402
 
 
 class TestPrepFunctions(PrepProject):
@@ -373,6 +373,23 @@ class TestPrep(PrepProject):
             text = flat(raw)
             self.assertIn("ergon prep", text, doc)
             self.assertIn('prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram"]', text, doc)
+
+    def test_an_unknown_model_with_two_providers_is_one_line_naming_each_reason(self):
+        import argparse
+        from unittest.mock import patch
+        from ergon import config as _config
+        from ergon import prep as P
+        fake_lookups(self)
+        args = argparse.Namespace(dry_run=False, model="bogus", budget=1.0, budget_total=None)
+        with patch.object(_config, "PROVIDERS", ["claude", "codex"]), self.patched():
+            with self.assertRaises(SystemExit) as caught:
+                self.quiet(P.prep, args)
+        message = str(caught.exception.code)
+        self.assertEqual(self.calls, [])  # no call was made
+        self.assertNotIn("\n", message)
+        self.assertTrue(message.startswith("ergon prep: --model bogus: no listed provider lists this model"), message)
+        self.assertIn("claude: the Claude Code initialize lookup lists no bogus model", message)
+        self.assertIn("codex: the `codex debug models` lookup lists no bogus model", message)
 
 
 class TestStops(PrepProject):
