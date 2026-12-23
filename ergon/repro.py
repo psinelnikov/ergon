@@ -85,12 +85,13 @@ REPRO_TAIL = 600  # characters of the rerun's output quoted in Notes and prompts
 # A denial the sandbox caused: a refused write or read (sandbox-exec's EPERM, bwrap's read-only binds'
 # EROFS), a network the sandbox took away (no route, no name lookup: the reviewer's contract forbids
 # needing either, so a red that shows one proves nothing wherever it came from), the keychain's
-# refused lookup (sandbox-exec), or a credential path's or a unix socket's (1c) mode-000 stand-in
+# refused lookup (sandbox-exec), a failed name lookup from Node or npm (`getaddrinfo ENOTFOUND` and
+# `getaddrinfo EAI_AGAIN`: not the bare word, which a project's own test output can print), or a credential path's or a unix socket's (1c) mode-000 stand-in
 # (bwrap's EACCES; only bwrap's, since sandbox-exec's own refusals are all EPERM and a plain
 # "Permission denied" may be a real red).
 REPRO_DENIED = re.compile(r"Operation not permitted|Read-only file system|Network is unreachable|"
                           r"Could not resolve host|Temporary failure in name resolution|Name or service not known|"
-                          r"nodename nor servname provided|SecKeychain\w*: ")
+                          r"nodename nor servname provided|getaddrinfo (?:ENOTFOUND|EAI_AGAIN)|SecKeychain\w*: ")
 REPRO_DENIED_BY = {"bwrap": re.compile(r"Permission denied")}
 # sandbox-exec's profile: everything a plain run may do, but writes only under the two params, no
 # network but loopback (1a), no securityd (the keychain's service) and, appended by repro_sandbox, no
