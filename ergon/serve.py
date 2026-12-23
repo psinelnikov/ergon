@@ -227,7 +227,7 @@ def priority_table(ts, tasks, anchor=False):
 
 def last_review(trail):
     """' · review <verdict> (round N)' for a task's newest review row, or ''."""
-    r = next((r for r in reversed(trail) if r.get("event") == "review"), None)
+    r = next((r for r in reversed(trail) if _history.reviewer_row(r)), None)
     if not r:
         return ""
     v = str(r.get("verdict") or "")
@@ -237,7 +237,7 @@ def last_review(trail):
 
 def reviews_table(rows, tasks, limit=RECENT_REVIEWS):
     """The newest `review` journal rows, newest first: what the reviewer said about each round."""
-    revs = [r for r in rows if r.get("event") == "review"][-limit:][::-1]
+    revs = [r for r in rows if _history.reviewer_row(r)][-limit:][::-1]
     if not revs:
         tiers = ", ".join(_config.REVIEW)
         return ('<p class=muted>no review has run yet: dispatch reviews a task\'s branch when '
@@ -1221,8 +1221,8 @@ def task_page(tid, nonce):
     # totals, and the share of each provider's limits by model (T-821)
     owned, per = _limits.split(rows)[2], _limits.rates(rows)
     used = _limits.use(trail, per)
-    reviews = [r for r in trail if r.get("event") == "review"]
-    runs = [r for r in trail if r.get("event") == "worker_end"]
+    reviews = [r for r in trail if _history.reviewer_row(r)]  # human-command rows are not reviewer verdicts
+    runs =[r for r in trail if r.get("event") == "worker_end"]
     old = unjournaled(tid, trail, t.get("tier"))
     b.append(f"<h2>Usage</h2>{use_list(used)}")
     b.append(f"<h2>Runs</h2><p>{len(runs)} worker run(s), {len(reviews)} review(s), {esc(_limits.text(used))}"

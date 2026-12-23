@@ -1254,6 +1254,18 @@ class TestReview(ServeFixture):
 
 
 class TestServeUnits(unittest.TestCase):
+    def test_human_command_row_is_not_a_reviewer_verdict(self):
+        # T-872: a verification of a human task (kind human-command) is no reviewer verdict on any review view.
+        verify = dict(event="review", kind="human-command", verdict="pass", reviewer="hard", round=1, task="T-001")
+        self.assertEqual(S.last_review([verify]), "")
+        self.assertNotIn("last review", S.last_review([verify]))
+        self.assertIn("last review", S.last_review([verify, dict(verify, kind=None, verdict="fail")]))
+        from ergon import config as C
+        with mock.patch.object(C, "REVIEW", [], create=True):
+            table = S.reviews_table([verify], {"T-001": {"title": "Human task"}})
+        self.assertIn("no review has run yet", table)
+        self.assertNotIn("<td class=\"v-pass\">", table)
+
     def test_codex_run_card_usage(self):
         from ergon import config as C
         from test_runner import USAGE_FACTS, USAGE_SESSION, write_usage_rollout
