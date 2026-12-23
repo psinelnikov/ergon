@@ -1985,10 +1985,11 @@ def run_dispatch(args):
                   f"{_config.MAIN} ahead of queued tasks (the resolver, or the gates on its merge with a "
                   f"moved trunk, first if it can't land as cut)  {e['title']}")
         def routes(tier, reviewed):
-            worker = _runner.resolve(tier, model=agents[f"task-{tier}"]["model"])
+            # T-875: name the exact model, as a launch does; pinned() keeps the family when the lookup fails
+            worker = _runner.pinned(_runner.resolve(tier, model=agents[f"task-{tier}"]["model"]))
             text = f", worker {worker.cli} {worker.model}"
             if reviewed:
-                review = _runner.resolve(_review.reviewer_tier(tier))
+                review = _runner.pinned(_runner.resolve(_review.reviewer_tier(tier)))
                 text += f", reviewer {review.cli} {review.model}"
             return text
 

@@ -413,11 +413,12 @@ class TestDispatchModels(DispatchProject):
         stamp(self.task_file("T-001"))
         cfg.write_text(original)
         dry = self.ergon("dispatch", "--dry-run").stdout
-        self.assertIn("worker claude project, reviewer claude sonnet", dry)
+        # T-875: the exact model, as a launch names it; a name the lookup does not list stays as written
+        self.assertIn("worker claude project, reviewer claude claude-sonnet-5-5", dry)
         cfg.write_text(original + '\n[tiers.haiku]\nmodel = "first"\n[tiers.medium]\nmodel = "second"\n')
         dry = self.ergon("dispatch", "--dry-run", "--escalate").stdout
         self.assertIn("worker claude first, reviewer claude second", dry)
-        self.assertIn("worker claude second, reviewer claude opus", dry)
+        self.assertIn("worker claude second, reviewer claude claude-opus-5-5", dry)
         seen = Path(self.tmp.name) / "seen"
         self.ergon("dispatch", env=dict(self.env, FAKE_SEEN=str(seen)))
         self.assertEqual([json.loads(line)["model"] for line in seen.read_text().splitlines()], ["first", "second"])
