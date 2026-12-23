@@ -934,6 +934,7 @@ def push_rounds(say=print, dropped=None, quiet=False):
         for line in said:
             say(f"merged: {line}")
         if theirs and rev("HEAD") == theirs:
+            record_sync()
             if not quiet:
                 say(f"{branch()} is up to date with {remote()}")
             return renamed
@@ -943,12 +944,64 @@ def push_rounds(say=print, dropped=None, quiet=False):
             raise SystemExit(f"sync: {err}")
         if ok:
             git("update-ref", remote_ref(), "HEAD")  # a URL remote has no tracking ref: what we pushed is the remote now
+            record_sync()
             say(f"pushed {branch()} to {remote()}")
             return renamed
         say(f"push rejected: {remote()} {branch()} moved since the fetch; fetching and merging again "
             f"({n}/{PUSH_TRIES})")
     raise SystemExit(f"sync: the push was still rejected after {PUSH_TRIES} tries; your commits are kept "
                      f"locally, run `ergon sync` again.\n{out[:400]}")
+
+
+# ---------- what the board says about syncing (T-890) ----------
+# Invariants: this reads only local refs and files, never the network. The time of the last
+# successful sync is a file in this clone's git directory for the state worktree, not on the state
+# branch, because a fetch that brings nothing new leaves the remote ref's file time as it was.
+SYNC_FILE = "ergon-last-sync"
+UNPUBLISHED_SHOWN = 5
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbf21568"  # sha1 only; a sha256 repo has another
+
+
+def sync_file():
+    return Path(_config.STATE) / git("rev-parse", "--git-path", SYNC_FILE)
+
+
+def record_sync():
+    """Note that a sync just finished. A failure to write it must not fail the sync."""
+    try:
+        sync_file().write_text(f"{time.time():.0f}\n")
+    except (OSError, _gitops.GitError):
+        pass
+
+
+def unpublished_changes():
+    """{ID: what changed} here and not on the remote as last fetched: commits since the merge base
+    with the remote ref, then hand edits not committed yet."""
+    r = run("merge-base", "HEAD", remote_ref())
+    base = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else EMPTY_TREE
+    out = {k: what for k, (what, _) in changes(base, "HEAD").items()}
+    for line in git("status", "--porcelain", "--untracked-files=all", "--", "items", "epics", raw=True).splitlines():
+        path = line[3:].split(" -> ")[-1].strip('"')
+        key = item_id(path)
+        if key not in out and ID_IN_PATH.search(path):
+            out[key] = f"{key} " + ("new" if line.startswith("??") else "removed" if "D" in line[:2] else "edited")
+    return out
+
+
+def sync_lines():
+    """The board's two lines in shared mode: the last sync, and what isn't published. [] otherwise."""
+    if not _config.SHARED or not joined():
+        return []
+    try:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(sync_file().read_text())))
+        lines = [f"last sync: {when}"]
+    except (OSError, ValueError, _gitops.GitError):
+        lines = ["last sync: none on this clone yet"]
+    todo = list(unpublished_changes().values())
+    if todo:
+        more = f", and {len(todo) - UNPUBLISHED_SHOWN} more" if len(todo) > UNPUBLISHED_SHOWN else ""
+        lines.append(f"not published: {', '.join(todo[:UNPUBLISHED_SHOWN])}{more}; run ergon sync")
+    return lines
 
 
 def sync(args):

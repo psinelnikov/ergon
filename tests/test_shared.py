@@ -4,6 +4,7 @@ Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discove
 """
 import atexit
 import hashlib
+import html
 import json
 import os
 import re
@@ -611,6 +612,7 @@ class TestLocalOnly(unittest.TestCase):
         run("approve", "T-001", inp="y\n")
         run("reject", "T-002", "--reason", "x", inp="y\n")
         run("tidy")
+        self.assertNotIn("last sync", run("board").stdout)  # T-890
         run("set", "T-001", "status=doing")
         run("check")
         run("audit")
@@ -3099,3 +3101,85 @@ class TestFollowUpsDefaultShared(Shared):
         r = self.ergon(self.b, "check", check=False)
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("T-002: ready, but its approval doesn't verify", r.stdout)
+
+
+class TestBoardSyncFacts(Shared):  # T-890
+    def page(self, where):
+        code = ("import sys; sys.path.insert(0, %r); from ergon import config as C, serve as S; "
+                "C.configure(%r); print(S.board_page('n'))" % (str(ERGON.parent), str(where)))
+        return html.unescape(sh(sys.executable, "-c", code, cwd=where, env=self.env).stdout)
+
+    def both(self, where):
+        return self.ergon(where, "board").stdout, self.page(where)
+
+    def test_last_sync_time_follows_successful_syncs(self):
+        self.start()
+        self.ergon(self.b, "sync")
+        stamp_file = self.b / ".git" / "worktrees" / "tasks" / "ergon-last-sync"
+        self.assertTrue(stamp_file.exists())
+        self.assertRegex(self.ergon(self.b, "board").stdout, r"last sync: \d{4}-\d\d-\d\d \d\d:\d\d")
+        stamp_file.write_text("1000000000\n")  # a sync that brings nothing new still moves it
+        self.ergon(self.b, "sync")
+        self.assertGreater(int(stamp_file.read_text()), 1000000000)
+        stamp_file.write_text("1000000000\n")
+        gone = self.remote.with_name("state-gone.git")
+        self.remote.rename(gone)
+        self.ergon(self.b, "sync", check=False)  # fails: the time stays
+        self.assertEqual(stamp_file.read_text().strip(), "1000000000")
+
+    def test_never_synced_clone_says_so(self):
+        self.start()
+        (self.a / ".git" / "worktrees" / "tasks" / "ergon-last-sync").unlink(missing_ok=True)
+        self.assertIn("last sync: none on this clone yet", self.ergon(self.a, "board").stdout)
+
+    def test_unpublished_work_shows_until_sync(self):
+        self.start()
+        self.ergon(self.b, "sync")
+        self.ergon(self.b, "new", "task", "Two", "--tier", "sonnet")
+        f = self.task(self.b, "T-001")
+        f.write_text(f.read_text().replace("## What\n", "## What\nA hand edit.\n"))
+        for out in self.both(self.b):
+            self.assertIn("not published: ", out)
+            self.assertIn("T-002 new proposed", out)
+            self.assertIn("T-001 edited", out)
+            self.assertIn("run ergon sync", out)
+        self.ergon(self.b, "sync")
+        for out in self.both(self.b):
+            self.assertNotIn("not published", out)
+            self.assertIn("last sync: ", out)
+
+    def test_hand_edit_alone_shows(self):
+        self.start()
+        f = self.task(self.a, "T-001")
+        f.write_text(f.read_text().replace("## What\n", "## What\nA hand edit.\n"))
+        self.assertIn("not published: T-001 edited", self.ergon(self.a, "board").stdout)
+
+    def test_a_change_another_clone_published_is_not_unpublished_here(self):
+        self.start()
+        self.ergon(self.a, "set", "T-001", "title=Renamed")
+        self.ergon(self.a, "sync")
+        self.ergon(self.b, "new", "task", "Three", "--tier", "sonnet")  # B's own, still local
+        sh("git", "fetch", "-q", str(self.remote), "+ergon-state:refs/ergon/remote/ergon-state", cwd=self.b / "tasks")
+        for out in self.both(self.b):
+            line = re.search(r"not published: [^<\n]*", out).group(0)
+            self.assertIn("T-002 new proposed", line)
+            self.assertNotIn("T-001", line)
+
+    def test_long_list_is_cut(self):
+        self.start()
+        for n in range(7):
+            self.ergon(self.a, "new", "task", f"More {n}", "--tier", "sonnet")
+        out = self.ergon(self.a, "board").stdout
+        self.assertRegex(out, r"not published: .*, and 2 more; run ergon sync")
+
+    def test_boards_work_with_the_remote_gone(self):
+        self.start()
+        self.ergon(self.a, "sync")
+        self.ergon(self.a, "new", "task", "Two", "--tier", "sonnet")
+        shutil.rmtree(self.remote)
+        # the approval's own sync fails, so the decision stays local: it shows as not published
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        for out in self.both(self.a):
+            self.assertIn("T-002 new proposed", out)
+            self.assertIn("T-001 proposed->ready", out)
+            self.assertIn("last sync: ", out)
