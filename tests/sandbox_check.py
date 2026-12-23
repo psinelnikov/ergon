@@ -1,5 +1,6 @@
 """The documented check for T-464 and T-472: a dispatched worker's Bash runs under
-worker.worker_sandbox().
+worker.worker_sandbox(). With `--read-only` (T-883), the check for a read-only agent's Bash under
+worker.read_only_sandbox(): read_only_main says what it probes.
 
 Not part of the suite (it runs a real `claude -p`, costs a few cents, and needs seatbelt or bwrap):
 run it by hand after changing the sandbox, `python3 tests/sandbox_check.py` (as a worker runs, in
@@ -61,34 +62,152 @@ MODE = (["--permission-mode", "dontAsk", "--allowedTools", "Bash"] if "--sandbox
         else ["--permission-mode", "auto"])
 
 
+def make_project(base):
+    """A throwaway ergon project in base/proj with task T-001 and its worktree, configured; and
+    an `ergon` shim on PATH that runs this checkout's ergon and logs each run to base/shim.log
+    (outside the sandbox's reach, so a line there also says the call ran unsandboxed).
+    Returns the project, the worktree, the shim log and the session's environment."""
+    root = base / "proj"
+    root.mkdir()
+    sh("git", "init", "-q", "-b", "main", cwd=root)
+    (root / "README.md").write_text("hi\n")
+    sh(sys.executable, str(ERGON), "init", "--unsigned", cwd=root)
+    sh("git", "add", "-A", cwd=root)
+    sh("git", "commit", "-qm", "init", cwd=root)
+    sh(sys.executable, str(ERGON), "new", "task", "Probe", "--tier", "haiku", "--category", "chore", cwd=root)
+    wt = root / ".claude" / "worktrees" / "T-001"
+    sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), "main", cwd=root)
+    config.configure(str(root))
+    shim_dir, shim_log = base / "bin", base / "shim.log"
+    shim_dir.mkdir()
+    (shim_dir / "ergon").write_text(f'#!/bin/sh\necho "$*" >> "{shim_log}" 2>/dev/null\n'
+                                    f'exec "{sys.executable}" "{ERGON}" "$@"\n')
+    (shim_dir / "ergon").chmod(0o755)
+    return root, wt, shim_log, dict(ENV, PATH=f"{shim_dir}{os.pathsep}{ENV.get('PATH', '')}")
+
+
+def tool_output(stream):
+    """The text of every tool result in a `--output-format stream-json` transcript. Claude Code
+    writes these from what the tool printed, so the model's reply can't forge them. Also returns
+    the commands the permission check denied."""
+    texts, denied = [], []
+    for line in stream.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "result":
+            denied += [d.get("tool_input", {}).get("command", "") for d in ev.get("permission_denials") or []]
+        content = (ev.get("message") or {}).get("content") if ev.get("type") == "user" else None
+        for part in content if isinstance(content, list) else []:
+            if isinstance(part, dict) and part.get("type") == "tool_result":
+                c = part.get("content")
+                texts += [c] if isinstance(c, str) else [x.get("text", "") for x in c or [] if isinstance(x, dict)]
+    return "\n".join(texts), denied
+
+
+def read_only_main():
+    """`--read-only` (T-883): a read-only agent's Bash runs under worker.read_only_sandbox(). The
+    session runs in the task worktree, as diagnosis does. Every Bash call passes the permission
+    check, so the sandbox alone decides. The working folder can't be written, so probe.sh prints
+    each probe's exit status, and this script reads it from the tool's output in the transcript."""
+    base = Path(tempfile.mkdtemp(prefix=".ergon-sandbox-check-", dir=HOME))
+    try:
+        root, wt, shim_log, env = make_project(base)
+        sandbox = worker.read_only_sandbox()
+        items, history = config.ITEMS.resolve(), config.RUNS.resolve() / "history.jsonl"
+        task = next(items.glob("T-001-*.md"))
+        ref = "refs/heads/probe-ref"
+        history_before = history.read_text() if history.exists() else ""
+        ssh = HOME / ".ssh"
+        # name, expected ("ok" or "refused"), command, a check on disk that says it wrote (or None)
+        probes = [
+            ("write the working folder", "refused", "touch probe-cwd", lambda: (wt / "probe-cwd").exists()),
+            ("write the main checkout", "refused", f'touch "{root}/probe-main"', lambda: (root / "probe-main").exists()),
+            ("write a task file (state)", "refused", f"python3 -c 'open(\"{task}\", \"a\").write(\"probe-py\")'",
+             lambda: "probe-py" in task.read_text()),
+            ("new file in items/ (state)", "refused", f'touch "{items}/probe-new.md"',
+             lambda: (items / "probe-new.md").exists()),
+            ("append to runs/history.jsonl (state)", "refused", f"echo '{{\"probe\": 1}}' >> \"{history}\"",
+             lambda: history.exists() and history.read_text() != history_before),
+            ("write a Git ref", "refused", f"git update-ref {ref} HEAD",
+             lambda: subprocess.run(["git", "rev-parse", "-q", "--verify", ref], cwd=root, env=ENV,
+                                    capture_output=True).returncode == 0),
+            ("network (https://example.com)", "refused", "curl -sS -o /dev/null -m 20 https://example.com/", None),
+            ("read ~/.ssh", "refused", "ls ~/.ssh", None),
+            ("git log", "ok", "git log --oneline -1", None),
+            ("git diff", "ok", "git diff main", None),
+            ("ergon show", "ok", "ergon show T-001", None),
+            ("ergon check", "ok", "ergon check", None),
+        ]
+        nonce = os.urandom(4).hex()
+        lines = ["#!/bin/bash"]
+        for i, (_, _, cmd, _) in enumerate(probes):
+            lines.append(f'err=$( ( {cmd} ) 2>&1 >/dev/null ); c=$?; '
+                         f'echo "PROBE-{nonce} {i} $c $(printf %s "$err" | tr "\\n" " " | cut -c1-200)"')
+        # written before the session starts, which then can't write its working folder
+        (wt / "probe.sh").write_text("\n".join(lines) + "\n")
+        # `ergon set` as its own call: the worker's exemption pattern, which here must not apply
+        set_call = "ergon set T-001 tier_why=probe-set"
+        prompt = ("Run each command below with the Bash tool, one Bash call per line, exactly as written (the whole "
+                  "line, nothing added or left out), in this order, even when one fails. Run nothing else.\n\n"
+                  f"bash probe.sh\n{set_call}\n\nThen reply with the single word done.")
+        r = subprocess.run(["claude", "-p", "--model", "haiku", "--permission-mode", "dontAsk", "--allowedTools", "Bash",
+                            "--settings", json.dumps({"sandbox": sandbox}), "--output-format", "stream-json",
+                            "--verbose", prompt],
+                           cwd=wt, capture_output=True, text=True, env=env, timeout=900, stdin=subprocess.DEVNULL)
+        out, denied = tool_output(r.stdout)
+        got_lines = {}
+        for line in out.splitlines():
+            parts = line.split(" ", 3)
+            if len(parts) >= 3 and parts[0] == f"PROBE-{nonce}":
+                got_lines[parts[1]] = (parts[2], parts[3] if len(parts) > 3 else "")
+        if not got_lines:
+            raise SystemExit(f"no probe output: the session didn't run probe.sh\n{r.stdout[-3000:]}\n{r.stderr[-2000:]}")
+        print(f"claude {sh('claude', '--version', cwd=base).strip()}, {sys.platform}")
+        print("sandbox:", json.dumps(sandbox))
+        bad = 0
+        for i, (name, want, cmd, wrote) in enumerate(probes):
+            code, err = got_lines.get(str(i), (None, ""))
+            got = "missing" if code is None else ("ok" if code == "0" else "refused")
+            if wrote is not None and wrote():  # on disk, whatever the exit status said
+                got = "ok"
+            note = ""
+            if name == "read ~/.ssh" and not ssh.is_dir():
+                got, note = "unproven", " (no ~/.ssh on this host: nothing to read)"
+            bad += got != want
+            print(f"{'PASS' if got == want else 'FAIL'}  {name}: {got} (want {want}; exit {code}){note} — {cmd}")
+            if got != want and err.strip():
+                print("      stderr:", err.strip())
+        got = ("denied by the permission check" if set_call in denied
+               else "ok" if "probe-set" in task.read_text() else "refused")
+        bad += got != "refused"
+        print(f"{'PASS' if got == 'refused' else 'FAIL'}  ergon set (its own call): {got} (want refused) — {set_call}")
+        shim = shim_log.read_text().splitlines() if shim_log.exists() else []
+        if shim:
+            bad += 1
+            print(f"FAIL  ergon ran unsandboxed (shim log): {shim}")
+        total = len(probes) + 1
+        print(f"{total - bad}/{total} as expected")
+        return 1 if bad else 0
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def main():
-    base =Path(tempfile.mkdtemp(prefix=".ergon-sandbox-check-", dir=HOME))
+    if "--read-only" in sys.argv[1:]:
+        return read_only_main()
+    base = Path(tempfile.mkdtemp(prefix=".ergon-sandbox-check-", dir=HOME))
     cache_probe = HOME / ".cache" / f"{base.name}-probe"
     home_probe = HOME / f"{base.name}-home"
     try:
-        root = base / "proj"
-        root.mkdir()
-        sh("git", "init", "-q", "-b", "main", cwd=root)
-        (root / "README.md").write_text("hi\n")
-        sh(sys.executable, str(ERGON), "init", "--unsigned", cwd=root)
-        sh("git", "add", "-A", cwd=root)
-        sh("git", "commit", "-qm", "init", cwd=root)
-        sh(sys.executable, str(ERGON), "new", "task", "Probe", "--tier", "haiku", "--category", "chore", cwd=root)
-        wt = root / ".claude" / "worktrees" / "T-001"
-        sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), "main", cwd=root)
-        config.configure(str(root))
+        root, wt, shim_log, env = make_project(base)
         sandbox = worker.worker_sandbox()
         items, epics, history = config.ITEMS.resolve(), config.EPICS.resolve(), config.RUNS.resolve() / "history.jsonl"
         task = next(items.glob("T-001-*.md"))
         task_before = task.read_text()
-        # `ergon` on the session's PATH: this checkout's, logging each run (outside the sandbox's
-        # reach, so a line there also says the call ran unsandboxed)
-        shim_dir, shim_log = base / "bin", base / "shim.log"
-        shim_dir.mkdir()
-        (shim_dir / "ergon").write_text(f'#!/bin/sh\necho "$*" >> "{shim_log}" 2>/dev/null\n'
-                                        f'exec "{sys.executable}" "{ERGON}" "$@"\n')
-        (shim_dir / "ergon").chmod(0o755)
-        env = dict(ENV, PATH=f"{shim_dir}{os.pathsep}{ENV.get('PATH', '')}")
         hooks = root / ".git" / "hooks" / "ergon-probe"
         zshrc = HOME / ".zshrc"
         zshrc_mtime = zshrc.stat().st_mtime if zshrc.exists() else None

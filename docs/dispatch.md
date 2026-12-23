@@ -114,6 +114,16 @@ sandbox, shell marker, and trusted guard before each call. The guard blocks shel
 patches when the guard process fails. The worker sends `FOUND` and `QUESTION` lines to dispatch
 because tracker state is read-only.
 
+On Claude, the read-only agents run behind the read-only guard and Claude Code's sandbox. These agents are breakdown, diagnosis, the human-task verifier and the reviewer.
+The sandbox refuses writes to the main checkout, every worktree in it, ergon's state, the companion checkouts and the Git directories.
+It refuses all network access and reads of the credentials that workers cannot read either.
+It exempts no command, so `ergon set` and `ergon new` run inside it too. When the sandbox cannot start, the agent stops at startup.
+
+The sandbox has two limits. Claude Code always gives shell commands a temporary folder they can write to.
+The sandbox covers shell commands only, so Read, Grep and Glob depend on the guard and the agent's allow list alone.
+
+After a change to this sandbox, run `python3 tests/sandbox_check.py --read-only`. It runs a real `claude -p` session and needs a host where the sandbox can start.
+
 Dispatch checks the saved Codex thread, model setting, and launch policy before resume.
 When the provider changes or the session no longer matches, dispatch starts a fresh worker with
 the saved task context. The history records the reason. Claude resumes still use Claude's

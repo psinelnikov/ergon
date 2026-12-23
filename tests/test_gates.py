@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_ergon import (DispatchProject, ERGON, FAKE_SHEBANG, Project, approve_epic, clean_env, events,  # noqa: E402
-                        fake_claude, history, sh, stamp)
+                        fake_claude, git_init, history, sh, stamp)
 import test_review  # noqa: E402
 
 
@@ -2771,6 +2771,47 @@ class TestGuardFailsClosed(Project):
                     self.assertEqual((r.returncode, claude_code_reads(r)), (2, "deny"), r.stdout + r.stderr)
                     self.assertIn(f"ergon guard: the guard process ended with status {status} (killed or crashed)",
                                   r.stderr)
+
+
+class TestReadOnlySandbox(Project):
+    """T-883: a read-only agent's --settings add Claude Code's sandbox to its guard, so a write the
+    guard misses still fails. `tests/sandbox_check.py --read-only` runs a real session under it."""
+
+    def settings(self, companion):
+        code = (f"import sys; sys.path.insert(0, {str(ERGON.parent)!r}); from ergon import config, worker; "
+                f"config.configure({str(self.root)!r}); config.COMPANIONS = [{{'name': 'pub', 'path': {str(companion)!r}}}]; "
+                f"print(worker.worker_settings(read_only=True))")
+        return json.loads(sh(sys.executable, "-c", code, cwd=self.root, env=self.env).stdout)
+
+    def test_read_only_agents_get_a_closed_sandbox(self):
+        pub = Path(self.tmp.name).resolve() / "pub"
+        git_init(pub)
+        s = self.settings(pub)
+        # the guard stays: it sees every tool call, Read, Grep and Glob included
+        self.assertIn("--read-only", s["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+        box = s["sandbox"]
+        # on, and it fails closed: no sandbox, no session, and no retry outside it. No command is
+        # exempt, so `ergon set` and `ergon new` stay sandboxed. Sandboxed Bash is not approved on
+        # its own: the agent's allow list still decides
+        self.assertEqual({k: box[k] for k in ("enabled", "failIfUnavailable", "allowUnsandboxedCommands",
+                                              "excludedCommands", "autoAllowBashIfSandboxed")},
+                         {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+                          "excludedCommands": [], "autoAllowBashIfSandboxed": False})
+        fs = box["filesystem"]
+        self.assertEqual(fs["allowWrite"], [])
+        root = self.root.resolve()
+        # writes: the main checkout (the cwd of every read-only agent is in it), the state, the
+        # companion checkout and both Git directories
+        self.assertEqual(fs["denyWrite"], [str(root), str(root / "tasks"), str(pub), str(root / ".git"), str(pub / ".git")])
+        for p in (root, root / "tasks" / "items", root / ".claude" / "worktrees" / "T-001", root / ".git" / "refs",
+                  pub / "src", pub / ".git" / "refs"):
+            self.assertTrue(any(p == Path(d) or Path(d) in p.parents for d in fs["denyWrite"]), p)
+        # reads: the same credentials a worker's shell can't read
+        self.assertEqual(fs["denyRead"], ["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc", "~/.git-credentials",
+                                          "~/.config/gh", "~/.npmrc", "~/.pypirc", "~/.cargo/credentials",
+                                          "~/.cargo/credentials.toml"])
+        # network: none, not even loopback
+        self.assertEqual(box["network"], {"allowedDomains": [], "allowLocalBinding": False})
 
 
 class TestGuardKeepsAgentEnv(Project):
