@@ -611,6 +611,9 @@ def approve(args):
     if no_choice and not todo and not briefs:
         raise SystemExit("refused: " + "; ".join(no_choice))
     todo = briefs + todo
+    run = commands_target(args.ids, tasks)  # T-843: the human task whose Commands block this approve runs
+    if run and run["status"] != "proposed" and run["id"] not in {t["id"] for t in todo}:
+        return retry_commands(run, tasks)  # its approval stands: ask again, then run or verify again
     if not todo:
         raise SystemExit("nothing in `proposed` among those ids" + (
             ", nor an approved task or epic whose approval doesn't verify" if apr else
@@ -626,6 +629,14 @@ def approve(args):
     todo = [now(t) for t in todo if t["id"] not in gone]
     if not todo:
         raise SystemExit("nothing left to approve")
+    run = next((t for t in todo if run and t["id"] == run["id"]), None)
+    if run and os.environ.get(COMMANDS_ENV):  # inside a running Commands block: approve only (T-843)
+        run = None
+    block = run and _tasks.commands_block(run)
+    if block:
+        signing()  # refuse before the prompt, not after the commands, if the close couldn't be signed
+    else:
+        run = None
     apr = _gitops.approvals() if count else apr
     for t in todo:
         if _tasks.is_epic(t):
@@ -652,11 +663,15 @@ def approve(args):
                   f"follow_up_depth = {_config.FOLLOW_UP_DEPTH}; {', '.join(_tasks.INTENT_NEVER)} never do")
         if _tasks.choice_text(t):  # the choice is part of what the approval approves
             print(f"      chosen {_tasks.choice_text(t)}")
+        if t is run:
+            print_commands(t, block)
     n_epics = sum(map(_tasks.is_epic, todo))
     what = " and ".join(x for x in (f"{n_epics} epic brief(s)" if n_epics else "",
                                     f"{len(todo) - n_epics} task(s)" if len(todo) > n_epics else "") if x)
     me = approver()  # read once: the prompt, the stamps and the history rows all name this one (T-459)
-    if not human_gate(f"Approve these {what} as {me}?"):
+    digest = run and _tasks.brief_digest(run)  # the brief the prompt shows: the commands run only for it
+    if not human_gate(f"Approve {run['id']} as {me}, {commands_verb(run)}, verify the work and close it on a pass?"
+                      if run else f"Approve these {what} as {me}?"):
         raise SystemExit("aborted")
     waiting = stamp_approved(todo, me, ratify=set(ratify))
     print(f"approved {len(todo) - len(waiting)}"
@@ -675,6 +690,228 @@ def approve(args):
                   f"`ergon approve {e['id']}` again approves them")
     if count:  # publish, so the other approvers see this approval
         sync_for_count([t["id"] for t in todo], after=True)
+    if run:
+        commands_after_approval(run["id"], digest, block, waiting, me)
+    else:
+        point_to_commands([t for t in todo if t["id"] not in waiting])
+
+
+# ---------- running a human task's Commands block on approval (T-843) ----------
+
+COMMANDS_ENV = "ERGON_COMMANDS"  # the task's ID while its Commands block runs: approve runs no block inside one
+COMMANDS_STEP_ENV = "ERGON_COMMANDS_STEP"  # the file each command of the block writes its number to as it starts
+
+
+def commands_target(ids, tasks):
+    """The human task whose Commands block this `ergon approve` runs, or None. It is one task named alone
+    by its ID. It is a proposed, ready or blocked human task whose fenced shell block holds a command.
+    An epic ID, several IDs and `review -i` run nothing: they name the direct approval (point_to_commands)."""
+    ids = list(dict.fromkeys(ids))
+    t = tasks.get(ids[0]) if len(ids) == 1 else None
+    if not t or _config.difficulty(t.get("tier")) != "human" or t["status"] not in ("proposed", "ready", "blocked"):
+        return None
+    block = _tasks.commands_block(t)
+    return t if block and block_commands(block) else None
+
+
+def point_to_commands(approved):
+    """Name the direct approval that runs the Commands block of each human task in `approved`."""
+    for t in approved:
+        if (not _tasks.is_epic(t) and t["status"] not in ("done", "dropped")
+                and _config.difficulty(t.get("tier")) == "human" and _tasks.commands_block(t)):
+            print(f"{t['id']} has a Commands block: `ergon approve {t['id']}` runs it, verifies the work "
+                  f"and closes {t['id']} on a pass")
+
+
+def commands_ran(t):
+    """The `commands` history row that says t's block ran to its end for t's brief as it is now, or None."""
+    d = _tasks.brief_digest(t)
+    return next((r for r in reversed(_history.read()) if r.get("event") == "commands"
+                 and r.get("task") == t["id"] and r.get("digest") == d), None)
+
+
+def commands_verb(t):
+    """What y does to t's commands, for the prompt."""
+    return "skip its commands, as they ran for this brief already" if commands_ran(t) else "run its commands"
+
+
+def print_commands(t, block):
+    """Show the Commands block that y runs, in full, and what y does."""
+    if commands_ran(t):
+        print("      commands: this block ran to its end for this brief already; y doesn't run it again:")
+    else:
+        print(f"      commands: y runs this block with `sh -e` in {_config.HOME}, printing each command first:")
+    print(block, end="")
+    print(f"      then a read-only agent verifies the work against the brief. Only its pass closes {t['id']} as done.")
+
+
+def block_commands(block):
+    """The commands of a fenced shell block, in order: its logical lines, less blank and comment lines.
+    A line ending in a backslash goes on into the next. If one of them isn't a whole command alone (it
+    holds a heredoc, or `sh -n` refuses it), the block's whole script is its one command."""
+    script = block.rstrip("\n").split("\n")[1:-1]
+    cmds, cur = [], []
+    for line in script:
+        if not cur and (not line.strip() or line.lstrip().startswith("#")):
+            continue
+        cur.append(line)
+        if not line.endswith("\\"):
+            cmds.append("\n".join(cur))
+            cur = []
+    if cur:
+        cmds.append("\n".join(cur))
+    whole = any("<<" in c or subprocess.run(["sh", "-n", "-c", c], capture_output=True).returncode for c in cmds)
+    return ["\n".join(script)] if whole else cmds
+
+
+def run_block(tid, cmds):
+    """Run cmds as one `sh -e` script in the main checkout, on this terminal. The script uses this
+    process's stdin, stdout and stderr, so a command's own prompts still ask. Each command is printed as it starts.
+    Holds no lock, so an ergon command in the block can take the state lock. Returns (exit code, the
+    number of the last command that started)."""
+    with tempfile.TemporaryDirectory(prefix="ergon-commands-") as tmp:
+        step, script = Path(tmp) / "step", Path(tmp) / "commands.sh"
+        script.write_text("".join(f"printf '%s\\n' {n} >\"${COMMANDS_STEP_ENV}\"\n"
+                                  f"printf '+ %s\\n' {shlex.quote(c)}\n{c}\n" for n, c in enumerate(cmds, 1)))
+        sys.stdout.flush()
+        code = subprocess.run(["sh", "-e", str(script)], cwd=_config.HOME,
+                              env={**os.environ, COMMANDS_ENV: tid, COMMANDS_STEP_ENV: str(step)}).returncode
+        started = step.read_text().strip() if step.exists() else ""
+    return code, int(started) if started.isdigit() else 0
+
+
+def commands_lock(tid):
+    """Held while tid's block and its verification run, so a second approve of tid refuses instead of
+    running them twice. The caller closes the file it returns."""
+    folder = _config.RUNS / "commands"
+    folder.mkdir(parents=True, exist_ok=True)
+    f = open(folder / tid, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        raise SystemExit(f"refused: another `ergon approve {tid}` runs or verifies its commands now; nothing ran")
+    return f
+
+
+def commands_wait(t, tasks):
+    """What t waits for before its commands may run, or ""."""
+    if t["status"] != "blocked" and _tasks.deps_done(t, tasks):
+        return ""
+    left = [d for d in t.get("depends") or [] if tasks.get(d, {}).get("status") != "done"]
+    return f"waits for {', '.join(left) or 'its dependencies'}"
+
+
+def commands_problem(tid, digest, block):
+    """Why tid's commands, its verification or its close may not go on now, or "". Reads tid under the lock."""
+    with _gitops.state_lock():
+        tasks = _tasks.load(_config.ITEMS)
+    t = tasks.get(tid)
+    if not t:
+        return f"{tid} is gone"
+    if t["status"] != "ready":
+        return f"{tid} is {t['status']}"
+    if _tasks.brief_digest(t) != digest or _tasks.commands_block(t) != block:
+        return f"{tid}'s brief changed after it was shown"
+    return commands_wait(t, tasks) and f"{tid} {commands_wait(t, tasks)}"
+
+
+def note_failure(tid, note):
+    """Write `note` on tid and exit nonzero. tid stays approved and ready."""
+    with _gitops.state_lock():
+        t = _tasks.load(_config.ITEMS).get(tid)
+        if t:
+            _worker.add_note(t, note, who="approve")
+            _tasks.dump(t, _tasks.TASK_KEYS)
+    raise SystemExit(f"{tid}: {note}")
+
+
+def commands_after_approval(tid, digest, block, waiting, me):
+    """After approve stamped tid: run its commands, or say what it waits for."""
+    if tid in waiting:
+        print(f"{tid} waits for another approver, so nothing ran. "
+              f"Once it is approved, `ergon approve {tid}` runs its commands.")
+        return
+    tasks = _tasks.load(_config.ITEMS)
+    wait = tasks.get(tid) and tasks[tid]["status"] == "ready" and commands_wait(tasks[tid], tasks)
+    if wait:
+        print(f"{tid} {wait}, so nothing ran. Once they are done, `ergon approve {tid}` runs its commands.")
+        return
+    run_commands(tid, digest, block, me)
+
+
+def retry_commands(t, tasks):
+    """`ergon approve` of a human task approved already. Ask again, then run its commands and verify the
+    work. If they ran for this brief, only verify. Close it on a pass. Its approval stands and is reused."""
+    tid = t["id"]
+    if os.environ.get(COMMANDS_ENV):
+        print(f"{tid}: a Commands block is running, so nothing runs here. {tid}'s approval stands.")
+        return
+    wait = commands_wait(t, tasks)
+    if wait:
+        raise SystemExit(f"{tid} {wait}, so nothing ran. Once they are done, `ergon approve {tid}` runs its commands.")
+    signing()  # refuse before the prompt, not after the commands, if the close couldn't be signed
+    block = _tasks.commands_block(t)
+    print(_tasks.line(t, tasks) + "  (approved: the approval stands)")
+    print_commands(t, block)
+    me = approver()
+    if not human_gate(f"{tid}: as {me}, {commands_verb(t)}, verify the work and close it on a pass?"):
+        raise SystemExit("aborted")
+    run_commands(tid, _tasks.brief_digest(t), block, me)
+
+
+def run_commands(tid, digest, block, me):
+    """After y at approve's prompt: run human task tid's Commands block, verify the work and close tid
+    on a pass. `digest` and `block` are tid's brief digest and block as the prompt showed them. Returns
+    once tid is closed; raises SystemExit on any failure, and tid stays approved and ready.
+
+    Invariants, checked in tests/test_gates.py TestHumanCommands:
+    - The block runs only after y for this exact brief, from a human terminal: ask refuses an agent shell.
+      It never runs inside a running block (COMMANDS_ENV), and one approve at a time runs it (commands_lock).
+    - A `commands` row for this brief digest means the block ran to its end. It never runs again for
+      that brief, and a retry goes straight to verification.
+    - No state lock is held while the block or the verifier runs.
+    - A close inside the block stands: no verification and no second close. Otherwise only the
+      verifier's explicit pass closes tid, through close() itself: its signing, history, release of
+      waiting tasks and epic check."""
+    held = commands_lock(tid)
+    try:
+        why = commands_problem(tid, digest, block)
+        if why:
+            raise SystemExit(f"nothing ran: {why}")
+        if not commands_ran(_tasks.load(_config.ITEMS)[tid]):
+            cmds = block_commands(block)
+            code, n = run_block(tid, cmds)
+            if code:
+                what = (f"command {n} of {len(cmds)}, `{cmds[n - 1]}`," if 0 < n <= len(cmds) else "the block")
+                note_failure(tid, f"commands failed: {what} exited {code}, and nothing after it ran. "
+                                  f"`ergon approve {tid}` runs the whole block again.")
+            with _gitops.state_lock():
+                t = _tasks.load(_config.ITEMS).get(tid)
+                if t:
+                    _history.record("commands", t, by=me, digest=digest, count=len(cmds))
+            print(f"{tid}: its Commands block ran to its end")
+        t = _tasks.load(_config.ITEMS).get(tid)
+        if t and t["status"] in ("done", "dropped"):
+            print(f"{tid} was closed as {t['status']} by its Commands block, so nothing verifies or closes it again")
+            return
+        why = commands_problem(tid, digest, block)
+        if why:
+            raise SystemExit(f"nothing verified: {why}")
+        from . import review as _review
+        print(f"{tid}: a read-only agent verifies the work now")
+        sys.stdout.flush()
+        info = _review.verify_human(_tasks.load(_config.ITEMS)[tid], block)
+        if info["verdict"] != "pass":
+            note_failure(tid, f"verification failed: {info['reason']} (log: {info['log']}). "
+                              f"`ergon approve {tid}` verifies again without running the commands again.")
+        why = commands_problem(tid, digest, block)
+        if why:
+            raise SystemExit(f"verified, but not closed: {why}")
+        close(argparse.Namespace(ids=[tid], as_="done", reason=f"the task-verify agent passed its work after its "
+                                 f"Commands block ran (log: {info['log']})"), confirmed=True)
+    finally:
+        held.close()
 
 
 ORDER_KEY = "order"
@@ -974,7 +1211,10 @@ def review_interactive(args):
                     continue
                 try:  # shared mode: refuses, approving nothing, unless the approval would verify
                     approve_ready()
-                    waiting = stamp_approved([t])
+                    stamped = [t]
+                    waiting = stamp_approved(stamped)
+                    if not waiting:  # T-843: review -i runs no commands; it names the approval that does
+                        point_to_commands(stamped)
                 except SystemExit as err:
                     print(err)
                     t = _tasks.parse(t["_path"])  # T-514: it may have changed meanwhile; show what its file says
@@ -1534,9 +1774,10 @@ def choose_task(t, picks=None, approves=False):
     return waiting
 
 
-def close(args):
+def close(args, confirmed=False):
     """HUMAN ONLY: close approved tasks (ready / blocked / doing) whose work already landed
-    elsewhere (--as done) or that no longer apply (--as dropped). Skips the epic-branch check
+    elsewhere (--as done) or that no longer apply (--as dropped). `confirmed`: the human said y to
+    this close already, at approve's prompt for a human task's commands (T-843). Skips the epic-branch check
     on purpose: the work isn't happening on the branch. Proposed tasks go through `reject`.
     Takes the state lock itself (the CLI doesn't), so the shared-mode syncs run outside it.
     A `doing` task's run goes on until dispatch next takes that lock to land or settle it: there
@@ -1566,7 +1807,7 @@ def close(args):
     sign = signing()
     for t in todo:
         print(_tasks.line(t, tasks))
-    if not human_gate(f"Close these {len(todo)} task(s) as {args.as_}?"):
+    if not confirmed and not human_gate(f"Close these {len(todo)} task(s) as {args.as_}?"):
         raise SystemExit("aborted")
     with _gitops.state_lock():
         if sign:

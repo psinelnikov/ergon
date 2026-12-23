@@ -4049,7 +4049,9 @@ class TestDependencyReleaseShared(test_shared.Shared):
         out = self.ergon(self.a, "dispatch", env=self.worker_env).stdout
         self.assertIn("replan — filed T-002", out)
         self.ergon(self.b, "sync")
-        self.ergon(self.b, "approve", "T-002", inp="y\n")
+        # T-843: `approve T-002` would run the human task's Commands block; review -i only approves it
+        self.ergon(self.b, "review", "-i", inp="a\n")
+        self.assertIn("status: ready", self.task(self.b, "T-002").read_text())
         self.ergon(self.b, "close", "T-002", "--as", "done", "--reason", "prepared", inp="y\n")
 
     def test_a_synced_replan_completion_releases_the_local_block(self):

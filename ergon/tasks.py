@@ -857,6 +857,31 @@ def sections(body, name):
     return "\n".join(out)
 
 
+_ANY_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+SHELL_INFO = ("sh", "shell", "bash")  # the info strings of a fenced block that `ergon approve` runs
+
+
+def commands_block(t):
+    """T-843: the first fenced shell block (info string sh, shell or bash) under t's `## Commands`, its
+    fence lines included, exactly as written, or None. `ergon approve` shows it, runs it and gives it to
+    the verifier. A block of another kind is skipped whole; an unclosed fence gives None."""
+    lines = sections(t.get("_body") or "", "commands").split("\n")
+    i = 0
+    while i < len(lines):
+        m = _ANY_FENCE.fullmatch(lines[i])
+        if not m or (m[1][0] == "`" and "`" in m[2]):
+            i += 1
+            continue
+        close = re.compile(r" {0,3}" + re.escape(m[1][0]) + "{%d,}[ \t]*" % len(m[1]))
+        end = next((j for j in range(i + 1, len(lines)) if close.fullmatch(lines[j])), None)
+        if end is None:
+            return None
+        if m[2].strip().lower() in SHELL_INFO:
+            return "\n".join(lines[i:end + 1]) + "\n"
+        i = end + 1
+    return None
+
+
 def empty_answers(e):
     """The names ("Why", "When it's done") of epic e's answer sections that are empty: no heading,
     or nothing but whitespace under it. A breakdown files nothing while either is empty (T-288)."""
