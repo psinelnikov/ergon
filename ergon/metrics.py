@@ -76,7 +76,7 @@ def compute(tasks, rows, runs_dir, since=None, until=None, epic=None, summary=No
     veto = {}
     fixed = [0, 0]  # fail reviews followed by a pass, fail reviews
     for tid, trail in by.items():
-        reviews = [r for r in trail if r["event"] == "review" and r.get("verdict") in ("pass", "fail")]
+        reviews = [r for r in trail if _history.reviewer_row(r) and r.get("verdict") in ("pass", "fail")]
         for i, r in enumerate(reviews):
             v = veto.setdefault(r.get("tier") or tier_of(tid), [0, 0])
             v[1] += 1
@@ -88,7 +88,7 @@ def compute(tasks, rows, runs_dir, since=None, until=None, epic=None, summary=No
                 fixed[1] += 1
     landed = {tid: next(r for r in trail if r["event"] == "landed") for tid, trail in by.items()
               if any(r["event"] == "landed" for r in trail)}
-    rounds = {tid: sum(r["event"] == "review" and r.get("verdict") == "fail" for r in by[tid]) for tid in landed}
+    rounds = {tid: sum(_history.reviewer_row(r) and r.get("verdict") == "fail" for r in by[tid]) for tid in landed}
 
     def gap(a, b):
         out = []
