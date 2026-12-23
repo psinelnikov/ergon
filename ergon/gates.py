@@ -579,9 +579,10 @@ def print_brief(e):
 
 def approve(args):
     approve_ready()
-    # With [[two_person]] rules, sync before and after: whether a task matches a rule, and whose
-    # approvals it has, is only known from the latest state, and the others must see this one.
-    count = bool(_config.SHARED and _config.TWO_PERSON)
+    # In shared mode, sync before and after: the approval must be of the latest brief, and the
+    # others must see it. With [[two_person]] rules, whose approvals a task has is also only known
+    # from the latest state.
+    count = bool(_config.SHARED)
     if count:
         sync_for_count(args.ids)
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
@@ -702,7 +703,7 @@ def approve(args):
         if left:
             print(f"{e['id']} is {e['status']}; its {left} proposed task(s) aren't approved yet: "
                   f"`ergon approve {e['id']}` again approves them")
-    if count:  # publish, so the other approvers see this approval
+    if count:  # publish, so the other clones see this approval
         sync_for_count([t["id"] for t in todo], after=True)
     if run and run["id"] not in failed:
         commands_after_approval(run["id"], digest, block, waiting, me)
@@ -1125,7 +1126,7 @@ def review_interactive(args):
             print(f"refused, not published to {_shared.remote()}: {', '.join(sorted(held))}")
     else:
         held = set()
-        if _config.SHARED and _config.TWO_PERSON:  # see the latest briefs and approvals, as approve does
+        if _config.SHARED:  # see the latest briefs and approvals, as approve does
             sync_for_count([t["id"] for t in tasks.values() if t["status"] == "proposed"]
                            + [e["id"] for e in epics.values() if e.get("status") == "proposed"])
             tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
@@ -1145,28 +1146,48 @@ def review_interactive(args):
     if not queue:
         raise SystemExit("nothing awaiting approval or an answer")
     tally = {"approved": 0, "dropped": 0, "answered": 0, "skipped": 0, "policies": 0}
-    for i, t in enumerate(queue, 1):
-        if _tasks.is_epic(t):
-            if not review_brief(t, f"[{i}/{len(queue)}]", tasks, apr, tally):
-                print("  ".join(f"{k} {v}" for k, v in tally.items()))
-                return
-            continue
-        if _tasks.is_asking(t):
-            epic = epics.get(t.get("epic"))
-            print(f"\n{'=' * 78}\n[{i}/{len(queue)}]  {t['id']}  {t['title']}  (asking)"
-                  f"\n{epic['id'] + '  ' + epic['title'] if epic else '(no epic)'}")
-            show_questions(t)
-            while True:
-                choice = ask(f"\n{t['id']} [{t['tier']}]  [a]nswer  [s]kip  [q]uit > ").lower()
-                if choice == "a":
-                    try:
-                        answer_task(t)
-                        tally["answered"] += 1
-                    except SystemExit as err:  # no answer, not confirmed, or moved on meanwhile: nothing written
-                        if str(err).startswith("refused"):  # ask()'s agent-shell / no-tty refusal ends the review
-                            raise
-                        print(err)
+    try:
+        for i, t in enumerate(queue, 1):
+            if _tasks.is_epic(t):
+                if not review_brief(t, f"[{i}/{len(queue)}]", tasks, apr, tally):
+                    print("  ".join(f"{k} {v}" for k, v in tally.items()))
+                    return
+                continue
+            if _tasks.is_asking(t):
+                epic = epics.get(t.get("epic"))
+                print(f"\n{'=' * 78}\n[{i}/{len(queue)}]  {t['id']}  {t['title']}  (asking)"
+                      f"\n{epic['id'] + '  ' + epic['title'] if epic else '(no epic)'}")
+                show_questions(t)
+                while True:
+                    choice = ask(f"\n{t['id']} [{t['tier']}]  [a]nswer  [s]kip  [q]uit > ").lower()
+                    if choice == "a":
+                        try:
+                            answer_task(t)
+                            tally["answered"] += 1
+                        except SystemExit as err:  # no answer, not confirmed, or moved on meanwhile: nothing written
+                            if str(err).startswith("refused"):  # ask()'s agent-shell / no-tty refusal ends the review
+                                raise
+                            print(err)
+                            tally["skipped"] += 1
+                        break
+                    if choice == "s":
                         tally["skipped"] += 1
+                        break
+                    if choice == "q":
+                        print("  ".join(f"{k} {v}" for k, v in tally.items()))
+                        return
+                continue
+            if t["id"] in closing:
+                if not review_close(t["id"], f"[{i}/{len(queue)}]", tally):
+                    print("  ".join(f"{k} {v}" for k, v in tally.items()))
+                    return
+                continue
+            while t["status"] != "proposed":
+                print(f"\n{'=' * 78}\n[{i}/{len(queue)}]  {t['id']}  {t['title']}  ({t['status']})\n")
+                print(_report.last_note(t) or "(held in review)")
+                choice = ask(f"\n{t['id']}  [p]olicy from this finding  [s]kip  [q]uit > ").lower()
+                if choice == "p":
+                    tally["policies"] += write_policy(t)
                     break
                 if choice == "s":
                     tally["skipped"] += 1
@@ -1174,132 +1195,116 @@ def review_interactive(args):
                 if choice == "q":
                     print("  ".join(f"{k} {v}" for k, v in tally.items()))
                     return
-            continue
-        if t["id"] in closing:
-            if not review_close(t["id"], f"[{i}/{len(queue)}]", tally):
-                print("  ".join(f"{k} {v}" for k, v in tally.items()))
-                return
-            continue
-        while t["status"] != "proposed":
-            print(f"\n{'=' * 78}\n[{i}/{len(queue)}]  {t['id']}  {t['title']}  ({t['status']})\n")
-            print(_report.last_note(t) or "(held in review)")
-            choice = ask(f"\n{t['id']}  [p]olicy from this finding  [s]kip  [q]uit > ").lower()
-            if choice == "p":
-                tally["policies"] += write_policy(t)
-                break
-            if choice == "s":
-                tally["skipped"] += 1
-                break
-            if choice == "q":
-                print("  ".join(f"{k} {v}" for k, v in tally.items()))
-                return
-        while t["status"] == "proposed":
-            epic = epics.get(t.get("epic"))
-            print(f"\n{'=' * 78}\n[{i}/{len(queue)}]  {epic['id'] + '  ' + epic['title'] if epic else '(no epic)'}\n")
-            print(_tasks.rendered_text(t).rstrip())
-            from . import serve as _serve  # T-388: an agent's reading of the brief, from `ergon restate`
-            restated = _serve.restate_lines(t, indent="")
-            if restated:
-                print("\n" + "\n".join(restated))
-            waits = [d for d in t.get("depends") or [] if tasks.get(d, {}).get("status") != "done"]
-            if waits:
-                print(f"\n(waits on {', '.join(waits)})")
-            if apr and _tasks.two_person(t):
-                print(f"\n(two-person: {apr.tally(t)})")
-            has_opts = _tasks.has_options(t)
-            if has_opts:
-                print("\n" + (f"(chosen {_tasks.choice_text(t)})" if _tasks.choice_text(t) else
-                              "(options and no choice yet: [c]hoose one before approving)"))
-            choice = ask(f"\n{t['id']} [{t['tier']}]  [a]pprove  " + ("[c]hoose  " if has_opts else "")
-                         + "[r]eject  [t]ier  [e]dit  [s]kip  [q]uit > ").lower()
-            if choice == "c" and has_opts:
-                try:
-                    choose_task(t)
-                    tally["chosen"] = tally.get("chosen", 0) + 1
-                except SystemExit as err:  # nothing picked, not confirmed, or moved on: nothing written
-                    if str(err).startswith("refused"):  # ask()'s agent-shell / no-tty refusal ends the review
-                        raise
-                    print(err)
-                t = _tasks.parse(t["_path"])
-                continue
-            if choice == "a":
-                why = _tasks.choice_problem(t)
-                if why:
-                    print(f"refused: {why}")
+            while t["status"] == "proposed":
+                epic = epics.get(t.get("epic"))
+                print(f"\n{'=' * 78}\n[{i}/{len(queue)}]  {epic['id'] + '  ' + epic['title'] if epic else '(no epic)'}\n")
+                print(_tasks.rendered_text(t).rstrip())
+                from . import serve as _serve  # T-388: an agent's reading of the brief, from `ergon restate`
+                restated = _serve.restate_lines(t, indent="")
+                if restated:
+                    print("\n" + "\n".join(restated))
+                waits = [d for d in t.get("depends") or [] if tasks.get(d, {}).get("status") != "done"]
+                if waits:
+                    print(f"\n(waits on {', '.join(waits)})")
+                if apr and _tasks.two_person(t):
+                    print(f"\n(two-person: {apr.tally(t)})")
+                has_opts = _tasks.has_options(t)
+                if has_opts:
+                    print("\n" + (f"(chosen {_tasks.choice_text(t)})" if _tasks.choice_text(t) else
+                                  "(options and no choice yet: [c]hoose one before approving)"))
+                choice = ask(f"\n{t['id']} [{t['tier']}]  [a]pprove  " + ("[c]hoose  " if has_opts else "")
+                             + "[r]eject  [t]ier  [e]dit  [s]kip  [q]uit > ").lower()
+                if choice == "c" and has_opts:
+                    try:
+                        choose_task(t)
+                        tally["chosen"] = tally.get("chosen", 0) + 1
+                    except SystemExit as err:  # nothing picked, not confirmed, or moved on: nothing written
+                        if str(err).startswith("refused"):  # ask()'s agent-shell / no-tty refusal ends the review
+                            raise
+                        print(err)
+                    t = _tasks.parse(t["_path"])
                     continue
-                try:  # shared mode: refuses, approving nothing, unless the approval would verify
-                    approve_ready()
-                    stamped = [t]
-                    waiting = stamp_approved(stamped)
-                    if not waiting:  # T-843: review -i runs no commands; it names the approval that does
-                        point_to_commands(stamped)
-                except SystemExit as err:
-                    print(err)
-                    t = _tasks.parse(t["_path"])  # T-514: it may have changed meanwhile; show what its file says
-                    continue
-                if waiting:  # a two-person task still waiting for its second approver
-                    tally["1 of 2"] = tally.get("1 of 2", 0) + 1
-                else:
-                    tally["approved"] += 1
-                if _config.TWO_PERSON:  # publish it, so the other approvers see it
-                    sync_for_count([t["id"]], after=True)
-                break
-            if choice == "r":
-                try:
-                    sign = signing()
-                except SystemExit as err:
-                    print(err)
-                    continue
-                reason = ask("reason: ")
-                if not reason:
-                    print("give a reason: a dropped task keeps why it was dropped")
-                    continue
-                with _gitops.state_lock():
-                    if sign:
-                        _shared.commit_pending()  # hand edits go in a commit of their own
-                    try:  # T-553: onto its file as it reads now, unless its status moved meanwhile
-                        t, = reread([t], same_status, "reject")
-                        t["status"] = "dropped"
-                        t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
-                        # [signing]: signed before it's written (T-229)
-                        sig = _gitops.sign_decisions([("reject", t["id"], _gitops.ended_digest("reject", t))])
-                    except SystemExit as err:  # nothing written: the task is as its file says
-                        t = _tasks.parse(t["_path"])
+                if choice == "a":
+                    why = _tasks.choice_problem(t)
+                    if why:
+                        print(f"refused: {why}")
+                        continue
+                    try:  # shared mode: refuses, approving nothing, unless the approval would verify
+                        approve_ready()
+                        stamped = [t]
+                        waiting = stamp_approved(stamped)
+                        if not waiting:  # T-843: review -i runs no commands; it names the approval that does
+                            point_to_commands(stamped)
+                    except SystemExit as err:
+                        print(err)
+                        t = _tasks.parse(t["_path"])  # T-514: it may have changed meanwhile; show what its file says
+                        continue
+                    if waiting:  # a two-person task still waiting for its second approver
+                        tally["1 of 2"] = tally.get("1 of 2", 0) + 1
+                    else:
+                        tally["approved"] += 1
+                    if _config.TWO_PERSON:  # publish it, so the other approvers see it
+                        sync_for_count([t["id"]], after=True)
+                    break
+                if choice == "r":
+                    try:
+                        sign = signing()
+                    except SystemExit as err:
                         print(err)
                         continue
-                    freed = release_retries({t["id"]}, reason).get(t["id"], [])  # T-361, before t is written
-                    _tasks.dump(t, _tasks.TASK_KEYS)
-                    if sign:
-                        _gitops.sign_state("reject", [f"{_gitops.REJECT_TRAILER}: {t['id']}"],
-                                           [t["_path"]] + [d["_path"] for d in freed])
-                _history.record("rejected", t, by=approver(), reason=reason, **{"from": "proposed", "to": "dropped"},
-                                **({"released": [d["id"] for d in freed]} if freed else {}), **sig)
-                for d in freed:
-                    print(f"  {d['id']} no longer waits on {t['id']}: its diagnosis's retry runs at the next dispatch")
-                tally["dropped"] += 1
-                break
-            if choice == "t":
-                tier = _config.difficulty(ask(f"tier {_tasks.TIERS}: ").lower())
-                if tier not in _tasks.TIERS:
-                    print(f"not a tier: {tier!r}")
-                    continue
-                t["tier"] = tier
-                t["tier_why"] = ask(f"tier_why (enter keeps {t.get('tier_why')!r}): ") or t.get("tier_why", "")
-                with _gitops.state_lock():
-                    _tasks.dump(t, _tasks.TASK_KEYS)
-            elif choice == "e":
-                subprocess.run([os.environ.get("EDITOR", "vi"), str(t["_path"])])
-                with _gitops.state_lock():  # shared mode: commits the edit
-                    t = _tasks.parse(t["_path"])
-                if t["status"] != "proposed":
-                    print(f"{t['id']} is now {t['status']}; moving on")
+                    reason = ask("reason: ")
+                    if not reason:
+                        print("give a reason: a dropped task keeps why it was dropped")
+                        continue
+                    with _gitops.state_lock():
+                        if sign:
+                            _shared.commit_pending()  # hand edits go in a commit of their own
+                        try:  # T-553: onto its file as it reads now, unless its status moved meanwhile
+                            t, = reread([t], same_status, "reject")
+                            t["status"] = "dropped"
+                            t["_body"] = t["_body"].rstrip() + f"\n\nRejected {_tasks.today()}: {reason}\n"
+                            # [signing]: signed before it's written (T-229)
+                            sig = _gitops.sign_decisions([("reject", t["id"], _gitops.ended_digest("reject", t))])
+                        except SystemExit as err:  # nothing written: the task is as its file says
+                            t = _tasks.parse(t["_path"])
+                            print(err)
+                            continue
+                        freed = release_retries({t["id"]}, reason).get(t["id"], [])  # T-361, before t is written
+                        _tasks.dump(t, _tasks.TASK_KEYS)
+                        if sign:
+                            _gitops.sign_state("reject", [f"{_gitops.REJECT_TRAILER}: {t['id']}"],
+                                               [t["_path"]] + [d["_path"] for d in freed])
+                    _history.record("rejected", t, by=approver(), reason=reason, **{"from": "proposed", "to": "dropped"},
+                                    **({"released": [d["id"] for d in freed]} if freed else {}), **sig)
+                    for d in freed:
+                        print(f"  {d['id']} no longer waits on {t['id']}: its diagnosis's retry runs at the next dispatch")
+                    tally["dropped"] += 1
                     break
-            elif choice == "s":
-                tally["skipped"] += 1
-                break
-            elif choice == "q":
-                print("  ".join(f"{k} {v}" for k, v in tally.items()))
-                return
+                if choice == "t":
+                    tier = _config.difficulty(ask(f"tier {_tasks.TIERS}: ").lower())
+                    if tier not in _tasks.TIERS:
+                        print(f"not a tier: {tier!r}")
+                        continue
+                    t["tier"] = tier
+                    t["tier_why"] = ask(f"tier_why (enter keeps {t.get('tier_why')!r}): ") or t.get("tier_why", "")
+                    with _gitops.state_lock():
+                        _tasks.dump(t, _tasks.TASK_KEYS)
+                elif choice == "e":
+                    subprocess.run([os.environ.get("EDITOR", "vi"), str(t["_path"])])
+                    with _gitops.state_lock():  # shared mode: commits the edit
+                        t = _tasks.parse(t["_path"])
+                    if t["status"] != "proposed":
+                        print(f"{t['id']} is now {t['status']}; moving on")
+                        break
+                elif choice == "s":
+                    tally["skipped"] += 1
+                    break
+                elif choice == "q":
+                    print("  ".join(f"{k} {v}" for k, v in tally.items()))
+                    return
+    finally:  # publish what was decided, also when the person quits early
+        if _config.SHARED and any(v for k, v in tally.items() if k not in ("skipped", "policies")):
+            sync_for_count([], after=True, what="decision")
     print("\n" + "  ".join(f"{k} {v}" for k, v in tally.items()))
 
 
@@ -1631,6 +1636,8 @@ def show_questions(t):
 
 def answer(args):
     """HUMAN ONLY: answer the question(s) a dispatched worker parked its task on."""
+    if _config.SHARED:  # see the latest state before asking, and publish the answer after
+        sync_for_count([args.id], what="answer")
     t = _tasks.load(_config.ITEMS).get(args.id)
     if not t:
         raise SystemExit(f"no such task: {args.id}")
@@ -1640,6 +1647,8 @@ def answer(args):
     print(f"{args.id}  {t['title']}")
     show_questions(t)
     answer_task(t, " ".join(args.text).strip() if args.text else "")
+    if _config.SHARED:
+        sync_for_count([args.id], after=True, what="answer")
 
 
 def answer_task(t, text=""):
@@ -1700,7 +1709,7 @@ def choose(args):
         raise SystemExit(f"no such task: {args.id}")
     # choosing approves: what `approve` checks before its prompt, checked before asking anything
     approve_ready()
-    count = bool(_config.SHARED and _config.TWO_PERSON)
+    count = bool(_config.SHARED)  # sync before and after, as `approve` does
     if count:
         sync_for_count([args.id])
     _shared.ensure_published([args.id])  # an unpublished ID can still be renumbered by a sync
@@ -1708,7 +1717,7 @@ def choose(args):
     if not t:
         raise SystemExit(f"no such task: {args.id}")
     choose_task(t, args.picks, approves=True)
-    if count:  # publish, so the other approvers see this approval
+    if count:  # publish, so the other clones see this approval
         sync_for_count([args.id], after=True)
 
 

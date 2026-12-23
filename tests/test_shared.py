@@ -677,7 +677,7 @@ class TestIdAllocation(Shared):
         self.ergon(self.b, "new", "task", "Two", "--tier", "haiku")
         tip = self.remote_tip()
         r = self.ergon(self.b, "approve", "T-002", inp="y\n")
-        self.assertIn("syncing first", r.stdout)
+        self.assertIn("pushed ergon-state", r.stdout)  # T-888: the sync before approving publishes it
         self.assertNotEqual(self.remote_tip(), tip)
         self.assertIn("status: ready", self.task(self.b, "T-002").read_text())
 
@@ -1275,6 +1275,90 @@ class TestDispatchClaims(Dispatching):
         self.assertEqual(self.status(self.a, "T-001"), "done")
         self.assertEqual(self.status(self.a, "T-002"), "dropped")
         self.assertEqual(self.status(self.a, "T-003"), "dropped")
+
+
+class TestPublishDecisions(Shared):
+    """T-888: in shared mode `approve`, `choose`, `answer` and `review -i` publish what they decide,
+    with no [[two_person]] rule. Invariant: the remote state branch moves before the command ends."""
+
+    def remote_text(self, tid, name="*.md"):
+        names = sh("git", "ls-tree", "-r", "--name-only", "ergon-state", cwd=self.remote).stdout.split()
+        f = next(n for n in names if f"{tid}-" in n)
+        return sh("git", "show", f"ergon-state:{f}", cwd=self.remote).stdout
+
+    def remote_status(self, tid):
+        return re.search(r"^status: (\S+)", self.remote_text(tid), re.M).group(1)
+
+    def task_status(self):
+        return re.search(r"^status: (\S+)", self.task(self.a, "T-001").read_text(), re.M).group(1)
+
+    def edit_and_publish(self, old, new):
+        f = self.task(self.a, "T-001")
+        f.write_text(f.read_text().replace(old, new, 1))
+        self.ergon(self.a, "sync")
+
+    def test_approve_moves_the_remote_and_another_clone_sees_it_ready(self):
+        self.start()
+        before = self.remote_tip()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.assertNotEqual(self.remote_tip(), before)
+        self.assertEqual(self.remote_status("T-001"), "ready")
+        self.ergon(self.b, "sync")
+        self.assertIn("status: ready", self.task(self.b, "T-001").read_text())
+
+    def test_approving_an_epic_brief_moves_the_remote(self):
+        self.ergon(self.a, "new", "epic", "Widgets", "--why", "Shop staff can't sell widgets, so orders go elsewhere",
+                   "--when-done", "A widget can be ordered and shows up on the orders page")
+        f = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f.write_text(f.read_text().replace("## Goal\n", "## Goal\nShip widgets end to end.\n"))
+        self.ergon(self.a, "sync", "--init", inp="y\n")
+        before = self.remote_tip()
+        self.ergon(self.a, "approve", "E-001", inp="y\n")
+        self.assertNotEqual(self.remote_tip(), before)
+        names = sh("git", "ls-tree", "-r", "--name-only", "ergon-state", cwd=self.remote).stdout.split()
+        path = next(n for n in names if "E-001-" in n and n.endswith("EPIC.md"))
+        text = sh("git", "show", f"ergon-state:{path}", cwd=self.remote).stdout
+        self.assertRegex(text, r"(?m)^status: open")
+
+    def test_choose_moves_the_remote(self):
+        self.start()
+        self.edit_and_publish("## Notes\n", "## Options\n1. a\n2. b\n\n## Notes\n")
+        before = self.remote_tip()
+        self.ergon(self.a, "choose", "T-001", "1", inp="y\n")
+        self.assertNotEqual(self.remote_tip(), before)
+        self.assertEqual(self.remote_status("T-001"), "ready")
+        self.assertIn("Chosen: 1", self.remote_text("T-001"))
+
+    def test_answer_moves_the_remote(self):
+        self.start()
+        self.edit_and_publish("status: proposed", "status: blocked\nasking: -")
+        before = self.remote_tip()
+        self.ergon(self.a, "answer", "T-001", "the right one", inp="y\n")
+        self.assertNotEqual(self.remote_tip(), before)
+        self.assertEqual(self.remote_status("T-001"), "ready")
+        self.assertIn("the right one", self.remote_text("T-001"))
+
+    def test_review_publishes_what_was_decided_also_when_the_person_quits(self):
+        self.start()
+        self.ergon(self.a, "new", "task", "Two", "--tier", "haiku")
+        self.ergon(self.a, "sync")
+        before = self.remote_tip()
+        r = self.ergon(self.a, "review", "-i", inp="a\nq\n")
+        self.assertIn("approved 1", r.stdout)
+        self.assertNotEqual(self.remote_tip(), before)
+        self.assertEqual(self.remote_status("T-001"), "ready")
+        self.assertEqual(self.remote_status("T-002"), "proposed")
+
+    def test_each_keeps_the_decision_and_names_sync_with_the_remote_unreachable(self):
+        self.start()
+        self.ergon(self.a, "new", "task", "Two", "--tier", "haiku")
+        self.ergon(self.a, "sync")
+        shutil.move(str(self.remote), str(self.remote) + ".gone")
+        r = self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.assertIn("run `ergon sync` to publish", r.stdout)
+        self.assertEqual(self.task_status(), "ready")
+        r = self.ergon(self.a, "review", "-i", inp="a\nq\n")
+        self.assertIn("run `ergon sync` to publish", r.stdout)
 
 
 BREAKDOWN_ONE = """TASK: Add the schema
