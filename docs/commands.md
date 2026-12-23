@@ -18,7 +18,7 @@ These are the default tiers. A `[helpers]` line in `.ergon.toml` changes one, se
 
 Codex project readers require verified read-only access. The conflict resolver uses the worker protections. Ergon refuses a launch if it cannot verify the required protections.
 
-Text-only helpers use the ChatGPT sign-in for Codex CLI on macOS arm64. They run only a [proven zero-tool model](dispatch.md#proven-zero-tool-models), and each tier's default model is proven. Ergon disables tools and runs the call in an empty, read-only folder.
+Text-only helpers use the ChatGPT sign-in for Codex CLI on macOS arm64. They run only a [proven zero-tool model](dispatch.md#proven-zero-tool-models) of the tier's family. See [model families and the lookup](configuration.md#model-families-and-the-lookup). Ergon disables tools and runs the call in an empty, read-only folder.
 
 Project readers and the conflict resolver use the Codex worker adapter, which requires Codex CLI 0.177.4 on macOS arm64.
 

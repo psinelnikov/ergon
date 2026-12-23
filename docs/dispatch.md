@@ -18,7 +18,8 @@ cli = "codex"
 model = "gpt-6.2-sol"
 ```
 
-A Codex worker, snapshot reviewer or text-only helper with no `model` uses its tier's default model.
+A Codex worker, snapshot reviewer or text-only helper with no `model` uses the family of its tier.
+The [model families and the lookup](configuration.md#model-families-and-the-lookup) name each family and how ergon finds its model.
 Snapshot reviewers and text-only helpers run only a [proven zero-tool model](#proven-zero-tool-models) on macOS arm64.
 
 Sign in once with `codex login` in the Codex home your account uses.
@@ -41,17 +42,7 @@ Each call gets a catalog that holds only the entry for its model.
 Ergon checks the exact bytes of that catalog before the launch.
 It refuses any other model before a CLI process starts, and the message lists the proven models.
 
-| Model | Oldest Codex CLI | Evidence |
-| --- | --- | --- |
-| `gpt-6.2-sol` | 0.178.0 | [T-750](../tests/fixtures/codex/zero-tool-live.md) |
-| `gpt-6-luna` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-6.1-terra` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-6.3-astra` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-6.2-astra` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-6.1-sol` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-6-astra` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-6-sol` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-5.6-luna` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
+The verdict table in [`zero-tool-models.md`](../tests/fixtures/codex/zero-tool-models.md) lists each proven model, its oldest Codex CLI and its evidence.
 
 To add a model, follow these steps:
 
@@ -140,20 +131,9 @@ effort = "low"
 ```
 
 The task's `effort:` wins over the active tier's `effort`. If neither is set, dispatch leaves the level to Codex.
-An explicit level requires a model in the table below. Unfamiliar models can use the provider default.
+An explicit level needs a model whose levels the Codex lookup lists. Unfamiliar models can use the provider default.
 Codex checks the effective configuration before launch and the recorded turn after launch.
-
-| Model in Codex CLI 0.178.0 or later | Levels |
-| --- | --- |
-| `gpt-6.2-sol` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
-| `gpt-5.5` | `low`, `medium`, `high`, `xhigh` |
-
-These levels come from the [T-739 catalog fixture](../tests/fixtures/codex/models.json).
-The [session fixture](../tests/fixtures/codex/session.json) records `low` on fresh and resumed turns.
-Model access depends on your account.
-A new Codex release needs no update in ergon. Update the table in `ergon/runner.py` only when OpenAI changes the levels.
-`codex debug models --bundled` lists them.
-Verify the settings probe and recorded effort on fresh and resumed turns before you update the table.
+Model access depends on your account. `codex debug models --bundled` lists the models and their levels.
 
 Both CLIs reuse the effort on compatible fixes and resumes.
 Dispatch starts a fresh session and records a reason if the effort changes or the previous effort cannot be verified.
