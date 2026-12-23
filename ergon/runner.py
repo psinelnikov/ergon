@@ -778,11 +778,15 @@ def _cap_failure(provider, err):
     return Result(failure=str(err), invalid=True, refusal=err)
 
 
+# The roles that only read. On Codex they run in the read-only reader (_codex_reader), never as a worker.
+READ_ONLY_ROLES = ("breakdown", "diagnose", "verifier")
+
+
 def _agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings, budget,
           allow=None, deny=None, resume=None, route=None, fresh_prompt=None, on_launch=None):
     """Run a named agent. Fresh and resumed workers have identical guard and sandbox settings."""
     if route is not None and route.cli != "claude":
-        if route.cli == "codex" and role in ("breakdown", "diagnose"):
+        if route.cli == "codex" and role in READ_ONLY_ROLES:
             instructions = agents.get(name, {}).get("prompt", "")
             return _codex_reader(route, instructions + "\n\n" + prompt, cwd, timeout, log, budget)
         if route.cli == "codex" and role == "worker":
