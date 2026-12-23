@@ -249,11 +249,9 @@ def record(call, item=None, **fields):
 
 
 def launched_model(provider, model):
-    """The model a call's rows name. A Claude alias reads as the model ID ergon launches for it,
-    so one model has one name. A launch that names no model and no CLI report reads as unknown."""
-    if not model:
-        return "unknown"
-    return _runner.CLAUDE_ALIASES.get(model, model) if provider == "claude" else model
+    """The model a call's rows name. Callers pass the exact model that runner.pin() found, or the
+    one the CLI reports (T-858). A launch that names no model and no CLI report reads as unknown."""
+    return model or "unknown"
 
 
 @contextmanager

@@ -104,12 +104,52 @@ model = "opus"
 `claude` is the default CLI. Use each difficulty once, under its name or its alias.
 For example, `[tiers.easy]` and `[tiers.haiku]` conflict even if they agree. The `human` tier has no CLI.
 
-An explicit `--model` overrides the table. Model names are literal. Ergon never translates them into difficulty names.
-Without a configured model, Claude Code workers use the project agent's model or the bundled default.
-Codex uses `gpt-6-luna` for easy, `gpt-6.1-terra` for medium, and `gpt-6.2-sol` for hard.
-Codex helpers and snapshot reviews run only a [proven zero-tool model](dispatch.md#proven-zero-tool-models). All three defaults are proven.
+Model names are literal. Ergon never translates them into difficulty names.
 The reviewer uses the next tier above the worker, up to `hard`. Its default is that tier's Claude model.
 Run `ergon dispatch --dry-run` to see the worker and reviewer choices.
+
+### Model families and the lookup
+
+Each tier maps to a model family. The provider's own CLI names the newest model in it.
+
+| Tier | Claude | Codex |
+| --- | --- | --- |
+| easy | `haiku` | `luna` |
+| medium | `sonnet` | `terra` |
+| hard | `opus` | `sol` |
+
+A `[models.claude]` or `[models.codex]` table replaces the family for a tier.
+Its value is a family or an exact model name. An exact name is used as written.
+
+```toml
+[models.codex]
+hard = "astra"           # the newest astra model
+medium = "gpt-6.1-terra" # this model, as written
+```
+
+Several settings can name a model. The first one that is set wins:
+
+1. `--model`
+2. `model` in a `[tiers.<tier>]` table
+3. `[models.claude]` or `[models.codex]`
+4. the `model:` line of a Claude agent file, such as `agents/task-hard.md`
+5. the built-in family above
+
+The bundled agent files keep their `model:` line for interactive use. Each one names its tier's built-in family.
+
+Before a launch, ergon asks the CLI for its models and their effort levels. Neither lookup sends a user message.
+Claude Code answers the `initialize` control request. Each entry names an alias, its resolved model and its effort levels.
+Codex prints `codex debug models`. A family takes the highest version with visibility `list`, never a hidden entry.
+
+Ergon keeps a lookup for at most one hour, so a standing dispatch sees a new release. A failed lookup is not kept.
+A failed Codex lookup refuses the call, and the refusal names the lookup.
+After a failed Claude lookup, a call without an effort launches the family alias.
+Its history row names the model that Claude Code reports. A call with an effort is refused.
+
+The launch, the history rows and the board name the exact model, such as `claude-opus-5-6`.
+A text-only Codex call, such as a helper or a snapshot review, never runs the lookup.
+It uses the newest model of its family with [zero-tool proof](dispatch.md#proven-zero-tool-models).
+With no proven model in the family, the call fails.
 
 Breakdown and diagnosis use `hard` and keep their agent defaults.
 Epic questions, intent classification, limit probes and standalone `restate` use `easy`.
@@ -120,7 +160,6 @@ Other helpers use `medium`. A `prep` run uses one model for all steps, including
 ```toml
 [tiers.hard]
 cli = "claude"
-model = "claude-opus-5-5"
 effort = "high"
 ```
 
@@ -135,23 +174,16 @@ An unsupported or unknown level stays a gap, and a tier default still applies wh
 Reviewers and helpers use their usual settings. A signed approval covers `effort:` when set.
 Upgrade every clone of a shared project before writing new tier names or `effort:`.
 
-| Models in Claude Code 2.1.352 or later | Levels |
-| --- | --- |
-| Opus, Sonnet and Haiku 5.5, Opus and Sonnet 5, Opus 4.8 and 4.7, Fable 5.5, 5.2 and 5 | `low`, `medium`, `high`, `xhigh`, `max` |
-| Opus and Sonnet 4.6 | `low`, `medium`, `high`, `max` |
+The effort levels come from the CLI's lookup. Ergon keeps no table of models or levels.
+It refuses a level that the listed model does not support, and the message names the levels from the CLI.
+`ergon fill` offers the same levels.
 
-Ergon pins the `opus`, `sonnet`, `haiku` and `fable` aliases to the 5.5 model IDs for explicit effort.
-The probe checks the effective model and effort on Anthropic's first-party provider.
+With an effort, ergon launches the exact model that the lookup lists, such as `claude-opus-5-6` for `opus`.
+A settings probe before each launch checks the applied model and effort on Anthropic's first-party provider.
 Clear a conflicting `CLAUDE_CODE_EFFORT_LEVEL` or set it to the selected level.
 The probe refuses conflicting Claude Code settings, including a lower effort cap.
 
 Explicit effort needs Claude Code 2.1.352 or any later version. A new release needs no update in ergon.
-The probe runs before each launch, so ergon refuses a version that applies a different model or effort.
-
-Update `CLAUDE_EFFORT` in `ergon/runner.py` and the table above only when Anthropic changes its
-[effort table](https://code.claude.com/docs/en/model-config#effort-levels).
-Then run the settings probe for each changed model. Send only the `initialize` and `get_settings` requests.
-Repeat the probe with a conflicting effort cap and environment setting.
 
 See the [Codex worker effort example](dispatch.md#codex-worker-effort) for Codex levels.
 

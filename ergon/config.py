@@ -34,6 +34,7 @@ WORKER_TIERS = ["easy", "medium", "hard"]
 LEGACY_TIERS = {"easy": "haiku", "medium": "sonnet", "hard": "opus"}
 TIER_ALIASES = {old: tier for tier, old in LEGACY_TIERS.items()}
 TIER_SETTINGS = {}
+MODELS = {"claude": {}, "codex": {}}  # [models.claude] and [models.codex]: {tier: family or model name}
 
 
 def difficulty(value):
@@ -203,6 +204,10 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 # cli = "claude"
 # model = "haiku"
 # effort = "low"
+
+# [models] replaces a tier's built-in model family, per CLI, with a family or an exact model name.
+# [models.codex]
+# hard = "astra"
 
 # Paths or nouns no task below a tier may touch; `check` fails an open task that does.
 # [[protect]]
@@ -458,8 +463,7 @@ def tier_settings(tables):
         if cli not in ("claude", "codex"):
             raise NotConfigured(f"{where} unknown CLI {cli!r}. Use claude or codex.")
         model = table.get("model")
-        if "model" in table and (not isinstance(model, str) or not model.strip() or model.startswith("-")
-                                 or not model.isprintable()):
+        if "model" in table and not model_name(model):
             raise NotConfigured(f"{where} model must be a nonempty model name")
         settings[tier] = {"cli": cli, "model": model}
         if "effort" in table:
@@ -467,6 +471,32 @@ def tier_settings(tables):
                 raise NotConfigured(f"{where} effort must be a level name")
             settings[tier]["effort"] = table["effort"]
     return settings
+
+
+def model_name(value):
+    """A model setting names a family or an exact model. It can never read as a CLI flag."""
+    return isinstance(value, str) and bool(value.strip()) and not value.startswith("-") and value.isprintable()
+
+
+def model_settings(tables):
+    """[models.claude] and [models.codex]: each maps a worker tier to a family or an exact model name."""
+    out = {"claude": {}, "codex": {}}
+    if not isinstance(tables, dict):
+        raise NotConfigured(f"{CONFIG_FILE}: models must hold [models.claude] and [models.codex] tables")
+    for cli, table in tables.items():
+        where = f"{CONFIG_FILE}: [models.{cli}]"
+        if cli not in out:
+            raise NotConfigured(f"{where} unknown CLI. Use claude or codex.")
+        if not isinstance(table, dict):
+            raise NotConfigured(f"{where} must be a table of worker tiers")
+        for key, value in table.items():
+            tier = difficulty(key)
+            if tier not in WORKER_TIERS or tier in out[cli]:
+                raise NotConfigured(f"{where} {key} needs a worker tier from {WORKER_TIERS}, each once")
+            if not model_name(value):
+                raise NotConfigured(f"{where} {key} must be a nonempty family or model name")
+            out[cli][tier] = value
+    return out
 
 
 def budget_cap(v, name="budget_cap"):
@@ -506,7 +536,7 @@ def standing(v):
 
 def mini_toml(text, name=CONFIG_FILE):
     """Enough TOML for .ergon.toml (and the concept map) on Pythons before 3.11 (no tomllib):
-    top-level keys, [table] and [[array-of-tables]] headers, and one-line string / bool / int /
+    top-level keys, [table], [tiers.<tier>], [models.<cli>] and [[array-of-tables]] headers, and one-line string / bool / int /
     array values. `name` labels the errors."""
     def strip_comment(line):
         q = None
@@ -531,11 +561,11 @@ def mini_toml(text, name=CONFIG_FILE):
         if m := re.fullmatch(r"\[\[\s*([\w-]+)\s*\]\]", line):
             cur = {}
             out.setdefault(m.group(1), []).append(cur)
-        elif m := re.fullmatch(r"\[\s*tiers\s*\.\s*([\w-]+)\s*\]", line):
-            tables = out.setdefault("tiers", {})
-            if not isinstance(tables, dict) or m[1] in tables:
-                raise NotConfigured(f"{name}:{n}: duplicate or conflicting [tiers.{m[1]}]")
-            cur = tables[m[1]] = {}
+        elif m := re.fullmatch(r"\[\s*(tiers|models)\s*\.\s*([\w-]+)\s*\]", line):
+            tables = out.setdefault(m[1], {})
+            if not isinstance(tables, dict) or m[2] in tables:
+                raise NotConfigured(f"{name}:{n}: duplicate or conflicting [{m[1]}.{m[2]}]")
+            cur = tables[m[2]] = {}
         elif m := re.fullmatch(r"\[\s*([\w-]+)\s*\]", line):
             cur = out.setdefault(m.group(1), {})
         elif m := re.fullmatch(r"([\w-]+)\s*=\s*(.+)", line):
@@ -647,7 +677,7 @@ def configure(start=None, need_config=True, pin=False):
     counts, so a worktree's or a nested repo's .ergon.toml, or its `.git` file (T-490), can't send
     the command's writes elsewhere. With no config there (an epic branch still adopting ergon) it
     refuses: a human runs it."""
-    global REPO, HOME, CFG, TIER_SETTINGS, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENT_DIRS, MAIN, MAP, LOG, \
+    global REPO, HOME, CFG, TIER_SETTINGS, MODELS, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENT_DIRS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, STATE_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, TOUCHES_LIMIT, RESUME_SECS, RESUME_TOKENS, CODEX_COMPACT_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
         FOLLOW_UP_DEPTH, FOLLOW_UPS, FOLLOW_UPS_DEFAULT, BUDGET_CAP, BUDGET_CALL, BUDGET_ERROR, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
@@ -674,6 +704,7 @@ def configure(start=None, need_config=True, pin=False):
     else:
         CFG = read_config(path)
     TIER_SETTINGS = tier_settings(CFG.get("tiers", {}))
+    MODELS = model_settings(CFG.get("models", {}))
     opt = lambda k: CFG.get(k) or None
     STATE = HOME / CFG.get("state", "tasks")
     ITEMS = STATE / "items"  # tasks with no epic

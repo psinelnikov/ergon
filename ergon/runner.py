@@ -22,9 +22,10 @@ from . import gates as _gates
 from . import limits as _limits
 
 
-# Model defaults can change independently of the tier names in signed digests.
-DEFAULT_MODELS = {"easy": "haiku", "medium": "sonnet", "hard": "opus"}
-CODEX_DEFAULT_MODELS = {"easy": "gpt-6-luna", "medium": "gpt-6.1-terra", "hard": "gpt-6.2-sol"}
+# Each tier maps to a model family. The provider's own CLI names the newest model in it (T-858).
+# Invariant: no model version is written in this file, so a provider release needs no code change.
+FAMILIES = {"claude": {"easy": "haiku", "medium": "sonnet", "hard": "opus"},
+            "codex": {"easy": "luna", "medium": "terra", "hard": "sol"}}
 
 
 @dataclass(frozen=True)
@@ -36,16 +37,132 @@ class Route:
 
 
 def resolve(tier, *, model=None, fallback=None):
-    """Only a tier key has aliases. An explicit model always wins, even when it names the default."""
+    """The CLI and model setting of a tier. The first setting given wins: `model` (--model), the
+    tier table's model, [models.<cli>], `fallback` (an agent file's model, Claude only), then the
+    built-in family. The name stays a family or an exact model. pin() finds the exact model."""
     tier = _config.difficulty(tier)
     settings = _config.TIER_SETTINGS.get(tier, {})
     cli = settings.get("cli", "claude")
-    chosen = model if model is not None else settings.get("model")
-    if chosen is None and cli == "claude":
-        chosen = fallback or DEFAULT_MODELS[tier]
-    elif chosen is None and cli == "codex":
-        chosen = CODEX_DEFAULT_MODELS[tier]
-    return Route(cli, chosen)
+    for chosen in (model, settings.get("model"), _config.MODELS.get(cli, {}).get(tier),
+                   fallback if cli == "claude" else None):
+        if chosen:
+            return Route(cli, chosen)
+    return Route(cli, FAMILIES[cli][tier])
+
+
+# ---------- the model lookup (T-858) ----------
+# Each CLI lists its models and their effort levels without a user message: Claude Code answers the
+# initialize control request, and Codex prints `codex debug models`.
+# Invariants:
+# - a name with no "-" is a family or a Claude alias. Only a family needs the lookup to launch.
+# - a lookup is kept for at most LOOKUP_SECONDS, so a standing dispatch sees a new release.
+#   A failed lookup is never kept.
+# - a Codex family takes the highest version among the entries with visibility "list". A failed
+#   Codex lookup refuses the call. A failed Claude lookup launches the alias, and the CLI's report
+#   names the model in the call's row.
+LOOKUP_SECONDS = 3600
+LOOKUPS = {}  # cli: (time.monotonic() of the lookup, {name: (exact model, effort levels or None)})
+CLAUDE_LOOKUP = "the Claude Code initialize lookup"
+CODEX_LOOKUP = "the `codex debug models` lookup"
+
+
+class LookupFailed(ValueError):
+    """A provider CLI could not list its models, or listed no model of a family."""
+
+
+def is_family(name):
+    return bool(name) and "-" not in name
+
+
+def _claude_models():
+    request = json.dumps({"type": "control_request", "request_id": "initialize",
+                          "request": {"subtype": "initialize"}}) + "\n"
+    cmd = ["claude", "-p", "--strict-mcp-config", "--tools", "", "--no-session-persistence",
+           "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+    try:
+        with tempfile.TemporaryDirectory() as cwd:
+            out = subprocess.run(cmd, cwd=cwd, input=request, capture_output=True, text=True,
+                                 check=True, timeout=15).stdout
+        for line in out.splitlines():
+            reply = (_decode(line) or {}).get("response")
+            if not isinstance(reply, dict) or reply.get("request_id") != "initialize" \
+                    or reply.get("subtype") != "success":
+                continue
+            models = {}
+            for entry in reply["response"]["models"]:
+                name, exact, levels = entry["value"], entry["resolvedModel"], entry.get("supportedEffortLevels")
+                if not (isinstance(name, str) and isinstance(exact, str) and exact
+                        and (levels is None or all(isinstance(level, str) for level in levels))):
+                    raise ValueError("invalid model entry")
+                models[name] = (exact, tuple(levels) if levels else None)
+                models.setdefault(exact, models[name])
+            return models
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError, KeyError):
+        pass
+    raise LookupFailed(f"{CLAUDE_LOOKUP} failed")
+
+
+def _codex_models():
+    binary = shutil.which("codex")
+    keep = ("PATH", "HOME", "CODEX_HOME", "TMPDIR", "LANG")
+    try:
+        if not binary:
+            raise OSError("codex is not on PATH")
+        with tempfile.TemporaryDirectory() as cwd:
+            out = subprocess.run([binary, "debug", "models"], cwd=cwd, stdin=subprocess.DEVNULL,
+                                 env={key: os.environ[key] for key in keep if key in os.environ},
+                                 capture_output=True, text=True, check=True, timeout=15).stdout
+        models, listed = {}, []
+        for entry in json.loads(out)["models"]:
+            slug = entry["slug"]
+            levels = tuple(level["effort"] for level in entry.get("supported_reasoning_levels") or ())
+            if not isinstance(slug, str) or not slug or not all(isinstance(level, str) for level in levels):
+                raise ValueError("invalid model entry")
+            models[slug] = (slug, levels or None)
+            if entry.get("visibility") == "list":
+                listed.append(slug)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError, KeyError):
+        raise LookupFailed(f"{CODEX_LOOKUP} failed") from None
+    for slug in listed:
+        found = _codex.MODEL_NAME.fullmatch(slug)
+        if found and found[2] not in models:
+            models[found[2]] = models[_codex.newest(listed, found[2])]
+    return models
+
+
+def model_info(cli, name):
+    """(exact model, its effort levels or None) of a family or a model name, from the CLI's lookup.
+    A model name the CLI does not list stays as written, with unknown levels. Raises LookupFailed."""
+    at, models = LOOKUPS.get(cli, (None, None))
+    if at is None or time.monotonic() - at >= LOOKUP_SECONDS:
+        models = (_claude_models if cli == "claude" else _codex_models)()
+        LOOKUPS[cli] = (time.monotonic(), models)
+    if name in models:
+        return models[name]
+    if is_family(name):
+        raise LookupFailed(f"{CLAUDE_LOOKUP if cli == 'claude' else CODEX_LOOKUP} lists no {name} model")
+    return name, None
+
+
+def pin(cli, name):
+    """The exact model a launch and its rows name. An exact name needs no lookup. A Claude alias
+    stays as written when its lookup fails. Raises LookupFailed for a Codex family."""
+    if not is_family(name) or cli not in FAMILIES:
+        return name
+    try:
+        return model_info(cli, name)[0]
+    except LookupFailed:
+        if cli == "codex":
+            raise
+        return name
+
+
+def pinned(route):
+    """The route with its exact model, or as it is when the lookup fails. Its launch refuses then."""
+    try:
+        return replace(route, model=pin(route.cli, route.model))
+    except LookupFailed:
+        return route
 
 
 def available():
@@ -53,12 +170,15 @@ def available():
 
 
 def route_fields(route):
+    """A history row's CLI and exact model."""
+    route = pinned(route)
     return {"cli": route.cli, **({"model": route.model} if route.model else {})}
 
 
 def worker_effort(route, task, tier):
-    """Choose the worker level once. Reviews and helpers only resolve CLI and model."""
+    """Choose the worker level and the exact model once. Reviews and helpers only resolve CLI and model."""
     tier = _config.difficulty(tier)
+    route = pinned(route)
     if task.get("effort"):
         return replace(route, effort=task["effort"], effort_source=f"{task['id']} effort")
     value = _config.TIER_SETTINGS.get(tier, {}).get("effort")
@@ -70,30 +190,15 @@ def effort_fields(route):
 
 
 # The oldest CLI that ergon accepts for explicit effort. The settings probe checks every launch.
-# docs/configuration.md says when to update the levels.
 CLAUDE_EFFORT_VERSION = "2.1.352 (Claude Code)"
-CLAUDE_LEVELS = ("low", "medium", "high", "xhigh", "max")
-CLAUDE_ALIASES = {name: f"claude-{name}-5-5" for name in ("opus", "sonnet", "haiku", "fable")}
-CLAUDE_EFFORT = {
-    **dict.fromkeys((*CLAUDE_ALIASES.values(), "claude-opus-5", "claude-sonnet-5",
-                     "claude-fable-5-2", "claude-fable-5",
-                     "claude-opus-4-8", "claude-opus-4-7"), CLAUDE_LEVELS),
-    **dict.fromkeys(("claude-opus-4-6", "claude-sonnet-4-6"), ("low", "medium", "high", "max")),
-}
-# T-752 verified these entries with codex debug models --bundled on 0.178.0.
-CODEX_EFFORT = {
-    "gpt-6.2-sol": ("low", "medium", "high", "xhigh", "max", "ultra"),
-    "gpt-6.1-terra": ("low", "medium", "high", "xhigh", "max", "ultra"),
-    "gpt-6-luna": ("low", "medium", "high", "xhigh", "max"),
-    "gpt-5.5": ("low", "medium", "high", "xhigh"),
-}
 
 
 def effort_levels(route):
-    """The levels the route's CLI and model support, or None when that is unknown (T-764)."""
-    if route.cli == "claude":
-        return CLAUDE_EFFORT.get(CLAUDE_ALIASES.get(route.model, route.model))
-    return CODEX_EFFORT.get(route.model) if route.cli == "codex" else None
+    """The levels the CLI lists for the route's model, or None when they are unknown (T-764)."""
+    try:
+        return model_info(route.cli, route.model)[1] if route.cli in FAMILIES and route.model else None
+    except LookupFailed:
+        return None
 
 
 class EffortError(ValueError):
@@ -114,9 +219,17 @@ def _check_level(route, levels):
     return values
 
 
+def _listed_levels(route):
+    """(exact model, levels) from the CLI's lookup. A failed lookup refuses the effort."""
+    try:
+        model, levels = model_info(route.cli, route.model)
+    except LookupFailed as error:
+        raise _effort_error(route, str(error)) from None
+    return model, _check_level(route, levels)
+
+
 def _claude_effort_args(route, cwd, command, resume):
-    model = CLAUDE_ALIASES.get(route.model, route.model)
-    values = _check_level(route, CLAUDE_EFFORT.get(model))
+    model, values = _listed_levels(route)
     try:
         version = subprocess.run(["claude", "--version"], cwd=cwd, capture_output=True,
                                  text=True, check=True, timeout=5).stdout.strip()
@@ -128,7 +241,7 @@ def _claude_effort_args(route, cwd, command, resume):
     if override is not None and override != route.effort:
         raise _effort_error(route, f"CLAUDE_CODE_EFFORT_LEVEL overrides the selection. Supported values are {values}")
 
-    # Pin aliases and query settings without sending a user message or enabling tools.
+    # Launch the exact model the lookup lists. Query settings without a user message or tools.
     flags = ["--model", model, "--effort", route.effort]
     probe = [*command, *flags, "--strict-mcp-config", "--tools", "", "--no-session-persistence",
              "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
@@ -163,7 +276,7 @@ def _claude_effort_args(route, cwd, command, resume):
 
 
 def _codex_effort_args(route):
-    _check_level(route, CODEX_EFFORT.get(route.model))
+    _listed_levels(route)
     return ["-c", f"model_reasoning_effort={json.dumps(route.effort)}"]
 
 
@@ -176,7 +289,7 @@ def resume_effort_problem(route, previous, context=None):
         effective = context.get("effort") if context is not None else previous.get("effective_effort")
         if effective != route.effort:
             return "the worker's effective effort cannot be verified"
-        if route.cli == "claude" and previous.get("model") != route.model:
+        if route.cli == "claude" and previous.get("model") != pinned(route).model:
             return "the Claude Code worker model setting changed"
     return None
 
@@ -539,6 +652,7 @@ class Result:
     metadata: Optional[dict] = None
     fresh_because: Optional[str] = None
     refusal: Optional[Exception] = None
+    model: Optional[str] = None  # the model the CLI reports
 
 
 def _decode(out):
@@ -556,7 +670,14 @@ def _result(data, role=None):
         reason = data.get("subtype") or data.get("terminal_reason")
         failure = f"{role} errored ({reason}): {text[:200]}" if role else f"claude failed ({text[:300] or 'no output'})"
     return Result(text=text, cost=data.get("total_cost_usd"), session=data.get("session_id"), failure=failure,
-                  limited=_limits.stop(data), offline=_limits.unreachable(data))
+                  limited=_limits.stop(data), offline=_limits.unreachable(data), model=_used_model(data))
+
+
+def _used_model(data):
+    """The model a `claude -p` JSON reply reports, or None. When subagents used other models
+    too, the first one is the call's own: all its points go to that one."""
+    used = (data or {}).get("modelUsage")
+    return next(iter(used), None) if isinstance(used, dict) else None
 
 
 def _agent_route_failure(route):
@@ -630,6 +751,7 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
     cwd = Path(cwd).resolve()
     fallback = None
     try:
+        route = replace(route, model=pin("codex", route.model))
         effort_args = _codex_effort_args(route) if route.effort is not None else []
         home = codex_home(cwd)
         if resume and str(uuid.UUID(resume)) != resume:
@@ -681,8 +803,8 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
                 thread = (_decode(out.split("\n", 1)[0]) or {}).get("thread_id")
                 call["model"] = (_codex_worker._turn_context(home, cwd, str(thread)) or {}).get("model")
     except (_codex_worker.PolicyError, _gitops.GitError, OSError, ValueError) as error:
-        if route.effort is not None and not isinstance(error, EffortError):
-            values = ", ".join(CODEX_EFFORT[route.model])
+        if route.effort is not None and not isinstance(error, (EffortError, LookupFailed)):
+            values = ", ".join(effort_levels(route) or ())
             error = _effort_error(route, f"cannot verify the launch ({error}). Supported values are {values}")
         reason = f'cli = "codex" worker launch refused: {error}'
         log.write_text(json.dumps({"error": reason}))
@@ -720,6 +842,7 @@ def _codex_reader(route, prompt, cwd, timeout, log=None, budget=None):
 
     cwd = Path(cwd).resolve()
     try:
+        route = replace(route, model=pin("codex", route.model))
         common = _gitops.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd)
         _config.RUNS.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="codex-reader-", dir=_config.RUNS) as home:
@@ -749,11 +872,15 @@ def agent(role, prompt, cwd, timeout, log, *, budget, route=None, **kwargs):
         if provider == "codex":
             return _agent(role, prompt, cwd, timeout, log, budget=budget, route=route, **kwargs)
         # The agent definition names the model it launches with; a worker's --model is the same route.
-        model = (kwargs.get("agents") or {}).get(kwargs.get("name"), {}).get("model") or (route and route.model)
-        with caps.reserve(provider, budget, timeout, kind=role, model=model) as call:
+        agents, name = kwargs.get("agents") or {}, kwargs.get("name")
+        model = pin("claude", agents.get(name, {}).get("model") or (route and route.model))
+        if model and agents.get(name, {}).get("model") not in (None, model):
+            kwargs["agents"] = {**agents, name: {**agents[name], "model": model}}
+        known = None if is_family(model) else model  # a failed lookup launches the alias
+        with caps.reserve(provider, budget, timeout, kind=role, model=known) as call:
             result = _agent(role, prompt, cwd, timeout, log, budget=None, route=route, **kwargs)
-            if not model:
-                call["model"] = reported_model(log)
+            if not known:
+                call["model"] = reported_model(log) or model
             return result
     except caps.Refused as err:
         log.write_text(json.dumps({"error": str(err)}))
@@ -761,14 +888,11 @@ def agent(role, prompt, cwd, timeout, log, *, budget, route=None, **kwargs):
 
 
 def reported_model(log):
-    """The model that a `claude -p` JSON log reports, or None. When subagents used other models
-    too, the first one is the call's own: all its points go to that one."""
+    """The model that a `claude -p` JSON log reports, or None (_used_model)."""
     try:
-        data = _decode(Path(log).read_text())
+        return _used_model(_decode(Path(log).read_text()))
     except OSError:
         return None
-    used = (data or {}).get("modelUsage")
-    return next(iter(used), None) if isinstance(used, dict) else None
 
 
 def _cap_failure(provider, err):
@@ -885,12 +1009,21 @@ def helper(prompt, model, budget, timeout, **kwargs):
     from . import budget as caps
     if KILL_ALL.is_set():
         return Result(failure=KILLED_WHY, killed=True)
-    provider = model.cli if isinstance(model, Route) else "claude"
+    route = model if isinstance(model, Route) else Route("claude", model)
+    provider = route.cli
     try:
         if provider == "codex" and kwargs.get("read_only_in") is not None:
-            return _helper(prompt, model, budget, timeout, **kwargs)
-        with caps.reserve(provider, budget, timeout, kind="helper", model=model.model if isinstance(model, Route) else model):
-            return _helper(prompt, model, None, timeout, **kwargs)
+            return _helper(prompt, route, budget, timeout, **kwargs)
+        if provider == "codex":  # a text-only call: the newest proven model of the family
+            route = replace(route, model=_codex.proven(route.model))
+        elif provider == "claude":
+            route = replace(route, model=pin("claude", route.model))
+        known = None if provider == "claude" and is_family(route.model) else route.model
+        with caps.reserve(provider, budget, timeout, kind="helper", model=known) as call:
+            result = _helper(prompt, route, None, timeout, **kwargs)
+            if not known:  # a failed lookup launched the alias
+                call["model"] = result.model or route.model
+            return result
     except Killed:
         return Result(failure=KILLED_WHY, killed=True)
     except caps.Refused as err:
@@ -906,7 +1039,7 @@ def _helper(prompt, model, budget, timeout, *, read_only_in=None, question=False
             if read_only_in is not None:
                 return _codex_reader(model, prompt, read_only_in, timeout, budget=budget)
             try:
-                return Result(text=_codex.text(prompt, model.model, timeout))
+                return Result(text=_codex.text(prompt, _codex.proven(model.model), timeout))
             except _codex.TextError as err:
                 why = f"Codex text-only call failed: {err}"
                 interruption = codex_interruption(str(err)) if err.transport else {}

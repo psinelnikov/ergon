@@ -105,7 +105,7 @@ class TestReview(DispatchProject):
                 self.assertEqual(self.status("T-001"), want, out)
                 calls = self.calls()
                 self.assertEqual([c["agent"] for c in calls], ["EASY", "REVIEW"])
-                self.assertEqual(calls[1]["model"], "sonnet")  # one tier above the worker
+                self.assertEqual(calls[1]["model"], "claude-sonnet-5-5")  # one tier above the worker
                 prompt = calls[1]["prompt"]
                 self.assertIn("You are reviewing T-001", prompt)
                 self.assertIn("title: Reviewed", prompt)
@@ -145,7 +145,7 @@ class TestReview(DispatchProject):
         self.assertEqual(self.status("T-001"), "done", out)  # medium isn't in review: no reviewer
         self.assertEqual(self.status("T-002"), "blocked", out)
         reviews = [c for c in self.calls() if c["agent"] == "REVIEW"]
-        self.assertEqual([c["model"] for c in reviews], ["opus"])  # capped: opus reviews opus
+        self.assertEqual([c["model"] for c in reviews], ["claude-opus-5-5"])  # capped: opus reviews opus
         # A human moves it back to ready; the retry is told what the reviewer said.
         f = self.task_file("T-002")
         f.write_text(re.sub(r"^status: blocked$", "status: ready", f.read_text(), flags=re.M))
@@ -183,7 +183,7 @@ class TestReview(DispatchProject):
         self.assertEqual(self.status("T-001"), "done", out)  # medium isn't listed, easy is
         # the easy worker blocks twice: its own run, then its quit round (T-828)
         self.assertEqual([(c["agent"], c["model"]) for c in self.calls()],
-                         [("EASY", "haiku"), ("EASY", "haiku"), ("MEDIUM", "sonnet"), ("REVIEW", "opus")])
+                         [("EASY", "claude-haiku-5-5"), ("EASY", "claude-haiku-5-5"), ("MEDIUM", "claude-sonnet-5-5"), ("REVIEW", "claude-opus-5-5")])
         self.assertIn("A medium-tier worker says", self.calls()[3]["prompt"])
 
     def test_both_tier_spellings_choose_the_same_agents(self):
@@ -196,7 +196,7 @@ class TestReview(DispatchProject):
             stamp(self.task_file(f"T-{n:03}"))
             self.ergon("dispatch", "--tier", tier)
         self.assertEqual([(c["agent"], c["model"]) for c in self.calls()],
-                         [("EASY", "haiku"), ("REVIEW", "sonnet")] * 2)
+                         [("EASY", "claude-haiku-5-5"), ("REVIEW", "claude-sonnet-5-5")] * 2)
 
     def test_bad_review_config(self):
         (self.root / ".ergon.toml").write_text('review = ["human"]\n')

@@ -19,7 +19,39 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ergon import budget as budget_rules
 from ergon import breakdown, codex, codex_worker, config, fill, found, gitops, grade, review, runner, tasks, worker
-from test_ergon import has_repro_sandbox  # noqa: E402
+from test_ergon import REAL_LOOKUPS, fake_lookups, has_repro_sandbox  # noqa: E402
+
+
+def lookup_cli(test, name, reply, code=None):
+    """Put a fake `name` CLI first on PATH that prints `reply` (or runs `code`), and use the real
+    lookup that runs it. The CLI appends each call's arguments to lookup-bin/calls."""
+    bindir = test.cwd / "lookup-bin"
+    bindir.mkdir(exist_ok=True)
+    script = bindir / name
+    script.write_text(f"#!{sys.executable}\nimport json, sys\n"
+                      f"open({str(bindir / 'calls')!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                      + (code or f"sys.stdout.write({reply!r})\n"))
+    script.chmod(0o755)
+    test.enterContext(patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}"}))
+    test.enterContext(patch.object(runner, f"_{name}_models", REAL_LOOKUPS[name]))
+    runner.LOOKUPS.clear()
+
+
+def lookup_calls(test, name):
+    calls = test.cwd / "lookup-bin" / "calls"
+    return len(calls.read_text().splitlines()) if calls.exists() else 0
+
+
+def claude_reply(*models):
+    return json.dumps({"type": "control_response", "response": {
+        "subtype": "success", "request_id": "initialize", "response": {"models": list(models)}}}) + "\n"
+
+
+def codex_reply(*entries):
+    """`codex debug models` output: each entry is (slug, visibility, levels)."""
+    return json.dumps({"models": [{"slug": slug, "visibility": visibility,
+                                   "supported_reasoning_levels": [{"effort": level} for level in levels]}
+                                  for slug, visibility, levels in entries]})
 
 
 CODEX_ACCEPTED = ("codex-cli 0.178.0", "codex-cli 0.178.1", "codex-cli 0.179.0", "codex-cli 1.0.0")
@@ -126,6 +158,7 @@ class TestRunner(unittest.TestCase):
         self.cwd = Path(tmp.name)
         self.log = self.cwd / "run.json"
         self.enterContext(patch.object(config, "RUNS", self.cwd, create=True))
+        fake_lookups(self)
         self.read_windows = runner.usage_windows
         self.enterContext(patch.object(runner, "usage_windows", return_value=windows()))
 
@@ -189,27 +222,33 @@ class TestRunner(unittest.TestCase):
             self.assertIsNone(runner.worker_effort(route, {}, "medium").effort)
 
     def test_both_adapters_refuse_unknown_models_and_unsupported_levels(self):
-        for cli, known in (("claude", "claude-sonnet-4-6"), ("codex", "gpt-5.5")):
-            for model, why in (("unfamiliar", "support is unknown"), (known, "supported values")):
+        lookup = {"claude": runner.CLAUDE_LOOKUP, "codex": runner.CODEX_LOOKUP}
+        for cli, known in (("claude", "claude-sonnet-5-5"), ("codex", "gpt-6-luna")):
+            for model, why in (("unfamiliar-model", "support is unknown"), ("nova", f"{lookup[cli]} lists no nova model"),
+                               (known, "supported values are low, medium, high, xhigh, max")):
                 with self.subTest(cli=cli, model=model), patch.object(config, "BUDGET_CAP", None), \
                         patch.object(runner, "run_proc") as run:
                     route = runner.Route(cli, model, "ultra", "T-001 effort")
                     result = runner.agent("worker", "work", self.cwd, 60, self.log, agents={}, name="worker",
                                           permission="auto", settings="{}", budget=None, route=route)
-                    for text in (cli, model, "T-001 effort", "ultra", why):
+                    for text in (cli, model, why):
                         self.assertIn(text, result.failure)
                     run.assert_not_called()
 
-    def test_fable_alias_and_ids_support_effort_and_refuse_an_unsupported_level(self):
-        self.assertEqual(runner.CLAUDE_ALIASES["fable"], "claude-fable-5-5")
-        for model in ("fable", "claude-fable-5-5", "claude-fable-5-2", "claude-fable-5"):
-            self.assertEqual(runner.effort_levels(runner.Route("claude", model)), runner.CLAUDE_LEVELS)
+    def test_effort_levels_come_from_the_cli_lookup(self):  # T-858
+        lookup_cli(self, "claude", claude_reply(
+            {"value": "opus", "resolvedModel": "claude-opus-9-1", "supportedEffortLevels": ["low", "deep"]},
+            {"value": "fable", "resolvedModel": "claude-fable-9", "supportedEffortLevels": None}))
+        self.assertEqual(runner.effort_levels(runner.Route("claude", "opus")), ("low", "deep"))
+        self.assertEqual(runner.effort_levels(runner.Route("claude", "claude-opus-9-1")), ("low", "deep"))
+        self.assertIsNone(runner.effort_levels(runner.Route("claude", "fable")))
         with patch.object(runner, "run_proc") as run:
-            route = runner.Route("claude", "fable", "ultra", "T-001 effort")
+            route = runner.Route("claude", "opus", "high", "T-001 effort")
             result = runner.agent("worker", "work", self.cwd, 60, self.log, agents={}, name="worker",
                                   permission="auto", settings="{}", budget=None, route=route)
-        self.assertIn("supported values are low, medium, high, xhigh, max", result.failure)
+        self.assertIn("model opus: supported values are low, deep", result.failure)
         run.assert_not_called()
+        self.assertEqual(lookup_calls(self, "claude"), 1)  # one lookup is kept for the next calls
 
     def test_claude_explicit_effort_checks_applied_settings_and_repeats_the_flags(self):
         model = "claude-haiku-5-5"
@@ -271,7 +310,9 @@ class TestRunner(unittest.TestCase):
         catalog = Path(__file__).parent / "fixtures/codex/models.json"
         levels = {model["slug"]: tuple(level["effort"] for level in model["supported_reasoning_levels"])
                   for model in json.loads(catalog.read_text())["models"]}
-        self.assertEqual(runner.CODEX_EFFORT, levels)
+        lookup_cli(self, "codex", catalog.read_text())
+        self.assertEqual({slug: runner.model_info("codex", slug)[1] for slug in levels}, levels)
+        self.assertEqual(lookup_calls(self, "codex"), 1)
         with patch.object(codex_worker, "_inspect", return_value=({"model": "gpt-6.2-sol",
                                                                  "model_reasoning_effort": "low"}, {})):
             route = runner.Route("codex", "gpt-6.2-sol", "medium", "T-001 effort")
@@ -304,7 +345,8 @@ class TestRunner(unittest.TestCase):
                     patch.object(runner, "run_proc", return_value=(out, "")) as run:
                 result = runner.agent("worker", "prompt", self.cwd, 60, self.log, agents=agents, name="task-medium",
                                       permission="auto", settings=settings, budget=2, resume=resume)
-            run.assert_called_once_with(["claude", "-p", "--agents", json.dumps(agents), "--agent", "task-medium",
+            launched = {"task-medium": {"model": "claude-sonnet-5-5"}}
+            run.assert_called_once_with(["claude", "-p", "--agents", json.dumps(launched), "--agent", "task-medium",
                                          "--permission-mode", "auto", "--settings", settings, "--strict-mcp-config",
                                          "--output-format", "json", flag, "sid", "prompt"],
                                         self.cwd, 60)
@@ -316,7 +358,8 @@ class TestRunner(unittest.TestCase):
         with patch.object(runner, "run_proc", return_value=("{}", "")) as run:
             runner.agent("reviewer", "review", self.cwd, 120, self.log, agents=agents, name="task-review",
                          permission="dontAsk", settings="{}", budget=1)
-        run.assert_called_once_with(["claude", "-p", "--agents", json.dumps(agents), "--agent", "task-review",
+        launched = {"task-review": {"model": "claude-opus-5-5"}}  # the CLI's lookup names the alias
+        run.assert_called_once_with(["claude", "-p", "--agents", json.dumps(launched), "--agent", "task-review",
                                      "--permission-mode", "dontAsk", "--settings", "{}", "--output-format", "json",
                                      "review"], self.cwd, 120)
 
@@ -325,7 +368,7 @@ class TestRunner(unittest.TestCase):
         with patch.object(runner, "available", return_value=True), \
                 patch.object(runner, "run_helper", return_value=reply) as run:
             self.assertEqual(runner.helper("prompt", "sonnet", 3, 90).text, "ok")
-        self.assertEqual(run.call_args.args[0], ["claude", "-p", "--model", "sonnet", "--tools", "",
+        self.assertEqual(run.call_args.args[0], ["claude", "-p", "--model", "claude-sonnet-5-5", "--tools", "",
                                                  "--output-format", "json"])
         self.assertEqual(run.call_args.kwargs["input"], "prompt")
         self.assertFalse(Path(run.call_args.kwargs["cwd"]).exists())
@@ -416,7 +459,7 @@ print(json.dumps({"type": "turn.completed"}))
         binary.chmod(0o755)
         runs = self.cwd / "runs"
         common = self.cwd / ".git"
-        tiers = {tier: {"cli": "codex", "model": "fixture"} for tier in ("medium", "hard")}
+        tiers = {tier: {"cli": "codex", "model": "fixture-model"} for tier in ("medium", "hard")}
 
         def prepare(home, cwd, sandbox, git_dirs, *, read_only):
             settings, hooks = codex_worker.policy(home, cwd, sandbox, git_dirs, read_only=read_only)
@@ -693,7 +736,7 @@ print(json.dumps({"type": "turn.completed"}))
 
     def test_caps_refuse_missing_windows_before_transport(self):
         for provider in ("claude", "codex", "future"):
-            route = runner.Route(provider, "model")
+            route = runner.Route(provider, "test-model")
             with self.subTest(provider=provider), patch.object(runner, "usage_windows", return_value=None), \
                     patch.object(codex, "text") as request, patch.object(runner, "run_proc") as proc, \
                     patch.object(config, "HOME", self.cwd, create=True), patch.object(config, "COMPANIONS", [], create=True), \
@@ -733,11 +776,11 @@ print(json.dumps({"type": "turn.completed"}))
             self.assertEqual(self.read_windows("codex")["7d"]["used"], 10)
 
     def test_codex_does_not_inherit_a_claude_model(self):
-        for tier, model in (("easy", "gpt-6-luna"), ("medium", "gpt-6.1-terra"),
-                            ("hard", "gpt-6.2-sol")):
+        for tier, family, model in (("easy", "luna", "gpt-6-luna"), ("medium", "terra", "gpt-6.1-terra"),
+                                    ("hard", "sol", "gpt-6.2-sol")):
             with self.subTest(tier=tier), patch.object(config, "TIER_SETTINGS", {tier: {"cli": "codex"}}):
                 route = runner.resolve(tier, fallback="opus")
-                self.assertEqual(route, runner.Route("codex", model))
+                self.assertEqual(route, runner.Route("codex", family))
                 self.assertEqual(runner.route_fields(route), {"cli": "codex", "model": model})
                 self.assertEqual(runner.resolve(tier, model="test-codex"), runner.Route("codex", "test-codex"))
             with patch.object(config, "TIER_SETTINGS", {tier: {"cli": "codex", "model": "configured"}}):
@@ -1063,6 +1106,9 @@ def cli_results(reply, version="codex-cli 0.179.0"):
 
 
 class TestCodexHelperCLI(unittest.TestCase):
+    def setUp(self):
+        fake_lookups(self)
+
     def test_text_helpers_launch_with_only_codex_on_path(self):
         # Compute the reset times once. A 5-hour boundary that passes during the test would otherwise
         # move resetsAt, and budget.consumption would read the move as a reset and charge 100%.
@@ -1106,10 +1152,10 @@ else:
     print(json.dumps({"type": "turn.completed"}))
 """)
             binary.chmod(0o755)
-            # No tier names a model, so each call uses the Codex default for its tier. T-856 proved
-            # both defaults, so arch runs on gpt-6.1-terra and intent on gpt-6-luna.
+            # No tier names a model, so each call uses the newest proven model of its tier's family.
+            # T-856 proved both, so arch runs on gpt-6.1-terra and intent on gpt-6-luna. No lookup runs.
             tiers = {tier: {"cli": "codex"} for tier in ("easy", "medium")}
-            easy, medium = runner.CODEX_DEFAULT_MODELS["easy"], runner.CODEX_DEFAULT_MODELS["medium"]
+            easy, medium = "gpt-6-luna", "gpt-6.1-terra"
             with patch.dict(os.environ, {"PATH": folder}), patch.object(config, "TIER_SETTINGS", tiers), \
                     patch.object(config, "BUDGET_CAP", None), patch.object(codex.platform, "system", return_value="Darwin"), \
                     patch.object(codex.platform, "machine", return_value="arm64"), \
@@ -1134,6 +1180,7 @@ else:
 
 class TestCodexText(unittest.TestCase):
     def setUp(self):
+        fake_lookups(self)
         self.enterContext(patch.object(config, "RUNS", Path(self.enterContext(tempfile.TemporaryDirectory())), create=True))
         self.enterContext(patch.object(runner, "usage_windows", return_value=windows()))
         self.proc = mock_text_cli(self)
@@ -1371,3 +1418,157 @@ class TestCodexSnapshotReview(unittest.TestCase):
                 self.assertFalse(fixable)
                 self.assertIsNone(spec)
                 parse.assert_not_called()
+
+
+# A fake `claude` for a worker launch with effort: --version, then the model lookup and the settings
+# probe on stream-json input. The probe reports the --model and --effort it was given as applied.
+EFFORT_CLAUDE = r'''
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.356 (Claude Code)")
+    sys.exit()
+model = args[args.index("--model") + 1] if "--model" in args else None
+effort = args[args.index("--effort") + 1] if "--effort" in args else None
+for line in sys.stdin:
+    name = json.loads(line)["request_id"]
+    body = {"models": MODELS} if name == "initialize" else {
+        "served_settings_state": "ineligible", "applied": {"apiProvider": "firstParty", "model": model, "effort": effort}}
+    print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": name, "response": body}}))
+'''
+
+
+class TestModelLookup(unittest.TestCase):
+    """T-858: each tier names a family, and the provider's own CLI names its newest model."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name)
+        self.log = self.cwd / "run.json"
+        fake_lookups(self)
+        self.enterContext(patch.object(config, "RUNS", self.cwd, create=True))
+        self.enterContext(patch.object(config, "BUDGET_CAP", None))
+        self.enterContext(patch.object(config, "TIER_SETTINGS", {}))
+        self.enterContext(patch.object(config, "MODELS", {"claude": {}, "codex": {}}))
+        self.enterContext(patch.object(runner, "usage_windows", return_value=windows()))
+
+    def rows(self):
+        from ergon import history
+        return [row for row in history.read() if row["event"] == "window_call"]
+
+    def test_a_hard_claude_worker_with_effort_launches_the_model_the_cli_lists_for_opus(self):
+        models = [{"value": "opus", "resolvedModel": "claude-opus-9-1", "supportedEffortLevels": ["low", "high"]}]
+        lookup_cli(self, "claude", None, code=f"MODELS = {models!r}\n" + EFFORT_CLAUDE)
+        route = runner.worker_effort(runner.resolve("hard", fallback="opus"), {"id": "T-001", "effort": "high"}, "hard")
+        self.assertEqual((route.model, route.effort), ("claude-opus-9-1", "high"))
+        agents = {"task-hard": {"model": "opus"}}
+        with patch.object(runner, "run_proc", return_value=('{"result": "RESULT: done"}', "")) as run:
+            result = runner.agent("worker", "work", self.cwd, 60, self.log, agents=agents, name="task-hard",
+                                  permission="auto", settings="{}", budget=None, route=route)
+        self.assertIsNone(result.failure)
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--model") + 1], "claude-opus-9-1")
+        self.assertEqual(json.loads(cmd[cmd.index("--agents") + 1]), {"task-hard": {"model": "claude-opus-9-1"}})
+        self.assertEqual([row["model"] for row in self.rows()], ["claude-opus-9-1"] * 2)
+        self.assertEqual(runner.route_fields(runner.resolve("hard")), {"cli": "claude", "model": "claude-opus-9-1"})
+
+    def test_a_failed_claude_lookup_launches_the_alias_without_effort_and_refuses_effort(self):
+        lookup_cli(self, "claude", "not a reply\n")
+        out = json.dumps({"result": "RESULT: done", "modelUsage": {"claude-opus-9-2": {}}})
+        agents = {"task-hard": {"model": "opus"}}
+        with patch.object(runner, "run_proc", return_value=(out, "")) as run:
+            for effort in (None, "high"):
+                route = runner.worker_effort(runner.resolve("hard", fallback="opus"),
+                                             {"id": "T-001", "effort": effort}, "hard")
+                self.assertEqual(route.model, "opus")
+                result = runner.agent("worker", "work", self.cwd, 60, self.log, agents=agents, name="task-hard",
+                                      permission="auto", settings="{}", budget=None, route=route)
+                if effort is None:
+                    cmd = run.call_args.args[0]
+                    self.assertEqual(json.loads(cmd[cmd.index("--agents") + 1]), agents)
+                    self.assertNotIn("--model", cmd)
+                    # the start row cannot name a model yet; the end row names the one the CLI reports
+                    self.assertEqual([row["model"] for row in self.rows()], ["unknown", "claude-opus-9-2"])
+                    run.reset_mock()
+                else:
+                    self.assertIn(f"{runner.CLAUDE_LOOKUP} failed", result.failure)
+                    run.assert_not_called()
+        self.assertGreaterEqual(lookup_calls(self, "claude"), 3)  # a failed lookup is never kept
+
+    def test_a_lookup_is_kept_for_at_most_an_hour(self):
+        lookup_cli(self, "codex", codex_reply(("gpt-6.2-sol", "list", ["low"])))
+        start = time.monotonic()
+        for offset, calls in ((0, 1), (3599, 1), (3600, 2)):
+            with self.subTest(offset=offset), patch.object(runner.time, "monotonic", return_value=start + offset):
+                self.assertEqual(runner.model_info("codex", "sol"), ("gpt-6.2-sol", ("low",)))
+                self.assertEqual(lookup_calls(self, "codex"), calls)
+
+    def codex_launch(self, route):
+        """Launch a Codex worker with its policy checks mocked. Returns the command or the failure."""
+        out = json.dumps({"type": "turn.completed"})
+        with patch.object(config, "HOME", self.cwd, create=True), patch.object(config, "COMPANIONS", [], create=True), \
+                patch.object(gitops, "git", return_value="/lab/git"), patch.object(worker, "worker_sandbox", return_value={}), \
+                patch.object(runner, "run_proc", return_value=(out, "")) as run, \
+                patch.object(codex_worker, "prepare", return_value=("/lab/codex", {})), \
+                patch.object(codex_worker, "policy_hash", return_value="worker-policy"):
+            result = runner.agent("worker", "prompt", self.cwd, 60, self.log, agents={"w": {"prompt": "Work."}},
+                                  name="w", permission="never", settings="{}", budget=None, route=route)
+        return run.call_args.args[0] if run.called else result.failure
+
+    def test_a_new_codex_release_moves_the_worker_but_not_a_text_only_call(self):
+        levels = ["low", "medium", "high"]
+        lookup_cli(self, "codex", codex_reply(("gpt-6.2-sol", "list", levels), ("gpt-6.3-sol", "list", levels),
+                                              ("gpt-6.4-sol", "hide", levels), ("gpt-6.3-astra", "list", levels),
+                                              ("gpt-6.10-astra", "hide", levels), ("gpt-6.2-astra", "list", levels)))
+        self.enterContext(patch.object(config, "TIER_SETTINGS", {"hard": {"cli": "codex"}}))
+        route = runner.worker_effort(runner.resolve("hard"), {"id": "T-001"}, "hard")
+        self.assertEqual(route.model, "gpt-6.3-sol")  # the hidden gpt-6.4-sol is never picked
+        cmd = self.codex_launch(runner.resolve("hard"))
+        self.assertEqual(cmd[cmd.index("--model") + 1], "gpt-6.3-sol")
+        self.assertEqual(self.rows()[-1]["model"], "gpt-6.3-sol")
+        with patch.object(codex, "text", return_value="ok") as text:
+            self.assertEqual(runner.helper("prompt", runner.resolve("hard"), None, 60).text, "ok")
+        self.assertEqual(text.call_args.args[1], "gpt-6.2-sol")  # the newest model with zero-tool proof
+        self.assertEqual(self.rows()[-1]["model"], "gpt-6.2-sol")
+        unproven = runner.helper("prompt", runner.Route("codex", "nova"), None, 60)  # no proven nova model
+        self.assertIn("refuses the unproven model nova", unproven.failure)
+        for name, model in (("astra", "gpt-6.3-astra"), ("gpt-6.2-astra", "gpt-6.2-astra"),
+                            ("gpt-7-unlisted", "gpt-7-unlisted")):
+            with self.subTest(name=name), patch.object(config, "MODELS", {"claude": {}, "codex": {"hard": name}}):
+                self.assertEqual(runner.resolve("hard", fallback="opus"), runner.Route("codex", name))
+                self.assertEqual(runner.route_fields(runner.resolve("hard")), {"cli": "codex", "model": model})
+        self.assertEqual(lookup_calls(self, "codex"), 1)
+
+    def test_a_failed_codex_lookup_refuses_the_call_and_names_the_lookup(self):
+        lookup_cli(self, "codex", "not JSON")
+        self.enterContext(patch.object(config, "TIER_SETTINGS", {"hard": {"cli": "codex"}}))
+        self.assertEqual(runner.route_fields(runner.resolve("hard")), {"cli": "codex", "model": "sol"})
+        failure = self.codex_launch(runner.resolve("hard"))
+        self.assertEqual(failure, f'cli = "codex" worker launch refused: {runner.CODEX_LOOKUP} failed')
+        reader = runner.helper("prompt", runner.resolve("hard"), None, 60, read_only_in=self.cwd)
+        self.assertIn(f"{runner.CODEX_LOOKUP} failed", reader.failure)
+
+    def test_the_first_model_setting_given_wins(self):
+        agents_file = "opus"  # the model: line of agents/task-hard.md
+        cases = ((dict(model="cli"), {"model": "table"}, {"hard": "models"}, "cli"),
+                 ({}, {"model": "table"}, {"hard": "models"}, "table"),
+                 ({}, {}, {"hard": "fable"}, "fable"),
+                 ({}, {}, {}, agents_file))
+        for explicit, table, models, expected in cases:
+            with self.subTest(expected=expected), patch.object(config, "TIER_SETTINGS", {"hard": table}), \
+                    patch.object(config, "MODELS", {"claude": models, "codex": {}}):
+                self.assertEqual(runner.resolve("hard", fallback=agents_file, **explicit).model, expected)
+        self.assertEqual(runner.resolve("hard").model, "opus")  # the built-in family
+
+    def test_models_claude_moves_the_hard_worker_off_the_agent_file_model(self):
+        self.enterContext(patch.object(config, "AGENT_DIRS", (config.PLUGIN_AGENTS,), create=True))
+        self.enterContext(patch.object(config, "MODELS", {"claude": {"hard": "fable"}, "codex": {}}))
+        self.assertEqual(tasks.parse(config.PLUGIN_AGENTS / "task-hard.md")["model"], "opus")
+        agents = worker.worker_agents()
+        self.assertEqual(agents["task-hard"]["model"], "fable")
+        self.assertEqual(worker.worker_route("hard", agents, {"id": "T-001"}).model, "claude-fable-5-5")
+
+    def test_each_bundled_worker_agent_names_its_tier_family(self):
+        for tier, family in runner.FAMILIES["claude"].items():
+            with self.subTest(tier=tier):
+                self.assertEqual(tasks.parse(config.PLUGIN_AGENTS / f"task-{tier}.md")["model"], family)

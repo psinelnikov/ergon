@@ -22,7 +22,7 @@ class TestGradeUnits(unittest.TestCase):
         # T-856 proved gpt-6-luna for zero-tool calls, so intent keeps the configured easy model.
         for cli, configured, expected in (("codex", "gpt-6-luna", "gpt-6-luna"),
                                            ("codex", "gpt-6.3-astra", "gpt-6.3-astra"),
-                                           ("codex", None, "gpt-6-luna"),
+                                           ("codex", None, "luna"),  # helper() picks the newest proven luna (T-858)
                                            ("claude", "haiku-custom", "haiku-custom")):
             with self.subTest(cli=cli, configured=configured), \
                     patch.object(config, "TIER_SETTINGS", {"easy": {"cli": cli, "model": configured}}), \
@@ -166,7 +166,7 @@ class TestGrade(Project):
                    GRADE_EXTRA=json.dumps({"why": {"T-003": "users\nstay blocked " + "x" * 200}}))
         out = self.ergon("grade", "--per", "4", env=env).stdout
         argv = json.loads((Path(self.tmp.name) / "grade-argv.json").read_text())
-        self.assertEqual(argv[:5], ["-p", "--model", "sonnet", "--tools", ""])
+        self.assertEqual(argv[:5], ["-p", "--model", "claude-sonnet-5-5", "--tools", ""])
         prompt = (Path(self.tmp.name) / "grade-prompt.txt").read_text()
         fence = re.search(r"<<<brief T-002 (\w+)>>>", prompt)[1]
         inside = prompt.split(f"<<<brief T-002 {fence}>>>")[1].split(f"<<<end {fence}>>>")[0]

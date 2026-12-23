@@ -132,7 +132,7 @@ class TestDiagnose(DispatchProject):
         self.assertFalse([a for a in allowed if a in ("Edit", "Write", "Bash")], allowed)
         self.assertIn("Write", argv[argv.index("--disallowedTools") + 1].split(","))
         agent = json.loads(argv[argv.index("--agents") + 1])["task-diagnose"]
-        self.assertEqual((agent["model"], agent["tools"]), ("opus", ["Read", "Grep", "Glob", "Bash"]))
+        self.assertEqual((agent["model"], agent["tools"]), ("claude-opus-5-5", ["Read", "Grep", "Glob", "Bash"]))
         hooks = json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"]
         self.assertEqual(hooks[0]["matcher"], "*")
         self.assertIn("hook guard --worker --read-only", hooks[0]["hooks"][0]["command"])

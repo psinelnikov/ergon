@@ -238,7 +238,7 @@ class TestEpicQuestions(Project):
             {"epic": "Shorter reviews", "why": why},
             {"epic": "Shorter reviews", "why": why, "earlier_vague_answers": [], "answer": done}])
         for c in self.calls():  # a cheap call with no tools, in an empty folder
-            self.assertEqual(c["argv"], ["-p", "--model", "haiku", "--tools", "", "--strict-mcp-config",
+            self.assertEqual(c["argv"], ["-p", "--model", "claude-haiku-5-5", "--tools", "", "--strict-mcp-config",
                                          "--output-format", "json"])
             self.assertEqual(c["cwd"], [])
 
@@ -1009,7 +1009,7 @@ class TestBreakdown(DispatchProject):
         self.assertIn("Write", argv[argv.index("--disallowedTools") + 1].split(","))
         self.assertNotIn("--max-budget-usd", argv)
         agent = json.loads(argv[argv.index("--agents") + 1])["task-breakdown"]
-        self.assertEqual((agent["model"], agent["tools"]), ("opus", ["Read", "Grep", "Glob", "Bash"]))
+        self.assertEqual((agent["model"], agent["tools"]), ("claude-opus-5-5", ["Read", "Grep", "Glob", "Bash"]))
         self.assertIn("Ship widgets end to end.", call["prompt"])  # the brief
         self.assertIn("Never touch prod.", call["prompt"])  # the worker rules
         self.assertIn("- server/auth/**: hard+ (keys)", call["prompt"])  # [[protect]]

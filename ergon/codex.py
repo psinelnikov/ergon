@@ -35,6 +35,30 @@ def meets_minimum(output, minimum):
     return installed is not None and installed >= _version_key(minimum)
 
 
+# A Codex model name is gpt-<version>-<family>, such as gpt-6.2-sol. A bare word names a family.
+MODEL_NAME = re.compile(r"gpt-([0-9]{1,9}(?:\.[0-9]{1,9})*)-([a-z]+)")
+
+
+def family_version(slug, family):
+    """The version of `slug` as numbers when it belongs to `family`, else None."""
+    found = MODEL_NAME.fullmatch(slug)
+    return tuple(map(int, found[1].split("."))) if found and found[2] == family else None
+
+
+def newest(slugs, family):
+    """The highest version of `family` among `slugs`, or None."""
+    found = [(version, slug) for slug in slugs if (version := family_version(slug, family))]
+    return max(found)[1] if found else None
+
+
+def proven(name):
+    """The model a text-only call uses: an exact name as written, else the newest proven model of
+    the family. A family with no proven model stays as written, and text() refuses it."""
+    if not name or "-" in name:
+        return name
+    return newest(CATALOGS, name) or name
+
+
 class TextError(Exception):
     """A text-only call could not return a verified reply."""
 

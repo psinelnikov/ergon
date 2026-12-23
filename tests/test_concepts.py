@@ -938,7 +938,7 @@ class TestTag(ConceptProject):
         out = self.ergon("tag", "T-001", "T-002", "T-003", env=dict(self.env, TAG_REPLY=json.dumps(reply))).stdout
         self.assertIn("tagged 3 task(s); 2 reply entries dropped", out)
         argv = json.loads((Path(self.tmp.name) / "tag-argv.json").read_text())
-        self.assertEqual(argv["argv"][:5], ["-p", "--model", "sonnet", "--tools", ""])
+        self.assertEqual(argv["argv"][:5], ["-p", "--model", "claude-sonnet-5-5", "--tools", ""])
         prompt = (Path(self.tmp.name) / "tag-prompt-0.txt").read_text()
         self.assertIn("- approval.guard (approval): terms: guard, heredoc; files: ergon/gates.py, hooks/*.json; "
                       "functions: guard_reason", prompt)

@@ -327,6 +327,27 @@ class TestTierSettings(Project):
         with mock.patch.object(config, "TIER_SETTINGS", {}):
             self.assertEqual(runner.resolve("easy"), runner.Route("claude", "haiku"))
 
+    def test_models_tables_replace_the_family_and_mini_toml_reads_them(self):  # T-858
+        from ergon import config, runner
+        text = '[tiers.hard]\ncli = "codex"\n[models.claude]\nhard = "fable"\n[models.codex]\nhard = "astra"\nsonnet = "gpt-6.1-terra"\n'
+        tables = ergon.mini_toml(text)
+        self.assertEqual(tables["models"], {"claude": {"hard": "fable"}, "codex": {"hard": "astra", "sonnet": "gpt-6.1-terra"}})
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            pass
+        else:
+            self.assertEqual(tables, tomllib.loads(text))
+        models = config.model_settings(tables["models"])
+        self.assertEqual(models, {"claude": {"hard": "fable"}, "codex": {"hard": "astra", "medium": "gpt-6.1-terra"}})
+        with mock.patch.object(config, "TIER_SETTINGS", config.tier_settings(tables["tiers"])), \
+                mock.patch.object(config, "MODELS", models):
+            self.assertEqual(runner.resolve("hard", fallback="opus"), runner.Route("codex", "astra"))
+            self.assertEqual(runner.resolve("medium", fallback="opus"), runner.Route("claude", "opus"))
+        (self.root / ".ergon.toml").write_text(text)
+        with mock.patch.dict(sys.modules, {"tomllib": None}):  # Python before 3.11: mini_toml reads it
+            self.assertEqual(config.read_config(self.root / ".ergon.toml")["models"], tables["models"])
+
     def test_invalid_config_stops_before_launch(self):
         for text, expected in (
             ('[tiers.easy]\n[tiers.haiku]\n', ("tiers.easy", "tiers.haiku")),
@@ -335,6 +356,10 @@ class TestTierSettings(Project):
             ('[tiers.medium]\ncli = "other"', ("other", "claude")),
             ('[tiers.medium]\ncommand = "exec"', ("cli", "model")),
             ('[tiers.medium]\nmodel = 1', ("model",)),
+            ('[models.gemini]\nhard = "x"', ("models.gemini", "claude", "codex")),
+            ('[models.codex]\nhuman = "astra"', ("models.codex", "human", "easy")),
+            ('[models.codex]\nhard = "-x"', ("models.codex", "hard", "model name")),
+            ('[models.claude]\nopus = "a"\nhard = "b"', ("models.claude", "hard", "each once")),
         ):
             (self.root / ".ergon.toml").write_text(text)
             r = self.ergon("dispatch", "--dry-run", check=False)
@@ -347,7 +372,8 @@ class TestTierSettings(Project):
         (self.root / ".ergon.toml").write_text('prep = ["grade"]\n[tiers.sonnet]\nmodel = "custom"\n')
         for title in ("A", "B"):
             self.ergon("new", "task", title, "--tier", "easy")
-        for flags, want in (([], "custom"), (["--model", "sonnet"], "sonnet")):
+        # --model sonnet launches the exact model the lookup lists for the alias (T-858)
+        for flags, want in (([], "custom"), (["--model", "sonnet"], "claude-sonnet-5-5")):
             self.ergon("prep", *flags, env=env)
             argv = json.loads((Path(self.tmp.name) / "grade-argv.json").read_text())
             self.assertEqual(argv[argv.index("--model") + 1], want)

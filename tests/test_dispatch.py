@@ -23,7 +23,7 @@ import ergon  # noqa: E402
 import forkcli  # noqa: E402
 from ergon import dispatch as _dispatch  # noqa: E402
 import test_shared  # noqa: E402  (a module, not its classes: their tests stay test_shared's)
-from test_ergon import fake_claude, DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_CLAUDE, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, has_pty, has_repro_sandbox, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
+from test_ergon import fake_claude, DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_CLAUDE, FAKE_CODEX_LOOKUP, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, has_pty, has_repro_sandbox, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
 
 
 class TestWorkerReleaseLock(unittest.TestCase):
@@ -2910,7 +2910,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-
+""" + FAKE_CODEX_LOOKUP + r"""
 assert sys.argv[1] == "exec"
 assert "work on E-001" in sys.argv[-1]
 subprocess.run(["git", "merge", "--no-commit", "-X", "ours", "main"], check=True, capture_output=True)
@@ -5898,7 +5898,7 @@ class TestStrandedInSharedMode(test_shared.Shared):
 
 CODEX_EXEC_FIXTURE = r"""
 import json, os, subprocess, sys, uuid
-from pathlib import Path
+""" + FAKE_CODEX_LOOKUP + r"""from pathlib import Path
 
 args = sys.argv[1:]
 prompt = args[-1]
@@ -6034,7 +6034,7 @@ def check_effort(binary, cwd, env, model, effort, args):
     assert args == ["-c", "model_reasoning_effort=" + __import__("json").dumps(effort)]
 codex_worker.check_effort = check_effort
 def claude_effort_args(route, cwd, command, resume):
-    assert route.model == "sonnet"
+    assert route.model == "claude-sonnet-5-5"  # the fake lookup pins the family (T-858)
     return ["--effort", route.effort]
 runner._claude_effort_args = claude_effort_args
 def review(prompt, model, timeout):
