@@ -471,7 +471,8 @@ def mock(args):
         print("no proposed task touches a visible part (" + ", ".join(VISIBLE_COMPONENTS + VISIBLE_FILES)
               + "); name tasks to mock them anyway")
         return
-    info = run(args.model, args.budget, todo)
+    with _grade.chosen("mock", _grade.route_of("mock", args.model, args.budget)):  # T-884: one pick for every task
+        info = run(args.model, args.budget, todo)
     if info["warning"]:
         print(info["warning"], file=sys.stderr)
         sys.exit(1)

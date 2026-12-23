@@ -505,7 +505,9 @@ def fill(args):
             print(f"  {i}  {', '.join(want)}  ({tasks[i]['title']})" + (f"  on {where}" if where else ""))
         return
     t0 = time.time()
-    info = run(args.model, args.budget, todo)
+    # T-884: one pick for the whole command, so the messages and the record name the route that ran.
+    with _grade.chosen("fill", _grade.route_of("fill", args.model, args.budget)):
+        info = run(args.model, args.budget, todo)
     rows, written = info["rows"], info["wrote"]
     if rows:
         left = [i for r in rows for i in r["tasks"] if i not in written]

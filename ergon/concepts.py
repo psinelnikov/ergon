@@ -672,7 +672,9 @@ def tag(args):
             print(f"  {i}  {t.get('status', ''):<8}  {t.get('title', '')}  (now: {was})")
         return
     t0 = time.time()
-    info = run(args.model, args.budget, todo, cmap, budget_total=args.budget_total)
+    budget = min((v for v in (args.budget, args.budget_total) if v is not None), default=None)  # as run() takes it
+    with _grade.chosen("tag", _grade.route_of("tag", args.model, budget)):  # T-884: one pick for every batch
+        info = run(args.model, args.budget, todo, cmap, budget_total=args.budget_total)
     rows = info["rows"]
     if rows:
         dropped = sum(r["dropped"] for r in rows)
@@ -923,7 +925,8 @@ def arch_run(model=None, budget=None, todo=None):
 def arch(args):
     """`ergon arch E-NNN`: write the epic's planned concept map, or exit non-zero writing nothing."""
     t0 = time.time()
-    info = arch_run(args.model, args.budget, [args.id])
+    with _grade.chosen("arch", _grade.route_of("arch", args.model, args.budget)):  # T-884: one pick
+        info = arch_run(args.model, args.budget, [args.id])
     if info["warning"]:
         raise SystemExit(info["warning"])
     print(arch_line(info["wrote"][args.id], info["diffs"][args.id], t0))

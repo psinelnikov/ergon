@@ -628,7 +628,8 @@ def quiz(args):
         print("every proposed task already has current questions in the newest quiz; --all to write them again")
         return
     t0 = time.time()
-    info = quiz_run(args.model, args.budget, args.per, args.all)
+    with _grade.chosen("quiz", _grade.route_of("quiz", args.model, args.budget)):  # T-884: one pick
+        info = quiz_run(args.model, args.budget, args.per, args.all)
     if info["warning"]:
         raise SystemExit(info["warning"])
     new, keep = sum(map(len, info["wrote"].values())), info["kept"]
@@ -740,7 +741,8 @@ def restate(args):
         print("every proposed task already has a current restatement; --all to write them again")
         return
     t0 = time.time()
-    info = restate_run(args.model, args.budget, args.all)
+    with _grade.chosen("restate", _grade.route_of("restate", args.model, args.budget)):  # T-884: one pick
+        info = restate_run(args.model, args.budget, args.all)
     for i, why in info["refused"].items():
         if info["path"]:
             print(f"ergon restate: {i}: refused, {why}; not stored", file=sys.stderr)

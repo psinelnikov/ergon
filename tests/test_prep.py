@@ -2,6 +2,7 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import argparse
 import contextlib
 import io
 import json
@@ -646,6 +647,87 @@ class TestPrepChooser(PrepProject):
         self.assertEqual(sum(cost for _, cost in H.spend(H.read())), 1.5)
         self.assertIn("dispatch", T.dispatch_view()["line"])
         self.assertEqual(self.ergon("stats").returncode, 0)
+
+
+class TestStandaloneChooser(PrepProject):
+    """T-884: with two providers listed, each standalone prep command asks the chooser once. Its
+    "asking" message and its record name the route its calls used."""
+
+    def run_command(self, who, command, **args):
+        """Run `command` where the chooser picks codex, not the tier's own claude route.
+        Returns (output, model) after checking the one lookup and the one route."""
+        from unittest import mock
+        from ergon import runner
+        from test_grade import two_providers
+        _, choices, _ = two_providers(self, {"claude": (10, 80), "codex": (50, 50)})
+        routes = []
+
+        def helper(prompt, route, budget, timeout, **kw):
+            routes.append((route.cli, route.model))
+            return runner.Result(text=self.fake(prompt, None, budget, who)["result"], cost=0.01)
+
+        args = argparse.Namespace(model=None, budget=None, dry_run=False, **args)
+        with mock.patch.object(runner, "helper", side_effect=helper):
+            _, out = self.quiet(command, args)
+        self.assertEqual(choices.call_count, 1, routes)
+        [(cli, model)] = set(routes)
+        self.assertEqual(cli, "codex")
+        self.calls_made = len(routes)
+        return out, model
+
+    def records(self, folder):
+        from ergon import config as _config
+        return [json.loads(p.read_text()) for p in sorted((_config.RUNS / folder).glob("*.json"))]
+
+    def test_fill_runs_every_batch_on_one_route(self):
+        from unittest import mock
+        from ergon import fill as F
+        with mock.patch.object(F, "BATCH", 2):
+            out, model = self.run_command("fill", F.fill, ids=[], epic=None)
+        self.assertEqual(self.calls_made, 2)
+        self.assertEqual(out.count(f"ergon fill: asking {model} about"), 2)
+        self.assertEqual(self.records("fill")[0]["model"], model)
+
+    def test_tag_runs_every_batch_on_one_route(self):
+        from unittest import mock
+        from ergon import concepts as C
+        with mock.patch.object(C, "BATCH", 2):
+            out, model = self.run_command("tag", C.tag, ids=[], all=False, budget_total=None)
+        self.assertGreater(self.calls_made, 1)
+        self.assertEqual(out.count(f"ergon tag: asking {model} about"), self.calls_made)
+        self.assertEqual(self.records("tag")[0]["model"], model)
+
+    def test_mock_runs_every_task_on_one_route(self):
+        from ergon import mock as M
+        out, model = self.run_command("mock", M.mock, ids=["T-001", "T-003"])
+        self.assertEqual(self.calls_made, 2)
+        self.assertEqual(out.count(f"ergon mock: asking {model} about"), 2)
+        self.assertEqual([M.latest_mock(i)[1]["model"] for i in ("T-001", "T-003")], [model, model])
+
+    def test_diagram_runs_every_item_on_one_route(self):
+        from ergon import diagram as D
+        out, model = self.run_command("diagram", D.diagram, ids=["T-001", "T-002"])
+        self.assertEqual(self.calls_made, 2)
+        self.assertEqual(out.count(f"ergon diagram: asking {model} about"), 2)
+        self.assertEqual([D.latest_diagram(i)[1]["model"] for i in ("T-001", "T-002")], [model, model])
+
+    def test_quiz_names_the_route_it_used(self):
+        from ergon import cli, serve
+        out, model = self.run_command("quiz", cli.quiz, all=False, per=cli.QUIZ_PER)
+        self.assertIn(f"ergon quiz: asking {model} about", out)
+        self.assertEqual(serve.latest_quiz()[1]["model"], model)
+
+    def test_restate_names_the_route_it_used(self):
+        from ergon import cli, serve
+        out, model = self.run_command("restate", cli.restate, all=False)
+        self.assertIn(f"ergon restate: asking {model} about", out)
+        self.assertEqual({e["model"] for e in serve.load_restatements().values()}, {model})
+
+    def test_arch_names_the_route_it_used(self):
+        from ergon import concepts as C
+        out, model = self.run_command("arch", C.arch, id="E-001")
+        self.assertIn(f"ergon arch: asking {model} about E-001", out)
+        self.assertEqual(C.latest_arch("E-001")[1]["model"], model)
 
 
 class TestDispatchPrep(PrepProject):

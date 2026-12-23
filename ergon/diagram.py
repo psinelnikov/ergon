@@ -360,7 +360,10 @@ def diagram(args):
             print(f"skip {' '.join(current)}: diagram current (name an ID to draw it again)")
         elif not todo:
             print("no proposed task and no proposed or open epic; name an ID to draw it")
-    info = run(args.model, args.budget, todo)
+    if not todo:  # nothing to call for, so the chooser is not asked
+        return
+    with _grade.chosen("diagram", _grade.route_of("diagram", args.model, args.budget)):  # T-884: one pick
+        info = run(args.model, args.budget, todo)
     if info["warning"]:
         print(info["warning"], file=sys.stderr)
         sys.exit(1)
