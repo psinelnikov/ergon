@@ -145,7 +145,7 @@ def breakdown_agent():
     """Load the task-breakdown agent. Keep its four read-only tools even with an override."""
     path = _config.agent_file(BREAKDOWN_AGENT)
     m = _tasks.parse(path)
-    route = _runner.resolve("hard", fallback=m.get("model"))
+    route = _runner.helper_route("breakdown", fallback=m.get("model"))
     return {"description": m["description"], "model": route.model, "prompt": m["_body"].strip(),
             "tools": ["Read", "Grep", "Glob", "Bash"]}
 
@@ -458,7 +458,7 @@ def _run_breakdown(e, args, log, info, gate, sync):
                                agents={BREAKDOWN_AGENT: agent}, name=BREAKDOWN_AGENT, permission="dontAsk",
                                allow=BREAKDOWN_ALLOW, deny=BREAKDOWN_DENY,
                                settings=_worker.worker_settings(read_only=True),
-                               budget=_budget.call_budget(args), route=_runner.resolve("hard"))
+                               budget=_budget.call_budget(args), route=_runner.helper_route("breakdown"))
     info.update(offline=result.offline, limited=result.limited)
     if not (result.killed or result.invalid):
         info.update(cost=result.cost or 0, session=result.session)

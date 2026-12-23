@@ -50,6 +50,16 @@ def resolve(tier, *, model=None, fallback=None):
     return Route(cli, FAMILIES[cli][tier])
 
 
+def helper_route(name, *, model=None, fallback=None):
+    """The route of helper `name`: the CLI and model of its tier in config.HELPERS. An explicit
+    `model` (--model) still wins. Pass model=None for "no model chosen": a default is never
+    passed on as an explicit model. An agent file's model (`fallback`) counts only while the
+    helper keeps its default tier, so a [helpers] line that moves it also moves its model."""
+    tier = _config.HELPERS[name]
+    keep = fallback if tier == _config.HELPER_TIERS[name] else None
+    return resolve(tier, model=model, fallback=keep)
+
+
 # ---------- the model lookup (T-858) ----------
 # Each CLI lists its models and their effort levels without a user message: Claude Code answers the
 # initialize control request, and Codex prints `codex debug models`.

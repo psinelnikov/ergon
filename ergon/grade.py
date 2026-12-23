@@ -363,10 +363,9 @@ class CapExhausted(SystemExit):
 
 
 def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
-    """Keep the result and cost fields that prep steps use."""
-    tier = "easy" if who in ("intent", "restate") else "medium"
-    route = _runner.resolve(tier, model=None if who == "intent" else model,
-                            fallback=model if who == "intent" else None)
+    """Keep the result and cost fields that prep steps use. `who` names the helper whose
+    [helpers] line picks the route. `model` is an explicit --model or None. The intent helper takes none."""
+    route = _runner.helper_route(who, model=None if who == "intent" else model)
     dispatch = _budget.dispatch_args.get()
     if who == "intent" and dispatch is not None and route.cli == "claude":
         budget = _budget.call_budget(dispatch)
@@ -381,6 +380,11 @@ def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
             raise CapExhausted(failure) from result.refusal
         raise SystemExit(failure)
     return {"result": result.text, "total_cost_usd": result.cost}
+
+
+def model_of(who, model=None):
+    """The model a message or a record names for helper `who`'s call: its route's model."""
+    return _runner.helper_route(who, model=model).model
 
 
 def write_record(out, kind="grade"):
@@ -456,7 +460,7 @@ def due(tasks=None, epic=None):
     return [i for i, t in ask.items() if not (current(t) and cod_of(t) is not None)]
 
 
-def run(model="sonnet", budget=None, per=PER, epic=None, p=None):
+def run(model=None, budget=None, per=PER, epic=None, p=None):
     """One grade run over what is stale (`due`), or over `p` (a plan) when given. Returns
     {ran, wrote {id: cod}, cost, warning} and, for `ergon grade`'s summary, raw_cost, scope,
     scores, skipped, dropped and record. A failed claude call or an unreadable reply is the
@@ -471,7 +475,8 @@ def run(model="sonnet", budget=None, per=PER, epic=None, p=None):
     ask, pairs, fixed, scope = p["ask"], p["pairs"], p["fixed"], p["scope"]
     info = dict(info_of(ask), scope=list(scope), scores={}, skipped=[], dropped=0, record=None)
     digests = {i: _tasks.brief_digest(t) for i, t in ask.items()}
-    print(f"ergon grade: asking {model} about {len(pairs)} pair(s) among {len(ask)} task(s)", flush=True)
+    shown = model_of("grade", model)
+    print(f"ergon grade: asking {shown} about {len(pairs)} pair(s) among {len(ask)} task(s)", flush=True)
     try:
         d = call(prompt(ask, pairs, secrets.token_hex(8)), model, budget)
     except SystemExit as err:
@@ -503,11 +508,11 @@ def run(model="sonnet", budget=None, per=PER, epic=None, p=None):
                     "cod": scores[i], "cod_why": why, "graded": f"{stamp_day} {digests[i][:12]}"}))
                 graded[i] = scores[i]
     info["record"] = write_record({
-        "generated": _history.now(), "model": model, "cost": cost, "epic": epic, "per": per, "anchors": fixed,
+        "generated": _history.now(), "model": shown, "cost": cost, "epic": epic, "per": per, "anchors": fixed,
         "pairs": [list(p) for p in pairs], "kept": [list(k) for k in kept], "dropped": dropped,
         "scores": scores, "written": graded, "skipped": skipped,
         "digests": {i: digests[i] for i in scores}, "reply": d.get("result")})
-    _history.record("graded", None, tasks=sorted(graded), model=model, cost=cost, dropped=dropped)
+    _history.record("graded", None, tasks=sorted(graded), model=shown, cost=cost, dropped=dropped)
     info.update(wrote=graded, scores=scores, skipped=skipped, dropped=dropped)
     return info
 
@@ -523,7 +528,7 @@ def grade(args):
         return
     ask, pairs, scope, chosen = p["ask"], p["pairs"], p["scope"], p["chosen"]
     if args.dry_run:
-        print(f"would ask {args.model} about {len(pairs)} pair(s) among {len(ask)} task(s)"
+        print(f"would ask {model_of('grade', args.model)} about {len(pairs)} pair(s) among {len(ask)} task(s)"
               + (f" ({len(scope)} to grade against anchors {' '.join(chosen)})" if p["fixed"] else "") + ":")
         for a, b in pairs:
             print(f"  {a} vs {b}  ({ask[a]['title']}  |  {ask[b]['title']})")

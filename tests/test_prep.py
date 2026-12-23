@@ -467,6 +467,106 @@ class TestStops(PrepProject):
         run.assert_not_called()
 
 
+class TestHelperRoutes(PrepProject):
+    """T-855: every helper call reads its tier from the [helpers] table, and a default is never
+    passed on as an explicit model."""
+    HELPERS = {"intent": "easy", "restate": "easy", "epic_questions": "easy",
+               "fill": "medium", "grade": "medium", "tag": "medium", "quiz": "medium", "mock": "medium",
+               "arch": "medium", "diagram": "medium", "learn": "medium", "narrow": "medium", "seed": "medium",
+               "journal": "medium", "breakdown": "hard", "diagnose": "hard"}
+
+    def configure(self, text):
+        """Configure the project with `text` after its own config. The module's routing state comes back after the test."""
+        from unittest import mock
+        from ergon import config as _config
+        for name in ("HELPERS", "TIER_SETTINGS", "MODELS"):
+            patched = mock.patch.object(_config, name, getattr(_config, name))
+            patched.start()
+            self.addCleanup(patched.stop)
+        f = self.root / ".ergon.toml"
+        self.base = getattr(self, "base", None) or f.read_text()
+        f.write_text(self.base + text)
+        _config.configure(self.root)
+
+    def routes(self, text='{"change": false}'):
+        """runner.helper stood in for: it records each call's (cli, model) and replies `text`."""
+        from unittest import mock
+        from ergon import runner
+        seen = []
+
+        def helper(prompt, route, budget, timeout, **kw):
+            seen.append((route.cli, route.model))
+            return runner.Result(text=text, cost=0.1)
+        patched = mock.patch.object(runner, "helper", side_effect=helper)
+        patched.start()
+        self.addCleanup(patched.stop)
+        return seen
+
+    def models(self):
+        """grade.call stood in for: it records the model each call was given, then replies as self.fake."""
+        seen = []
+
+        def call(text, model, budget, who="grade", **kw):
+            seen.append((who, model))
+            return self.fake(text, model, budget, who, **kw)
+        return seen, self.patched(call)
+
+    def test_a_helpers_line_runs_arch_on_the_hard_tiers_provider_and_model(self):
+        import argparse
+        from ergon import concepts as C
+        for cli, model in (("claude", "claude-hard-test"), ("codex", "gpt-hard-test")):
+            with self.subTest(cli=cli):
+                self.configure(f'[helpers]\narch = "hard"\n[tiers.hard]\ncli = "{cli}"\nmodel = "{model}"\n')
+                seen = self.routes()
+                _, out = self.quiet(C.arch, argparse.Namespace(id="E-001", model=None, budget=None))
+                self.assertEqual(seen, [(cli, model)])
+                self.assertIn(f"ergon arch: asking {model} about E-001", out)
+
+    def test_with_no_helpers_table_each_helper_takes_its_default_tier(self):
+        from ergon import config as _config, runner
+        self.configure('[tiers.easy]\ncli = "codex"\nmodel = "m-easy"\n[tiers.medium]\nmodel = "m-medium"\n'
+                       '[tiers.hard]\ncli = "codex"\nmodel = "m-hard"\n')
+        self.assertEqual(_config.HELPERS, self.HELPERS)
+        want = {"easy": ("codex", "m-easy"), "medium": ("claude", "m-medium"), "hard": ("codex", "m-hard")}
+        for name, tier in self.HELPERS.items():
+            route = runner.helper_route(name)
+            self.assertEqual((route.cli, route.model), want[tier], name)
+
+    def test_prep_gives_each_step_the_route_of_its_own_line(self):
+        from unittest import mock
+        from ergon import config as _config, prep as P
+        self.configure('[helpers]\ngrade = "hard"\nrestate = "medium"\n[tiers.easy]\nmodel = "m-easy"\n'
+                       '[tiers.medium]\nmodel = "m-medium"\n[tiers.hard]\nmodel = "m-hard"\n')
+        seen = self.routes("[]")
+        with mock.patch.object(_config, "PREP", ["grade", "restate"]), mock.patch.object(_config, "BUDGET_CAP", None):
+            _, out = self.quiet(P.run)
+        self.assertEqual(seen, [("claude", "m-hard"), ("claude", "m-medium")])
+        self.assertIn("ergon grade: asking m-hard about", out)
+        self.assertIn("ergon restate: asking m-medium about", out)
+
+    def test_without_model_the_call_gets_no_explicit_model(self):
+        import argparse
+        from unittest import mock
+        from ergon import cli, config as _config, prep as P, seed as S
+        seen, patched = self.models()
+        old = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, old)
+        with patched:
+            for argv, want in ((["restate"], None), (["restate", "--all", "--model", "custom"], "custom")):
+                with mock.patch.object(sys, "argv", ["ergon", *argv]):
+                    self.quiet(cli.main)
+                self.assertEqual(seen.pop(), ("restate", want))
+            self.edit("T-001")
+            with mock.patch.object(_config, "PREP", ["grade", "restate"]), mock.patch.object(_config, "BUDGET_CAP", None):
+                self.quiet(P.run)
+            self.assertEqual(seen, [("grade", None), ("restate", None)])
+            seen.clear()
+            with mock.patch.object(_config, "CONCEPTS", None), self.assertRaises(SystemExit):
+                self.quiet(S.seed, argparse.Namespace(model=None, budget=None, dry_run=False))
+            self.assertEqual(seen, [("seed", None)])
+
+
 class TestDispatchPrep(PrepProject):
     """T-328: each dispatch scan that finds stale prep work runs one prep job in a --jobs slot,
     within --budget-total; not while the cap is spent, the usage limit holds or prep is off."""

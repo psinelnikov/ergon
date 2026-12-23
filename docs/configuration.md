@@ -151,9 +151,32 @@ A text-only Codex call, such as a helper or a snapshot review, never runs the lo
 It uses the newest model of its family with [zero-tool proof](dispatch.md#proven-zero-tool-models).
 With no proven model in the family, the call fails.
 
-Breakdown and diagnosis use `hard` and keep their agent defaults.
-Epic questions, intent classification, limit probes and standalone `restate` use `easy`.
-Other helpers use `medium`. A `prep` run uses one model for all steps, including `restate`.
+### Helper tiers
+
+Each helper call runs on a tier. The tier's settings above then pick the CLI and the model.
+A `[helpers]` table changes the tier of a helper:
+
+```toml
+[helpers]
+arch = "hard"
+restate = "medium"
+```
+
+| Helper | Default tier |
+| --- | --- |
+| `intent`, `restate`, `epic_questions` | `easy` |
+| `fill`, `grade`, `tag`, `quiz`, `mock`, `arch`, `diagram`, `learn`, `narrow`, `seed`, `journal` | `medium` |
+| `breakdown`, `diagnose` | `hard` |
+
+A value is `easy`, `medium` or `hard`, or an old alias of one. Ergon refuses a model name, a CLI name and `human`.
+It also refuses a name that is not a helper. The error names the key and the valid values.
+
+An explicit `--model` still wins over the table.
+`ergon prep` runs each step on the tier of its own line, so `prep` and a standalone `restate` agree.
+Dispatch checks the provider of each helper's own tier before it starts that helper.
+
+The breakdown and diagnose agent files keep their `model:` line while the helper keeps its default tier.
+Limit probes use `easy`. The reviewer and the conflict resolver are not helpers.
 
 ### Claude Code worker effort
 

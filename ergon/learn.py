@@ -496,7 +496,7 @@ def join(t, ids, inc, options=()):
     return add
 
 
-def run(model="sonnet", budget=None, since=None, by="learn"):
+def run(model=None, budget=None, since=None, by="learn"):
     """One learn run. Returns info: asked, filed [(id, title)], joined {id: [incident ids]},
     skipped, refused, dropped, cost, use (limits.since() of its call), ok, warning, record. Asks nothing (asked []) when no
     incident is new. Raises SystemExit only when the claude call itself fails (grade.call)."""
@@ -509,7 +509,7 @@ def run(model="sonnet", budget=None, since=None, by="learn"):
     offered = open_harden(tasks)
     asked = [i for i, _ in inc]
     info["asked"] = asked
-    print(f"ergon learn: asking {model} about {len(inc)} incident(s) ({len(new)} new)"
+    print(f"ergon learn: asking {_grade.model_of('learn', model)} about {len(inc)} incident(s) ({len(new)} new)"
         + (f" and {len(offered)} open harden task(s)" if offered else ""), flush=True)
     t0 = time.time()
     with _budget.tag("learn"):  # one call about the incidents of several tasks: it names no task
@@ -544,12 +544,12 @@ def run(model="sonnet", budget=None, since=None, by="learn"):
                     continue
                 info["filed"].append((file_class(c, metas), c["title"]))
     rec = _grade.write_record({
-        "generated": _history.now(), "by": by, "model": model, "cost": cost, "since": since, "ok": info["ok"],
+        "generated": _history.now(), "by": by, "model": _grade.model_of("learn", model), "cost": cost, "since": since, "ok": info["ok"],
         "asked": asked, "new": new, "offered": sorted(offered), "filed": [i for i, _ in info["filed"]],
         "joined": info["joined"], "skipped": info["skipped"], "refused": info["refused"],
         "dropped": info["dropped"], "reply": d.get("result")}, "learn")
     info["record"] = rec.relative_to(_config.HOME)
-    _history.record("learned", None, by=by, model=model, cost=cost, ok=info["ok"], asked=asked,
+    _history.record("learned", None, by=by, model=_grade.model_of("learn", model), cost=cost, ok=info["ok"], asked=asked,
                     filed=[i for i, _ in info["filed"]], joined=info["joined"],
                     refused=len(info["refused"]), dropped=len(info["dropped"]), record=rec)
     return info
@@ -588,7 +588,7 @@ def learn(args):
         if not inc:
             print("no uncited incident: nothing to learn from")
             return
-        print(f"would ask {args.model} about {len(inc)} uncited incident(s)" + (" (none new: it won't ask)" if not new else "")
+        print(f"would ask {_grade.model_of('learn', args.model)} about {len(inc)} uncited incident(s)" + (" (none new: it won't ask)" if not new else "")
               + (f" and {len(offered)} open harden task(s) ({', '.join(offered)})" if offered else "") + ":")
         for iid, meta in inc:
             print(f"  {iid}{'  new' if iid in new else '     '}  {meta.get('layer') or '?':<8} "

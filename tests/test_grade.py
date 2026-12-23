@@ -32,6 +32,17 @@ class TestGradeUnits(unittest.TestCase):
                 route = helper.call_args.args[1]
                 self.assertEqual((route.cli, route.model), (cli, expected))
 
+    def test_intent_follows_its_own_helpers_line_on_both_providers(self):  # T-855
+        from types import SimpleNamespace
+        from ergon import config, grade, runner
+        for cli in ("claude", "codex"):
+            with self.subTest(cli=cli), patch.object(config, "HELPERS", dict(config.HELPER_TIERS, intent="hard")), \
+                    patch.object(config, "TIER_SETTINGS", {"hard": {"cli": cli, "model": f"{cli}-hard"}}), \
+                    patch.object(runner, "helper", return_value=SimpleNamespace(failure=None, text="ok", cost=0)) as helper:
+                grade.call("classify", "haiku", 1, "intent")  # intent takes no model: "haiku" is ignored
+                route = helper.call_args.args[1]
+                self.assertEqual((route.cli, route.model), (cli, f"{cli}-hard"))
+
     def test_grade_uses_the_configured_cli_for_budget_refusal(self):
         from ergon import codex, config, grade, runner
 

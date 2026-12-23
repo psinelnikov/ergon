@@ -58,8 +58,9 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
     """Run each step that is on and has something stale, in order. `budget` and `cap` are
     percentage overrides of the rolling cap. Returns {steps: {step: its run's info, with its use},
     skipped: {step: why}, cost, use (limits.add() of the steps'), warnings: [..]}. A step's failure is a warning; the next step still runs. After a usage limit
-    or an outage the later steps on that provider wait; after a kill no later step runs."""
-    medium = _runner.resolve("medium", model=model)
+    or an outage the later steps on that provider wait; after a kill no later step runs.
+    Each step takes the route of its own [helpers] line. `model` is an explicit --model or None,
+    passed on to each step as it is."""
     fns = functions()
     out = {"steps": {}, "skipped": {}, "cost": 0.0, "use": {}, "warnings": []}
     stopped, killed = set(), False  # providers a step found limited or offline; a second Ctrl-C
@@ -74,7 +75,7 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
             if killed or _runner.KILL_ALL.is_set():
                 out["skipped"][s] = _runner.KILLED_WHY
                 continue
-            route = _runner.resolve("easy", model=model) if s == "restate" else medium
+            route = _runner.helper_route(s, model=model)
             if route.cli in stopped or (allowed and not allowed(route)):
                 out["skipped"][s] = "waiting for the provider"
                 continue
@@ -86,12 +87,11 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
             print(f"ergon prep: {s}", flush=True)
             t0 = time.time()
             try:
-                step_model = medium.model if medium.cli == route.cli == "claude" else route.model
                 with _budget.tag("prep"):  # a batch for several tasks: its calls name no task
                     if s == "tag":
-                        info = fns[s][1](step_model, call_budget, budget_total=cap)
+                        info = fns[s][1](model, call_budget, budget_total=cap)
                     else:
-                        info = fns[s][1](step_model, call_budget)
+                        info = fns[s][1](model, call_budget)
             except SystemExit as err:  # a step's own refusal: a warning, the next step still runs
                 info = {"ran": [], "wrote": {}, "cost": 0, "warning": str(err)}
             # one prep job at a time: its "prep" calls since t0 are this step's (budget.tag above)
@@ -106,7 +106,8 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
                     killed = stop["kind"] == "killed"
     finally:
         if out["steps"]:
-            _history.record("prepped", None, model=medium.model, cost=round(out["cost"], 6),
+            _history.record("prepped", None, models={s: _runner.helper_route(s, model=model).model for s in out["steps"]},
+                            cost=round(out["cost"], 6),
                             steps={s: round(i.get("cost") or 0, 6) for s, i in out["steps"].items()})
     return out
 
@@ -122,11 +123,11 @@ def prep(args):
         if not any(plan.values()):
             print("ergon prep: nothing is stale; no call would be made")
         else:
-            model = _runner.resolve("medium", model=args.model).model
-            print(f"ergon prep --dry-run: would ask {model}, in this order:")
+            print("ergon prep --dry-run: would ask, in this order:")
         for s, ids in plan.items():
             say = ("off (left out of prep in .ergon.toml)" if ids is None
-                   else f"would run on {len(ids)}: {' '.join(ids)}" if ids else "nothing stale")
+                   else f"would run on {len(ids)}: {' '.join(ids)}  ({_runner.helper_route(s, model=args.model).model})"
+                   if ids else "nothing stale")
             print(f"  {s:<{width}}  {say}")
         return
     if not any(plan.values()):

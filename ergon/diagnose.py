@@ -185,7 +185,7 @@ def agent():
     """Load the task-diagnose agent. Keep its four read-only tools even with an override."""
     path = _config.agent_file(AGENT)
     m = _tasks.parse(path)
-    route = _runner.resolve("hard", fallback=m.get("model"))
+    route = _runner.helper_route("diagnose", fallback=m.get("model"))
     return {"description": m["description"], "model": route.model, "prompt": m["_body"].strip(),
             "tools": ["Read", "Grep", "Glob", "Bash"]}
 
@@ -631,7 +631,7 @@ def _run(t, row, args, log, info):
         result = _runner.agent("diagnose", text, where, args.timeout * 60, log,
                                agents={AGENT: agent()}, name=AGENT, permission="dontAsk",
                                allow=ALLOW, deny=DENY, settings=_worker.worker_settings(read_only=True),
-                               budget=_budget.call_budget(args), route=_runner.resolve("hard"))
+                               budget=_budget.call_budget(args), route=_runner.helper_route("diagnose"))
     # the call's window_call rows are written by now: the note below names its use
     info.update(offline=result.offline, limited=result.limited,
                 use=_limits.since(info["t0"], kinds=("diagnose",), item=t["id"]))

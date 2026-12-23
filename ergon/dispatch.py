@@ -773,13 +773,12 @@ def run_dispatch(args):
         learn_asked.update(sent)
         info = {"asked": [], "filed": [], "joined": {}, "skipped": [], "refused": [], "dropped": [],
                 "cost": 0, "ok": False, "warning": None, "record": None}
-        st = pstate(_runner.resolve("medium").cli)
+        st = pstate(_runner.helper_route("learn").cli)
         if not st["ok"]:
             print("  learn    skipped: " + _budget.cap_line(st), flush=True)
             return info
         try:
-            route = _runner.resolve("medium")
-            info = _learn.run(model=route.model, budget=budget, by="dispatch")
+            info = _learn.run(model=None, budget=budget, by="dispatch")
         except SystemExit as err:  # the claude call failed: a warning, never a reason to stop
             info["warning"] = str(err)
             print(f"  warning: {err}", file=sys.stderr, flush=True)
@@ -869,7 +868,7 @@ def run_dispatch(args):
                 print(f"  {'waiting' if step['step'] == 'wait' else 'settled'}  {t['id']}  {step['text']}", flush=True)
             return info
         budget = args.budget
-        st = pstate(_runner.resolve("hard").cli)
+        st = pstate(_runner.helper_route("diagnose").cli)
         if not st["ok"]:
             print(f"  diagnose {t['id']}  held: " + _budget.cap_line(st), flush=True)
             with live_lock:
@@ -2191,12 +2190,15 @@ def run_dispatch(args):
             stop_evt.set()
         known = _tasks.load(_config.ITEMS)
         selected = [(t, task_route(t, pending_row(t))) for t in eligible(known)]
-        helpers = {_runner.resolve("easy" if step == "restate" else "medium").cli
-                   for step, *_ in prep_keys()} if _config.PREP else set()
-        if to_break(known) or any(not row.get("_stage") for _, row in diagnose_due(known)) or finish_due(known):
+        helpers = {_runner.helper_route(step).cli for step, *_ in prep_keys()} if _config.PREP else set()
+        if to_break(known):
+            helpers.add(_runner.helper_route("breakdown").cli)
+        if any(not row.get("_stage") for _, row in diagnose_due(known)):
+            helpers.add(_runner.helper_route("diagnose").cli)
+        if finish_due(known):  # the conflict resolver: not a helper, it stays on the hard tier
             helpers.add(_runner.resolve("hard").cli)
         if learn_due():
-            helpers.add(_runner.resolve("medium").cli)
+            helpers.add(_runner.helper_route("learn").cli)
         known_claude = any(route.cli == "claude" or
                            (t["tier"] in _config.REVIEW and _runner.resolve(_review.reviewer_tier(t["tier"])).cli == "claude")
                            for t, route in selected)
@@ -2499,7 +2501,7 @@ def run_dispatch(args):
                             bq = [] if held_by_cap or unsynced or battery_wait \
                                 or len(running) >= args.jobs else \
                                 to_break(_tasks.load(_config.ITEMS))
-                            if bq and not helper_ready(_runner.resolve("hard"), "breakdown"):
+                            if bq and not helper_ready(_runner.helper_route("breakdown"), "breakdown"):
                                 bq = []
                             while bq and len(running) < args.jobs:
                                 e = bq.pop(0)
@@ -2517,13 +2519,13 @@ def run_dispatch(args):
                             if (args.watch and not held_by_cap and not unsynced and not battery_wait
                                     and len(running) < args.jobs
                                     and "learn" not in running.values() and learn_due()
-                                    and helper_ready(_runner.resolve("medium"), "learn")):
+                                    and helper_ready(_runner.helper_route("learn"), "learn")):
                                 running[pool.submit(slot, learn_job)] = "learn"
                             # T-337: each undiagnosed block (this run's or an earlier one's), a diagnosis in a slot
                             dq = [] if held_by_cap or unsynced or battery_wait \
                                 or len(running) >= args.jobs \
                                 else diagnose_due(_tasks.load(_config.ITEMS))
-                            if dq and not helper_ready(_runner.resolve("hard"), "diagnose"):
+                            if dq and not helper_ready(_runner.helper_route("diagnose"), "diagnose"):
                                 dq = [(t, row) for t, row in dq if row.get("_stage")]
                             while dq and len(running) < args.jobs:
                                 d, drow = dq.pop(0)
@@ -2543,8 +2545,7 @@ def run_dispatch(args):
                             # stale prep work (fill, grade, tag, quiz, restate, mock, arch, diagram): one prep job in a slot, every scan
                             if (not held_by_cap and not unsynced and not battery_wait
                                     and len(running) < args.jobs and "prep" not in running.values() and prep_due()
-                                    and any(helper_ready(_runner.resolve("easy" if step == "restate" else "medium"),
-                                                         "prep") for step, *_ in prep_keys() - prep_asked)):
+                                    and any(helper_ready(_runner.helper_route(step), "prep") for step, *_ in prep_keys() - prep_asked)):
                                 running[pool.submit(slot, prep_job)] = "prep"
                             if cap_waits and not running:
                                 held_by_cap = True
@@ -2692,7 +2693,7 @@ def run_dispatch(args):
         # the pool is done, so no call runs beside the last learn job's or the journal's: each may
         # have all that's left (T-509)
         if (not stopped and not reloading and not battery_wait and learn_due()
-                and helper_ready(_runner.resolve("medium"), "learn")):
+                and helper_ready(_runner.helper_route("learn"), "learn")):
             # the run's incidents, as proposed harden tasks (learn = true); a slot of its own, held awake
             awake.want(True)
             try:

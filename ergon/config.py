@@ -35,6 +35,20 @@ LEGACY_TIERS = {"easy": "haiku", "medium": "sonnet", "hard": "opus"}
 TIER_ALIASES = {old: tier for tier, old in LEGACY_TIERS.items()}
 TIER_SETTINGS = {}
 MODELS = {"claude": {}, "codex": {}}  # [models.claude] and [models.codex]: {tier: family or model name}
+# The default tier of each helper call. A `[helpers]` line in .ergon.toml overrides one (T-855).
+# Invariants:
+# - every helper call and every dispatch check for a helper reads its tier from HELPERS, through
+#   runner.helper_route(). No other module names the tier of a helper.
+# - a line names a worker tier, never a CLI or a model. The tier's own settings pick those.
+# - the reviewer and the conflict resolver are not helpers.
+HELPER_TIERS = {
+    "intent": "easy", "restate": "easy", "epic_questions": "easy",
+    "fill": "medium", "grade": "medium", "tag": "medium", "quiz": "medium", "mock": "medium",
+    "arch": "medium", "diagram": "medium", "learn": "medium", "narrow": "medium", "seed": "medium",
+    "journal": "medium",
+    "breakdown": "hard", "diagnose": "hard",
+}
+HELPERS = dict(HELPER_TIERS)  # set by configure(): the defaults with the [helpers] lines over them
 
 
 def difficulty(value):
@@ -208,6 +222,10 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 # [models] replaces a tier's built-in model family, per CLI, with a family or an exact model name.
 # [models.codex]
 # hard = "astra"
+
+# [helpers] sets the tier of a helper call. The tier then picks the CLI and the model.
+# [helpers]
+# arch = "hard"
 
 # Paths or nouns no task below a tier may touch; `check` fails an open task that does.
 # [[protect]]
@@ -499,6 +517,23 @@ def model_settings(tables):
     return out
 
 
+def helper_settings(table):
+    """HELPER_TIERS with the [helpers] lines over it. A line maps a helper to a worker tier or an
+    old alias of one. A model name, a CLI name or `human` is refused."""
+    if not isinstance(table, dict):
+        raise NotConfigured(f"{CONFIG_FILE}: helpers must be a table of helper = tier lines")
+    out = dict(HELPER_TIERS)
+    for key, value in table.items():
+        if key not in HELPER_TIERS:
+            raise NotConfigured(f"{CONFIG_FILE}: [helpers] {key} is not a helper. Use one of: {', '.join(HELPER_TIERS)}")
+        tier = difficulty(value)
+        if not isinstance(tier, str) or tier not in WORKER_TIERS:
+            raise NotConfigured(f"{CONFIG_FILE}: [helpers] {key} = {value!r} needs a worker tier: "
+                                f"{', '.join(WORKER_TIERS)}")
+        out[key] = tier
+    return out
+
+
 def budget_cap(v, name="budget_cap"):
     """Read explicit percentage points, or "off" as CAP_OFF. Old dollar amounts need an explicit migration."""
     if v is None:
@@ -536,7 +571,7 @@ def standing(v):
 
 def mini_toml(text, name=CONFIG_FILE):
     """Enough TOML for .ergon.toml (and the concept map) on Pythons before 3.11 (no tomllib):
-    top-level keys, [table], [tiers.<tier>], [models.<cli>] and [[array-of-tables]] headers, and one-line string / bool / int /
+    top-level keys, [table] (such as [helpers]), [tiers.<tier>], [models.<cli>] and [[array-of-tables]] headers, and one-line string / bool / int /
     array values. `name` labels the errors."""
     def strip_comment(line):
         q = None
@@ -677,7 +712,7 @@ def configure(start=None, need_config=True, pin=False):
     counts, so a worktree's or a nested repo's .ergon.toml, or its `.git` file (T-490), can't send
     the command's writes elsewhere. With no config there (an epic branch still adopting ergon) it
     refuses: a human runs it."""
-    global REPO, HOME, CFG, TIER_SETTINGS, MODELS, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENT_DIRS, MAIN, MAP, LOG, \
+    global REPO, HOME, CFG, TIER_SETTINGS, MODELS, HELPERS, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENT_DIRS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, STATE_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, TOUCHES_LIMIT, RESUME_SECS, RESUME_TOKENS, CODEX_COMPACT_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
         FOLLOW_UP_DEPTH, FOLLOW_UPS, FOLLOW_UPS_DEFAULT, BUDGET_CAP, BUDGET_CALL, BUDGET_ERROR, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
@@ -705,6 +740,7 @@ def configure(start=None, need_config=True, pin=False):
         CFG = read_config(path)
     TIER_SETTINGS = tier_settings(CFG.get("tiers", {}))
     MODELS = model_settings(CFG.get("models", {}))
+    HELPERS = helper_settings(CFG.get("helpers", {}))
     opt = lambda k: CFG.get(k) or None
     STATE = HOME / CFG.get("state", "tasks")
     ITEMS = STATE / "items"  # tasks with no epic

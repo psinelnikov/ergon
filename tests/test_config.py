@@ -348,6 +348,24 @@ class TestTierSettings(Project):
         with mock.patch.dict(sys.modules, {"tomllib": None}):  # Python before 3.11: mini_toml reads it
             self.assertEqual(config.read_config(self.root / ".ergon.toml")["models"], tables["models"])
 
+    def test_helpers_table_sets_tiers_and_mini_toml_reads_it(self):  # T-855
+        from ergon import config, runner
+        text = '[helpers]\narch = "hard"\nrestate = "sonnet"\n[tiers.hard]\ncli = "codex"\n'
+        tables = ergon.mini_toml(text)
+        self.assertEqual(tables["helpers"], {"arch": "hard", "restate": "sonnet"})
+        (self.root / ".ergon.toml").write_text(text)
+        with mock.patch.dict(sys.modules, {"tomllib": None}):  # Python before 3.11: mini_toml reads it
+            self.assertEqual(config.read_config(self.root / ".ergon.toml")["helpers"], tables["helpers"])
+        helpers = config.helper_settings(tables["helpers"])
+        self.assertEqual((helpers["arch"], helpers["restate"], helpers["grade"]), ("hard", "medium", "medium"))
+        with mock.patch.object(config, "HELPERS", helpers), \
+                mock.patch.object(config, "TIER_SETTINGS", config.tier_settings(tables["tiers"])):
+            self.assertEqual(runner.helper_route("arch"), runner.Route("codex", "sol"))
+            self.assertEqual(runner.helper_route("arch", model="x"), runner.Route("codex", "x"))  # --model still wins
+            # an agent file's model counts only while the helper keeps its default tier
+            self.assertEqual(runner.helper_route("grade", fallback="sonnet-file"), runner.Route("claude", "sonnet-file"))
+            self.assertEqual(runner.helper_route("restate", fallback="haiku-file"), runner.Route("claude", "sonnet"))
+
     def test_invalid_config_stops_before_launch(self):
         for text, expected in (
             ('[tiers.easy]\n[tiers.haiku]\n', ("tiers.easy", "tiers.haiku")),
@@ -360,6 +378,9 @@ class TestTierSettings(Project):
             ('[models.codex]\nhuman = "astra"', ("models.codex", "human", "easy")),
             ('[models.codex]\nhard = "-x"', ("models.codex", "hard", "model name")),
             ('[models.claude]\nopus = "a"\nhard = "b"', ("models.claude", "hard", "each once")),
+            ('[helpers]\nbogus = "easy"', ("[helpers] bogus", "intent", "restate", "diagnose")),  # T-855
+            ('[helpers]\narch = "human"', ("[helpers] arch", "human", "easy, medium, hard")),
+            ('[helpers]\narch = "codex/gpt-6.2-sol"', ("[helpers] arch", "codex/gpt-6.2-sol", "easy, medium, hard")),
         ):
             (self.root / ".ergon.toml").write_text(text)
             r = self.ergon("dispatch", "--dry-run", check=False)

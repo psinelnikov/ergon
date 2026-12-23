@@ -551,7 +551,7 @@ def run_batch(batch, cmap, model, budget=None):
     SystemExit (nothing written for the batch) when the call fails or the reply isn't a tasks map."""
     digests = {i: _tasks.brief_digest(t) for i, t in batch.items()}
     text = prompt(batch, cmap, secrets.token_hex(8))
-    print(f"ergon tag: asking {model} about {' '.join(batch)}", flush=True)
+    print(f"ergon tag: asking {_grade.model_of('tag', model)} about {' '.join(batch)}", flush=True)
     d = _grade.call(text, model, budget, "tag")
     got = reply_object(d.get("result"))
     if got is None:
@@ -599,7 +599,7 @@ def due(tasks=None):
     return pick(_tasks.load(_config.ITEMS) if tasks is None else tasks, cmap=cmap)[0]
 
 
-def run(model="sonnet", budget=None, todo=None, cmap=None, *, budget_total=None):
+def run(model=None, budget=None, todo=None, cmap=None, *, budget_total=None):
     """One tag run over `todo` (task IDs, default `due()`), one claude call per batch of BATCH.
     Returns {ran, wrote {id: [component ids]}, cost, warning} and, for `ergon tag`'s summary,
     rows and record. A failed call or an unreadable reply stops the run there with the warning;
@@ -640,9 +640,9 @@ def run(model="sonnet", budget=None, todo=None, cmap=None, *, budget_total=None)
         info["cost"] = info["raw_cost"] = cost
         if rows:
             info["wrote"] = {i: ids for r in rows for i, ids in r["written"].items()}
-            info["record"] = _grade.write_record({"generated": _history.now(), "model": model, "cost": cost,
+            info["record"] = _grade.write_record({"generated": _history.now(), "model": _grade.model_of("tag", model), "cost": cost,
                                                   "batches": rows}, "tag")
-            _history.record("tagged", None, tasks=info["wrote"], model=model, cost=cost,
+            _history.record("tagged", None, tasks=info["wrote"], model=_grade.model_of("tag", model), cost=cost,
                             dropped=sum(r["dropped"] for r in rows))
     return info
 
@@ -664,7 +664,7 @@ def tag(args):
             print(f"{len(due())} task(s) still stale")
         return
     if args.dry_run:
-        print(f"would ask {args.model} to tag {len(todo)} task(s) in {-(-len(todo) // BATCH)} call(s), "
+        print(f"would ask {_grade.model_of('tag', args.model)} to tag {len(todo)} task(s) in {-(-len(todo) // BATCH)} call(s), "
               f"up to {BATCH} per call:")
         for i in todo:
             t = tasks[i]
@@ -840,12 +840,12 @@ def arch_due(epics=None, tasks=None):
             if e.get("status") in ARCH_OPEN and arch_stale(e, tasks, latest_arch(i)[1])]
 
 
-def arch_epic(e, tasks, cmap, raw, model="sonnet", budget=None):
+def arch_epic(e, tasks, cmap, raw, model=None, budget=None):
     """Ask claude for epic e's planned map, check it and write it. Returns (path, diff, cost);
     SystemExit (nothing written) when the call fails or the planned map doesn't hold."""
     digest = arch_hash(e, tasks)
     text = arch_prompt(e, tasks, cmap, raw, secrets.token_hex(8))
-    print(f"ergon arch: asking {model} about {e['id']}", flush=True)
+    print(f"ergon arch: asking {_grade.model_of('arch', model)} about {e['id']}", flush=True)
     d = _grade.call(text, model, budget, "arch")
     got = arch_reply(d.get("result"))
     if got is None:
@@ -858,7 +858,7 @@ def arch_epic(e, tasks, cmap, raw, model="sonnet", budget=None):
     if errs:
         raise SystemExit("ergon arch: the planned map doesn't hold; nothing written:\n  " + "\n  ".join(errs))
     diff = map_diff(raw, after)
-    out = {"epic": e["id"], "hash": digest, "generated": _history.now(), "model": model,
+    out = {"epic": e["id"], "hash": digest, "generated": _history.now(), "model": _grade.model_of("arch", model),
            "cost": d.get("total_cost_usd"), "changed": bool(diff), "before": raw, "after": after}
     folder = arch_dir()
     folder.mkdir(parents=True, exist_ok=True)
@@ -880,7 +880,7 @@ def arch_line(path, diff, t0):
             + _grade.used(t0))
 
 
-def arch_run(model="sonnet", budget=None, todo=None):
+def arch_run(model=None, budget=None, todo=None):
     """One arch run over `todo` (epic IDs, default `arch_due()`), one claude call per epic.
     Returns {ran, wrote {epic: path}, cost, warning}; an epic whose call fails or whose planned
     map doesn't hold gets nothing, its message joins the warning and the others still run.

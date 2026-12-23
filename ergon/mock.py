@@ -354,7 +354,7 @@ def check_options(reply, lenses):
     return errs
 
 
-def mock_task(t, model="sonnet", budget=None, with_cost=False):
+def mock_task(t, model=None, budget=None, with_cost=False):
     """Ask claude for task t's mock, check it and write it. Returns the path (with_cost: the path
     and claude's cost); SystemExit (nothing written) when the call fails or the reply doesn't hold.
     A task with lens options gets one mock per option from the one call (OPTIONS_PROMPT)."""
@@ -375,7 +375,7 @@ def mock_task(t, model="sonnet", budget=None, with_cost=False):
     if errs:
         raise SystemExit(f"ergon mock: {t['id']}: the mock doesn't hold; nothing written:\n  "
                          + "\n  ".join(errs[:20]))
-    out = {"task": t["id"], "hash": digest, "generated": _history.now(), "model": model,
+    out = {"task": t["id"], "hash": digest, "generated": _history.now(), "model": _grade.model_of("mock", model),
            "cost": d.get("total_cost_usd"), "format": FORMAT, "body": body}
     path = write(out, t["id"])
     return (path, out["cost"]) if with_cost else path
@@ -393,7 +393,7 @@ def due(tasks=None):
     return [i for i in candidates(tasks) if mock_stale(tasks[i], latest_mock(i)[1])]
 
 
-def run(model="sonnet", budget=None, todo=None):
+def run(model=None, budget=None, todo=None):
     """One mock run over `todo` (task IDs, default `due()`), one claude call per task. Returns
     {ran, wrote {id: path}, cost, warning} and failed {id: message}: a task whose call fails or
     whose mock doesn't hold gets nothing, its message joins the warning and the others still run.
@@ -408,7 +408,7 @@ def run(model="sonnet", budget=None, todo=None):
             info["failed"][tid] = f"no such task: {tid}"
             continue
         info["ran"].append(tid)
-        print(f"ergon mock: asking {model} about {tid}", flush=True)
+        print(f"ergon mock: asking {_grade.model_of('mock', model)} about {tid}", flush=True)
         try:
             path, cost = mock_task(t, model, budget, with_cost=True)
         except SystemExit as err:
@@ -442,7 +442,7 @@ def mock_options(t, opts, digest, fence, brief, model, budget):
     if errs:
         raise SystemExit(f"ergon mock: {t['id']}: the option mocks don't hold; nothing written:\n  "
                          + "\n  ".join(errs[:20]))
-    out = {"task": t["id"], "hash": digest, "generated": _history.now(), "model": model,
+    out = {"task": t["id"], "hash": digest, "generated": _history.now(), "model": _grade.model_of("mock", model),
            "cost": d.get("total_cost_usd"), "format": FORMAT,
            "options": {o.lens: {"hash": option_hash(t, o), "body": reply["options"][o.lens]} for o in opts}}
     return write(out, t["id"]), out["cost"]

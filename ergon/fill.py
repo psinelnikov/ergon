@@ -354,7 +354,7 @@ def apply(text, got, model):
                   if any(getattr(a, f.key) and not getattr(b, f.key) for a, b in zip(after, before))]
         lacking = [o.lens for o in after if "size" not in o.given]
         if lacking and got.get("no_size"):
-            body = add_note(body, f"- fill: {NO_SIZE} for {', '.join(lacking)} ({got['no_size']}), written by {model} "
+            body = add_note(body, f"- fill: {NO_SIZE} for {', '.join(lacking)} ({got['no_size']}), written by {_grade.model_of('fill', model)} "
                                   f"on {_tasks.today()}; none invented.")
             labels.append("no Size estimate")
         if labels:
@@ -366,7 +366,7 @@ def apply(text, got, model):
         return text, [], ""
     if wrote == ["category"]:  # not in the brief digest (approve shows the category it signs): no Notes line
         return _grade.set_fields(head + body, fields), wrote, note
-    body = add_note(body, f"- fill: {', '.join(wrote)} written by {model} on {_tasks.today()}; "
+    body = add_note(body, f"- fill: {', '.join(wrote)} written by {_grade.model_of('fill', model)} on {_tasks.today()}; "
                           f"read them before approving.")
     return _grade.set_fields(head + body, fields), wrote, note
 
@@ -403,7 +403,7 @@ def run_batch(batch, tasks, epics, model, budget=None, where=None, folder=None):
     the claude call fails or its reply isn't a tasks map."""
     digests = {i: _tasks.brief_digest(tasks[i]) for i in batch}
     text = prompt(batch, tasks, epics, secrets.token_hex(8), where)
-    print(f"ergon fill: asking {model} about {' '.join(batch)}" + (f" (on {where})" if where else ""), flush=True)
+    print(f"ergon fill: asking {_grade.model_of('fill', model)} about {' '.join(batch)}" + (f" (on {where})" if where else ""), flush=True)
     d = _grade.call(text, model, budget, "fill", read_only_in=str(folder or _config.HOME), timeout=TIMEOUT)
     got = reply_object(d.get("result"))
     if got is None:
@@ -445,7 +445,7 @@ def due(tasks=None):
     return pick(_tasks.load(_config.ITEMS) if tasks is None else tasks)[0]
 
 
-def run(model="sonnet", budget=None, todo=None):
+def run(model=None, budget=None, todo=None):
     """One fill run over `todo` ({id: parts}, default `due()`), one claude call per batch. Returns
     {ran, wrote {id: [parts]}, cost, warning} and, for `ergon fill`'s summary, rows and record.
     A failed claude call or an unreadable reply stops the run there with the warning; the batches
@@ -481,9 +481,9 @@ def run(model="sonnet", budget=None, todo=None):
         info["cost"] = info["raw_cost"] = cost
         if rows:
             info["wrote"] = {i: w for r in rows for i, w in r["written"].items()}
-            info["record"] = _grade.write_record({"generated": _history.now(), "model": model, "cost": cost,
+            info["record"] = _grade.write_record({"generated": _history.now(), "model": _grade.model_of("fill", model), "cost": cost,
                                                   "batches": rows}, "fill")
-            _history.record("filled", None, tasks=info["wrote"], model=model, cost=cost,
+            _history.record("filled", None, tasks=info["wrote"], model=_grade.model_of("fill", model), cost=cost,
                             dropped=sum(len(r["dropped"]) for r in rows))
     return info
 
@@ -499,7 +499,7 @@ def fill(args):
         print("ergon fill: no proposed task is missing anything" + (f" in {args.epic}" if args.epic else ""))
         return
     if args.dry_run:
-        print(f"would ask {args.model} to fill {len(todo)} task(s), up to {BATCH} per call:")
+        print(f"would ask {_grade.model_of('fill', args.model)} to fill {len(todo)} task(s), up to {BATCH} per call:")
         for i, want in todo.items():
             where = base_of(tasks[i], epics)
             print(f"  {i}  {', '.join(want)}  ({tasks[i]['title']})" + (f"  on {where}" if where else ""))
