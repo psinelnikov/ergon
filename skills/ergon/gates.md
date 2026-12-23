@@ -563,3 +563,11 @@ From "One branch per epic" in `SKILL.md`:
   and tasks; it must keep each listed Done when true.
 
 A replan supplies one human TASK block with a Commands section. Missing or refused blocks file a fallback task.
+
+Ergon runs a human task's Commands block only in approve, after `y`.
+Then the read-only `task-verify` agent checks the work.
+This check sits outside the layers above.
+It writes a `review` row with `kind: human-command`, and the reviewer statistics skip that row.
+A failed verification is not a worker round.
+It writes a Note and leaves the task ready.
+The next approve verifies again and skips the block.
