@@ -3,9 +3,9 @@ trunk = "main"
 state = "tasks"
 worktrees = ".claude/worktrees"
 concepts = "concepts.toml"
-budget_cap = 200
 worker_rules = ".ergon/WORKER.md"
 follow_ups_default = ["bugfix", "refactor", "chore"]
+budget_cap = "off"
 
 [gates]
 tests = ["tests/**"]
@@ -14,7 +14,7 @@ protect = ["tests/run_parallel.py"]
 
 [standing]
 jobs = 3
-budget = 5
+budget = "off"
 interval = 30
 
 # An approval counts only if `ergon approve` signed it and the signature verifies
@@ -41,3 +41,15 @@ approvers = ".ergon/approvers"
 # `ergon check --style` lists them. The rule is in AGENTS.md.
 [style]
 max_words = 25
+
+[tiers.easy]
+cli = "claude"
+#effort = "low"
+
+[tiers.medium]
+cli = "claude"
+#effort = "medium"
+
+[tiers.hard]
+cli = "claude"
+#effort = "xhigh"
