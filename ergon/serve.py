@@ -7,16 +7,22 @@ Standard library only: a ThreadingHTTPServer that renders HTML with its CSS and 
                graded, the newest review verdicts, open work by status then priority (proposed tasks by epic), epics with
                progress, what waits on a human (approval, acceptance, answers), and live dispatch state
   /metrics     charts and tables: stats, review, human latency, lead time, tokens; ?epic=&since=&until=
-  /review      what waits for approval, read before approving: proposed tasks by tier, their
-               priority ranking with each cod_why, a dependency map (inline SVG), a card per task,
-               findings computed from files (missing citations and touches, empty Done when /
-               tier_why / touches, dead depends), and the quiz `ergon quiz` last wrote, minus questions whose task has changed since
+  /review      what waits for approval, read before approving: the proposed epic briefs, a line
+               per epic that has proposed tasks (linked, with their number), then the proposed
+               tasks with no epic by tier, their priority ranking with each cod_why, a dependency
+               map (inline SVG), a card per task, findings computed from files (missing
+               citations and touches, empty Done when / tier_why / touches, dead depends), the
+               quiz `ergon quiz` last wrote on them, minus questions whose task has changed since,
+               and the `ergon approve` commands to copy. A proposed task of an epic is never here
+               (T-886): its card, findings and commands are on its epic's page. The map still
+               draws one as a dependency, linked to /t/T-NNN
   /live.json   tasks `doing`: elapsed time, round, share of the limits so far; the board polls it
-  /e/E-NNN     one epic: a table of its tasks and the quiz on its proposed ones.
+  /e/E-NNN     one epic: a table of its tasks, then (with proposed tasks) the cards, Findings and
+               approve commands /review shows, the same functions, and the quiz on those tasks.
                Then its replay timeline: a lane per task, a bar per phase from the journal,
                human waits hatched, a usage overlay, and a replay player (inline SVG, no libraries);
                its planned architecture before and after (the newest `ergon arch` file, drawn
-               inline; the file itself is never served), as /review's per-epic sections show it too,
+               inline; the file itself is never served),
                and under Flow its diagrams (the newest `ergon diagram` file, drawn inline)
   /t/T-NNN     one task: its brief, frontmatter, every run and review from the history
                journal, the decisions its workers made without asking (DECIDED lines), transcript
@@ -925,7 +931,8 @@ def epic_file_block(e, tasks):
 
 def epic_tasks(eid, tasks):
     """Every task whose epic: is eid, except dropped ones, by OPEN_STATUSES, then done, then ID.
-    Invariant: each row's id is its task ID and nothing else on the page uses that id."""
+    Invariant: each row's id is `row-<task ID>`, because the card of a proposed task (epic_proposed)
+    keeps the plain task ID that its links point to, and an id occurs once on a page."""
     order = OPEN_STATUSES + ("done",)
     mine = sorted((t for t in tasks.values() if t.get("epic") == eid and t["status"] != "dropped"),
                   key=lambda t: (order.index(t["status"]) if t["status"] in order else len(order),
@@ -936,7 +943,7 @@ def epic_tasks(eid, tasks):
     for t in mine:
         tid, st = esc(t["id"]), esc(t["status"])
         deps = ", ".join(link_ids(esc(d), tasks) for d in t.get("depends") or [])
-        rows.append(f'<tr id="{tid}"><td class="mono id"><a href="/t/{tid}">{tid}</a></td>'
+        rows.append(f'<tr id="row-{tid}"><td class="mono id"><a href="/t/{tid}">{tid}</a></td>'
                     f'<td class=why>{esc(t.get("title"))}</td><td><span class="status st-{st}">{st}</span></td>'
                     f'<td>{esc(t.get("tier"))}</td><td class=why>{deps}</td></tr>')
     return ('<h2>Tasks</h2><div class=table><table><thead><tr><th>ID</th><th>title</th><th>status</th>'
@@ -974,7 +981,7 @@ def epic_page(eid, nonce, now=None):
     used = _limits.use([r for r in kept if r.get("epic") == eid or tasks.get(r.get("task"), {}).get("epic") == eid], per)
     b = [f'<div class=top><a href="/">← board</a><span class=crumb>{esc(_config.HOME.name)}</span></div>',
          f'<h1>{esc(eid)} {esc(e.get("title"))}</h1>', epic_file_block(e, tasks), epic_tasks(eid, tasks),
-         epic_quiz(eid, tasks), epic_dep_map(eid, tasks), f'<h2>Architecture</h2>{arch_block(eid, e, tasks)}']
+         epic_proposed(eid, tasks), epic_quiz(eid, tasks), epic_dep_map(eid, tasks), f'<h2>Architecture</h2>{arch_block(eid, e, tasks)}']
     flow = diagram_block(dict(e, id=eid), tasks, page_open=True)
     if flow:
         b.append(f"<h2>Flow</h2>{flow}")
@@ -1543,13 +1550,14 @@ def task_comps(t, cmap):
 
 def dep_map(proposed, tasks, flagged, label="the proposed tasks", cmap=None, anchor=True):
     """Proposed tasks and their depends: as inline SVG. A proposed task's box links to its card
-    below (with anchor, else to its task page); a dependency that isn't proposed links to its task
-    page (a missing one, nowhere). With a concept map each task's box gets a third line, the
+    below (with anchor, else to its task page); a dependency that isn't on the map, or isn't
+    proposed, links to its task page (a missing one, nowhere). With a concept map each task's box gets a third line, the
     components its touches fall in, cut to fit; the full list is in its <title>."""
     bh = MAP_H + 14 if cmap else MAP_H
     ids = [t["id"] for t in proposed]
     deps = {t["id"]: [d for d in t.get("depends") or [] if isinstance(d, str)] for t in proposed}
     nodes = list(dict.fromkeys(ids + [d for i in ids for d in deps[i]]))
+    on_map = set(ids)
     col = dep_layers(set(nodes), deps)
     rows = {}
     for n in sorted(nodes, key=lambda n: (col[n], n)):
@@ -1591,7 +1599,7 @@ def dep_map(proposed, tasks, flagged, label="the proposed tasks", cmap=None, anc
              f'<text class=bsub x={x + 8} y={y + 29}>{esc(label)}</text>{comp}'
              + (f'<circle class=mark cx={x + MAP_W - 12} cy={y + 12} r=7 /><text class=marktext x={x + MAP_W - 12} '
                 f'y={y + 16} text-anchor=middle>!</text>' if n in flagged else "") + "</g>")
-        if status == "proposed" and anchor:
+        if status == "proposed" and n in on_map and anchor:  # a proposed dependency outside the map has no card here
             g = f'<a href="#{esc(n)}">{g}</a>'
         elif t:
             g = f'<a href="/t/{esc(n)}">{g}</a>'
@@ -1618,23 +1626,6 @@ def epic_head(cls, prefix, k, n, epics):
     title = (epics.get(k) or {}).get("title")
     return (f'<h3 class={cls} id="{prefix}-{esc(k)}"><a href="/e/{esc(k)}">{esc(k)}</a>'
             + (f" {esc(title)}" if title else "") + f"{count}</h3>")
-
-
-def epic_maps(proposed, tasks, epics, flagged, cmap=None):
-    """One dependency map per epic of the proposed tasks, in epic order, then the tasks with no epic.
-    A dependency outside the epic still shows as a box in that epic's map."""
-    groups = by_epic(proposed)
-    if [k for k, _ in groups] == [None]:
-        return f"<div class=mapwrap>{dep_map(proposed, tasks, flagged, cmap=cmap)}</div>"
-    h = []
-    for k, ts in groups:
-        h.append(epic_head("mhead", "map", k, len(ts), epics))
-        label = "the proposed tasks with no epic" if k is None else f"the proposed tasks of {k}"
-        if k in epics:
-            h.append(arch_block(k, epics[k], tasks))
-            h.append(diagram_block(dict(epics[k], id=k), tasks, page_open=True))
-        h.append(f"<div class=mapwrap>{dep_map(ts, tasks, flagged, label, cmap)}</div>")
-    return "".join(h)
 
 
 TM_PAD, TM_LINE, TM_HEAD, TM_IN, TM_CH = 8, 16, 22, 10, 6.6  # touch map: padding, row, header, indent, char width
@@ -2251,15 +2242,17 @@ def review_card(t, tasks, found, mapstate=None, store=None):
             + f'</tbody></table></div><div class=brief>{brief}</div>{restate_html(t, store)}{options_html(t)}{mock_block(t, page_open=False)}{diagram_block(t, tasks, page_open=False)}</section>')
 
 
-def quiz_html(tasks):
+def quiz_html(tasks, shown=lambda t: True):
+    """The quiz section. shown(task) limits it to some proposed tasks: /review leaves out the tasks of epics."""
     name, data = latest_quiz()
     if data is None:
         return ('<p class=muted>No quiz yet. Run <code>ergon quiz</code>: it asks the configured agent for questions '
                 'on these briefs and saves them under <code>' + esc(quiz_dir().relative_to(_config.HOME).as_posix())
                 + '/</code>. This page never runs it.</p>')
     qs, stale = current_questions(data, tasks)
+    qs = [q for q in qs if shown(tasks[q["task"]])]
     note = (f' {stale} older question(s) hidden: their task changed or is no longer proposed.' if stale else "")
-    missing = sorted(i for i, t in tasks.items() if t["status"] == "proposed" and i not in {q["task"] for q in qs})
+    missing = sorted(i for i, t in tasks.items() if t["status"] == "proposed" and shown(t) and i not in {q["task"] for q in qs})
     if missing:
         note += " No current question on " + link_ids(esc(", ".join(missing)), tasks) + "."
     head = (f'<p class=muted>From {esc(name)}{" (" + esc(data.get("model")) + ")" if data.get("model") else ""}.'
@@ -2377,36 +2370,87 @@ def epic_cards(briefs):
     return b
 
 
-def epic_task_cards(proposed, tasks, epics, found, mapstate=None):
-    """The /review task cards, one section per epic (in epic order, then the tasks with no epic), like
-    epic_maps. Inside a section the depends-chain groups come first, then the independent tasks.
-    With no epic anywhere there is one flat section, no epic headings."""
-    groups_by_epic = by_epic(proposed)
+def task_cards(proposed, tasks, found, mapstate=None):
+    """The cards of proposed tasks, as /review and an epic page show them: the depends-chain groups
+    first, each under its header, then the independent tasks.
+    Invariant: one call per page, because the group headers have fixed ids."""
     h, mapstate, store = [], mapstate or review_map(), load_restatements()
-    for k, ts in groups_by_epic:
-        if [k for k, _ in groups_by_epic] != [None]:
-            h.append(epic_head("ehead", "e", k, len(ts), epics))
-        groups, alone = review_groups(ts, tasks)
-        for g in groups:
-            h.append(group_header(g, tasks))
-            h.extend(review_card(t, tasks, found[t["id"]], mapstate, store) for t in g)
-        if alone:
-            if groups:
-                h.append(f"<h3 class=ghead id=g-independent{'' if k is None else '-' + esc(k)}>Independent</h3>")
-            h.extend(review_card(t, tasks, found[t["id"]], mapstate, store) for t in alone)
+    groups, alone = review_groups(proposed, tasks)
+    for g in groups:
+        h.append(group_header(g, tasks))
+        h.extend(review_card(t, tasks, found[t["id"]], mapstate, store) for t in g)
+    if alone:
+        if groups:
+            h.append("<h3 class=ghead id=g-independent>Independent</h3>")
+        h.extend(review_card(t, tasks, found[t["id"]], mapstate, store) for t in alone)
     return h
+
+
+def findings_block(proposed, tasks, flagged):
+    """The Findings section: one entry per flagged task, each linked to its card on the same page."""
+    b = [f"<h2 id=findings>Findings ({sum(map(len, flagged.values()))})</h2>"]
+    if not flagged:
+        return b + ["<p class=muted>none</p>"]
+    b.append("<p class=muted>Computed from the task files and the main checkout, now. Leads, not verdicts.</p>")
+    for t in proposed:
+        if t["id"] in flagged:
+            b.append(f'<div class=finding id="find-{esc(t["id"])}"><a href="#{esc(t["id"])}">{esc(t["id"])}</a> '
+                     f'{esc(t.get("title"))}<ul>' + "".join(f"<li>{link_ids(esc(f), tasks)}</li>" for f in flagged[t["id"]])
+                     + "</ul></div>")
+    return b
+
+
+def approve_block(proposed, tasks, flagged):
+    """The Approve section: the `ergon approve` commands to copy. A task with options and no choice
+    is left out of them and listed under "Choose first"."""
+    all_ids = [t["id"] for t in proposed if TASK_ID.fullmatch(t["id"])]  # only IDs go in a command to copy
+    first = [i for i in all_ids if needs_choice(tasks[i])]
+    ids = [i for i in all_ids if i not in first]  # options with no choice yet wait on `ergon choose`
+    clean = [i for i in ids if i not in flagged]
+    b = ["<h2>Approve</h2><p class=muted>This page approves nothing. From your own terminal:</p>"
+         + (f"<code class=cmd>{esc('ergon approve ' + ' '.join(ids))}</code>" if ids
+            else "<p class=muted>nothing to approve yet</p>")]
+    if first:
+        b.append("<p class=muted>Choose first (choosing approves): " + link_ids(esc(", ".join(first)), tasks) + "</p>")
+    if flagged and clean:
+        b.append(f"<p class=muted>Only those without findings:</p><code class=cmd>{esc('ergon approve ' + ' '.join(clean))}</code>")
+    return b
+
+
+def epic_proposed(eid, tasks):
+    """The blocks of epic eid's proposed tasks for its page: cards, Findings and Approve. '' with none.
+    The quiz on them is epic_quiz's."""
+    proposed = sorted((t for t in tasks.values() if t["status"] == "proposed" and t.get("epic") == eid), key=tier_key)
+    if not proposed:
+        return ""
+    found = {t["id"]: findings(t, tasks) for t in proposed}
+    flagged = {i: f for i, f in found.items() if f}
+    return "".join([f"<h2>Proposed tasks ({len(proposed)})</h2>", *task_cards(proposed, tasks, found),
+                    *findings_block(proposed, tasks, flagged), *approve_block(proposed, tasks, flagged)])
+
+
+def epic_task_links(owned, epics):
+    """One line per epic that has proposed tasks, linking to its page with the count. /review shows
+    no epic's tasks, so these lines say where they wait."""
+    return ["<h2 id=in-epics>Proposed tasks in epics</h2>",
+            "<p class=muted>Read and approve these on the epic's page.</p>"] + [
+        epic_head("ehead", "e", k, len(ts), epics) for k, ts in by_epic(owned)]
 
 
 def review_page(nonce):
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
     briefs = epic_briefs(epics)
-    proposed = sorted((t for t in tasks.values() if t["status"] == "proposed"), key=tier_key)
+    everything = sorted((t for t in tasks.values() if t["status"] == "proposed"), key=tier_key)
+    owned = [t for t in everything if t.get("epic")]  # shown on their epic's page, not here
+    proposed = [t for t in everything if not t.get("epic")]
     b = [f'<div class=top><a href="/">← board</a><span class=crumb>{esc(_config.HOME.name)} · review · read-only</span></div>',
          f"<h1>Proposed tasks ({len(proposed)})</h1>"]
     if briefs:
         b.extend(epic_cards(briefs))
+    if owned:
+        b.extend(epic_task_links(owned, epics))
     if not proposed:
-        if not briefs:
+        if not briefs and not owned:
             b.append("<p class=muted>Nothing is waiting for approval.</p>")
         return page("ergon · review", "".join(b), nonce)
     found = {t["id"]: findings(t, tasks) for t in proposed}
@@ -2431,39 +2475,18 @@ def review_page(nonce):
 
     mapstate = review_map()
     cmap = mapstate[0]
-    b.append(f'<h2>Dependency map</h2>{epic_maps(proposed, tasks, epics, flagged, cmap)}'
-             '<p class=legend>One map per epic. A box links to its card; <b>!</b> marks findings; an arrow '
-             'points from a dependency to the task that waits on it; a dependency in another epic is drawn '
-             'in this one too.' + (' A box\'s third line names the concept-map components its touches fall '
-                                   'in; hover it for the full list.' if cmap else "") + '</p>')
+    b.append(f'<h2>Dependency map</h2><div class=mapwrap>{dep_map(proposed, tasks, flagged, cmap=cmap)}</div>'
+             '<p class=legend>A box links to its card; <b>!</b> marks findings; an arrow '
+             'points from a dependency to the task that waits on it. A task of an epic can show as a '
+             'dependency: its box links to its task page.'
+             + (' A box\'s third line names the concept-map components its touches fall '
+                'in; hover it for the full list.' if cmap else "") + '</p>')
 
     b.append("<h2>Tasks</h2>")
-    b.extend(epic_task_cards(proposed, tasks, epics, found, mapstate))
-
-    b.append(f"<h2 id=findings>Findings ({sum(map(len, flagged.values()))})</h2>")
-    if flagged:
-        b.append("<p class=muted>Computed from the task files and the main checkout, now. Leads, not verdicts.</p>")
-        for t in proposed:
-            if t["id"] in flagged:
-                b.append(f'<div class=finding id="find-{esc(t["id"])}"><a href="#{esc(t["id"])}">{esc(t["id"])}</a> '
-                         f'{esc(t.get("title"))}<ul>' + "".join(f"<li>{link_ids(esc(f), tasks)}</li>" for f in flagged[t["id"]])
-                         + "</ul></div>")
-    else:
-        b.append("<p class=muted>none</p>")
-
-    b.append("<h2>Quiz</h2>" + quiz_html(tasks))
-
-    all_ids = [t["id"] for t in proposed if TASK_ID.fullmatch(t["id"])]  # only IDs go in a command to copy
-    first = [i for i in all_ids if needs_choice(tasks[i])]
-    ids = [i for i in all_ids if i not in first]  # options with no choice yet wait on `ergon choose`
-    clean = [i for i in ids if i not in flagged]
-    b.append("<h2>Approve</h2><p class=muted>This page approves nothing. From your own terminal:</p>"
-             + (f"<code class=cmd>{esc('ergon approve ' + ' '.join(ids))}</code>" if ids
-                else "<p class=muted>nothing to approve yet</p>"))
-    if first:
-        b.append("<p class=muted>Choose first (choosing approves): " + link_ids(esc(", ".join(first)), tasks) + "</p>")
-    if flagged and clean:
-        b.append(f"<p class=muted>Only those without findings:</p><code class=cmd>{esc('ergon approve ' + ' '.join(clean))}</code>")
+    b.extend(task_cards(proposed, tasks, found, mapstate))
+    b.extend(findings_block(proposed, tasks, flagged))
+    b.append("<h2>Quiz</h2>" + quiz_html(tasks, lambda t: not t.get("epic")))
+    b.extend(approve_block(proposed, tasks, flagged))
     return page("ergon · review", "".join(b), nonce, script=True)
 
 

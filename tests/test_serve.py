@@ -2,6 +2,7 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import collections
 import contextlib
 import http.client
 import io
@@ -112,6 +113,12 @@ class ServeFixture(Project):
             self.proc.kill()
             self.fail(f"no address in {line!r}: {self.proc.stderr.read()}")
         self.port = int(m[1])
+
+    def no_epic(self, *tids):
+        """Take each task out of its epic: /review shows only the proposed tasks with no epic (T-886)."""
+        for tid in tids:
+            f = self.task_file(tid)
+            f.write_text(re.sub(r"^epic:.*$", "epic:", f.read_text(), flags=re.M))
 
     def tearDown(self):
         self.proc.terminate()
@@ -443,11 +450,11 @@ class TestServe(ServeFixture):
 
         page = self.req("GET", "/e/E-001")[2]
         sec = page.split("<h2>Tasks</h2>")[1].split("<h2>")[0]
-        self.assertEqual(re.findall(r'<tr id="(T-\d+)">', sec),
+        self.assertEqual(re.findall(r'<tr id="row-(T-\d+)">', sec),
                          ["T-004", "T-005", "T-002", "T-003", "T-001"])  # T-007 is dropped
         self.assertNotIn("T-007", sec)
         self.assertIn('<a href="/t/T-001">T-001</a>', sec)
-        row5 = sec.split('<tr id="T-005">')[1].split("</tr>")[0]
+        row5 = sec.split('<tr id="row-T-005">')[1].split("</tr>")[0]
         for cell in ("Answer the worker", ">proposed<", "<td>human</td>", '<a href="/t/T-004">T-004</a>'):
             self.assertIn(cell, row5)
         self.assertNotIn(HOSTILE, page)
@@ -493,8 +500,8 @@ class TestServe(ServeFixture):
         self.assertIn('href="/t/T-001"', top.split("<h2>Brief</h2>")[1])
         self.assertNotIn(HOSTILE, page)
 
-    def test_epic_page_and_review_architecture(self):
-        # T-307: the newest arch file drawn before and after on /e/E-001 and in /review's E-001 section
+    def test_epic_page_architecture_not_on_review(self):
+        # T-307: the newest arch file drawn before and after on /e/E-001. T-886: /review has no epic section
         from ergon import concepts as K
         from ergon import tasks as T
         page = self.req("GET", "/e/E-001")[2]
@@ -508,8 +515,7 @@ class TestServe(ServeFixture):
         self.assertIn('<g class="comp ch-added">', sec)
         self.assertNotIn("stale", sec)
         review = self.req("GET", "/review")[2]
-        self.assertEqual(len(re.findall(r"<svg class=archmap", review)), 2)
-        self.assertLess(review.index("<svg class=archmap"), review.index("<svg class=depmap"))
+        self.assertNotIn("<svg class=archmap", review)
         # the file itself is never served
         self.assertEqual(self.req("GET", "/runs/arch/E-001-20261127-120000.json")[0], 404)
         self.assertNotIn("/runs/arch", page + review)
@@ -592,6 +598,7 @@ class TestServe(ServeFixture):
         self.assertIn("dropped", page.split("<h2>Follow-ups</h2>")[1])  # listed, but not open
 
     def test_category_shown(self):
+        self.no_epic("T-004", "T-005")  # /review shows only the tasks with no epic (T-886)
         f = self.task_file("T-004")
         f.write_text(re.sub(r"(?m)^category:.*$", "category: bugfix", f.read_text()))
         _, _, board = self.req("GET", "/")
@@ -705,6 +712,7 @@ class TestServe(ServeFixture):
     def test_lens_options_shown_with_no_recommended_mark(self):
         """T-262: a lens-format ## Options shows its crux and each option's fields in lens order on
         /review and /t/T-NNN, nothing marked recommended, and the choose commands count in that order."""
+        self.no_epic("T-004", "T-005")  # /review shows only the tasks with no epic (T-886)
         self.add_lens_options("T-004", "whether the page stays one <ol>",
                               ("risk", "a second list for fields", "a flat section",
                                "a nested list", "fields read as options too"),
@@ -743,6 +751,7 @@ class TestServe(ServeFixture):
         """T-323: lens options sit side by side in lens order, a cell per field any option has,
         lined up across them (empty where one lacks it), the crux and its Settled by above; a
         chosen lens is marked with who and when, and every text is escaped."""
+        self.no_epic("T-004", "T-005")  # /review shows only the tasks with no epic (T-886)
         f = self.task_file("T-004")
         f.write_text(f.read_text().rstrip("\n") + "\n\n## Options\nCrux: how wide <script>x</script>\n"
                      "Settled by: a look at <b>the phone</b>\n"
@@ -791,6 +800,7 @@ class TestServe(ServeFixture):
     def test_long_lens_options_stack(self):
         """T-646: a lens option carrying a long passage does not squeeze it into a narrow column:
         the whole set stacks so every option can use the page's width, whatever the task is."""
+        self.no_epic("T-004", "T-005")  # /review shows only the tasks with no epic (T-886)
         long = ("the worker that writes the follow-up also writes the text the classifier reads, "
                 "so a fluent correction label can carry a widening chain past approval without a "
                 "human reading what the change really does; the audit display is the last defence. " * 2).strip()
@@ -856,6 +866,7 @@ class TestServe(ServeFixture):
     def test_options_shown_with_choose_commands(self):
         """T-194: /review and /t/T-NNN list a task's options, the recommended one marked, one `ergon choose`
         command each; after a choice, the chosen mark shows and the commands are gone."""
+        self.no_epic("T-004", "T-005")  # /review shows only the tasks with no epic (T-886)
         self.add_options("T-004", "plain <script>alert(1)</script> approach", "second approach")
         for path in ("/review", "/t/T-004"):
             _, _, page = self.req("GET", path)
@@ -887,6 +898,7 @@ class TestServe(ServeFixture):
         self.assertNotIn("Awaiting choice", board)
 
     def test_findings_flag_a_feature_without_options(self):
+        self.no_epic("T-004", "T-005")  # /review shows only the tasks with no epic (T-886)
         f = self.task_file("T-004")
         f.write_text(re.sub(r"^category: \w+\n", "", f.read_text(), flags=re.M).replace("\ntier:", "\ncategory: feature\ntier:", 1))
         _, _, review = self.req("GET", "/review")
@@ -961,6 +973,7 @@ class TestReview(ServeFixture):
 
     def setUp(self):
         super().setUp()
+        self.no_epic("T-004", "T-005")
         f = self.task_file("T-004")
         text = f.read_text()
         text = re.sub(r"^depends:.*$", "depends: [T-001]", text, flags=re.M)
@@ -987,8 +1000,8 @@ class TestReview(ServeFixture):
 
     def test_independent_ordered_by_score_and_ungraded_finding(self):
         # T-004 and T-005 are linked; add two independent tasks, the cheaper-per-size one graded higher
-        self.ergon("new", "task", "Big", "--tier", "opus", "--epic", "E-001")
-        self.ergon("new", "task", "Small", "--tier", "haiku", "--epic", "E-001")
+        self.ergon("new", "task", "Big", "--tier", "opus")
+        self.ergon("new", "task", "Small", "--tier", "haiku")
         for tid, cod in (("T-006", 100), ("T-007", 20)):
             f = self.task_file(tid)
             f.write_text(f.read_text().replace("\ntier:", f"\ncod: {cod}\ntier:", 1))
@@ -1039,45 +1052,146 @@ class TestReview(ServeFixture):
         self.assertIn(f"<code class=cmd>{APPROVE} T-004 T-005</code>", page)
         self.assertNotIn("<form", page)
 
-    def test_dep_map_per_epic(self):
-        # one map per epic, then the tasks with no epic; a dependency in another epic is drawn in both
+    def two_epics(self):
+        """Proposed tasks in two epics beside T-004 and T-005, which have no epic: T-006 (E-001,
+        options and no choice), T-007 (E-002), T-008 (E-002, depends on T-007, no touches)."""
         self.ergon("new", "epic", "Second " + HOSTILE)
-        self.ergon("new", "task", "Other epic", "--tier", "haiku", "--epic", "E-002")
-        self.ergon("new", "task", "Loose", "--tier", "haiku")
-        f = self.task_file("T-006")
-        f.write_text(re.sub(r"^depends:.*$", "depends: [T-005]", f.read_text(), flags=re.M))
-        page = self.req("GET", "/review")[2]
-        sec = page.split("<h2>Dependency map</h2>")[1].split("<h2")[0]
-        self.assertEqual(re.findall(r'<h3 class=mhead id="?(map-[\w-]+)', sec), ["map-E-001", "map-E-002", "map-none"])
-        self.assertNotIn(HOSTILE, sec)
-        svgs = re.findall(r"<svg class=depmap.*?</svg>", sec, re.S)
-        self.assertEqual(len(svgs), 3)
-        boxes = [re.findall(r'<text class=bid [^>]*>(T-\d+)</text>', s) for s in svgs]
-        self.assertEqual(sorted(boxes[0]), ["T-001", "T-004", "T-005", "T-099"])
-        self.assertEqual(sorted(boxes[1]), ["T-005", "T-006"])  # T-005 is E-001's, drawn here too
-        self.assertEqual(boxes[2], ["T-007"])
-        self.assertIn('<a href="#T-005"><g class="box st-proposed flag">', svgs[1])
-        self.assertEqual(page.count("<h3 class=ghead"), page.split("<h2>Tasks</h2>")[1].count("<h3 class=ghead"))
-
-    def test_task_cards_grouped_by_epic(self):
-        # cards sit under one heading per epic (linked), the tasks with no epic last; chain order kept inside
-        self.ergon("new", "epic", "Second " + HOSTILE)
+        self.ergon("new", "task", "Choosy", "--tier", "haiku", "--epic", "E-001")
         self.ergon("new", "task", "Other epic", "--tier", "haiku", "--epic", "E-002")
         self.ergon("new", "task", "Other two", "--tier", "haiku", "--epic", "E-002")
-        self.ergon("new", "task", "Loose", "--tier", "haiku")
-        f = self.task_file("T-007")
-        f.write_text(re.sub(r"^depends:.*$", "depends: [T-006]", f.read_text(), flags=re.M))
+        f = self.task_file("T-008")
+        f.write_text(re.sub(r"^depends:.*$", "depends: [T-007]", f.read_text(), flags=re.M))
+        self.add_options("T-006", "a journal", "a table")
+
+    def add_options(self, tid, *opts):
+        f = self.task_file(tid)
+        f.write_text(f.read_text().rstrip("\n") + "\n\n## Options\n"
+                     + "".join(f"{n}. {o}\n" for n, o in enumerate(opts, 1)))
+
+    def write_quiz(self, *tids):
+        (self.runs / "quiz").mkdir(exist_ok=True)
+        (self.runs / "quiz" / "quiz-20261214-120000.json").write_text(json.dumps({"questions": [
+            {"task": t, "hash": S.brief_hash(S._tasks.parse(self.task_file(t))), "question": f"About {t}?",
+             "options": ["a", "b"], "answer": 1, "explanation": "why"} for t in tids]}))
+
+    def test_review_shows_only_tasks_without_epic(self):
+        # T-886: tasks of E-001 and E-002 wait on their epic pages; /review has T-004 and T-005 only
+        self.two_epics()
+        self.write_quiz("T-004", "T-005", "T-007", "T-008")
         page = self.req("GET", "/review")[2]
-        sec = page.split("<h2>Tasks</h2>")[1].split("<h2")[0]
-        self.assertEqual(re.findall(r'<h3 class=ehead id="?(e-[\w-]+)', sec), ["e-E-001", "e-E-002", "e-none"])
-        self.assertIn('<a href="/e/E-002">E-002</a>', sec)
+        self.assertEqual(re.findall(r'<section class=card id="(T-\d+)">', page), ["T-004", "T-005"])
+        self.assertIn("<h1>Proposed tasks (2)</h1>", page)
+        self.assertIn("<b>1</b>easy", page)
+        self.assertNotIn("<b>3</b>", page)
+        prio = page.split("<h2 id=priority>")[1].split("<h2")[0]
+        self.assertEqual(re.findall(r'<a href="#(T-\d+)">', prio), ["T-004", "T-005"])
+        self.assertEqual(re.findall(r'<div class=finding id="find-(T-\d+)">', page), ["T-004", "T-005"])
+        self.assertEqual(re.findall(r"<code class=cmd>(.*?)</code>", page.split("<h2>Approve</h2>")[1]),
+                         [f"{APPROVE} T-004 T-005"])
+        quiz = page.split("<h2>Quiz</h2>")[1].split("<h2")[0]
+        self.assertIn('data-total="2"', quiz)
+        self.assertNotIn("About T-007?", page)
+        self.assertNotIn("T-006", page.split("<h2>Quiz</h2>")[1])
+        self.assertNotIn("Other epic", page)
+        # a line per epic with proposed tasks, each linked, with its count
+        sec = page.split("<h2 id=in-epics>")[1].split("<h2")[0]
+        self.assertRegex(sec, r'<a href="/e/E-001">E-001</a> Ship it <span class=muted>\(1 task\)</span>')
+        self.assertRegex(sec, r'<a href="/e/E-002">E-002</a>.*<span class=muted>\(2 tasks\)</span>')
         self.assertNotIn(HOSTILE, sec)
-        parts = re.split(r"<h3 class=ehead", sec)[1:]
-        ids = [re.findall(r'<section class=card id="(T-\d+)">', p) for p in parts]
-        self.assertEqual(ids[1][:2], ["T-006", "T-007"])  # the chain, in order
-        self.assertEqual(ids[2], ["T-008"])
-        self.assertIn("(1 task)", parts[2])
-        self.assertEqual(sorted(i for p in ids for i in p), sorted(re.findall(r'<section class=card id="(T-\d+)">', page)))
+
+    def test_review_quiz_note_skips_tasks_with_an_epic(self):
+        self.two_epics()
+        self.write_quiz("T-004")
+        quiz = self.req("GET", "/review")[2].split("<h2>Quiz</h2>")[1].split("<h2")[0]
+        self.assertIn("No current question on <a href=\"/t/T-005\">T-005</a>.", quiz)
+        for tid in ("T-006", "T-007", "T-008"):
+            self.assertNotIn(tid, quiz)
+
+    def test_review_says_where_epic_tasks_wait(self):
+        # with only epic tasks proposed, /review does not say that nothing waits
+        self.two_epics()
+        for tid in ("T-004", "T-005"):
+            stamp(self.task_file(tid))
+        page = self.req("GET", "/review")[2]
+        self.assertNotIn("Nothing is waiting for approval.", page)
+        self.assertIn("<h1>Proposed tasks (0)</h1>", page)
+        self.assertIn('<a href="/e/E-001">E-001</a>', page)
+        self.assertIn("(2 tasks)", page)
+        self.assertNotIn("<section class=card id=\"T-", page)
+        self.assertNotIn("<h2>Approve</h2>", page)
+
+    def test_review_still_shows_a_proposed_epic_brief(self):
+        self.ergon("new", "epic", "Fresh epic")
+        self.ergon("new", "task", "Under it", "--tier", "haiku", "--epic", "E-002")
+        page = self.req("GET", "/review")[2]
+        self.assertIn("<h2 id=epics>Proposed epics (2)</h2>", page)  # E-001 is proposed too
+        self.assertIn('<section class=card id="E-002">', page)
+        self.assertIn('<a href="/e/E-002">E-002</a>', page.split("<h2 id=in-epics>")[1])
+
+    def test_dep_map_draws_an_epic_task_as_a_dependency(self):
+        # the map holds the tasks with no epic; an epic's task is drawn when one depends on it, linked to its page
+        self.two_epics()
+        f = self.task_file("T-005")
+        f.write_text(re.sub(r"^depends:.*$", "depends: [T-004, T-007]", f.read_text(), flags=re.M))
+        page = self.req("GET", "/review")[2]
+        sec = page.split("<h2>Dependency map</h2>")[1].split("<h2")[0]
+        self.assertNotIn("<h3 class=mhead", sec)
+        [svg] = re.findall(r"<svg class=depmap.*?</svg>", sec, re.S)
+        self.assertEqual(sorted(re.findall(r'<text class=bid [^>]*>(T-\d+)</text>', svg)), ["T-001", "T-004", "T-005", "T-007"])
+        self.assertIn('<a href="/t/T-007"><g class="box st-proposed">', svg)
+        self.assertNotIn('href="#T-007"', page)
+        self.assertRegex(svg, r'<a href="#T-004"><g class="box st-proposed')
+
+    def epic_cards(self, eid):
+        return re.findall(r'<section class=card id="(T-\d+)">', self.req("GET", f"/e/{eid}")[2])
+
+    def test_epic_page_shows_its_proposed_tasks(self):
+        self.two_epics()
+        f = self.task_file("T-007")
+        f.write_text(re.sub(r"^touches:.*$", "touches: [README.md, ergon/missing_thing.py]", f.read_text(), flags=re.M))
+        page = self.req("GET", "/e/E-002")[2]
+        self.assertEqual(re.findall(r'<section class=card id="(T-\d+)">', page), ["T-007", "T-008"])
+        self.assertIn("<h2>Proposed tasks (2)</h2>", page)
+        self.assertIn('<h3 class=ghead id="g-T-007">', page)  # the group of the two linked tasks
+        self.assertIn("touches ergon/missing_thing.py: not in the main checkout",
+                      re.search(r'<div class=finding id="find-T-007">.*?</div>', page, re.S)[0])
+        sec = page.split("<h2>Approve</h2>")[1].split("<h2")[0]
+        self.assertIn(f"<code class=cmd>{APPROVE} T-007 T-008</code>", sec)
+        for other in ("T-004", "T-005", "T-006"):
+            self.assertNotIn(f'id="{other}"', page)
+            self.assertNotIn(f'find-{other}', page)
+            self.assertNotIn(other, sec)
+        self.assertEqual(self.epic_cards("E-001"), ["T-006"])
+
+    def test_epic_page_choose_first(self):
+        self.two_epics()
+        page = self.req("GET", "/e/E-001")[2]
+        self.assertEqual(re.findall(r'<section class=card id="(T-\d+)">', page), ["T-006"])
+        sec = page.split("<h2>Approve</h2>")[1].split("<h2")[0]
+        self.assertIn("nothing to approve yet", sec)
+        self.assertNotIn(f"{APPROVE} T-006", page)
+        self.assertIn("Choose first (choosing approves): <a href=\"/t/T-006\">T-006</a>", sec)
+
+    def test_epic_page_without_proposed_tasks_has_no_review_blocks(self):
+        page = self.req("GET", "/e/E-001")[2]  # E-001 holds only T-001 to T-003 here
+        self.assertNotIn("<h2>Proposed tasks", page)
+        self.assertNotIn("<section class=card", page)
+        self.assertNotIn("<h2>Approve</h2>", page)
+        self.assertNotIn("<h2 id=findings>", page)
+
+    def test_every_id_once_and_every_anchor_has_a_target(self):
+        self.two_epics()
+        f = self.task_file("T-008")
+        f.write_text(re.sub(r"^touches:.*$", "touches: [ergon/missing_thing.py]", f.read_text(), flags=re.M))
+        self.write_quiz("T-004", "T-007", "T-008")
+        for path in ("/review", "/e/E-001", "/e/E-002"):
+            page = self.req("GET", path)[2]
+            ids = re.findall(r'\sid="?([\w-]+)', page)
+            self.assertEqual([i for i, n in collections.Counter(ids).items() if n > 1], [], path)
+            for href in re.findall(r'href="#([\w-]+)"', page):
+                self.assertIn(href, ids, f"{path}: #{href} has no target")
+        # the epic's own table row keeps its place under another id
+        self.assertIn('<tr id="row-T-007">', self.req("GET", "/e/E-002")[2])
 
     def test_findings(self):
         page = self.req("GET", "/review")[2]
@@ -1563,14 +1677,14 @@ class TestTouchMap(unittest.TestCase):
         cmap, errs = K.read_map()
         self.assertEqual(errs, [])
         tasks = self.dep_tasks()
-        svg = S.epic_maps([tasks["T-009"]], tasks, {"E-001": {"title": "t"}}, {}, cmap)
+        svg = S.dep_map([tasks["T-009"]], tasks, {}, cmap=cmap)
         self.assertRegex(svg, r"<title>T-009 · proposed · E-001 · x · changes: ui\.board, ui\.css, plan\.tags</title>")
         line = re.search(r"<text class=bcomp [^>]*>([^<]*)</text>", svg)[1]
         self.assertEqual(line, "ui.board, ui.css, pla…")
         self.assertLessEqual(len(line), S.MAP_COMP_CHARS)
         self.assertIn('<a href="#T-009">', svg)  # /review: a proposed box links to its card
         # no concept map: the boxes keep their two lines
-        self.assertNotIn("bcomp", S.epic_maps([tasks["T-009"]], tasks, {}, {}))
+        self.assertNotIn("bcomp", S.dep_map([tasks["T-009"]], tasks, {}))
         # names and titles escaped
         cmap["components"]["ui.board"]["id"] = '<b>"comp'
         svg = S.dep_map(list(tasks.values()), tasks, {}, "x", cmap)
@@ -1753,13 +1867,6 @@ class TestArch(unittest.TestCase):
         self.assertIn("stale: ", h)
         self.assertIn("no architecture change planned", h)
 
-    def test_review_section_above_its_map(self):
-        self.write(ARCH_BEFORE, ARCH_AFTER)
-        t = dict(self.tasks["T-001"], status="proposed", tier="medium", title="t")
-        h = S.epic_maps([t], {"T-001": t}, {"E-001": self.epic}, {})
-        self.assertLess(h.index('<h3 class=mhead id="map-E-001">'), h.index("<svg class=archmap"))
-        self.assertLess(h.rindex("<svg class=archmap"), h.index("<svg class=depmap"))
-
 
 class TestTwoProjects(ServeFixture):
     """A second project's board beside the fixture's, both started without a port."""
@@ -1929,7 +2036,7 @@ class TestEpicTimeline(ServeFixture):
 
     def test_page_with_every_task_dropped(self):
         self.journal()
-        kids = re.findall(r'<tr id="(T-\d+)">', self.req("GET", "/e/E-001")[2])
+        kids = re.findall(r'<tr id="row-(T-\d+)">', self.req("GET", "/e/E-001")[2])
         self.assertTrue({"T-001", "T-002", "T-003"} <= set(kids))
         self.drop(*kids)
         code, _, page = self.req("GET", "/e/E-001")
@@ -2077,6 +2184,7 @@ class TestReviewGroups(ServeFixture):
 
     def setUp(self):
         super().setUp()
+        self.no_epic("T-004", "T-005")  # /review shows only the tasks with no epic (T-886)
         for n in range(4):
             self.ergon("new", "task", f"Extra {n}", "--tier", "sonnet")  # T-006..T-009
 
@@ -2101,10 +2209,8 @@ class TestReviewGroups(ServeFixture):
         self.link("T-009", ["T-001"])
         page = self.req("GET", "/review")[2]
         order = self.order(page)
-        # E-001's two (T-004, T-005) come first as their own section; the no-epic section holds the chain
-        self.assertEqual(order[:2], ["T-004", "T-005"])
-        self.assertEqual(order[2:5], ["T-006", "T-007", "T-008"])
-        self.assertEqual(order[5:], ["T-009"])
+        self.assertEqual(order[:3], ["T-006", "T-007", "T-008"])  # the chain comes first
+        self.assertEqual(sorted(order[3:]), ["T-004", "T-005", "T-009"])  # then the independent tasks
         g = self.region(page, "T-006")
         self.assertIn("T-006</a> → <a", g)
         self.assertIn("3 linked tasks, no epic", g)
@@ -2135,8 +2241,6 @@ class TestReviewGroups(ServeFixture):
         self.assertEqual(self.order(page).count("T-006"), 1)
         self.assertEqual(self.order(page).count("T-007"), 1)
         self.assertRegex(page, r'depends on proposed <a href="/t/T-007">T-007</a>: approving this alone leaves it waiting\.')
-        f = self.task_file("T-004")  # take it out of E-001 so it can share a group with T-006
-        f.write_text(re.sub(r"^epic:.*$", "epic:", f.read_text(), flags=re.M))
         self.link("T-004", ["T-006"])  # the hostile title sits in a group
         page = self.req("GET", "/review")[2]
         self.assertIn(f"<code class=cmd>{APPROVE} T-004 T-006 T-007</code>", self.region(page, "T-004") or self.region(page, "T-006"))
@@ -2235,6 +2339,7 @@ class TestMockSection(ServeFixture):
     def setUp(self):
         super().setUp()
         # T-004 (proposed) changes the CLI, so it is visible even with no concept map; T-005 isn't
+        self.no_epic("T-004", "T-005")  # /review shows only the tasks with no epic (T-886)
         f = self.task_file("T-004")
         f.write_text(re.sub(r"(?m)^touches:.*$", "touches: [ergon/cli.py]", f.read_text()))
         self.dir = self.runs / "mock"
@@ -2331,6 +2436,7 @@ class TestOptionMocks(ServeFixture):
 
     def setUp(self):
         super().setUp()
+        self.no_epic("T-004", "T-005")  # /review shows only the tasks with no epic (T-886)
         f = self.task_file("T-004")
         f.write_text(re.sub(r"(?m)^touches:.*$", "touches: [ergon/cli.py]", f.read_text()) + OPTION_SECTION)
         self.dir = self.runs / "mock"
@@ -2544,6 +2650,7 @@ class TestDiagramBlock(ServeFixture):
 
     def setUp(self):
         super().setUp()
+        self.no_epic("T-004")  # /review shows only the tasks with no epic (T-886)
         self.dir = self.runs / "diagram"
 
     def items(self):
@@ -2572,8 +2679,8 @@ class TestDiagramBlock(ServeFixture):
     def flow(self, page):
         return page.split("<h2>Flow</h2>")[1].split("</details>")[0]
 
-    def edit_brief(self):
-        f = self.task_file("T-004")
+    def edit_brief(self, tid="T-004"):
+        f = self.task_file(tid)
         f.write_text(f.read_text().replace("## What\n", "## What\nAnother line.\n", 1))
 
     def test_current_then_stale_on_task_page_and_review_card(self):
@@ -2600,18 +2707,20 @@ class TestDiagramBlock(ServeFixture):
         self.assertIn('no diagram yet: <code>ergon diagram E-001</code>', self.flow(self.req("GET", "/e/E-001")[2]))
         self.assertNotIn("<h2>Flow</h2>", self.req("GET", "/t/T-001")[2])  # done, no file
 
-    def test_epic_page_and_review_map(self):
+    def test_epic_page_map_and_stale_mark_not_on_review(self):
+        # T-886: an epic's diagram shows on its page only; /review has no per-epic section
         self.write("E-001")
         page = self.req("GET", "/e/E-001")[2]
         self.assertLess(page.index("<h2>Architecture</h2>"), page.index("<h2>Flow</h2>"))
         self.assertIn('<svg class="diagram flowchart"', self.flow(page))
         review = self.req("GET", "/review")[2]
-        self.assertIn('<svg class="diagram flowchart"', review)
-        self.assertNotIn("<span class=mstale>stale</span>", self.flow(page) + review)
-        self.edit_brief()
-        for p in (self.flow(self.req("GET", "/e/E-001")[2]), self.req("GET", "/review")[2]):
-            self.assertIn("stale: the epic's brief or its tasks' briefs changed", p)
-            self.assertIn("<code>ergon diagram E-001</code> draws it again", p)
+        self.assertNotIn('<svg class="diagram flowchart"', review)
+        self.assertNotIn("ergon diagram E-001", review)
+        self.assertNotIn("<span class=mstale>stale</span>", self.flow(page))
+        self.edit_brief("T-005")  # a task of E-001
+        p = self.flow(self.req("GET", "/e/E-001")[2])
+        self.assertIn("stale: the epic's brief or its tasks' briefs changed", p)
+        self.assertIn("<code>ergon diagram E-001</code> draws it again", p)
         self.write("E-001", change=False, stamp_="20261128-120000")
         sec = self.flow(self.req("GET", "/e/E-001")[2])
         self.assertIn("the work plans no behaviour change", sec)
