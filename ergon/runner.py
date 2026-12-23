@@ -39,15 +39,130 @@ class Route:
 def resolve(tier, *, model=None, fallback=None):
     """The CLI and model setting of a tier. The first setting given wins: `model` (--model), the
     tier table's model, [models.<cli>], `fallback` (an agent file's model, Claude only), then the
-    built-in family. The name stays a family or an exact model. pin() finds the exact model."""
+    built-in family. The name stays a family or an exact model. pin() finds the exact model.
+    The CLI is the tier table's `cli`, else the provider that lists `model` when two are listed,
+    else the first listed provider, else claude. Raises NoProvider for a model no CLI lists."""
     tier = _config.difficulty(tier)
     settings = _config.TIER_SETTINGS.get(tier, {})
-    cli = settings.get("cli", "claude")
-    for chosen in (model, settings.get("model"), _config.MODELS.get(cli, {}).get(tier),
-                   fallback if cli == "claude" else None):
+    cli = settings.get("cli")
+    if cli is None:
+        cli = model_provider(model) if model and len(_config.PROVIDERS) > 1 else \
+            (_config.PROVIDERS or ["claude"])[0]
+    return provider_route(cli, tier, model or settings.get("model"), fallback)
+
+
+def provider_route(cli, tier, model=None, fallback=None):
+    """The route of `tier` on `cli`: `model`, else [models.<cli>], else `fallback` for Claude, else the family."""
+    for chosen in (model, _config.MODELS.get(cli, {}).get(tier), fallback if cli == "claude" else None):
         if chosen:
             return Route(cli, chosen)
     return Route(cli, FAMILIES[cli][tier])
+
+
+class NoProvider(ValueError):
+    """No listed provider can take a call. `reasons` maps each listed provider to why."""
+
+    def __init__(self, message, reasons):
+        super().__init__(message)
+        self.reasons = dict(reasons)
+
+
+def _reasons(reasons):
+    return "; ".join(f"{cli}: {why}" for cli, why in reasons.items())
+
+
+def model_provider(name):
+    """The first listed provider whose CLI lists model `name` (T-859). Raises NoProvider."""
+    reasons = {}
+    for cli in _config.PROVIDERS:
+        try:
+            model_info(cli, name)
+            if name in LOOKUPS[cli][1]:
+                return cli
+            reasons[cli] = f"{CLAUDE_LOOKUP if cli == 'claude' else CODEX_LOOKUP} lists no model {name}"
+        except LookupFailed as error:
+            reasons[cli] = str(error)
+    raise NoProvider(f"--model {name}: no listed provider lists this model ({_reasons(reasons)})", reasons)
+
+
+# ---------- the provider chooser (T-859) ----------
+# Invariants:
+# - choose() picks only with two or more providers listed, no `cli` pin and no explicit model.
+#   Else the call keeps resolve()'s one route, with the errors of today.
+# - it decides once per call. budget.reserve() stays the final check before launch.
+# - each skipped provider has a reason, and NoProvider names one for each listed provider.
+# - a call counts as running from its reservation on. Reserve each pick before the next choose(),
+#   or two calls that start together can pick the same provider.
+# - Claude has no sign-in check of its own: a signed-out Claude reports no usage window.
+CALLS = ("worker", "reader", "text")  # the protections a call needs: see _protection_problem()
+
+
+@dataclass(frozen=True)
+class Choice:
+    route: Route
+    busy: bool = False  # a running call holds the cap of the pick: reserve() waits for it
+    skipped: dict = None  # {provider: why it can't take the call}
+
+
+def _protection_problem(route, call, permission):
+    """Why `route` cannot enforce the protections of a `call` kind, or None. Claude enforces all."""
+    if route.cli != "codex":
+        return None
+    if call == "worker" and permission not in ("auto", "never"):
+        return f"codex cannot honor --permission-mode {permission}"
+    if call == "text":
+        return _codex.text_problem(route.model)
+    return None
+
+
+def _effort_problem(route, effort):
+    try:
+        model, levels = model_info(route.cli, route.model)
+    except LookupFailed as error:
+        return str(error)
+    if levels is None:
+        return f"effort support is unknown for {model}"
+    if effort not in levels:
+        return f"{model} does not support effort {effort}. Supported values are {', '.join(levels)}"
+    return None
+
+
+def choose(tier, call, *, effort=None, permission=None, budget=None, held=None, model=None, fallback=None):
+    """The provider for one `call` of `tier`, as a Choice. `call` is worker, reader or text.
+    `effort` and `permission` are a worker's. `held` maps a provider to the usage limit or outage
+    that holds it. Picks the idle candidate with the most room, then fewer running calls, then
+    the order of the list. Raises NoProvider when no listed provider is a candidate."""
+    from . import budget as caps
+    from . import history as _history
+    if call not in CALLS:
+        raise ValueError(f"unknown call kind {call!r}")
+    tier = _config.difficulty(tier)
+    if model or len(_config.PROVIDERS) < 2 or _config.TIER_SETTINGS.get(tier, {}).get("cli"):
+        return Choice(resolve(tier, model=model, fallback=fallback), skipped={})
+    rows, now = _history.read(), time.time()
+    picks, skipped = [], {}
+    for index, cli in enumerate(_config.PROVIDERS):
+        route = provider_route(cli, tier, fallback=fallback)
+        why = (held or {}).get(cli)
+        if why is None and not shutil.which(cli):
+            why = f"{cli} is not on PATH"
+        if why is None and cli == "codex":
+            why = _codex.login_problem()
+        if why is None:
+            why = _protection_problem(route, call, permission)
+        if why is None and call == "worker" and effort is not None:
+            why = _effort_problem(route, effort)
+        if why is None:
+            state = caps.room(cli, budget, rows, now)
+            why = state.get("problem")
+        if why is not None:
+            skipped[cli] = why
+            continue
+        picks.append(((state["busy"], -state["room"], state["running"], index), route, state["busy"]))
+    if not picks:
+        raise NoProvider(f"no listed provider can take this {call} call: {_reasons(skipped)}", skipped)
+    _, route, busy = min(picks, key=lambda pick: pick[0])
+    return Choice(route, busy, skipped)
 
 
 def helper_route(name, *, model=None, fallback=None):

@@ -381,12 +381,27 @@ class TestTierSettings(Project):
             ('[helpers]\nbogus = "easy"', ("[helpers] bogus", "intent", "restate", "diagnose")),  # T-855
             ('[helpers]\narch = "human"', ("[helpers] arch", "human", "easy, medium, hard")),
             ('[helpers]\narch = "codex/gpt-6.2-sol"', ("[helpers] arch", "codex/gpt-6.2-sol", "easy, medium, hard")),
+            ('providers = []', ("providers", "claude, codex")),  # T-859
+            ('providers = ["claude", "claude"]', ("providers", "twice", "claude, codex")),
+            ('providers = ["claude", "gemini"]', ("providers", "'gemini'", "claude, codex")),
+            ('providers = ["codex"]\n[tiers.hard]\nmodel = "opus"', ("[tiers.hard]", "model without cli", "claude, codex")),
         ):
             (self.root / ".ergon.toml").write_text(text)
             r = self.ergon("dispatch", "--dry-run", check=False)
             self.assertNotEqual(r.returncode, 0)
             for word in (".ergon.toml", *expected):
                 self.assertIn(word, r.stderr)
+
+    def test_providers_line_reads_and_moves_the_default_cli(self):  # T-859
+        from ergon import config, runner
+        text = 'providers = ["codex", "claude"]\n[tiers.hard]\ncli = "claude"\nmodel = "fable"\n'
+        tables = ergon.mini_toml(text)
+        self.assertEqual(config.provider_list(tables["providers"]), ["codex", "claude"])
+        self.assertEqual(config.provider_list(None), [])
+        with mock.patch.object(config, "PROVIDERS", ["codex"]), \
+                mock.patch.object(config, "TIER_SETTINGS", config.tier_settings(tables["tiers"], ["codex"])):
+            self.assertEqual(runner.resolve("hard"), runner.Route("claude", "fable"))  # cli pins the tier
+            self.assertEqual(runner.resolve("easy"), runner.Route("codex", "luna"))
 
     def test_prep_distinguishes_explicit_default_from_omitted_model(self):
         env = clean_env(PATH=grade_bin(self.tmp.name), GRADE_TMP=self.tmp.name, GRADE_RANK="T-001,T-002")

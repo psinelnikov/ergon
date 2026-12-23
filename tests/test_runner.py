@@ -1572,3 +1572,172 @@ class TestModelLookup(unittest.TestCase):
         for tier, family in runner.FAMILIES["claude"].items():
             with self.subTest(tier=tier):
                 self.assertEqual(tasks.parse(config.PLUGIN_AGENTS / f"task-{tier}.md")["model"], family)
+
+
+class TestChooser(unittest.TestCase):
+    """T-859: with two providers listed, choose() picks the candidate with the most room."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name)
+        fake_lookups(self)
+        self.installed, self.signed_out = {"claude", "codex"}, None
+        self.readings = {"claude": (10, 10), "codex": (10, 10)}  # used points: (5h, 7d)
+        for name, value in (("RUNS", self.cwd), ("PROVIDERS", ["claude", "codex"]), ("BUDGET_CAP", config.CAP_OFF),
+                            ("BUDGET_ERROR", None), ("TIER_SETTINGS", {}), ("CFG", {}),
+                            ("MODELS", {"claude": {}, "codex": {}})):
+            self.enterContext(patch.object(config, name, value, create=True))
+        self.enterContext(patch.object(runner.shutil, "which",
+                                       lambda name: f"/lab/{name}" if name in self.installed else None))
+        self.enterContext(patch.object(codex, "login_problem", lambda: self.signed_out))
+        self.enterContext(patch.object(codex, "_version", return_value="codex-cli 0.179.0"))
+        self.enterContext(patch.object(codex.platform, "system", return_value="Darwin"))
+        self.enterContext(patch.object(codex.platform, "machine", return_value="arm64"))
+        self.reads = self.enterContext(patch.object(runner, "usage_windows", side_effect=self.read))
+
+    def read(self, provider, timeout=None, **options):
+        return {name: {"used": used, "reset": time.time() + span}
+                for (name, span), used in zip(budget_rules.SPANS.items(), self.readings[provider])}
+
+    def choose(self, tier="hard", call="worker", **kwargs):
+        if call == "worker":
+            kwargs.setdefault("permission", "auto")
+        return runner.choose(tier, call, **kwargs)
+
+    def running(self, provider, pid=None, kind="worker"):
+        from ergon import history
+        history.record("window_call", call=f"{provider}-{pid}", provider=provider, kind=kind, started=time.time(),
+                       pid=pid or os.getpid(), deadline=time.time() + 600, before=self.read(provider), points={})
+
+    def test_the_weekly_window_decides_and_a_reading_is_kept(self):
+        self.readings = {"claude": (10, 80), "codex": (50, 50)}  # room: claude 20, codex 50
+        choice = self.choose()
+        self.assertEqual((choice.route, choice.busy, choice.skipped), (runner.Route("codex", "sol"), False, {}))
+        self.assertEqual(self.choose().route.cli, "codex")
+        self.assertEqual(self.reads.call_count, 2)  # the second choice reuses the recorded readings
+        with patch.object(time, "time", return_value=time.time() + budget_rules.READING_SECONDS):
+            self.choose()
+        self.assertEqual(self.reads.call_count, 4)  # a reading 10 minutes old is read again
+
+    def test_a_provider_missing_or_signed_out_gives_way_with_its_reason(self):
+        self.reads.side_effect = lambda provider, **_: None if provider == "claude" else self.read(provider)
+        self.assertEqual(self.choose().skipped, {"claude": "claude reports no verified usage window"})
+        self.reads.side_effect = self.read
+        self.readings["claude"] = (90, 90)
+        self.installed = {"claude"}
+        choice = self.choose()
+        self.assertEqual((choice.route.cli, choice.skipped), ("claude", {"codex": "codex is not on PATH"}))
+        self.installed, self.signed_out = {"claude", "codex"}, "codex is not signed in with ChatGPT"
+        self.assertEqual(self.choose().skipped, {"codex": "codex is not signed in with ChatGPT"})
+        self.readings["claude"] = (10, 10)
+        self.installed, self.signed_out = {"codex"}, None
+        self.assertEqual(self.choose().skipped, {"claude": "claude is not on PATH"})
+
+    def test_a_text_call_needs_a_proven_codex_model_on_macos_arm64(self):
+        self.readings["claude"] = (60, 60)  # Codex has more room in each case
+        self.assertEqual(self.choose("hard", "text").route.cli, "codex")  # sol has zero-tool proof
+        self.assertNotIn("gpt-9.9-nova", codex.CATALOGS)
+        with patch.object(config, "MODELS", {"claude": {}, "codex": {"hard": "gpt-9.9-nova"}}):
+            choice = self.choose("hard", "text")
+            self.assertEqual(choice.route.cli, "claude")
+            self.assertEqual(choice.skipped, {"codex": "the Codex model gpt-9.9-nova has no zero-tool proof"})
+            self.assertEqual(self.choose("hard", "reader").route.cli, "codex")
+        with patch.object(codex.platform, "system", return_value="Linux"):
+            self.assertEqual(self.choose("hard", "text").skipped,
+                             {"codex": "the zero-tool Codex CLI is verified only on macOS arm64"})
+            self.assertEqual(self.choose("hard", "worker").route.cli, "codex")
+        with patch.object(codex, "_version", return_value="codex-cli 0.178.5"):
+            self.assertIn("require codex-cli 0.179.0", self.choose("easy", "text").skipped["codex"])
+        self.assertEqual(self.choose("hard", "worker", permission="default").skipped,
+                         {"codex": "codex cannot honor --permission-mode default"})
+
+    def test_an_effort_only_one_provider_supports_selects_it(self):
+        self.readings["codex"] = (60, 60)  # Claude has more room
+        self.assertEqual(self.choose(effort="high").route.cli, "claude")
+        choice = self.choose(effort="ultra")
+        self.assertEqual(choice.route.cli, "codex")
+        self.assertIn("claude-opus-5-5 does not support effort ultra", choice.skipped["claude"])
+        self.readings["codex"] = (10, 10)
+        self.assertEqual(self.choose("medium", effort="max").route.cli, "claude")  # list order on equal room
+
+    def test_two_calls_that_start_together_go_to_different_providers_with_the_cap_off(self):
+        first = self.choose()
+        with budget_rules.reserve(first.route.cli, None, 60, kind="worker"):
+            second = self.choose()
+        self.assertEqual((first.route.cli, second.route.cli), ("claude", "codex"))
+
+    def test_an_idle_provider_comes_before_a_busy_one_under_a_percentage_cap(self):
+        self.enterContext(patch.object(config, "BUDGET_CAP", 20.0))
+        self.readings["codex"] = (85, 10)  # room: claude 20, codex 15
+        self.assertEqual(self.choose().route.cli, "claude")
+        self.running("claude")
+        choice = self.choose()
+        self.assertEqual((choice.route.cli, choice.busy), ("codex", False))
+        self.running("codex")
+        choice = self.choose()  # every candidate is busy: the one with the most room, waited for
+        self.assertEqual((choice.route.cli, choice.busy, choice.skipped), ("claude", True, {}))
+
+    def test_a_crashed_call_leaves_its_provider_full_until_the_hold_expires(self):
+        self.enterContext(patch.object(config, "BUDGET_CAP", 20.0))
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        self.running("claude", pid=gone.pid)
+        choice = self.choose()
+        self.assertEqual(choice.route.cli, "codex")
+        self.assertIn("budget_cap 20% per window (claude", choice.skipped["claude"])
+
+    def test_with_both_providers_busy_the_next_call_waits_and_then_runs(self):
+        self.enterContext(patch.object(config, "BUDGET_CAP", 20.0))
+        started, release, ran, errors = threading.Barrier(3), threading.Event(), [], []
+
+        def hold(cli):
+            try:
+                with budget_rules.reserve(cli, None, 60, kind="worker"):
+                    started.wait(10)
+                    release.wait(10)
+            except Exception as error:  # noqa: BLE001 - reported below
+                errors.append(error)
+
+        def call(cli):
+            try:
+                with budget_rules.reserve(cli, None, 60, kind="worker"):
+                    ran.append(cli)
+            except Exception as error:  # noqa: BLE001 - reported below
+                errors.append(error)
+
+        holders = [threading.Thread(target=hold, args=(cli,)) for cli in ("claude", "codex")]
+        for thread in holders:
+            thread.start()
+        started.wait(10)
+        choice = self.choose()
+        self.assertTrue(choice.busy)
+        waiter = threading.Thread(target=call, args=(choice.route.cli,))
+        waiter.start()
+        waiter.join(0.5)
+        self.assertEqual(ran, [])  # it waits for the running call
+        release.set()
+        for thread in (*holders, waiter):
+            thread.join(10)
+        self.assertEqual((ran, errors), ([choice.route.cli], []))
+
+    def test_with_no_candidate_the_error_names_each_listed_provider(self):
+        self.installed = set()
+        with self.assertRaises(runner.NoProvider) as caught:
+            self.choose()
+        self.assertEqual(caught.exception.reasons, {"claude": "claude is not on PATH", "codex": "codex is not on PATH"})
+        self.assertIn("claude: claude is not on PATH; codex: codex is not on PATH", str(caught.exception))
+
+    def test_pins_one_provider_and_an_explicit_model_skip_the_chooser(self):
+        self.installed = set()  # the chooser would refuse both
+        with patch.object(config, "TIER_SETTINGS", {"hard": {"cli": "codex", "model": "gpt-6.2-sol"}}):
+            self.assertEqual(self.choose().route, runner.Route("codex", "gpt-6.2-sol"))
+        self.assertEqual(self.choose(model="sol").route, runner.Route("codex", "sol"))
+        self.assertEqual(runner.resolve("hard", model="claude-opus-5-5"), runner.Route("claude", "claude-opus-5-5"))
+        with self.assertRaises(runner.NoProvider) as caught:
+            runner.resolve("hard", model="gpt-9-nova")
+        self.assertEqual(set(caught.exception.reasons), {"claude", "codex"})
+        self.assertEqual(runner.resolve("hard"), runner.Route("claude", "opus"))  # the first listed
+        with patch.object(config, "PROVIDERS", ["codex"]):
+            self.assertEqual(self.choose().route, runner.Route("codex", "sol"))
+            self.assertEqual(runner.resolve("hard", model="opus"), runner.Route("codex", "opus"))  # as today

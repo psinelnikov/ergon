@@ -4,6 +4,7 @@ Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discove
 """
 import datetime
 import json
+import os
 import re
 import signal
 import subprocess
@@ -1074,3 +1075,28 @@ class TestResetTimeClock(unittest.TestCase):
     def test_month_and_day_unchanged(self):
         now = self.at(2026, 11, 18, 12, 0)
         self.assertEqual(self.rt("resets Nov 21, 3pm (Europe/Lisbon)", now), self.at(2026, 11, 21, 15, 0))
+
+
+class TestChooserMeans(unittest.TestCase):
+    """T-859: the room of a provider subtracts, for each running call, its group's mean points."""
+
+    def call(self, n, kind, points, ended, unmeasured=()):
+        return {"event": "window_call", "provider": "codex", "call": f"{kind}-{n}", "kind": kind, "ended": ended,
+                "points": {"5h": points, "7d": points / 10}, "unmeasured": list(unmeasured)}
+
+    def test_recent_helper_calls_do_not_change_the_mean_of_worker_calls(self):
+        from unittest import mock
+        from ergon import budget, config
+        now = time.time()
+        rows = [self.call(n, ("worker", "fix", "resolve")[n % 3], 10, now - 3000 + n) for n in range(12)]
+        rows.append(self.call(99, "worker", 100, now - 100, unmeasured=["5h", "7d"]))  # never counted as usage
+        rows += [self.call(n, kind, 1, now - 50 + n) for n, kind in enumerate(("helper", "review", "reader") * 4)]
+        rows.append({"event": "window_call", "provider": "codex", "call": "live", "kind": "fix",
+                     "pid": os.getpid(), "deadline": now + 600})
+        kept, running, means = budget.view("codex", rows, now)
+        self.assertEqual(running, ["fix"])
+        self.assertEqual(means, {"worker": {"5h": 10, "7d": 1}, "helper": {"5h": 1, "7d": 0.1}})
+        windows = {"5h": {"used": 10, "reset": now + 600}, "7d": {"used": 10, "reset": now + 6000}}
+        with mock.patch.object(config, "BUDGET_CAP", config.CAP_OFF), mock.patch.object(config, "BUDGET_ERROR", None), \
+                mock.patch.object(budget, "reading", return_value=windows):
+            self.assertEqual(budget.room("codex", rows=rows, now=now), {"room": 80, "busy": False, "running": 1})

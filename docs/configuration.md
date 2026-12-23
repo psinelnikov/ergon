@@ -101,7 +101,7 @@ model = "sonnet"
 model = "opus"
 ```
 
-`claude` is the default CLI. Use each difficulty once, under its name or its alias.
+`claude` is the default CLI. A [`providers`](#providers) line changes it. Use each difficulty once, under its name or its alias.
 For example, `[tiers.easy]` and `[tiers.haiku]` conflict even if they agree. The `human` tier has no CLI.
 
 Model names are literal. Ergon never translates them into difficulty names.
@@ -177,6 +177,53 @@ Dispatch checks the provider of each helper's own tier before it starts that hel
 
 The breakdown and diagnose agent files keep their `model:` line while the helper keeps its default tier.
 Limit probes use `easy`. The reviewer and the conflict resolver are not helpers.
+
+### Providers
+
+A top-level `providers` line lists the CLIs that ergon may use:
+
+```toml
+providers = ["claude", "codex"]
+```
+
+Each name is `claude` or `codex`, once. Ergon refuses an empty list, a duplicate and an unknown name.
+The error names the valid values.
+Without the line, every call of a tier without `cli` runs on Claude, as before.
+With one entry, that provider runs every such call, with the same errors as a single provider.
+
+With two entries, a chooser picks a provider for each call. A provider is a candidate when all of these are true:
+
+- Its CLI is on PATH and signed in. A signed-out Claude reports no usage window.
+- It can enforce the protections of the call. Claude enforces all of them.
+  A Codex worker needs the permission mode `auto` or `never`.
+  A text-only Codex call needs macOS on arm64, a model with [zero-tool proof](dispatch.md#proven-zero-tool-models), and the CLI version that proof names.
+- For a worker with an effort, the provider's model for the tier lists that effort.
+- It reports both usage windows and has at least one point left in each, under the cap.
+- No usage limit or outage holds it.
+
+**Room.** The room of a provider is its smallest number of points left across the 5-hour and weekly windows.
+A lower `budget_cap` lowers it. For each running call, ergon subtracts the mean points of that provider's last 10 finished calls of the same group.
+
+Workers, fix rounds and conflict resolutions form one group. All other calls form the other group.
+A window that ergon could not measure counts in no mean.
+The chooser picks the candidate with the most room. On equal room, the provider with fewer running calls wins. After that, the order of the list decides.
+
+**Busy providers.** With a percentage cap, a running call holds all remaining points of its provider, and the next call waits for it.
+Such a provider is busy, not full. The one-point check counts only the points of finished calls.
+
+An idle candidate comes before a busy one, whatever their room. If every candidate is busy, the call waits for the one with the most room.
+A crashed call leaves a hold with no live process. Its provider is full until that hold expires.
+
+**Readings.** The chooser reuses the newest recorded reading of a provider when it is under 10 minutes old and no window has reset since.
+Else it reads the windows again and records them in a `window_read` history row. A Codex reading is free. A Claude reading is one small haiku call.
+
+The chooser decides once per call. The cap reservation stays the final check before launch.
+
+**Pins.** `cli` in a `[tiers.<tier>]` table pins that tier to its CLI. The chooser does not run for it.
+With a `providers` line, ergon refuses `model` without `cli` in a tier table, because the model names no provider.
+
+`[models.claude]` and `[models.codex]` still set each provider's model for a tier.
+An explicit `--model` goes to the listed provider whose CLI lists that model. Ergon refuses a name that no listed CLI lists.
 
 ### Claude Code worker effort
 
