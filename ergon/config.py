@@ -915,8 +915,10 @@ def configure(start=None, need_config=True, pin=False):
         if not isinstance(sg, dict) or any(k != "approvers" for k in sg):
             raise NotConfigured(f"{CONFIG_FILE}: [signing] takes approvers, a path in the repo")
         if SHARED is not None:
+            # T-889: two tables would be two sources of approval, so this stays an error; it says the fix
             raise NotConfigured(f"{CONFIG_FILE}: [signing] is for local mode; with [shared] approvals are "
-                                f"always signed, against [shared] approvers")
+                                f"always signed, against [shared] approvers. Remove the [signing] table "
+                                f"from {CONFIG_FILE} to use shared mode")
         path = sg.get("approvers", ".ergon/approvers")
         path = path.strip().strip("/") if isinstance(path, str) else ""
         if not path or path.startswith(".git/") or any(x in ("", ".", "..") for x in path.split("/")):

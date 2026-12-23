@@ -855,6 +855,18 @@ class TestReproSandbox(DispatchProject):
                               "couldn't be run: ", why)
                 self.assertIn(why_part, why)
 
+    def test_node_name_lookup_failure_proves_nothing_but_the_bare_word_does(self):
+        """T-881: `getaddrinfo ENOTFOUND` and `getaddrinfo EAI_AGAIN` are the sandbox's refusal; a bare ENOTFOUND is a red."""
+        npm = ("npm error code ENOTFOUND\\nnpm error network request to https://registry.npmjs.org/vitest "
+               "failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org")
+        cases = [("npm ENOTFOUND", npm, False), ("EAI_AGAIN", "Error: getaddrinfo EAI_AGAIN example.com", False),
+                 ("bare word", "FAIL: expected ENOTFOUND error code, got 200", True)]
+        for name, text, kept in cases:
+            with self.subTest(name):
+                row, why, fixable = self.check(f"printf '{text}\\n'; exit 1", box="('none', ['env'])")
+                self.assertEqual((row["exit"], row["kept"]), (1, kept), why)
+                self.assertIs(fixable, kept)
+
     def test_unconfined_change_to_the_task_tree_still_blocks(self):
         """The tree_state check stays behind the sandbox: a REPRO that got a write through anyway blocks."""
         # spelled so the guard's Bash check (T-463), which refuses a write to the main checkout, can't read it
