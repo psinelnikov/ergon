@@ -2832,7 +2832,8 @@ class TestWorkerSandbox(Project):
     Claude Code's default; on top: temp, tool caches, the git dirs commits need; not ergon's state,
     which `ergon set` / `ergon new` write as the only commands outside the sandbox, T-472), git
     hooks/config denied, credentials unreadable, the network limited to package
-    registries plus loopback, and the choices that fail closed. The read-only agents get none.
+    registries plus loopback, and the choices that fail closed. The read-only agents get their own
+    (test_gates.TestReadOnlySandbox, T-883).
     tests/sandbox_check.py runs a real session under it (refusals and allowances on disk)."""
 
     def settings(self, read_only=False, companion=None):
@@ -2884,11 +2885,6 @@ class TestWorkerSandbox(Project):
         self.assertIn("registry.npmjs.org", net["allowedDomains"])
         self.assertFalse([d for d in net["allowedDomains"] if "github" in d or "gitlab" in d or "*" in d])
         self.assertTrue(net["allowLocalBinding"])
-
-    def test_read_only_agents_get_no_sandbox(self):
-        s = self.settings(read_only=True)
-        self.assertNotIn("sandbox", s)
-        self.assertIn("--read-only", s["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
 
 
 class TestNotesHeadingOnly(unittest.TestCase):
