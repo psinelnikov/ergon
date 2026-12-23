@@ -436,7 +436,7 @@ print(json.dumps({"type": "turn.completed"}))
                 with self.subTest(role=role):
                     result = grade.call(role, None, None, role, read_only_in=self.cwd)
                     self.assertEqual(result["result"], role)
-            for role in ("breakdown", "diagnose"):
+            for role in ("breakdown", "diagnose", "verifier"):  # runner.READ_ONLY_ROLES
                 with self.subTest(role=role):
                     result = runner.agent(role, role, self.cwd, 60, self.log, agents={}, name=role,
                                           permission="dontAsk", settings="{}", budget=None, route=runner.resolve("hard"))

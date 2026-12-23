@@ -241,4 +241,12 @@ follows it and the verify and review rows after that. It numbers worker runs on 
 whatever the kind of round. A row without `round` is round 1. Other loops are to mark their rounds
 the same way.
 
-A replan records its checked human TASK block. Its Commands section contains suggestions, which ergon never runs.
+A replan records its checked human TASK block. Dispatch never runs its Commands section.
+
+Approve on a human task with a Commands block adds two kinds of row.
+A `commands` row means the block ran to its end.
+Its fields beyond at / task / epic are `by`, `digest` (the brief digest it ran for) and `count` (the number of commands).
+A later approve of the same brief skips the block while this row exists.
+A `review` row with `kind: human-command` records each verification, with `verdict`, `reason`, `cost`, `seconds`, `log` and `by: ergon approve`.
+It is not a reviewer verdict.
+A pass is followed by a `closed` row.

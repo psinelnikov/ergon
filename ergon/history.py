@@ -148,6 +148,13 @@ def _week(at):
 LAYERS = ("guard", "static", "runtime", "prove", "weaken", "review", "human")
 
 
+def reviewer_row(r):
+    """Whether `r` is a row of the diff reviewer, the only `review` rows the reviewer stats count.
+    A `human-command` row (review.VERIFY_KIND) verifies a human task's commands. No reviewer judged
+    a branch there, so it is neither a veto nor a caught mistake. Its cost still counts as spend."""
+    return r.get("event") == "review" and r.get("kind") != "human-command"
+
+
 def catches(rows, since=None, epic=None, until=None):
     """Where mistakes were caught, from the history: {"weeks": {week: {layer: n}}, "totals": {layer: n},
     "answers": n, "late": share caught by review + human (None when nothing was caught)}.
@@ -164,7 +171,7 @@ def catches(rows, since=None, epic=None, until=None):
         ev = r.get("event")
         if ev == "verify" and r.get("ok") is False:
             layer = str(r.get("layer") or "runtime")
-        elif ev == "review" and r.get("verdict") == "fail":
+        elif reviewer_row(r) and r.get("verdict") == "fail":
             layer = "review"
         elif ev == "prove" and r.get("ok") is False:
             layer = "prove"
@@ -273,7 +280,7 @@ def approver_signals(tasks, rows, since=None, epic=None, until=None):
         ev = lambda e: [r for r in trail if r["event"] == e]
         tier = tier or (tasks.get(tid) or {}).get("tier") or "?"
         landed = ev("landed")
-        fails = sum(r.get("verdict") == "fail" for r in ev("review"))
+        fails = sum(r.get("verdict") == "fail" for r in ev("review") if reviewer_row(r))
         blocked = any(not r.get("asked") and not _OUTSIDE.search(str(r.get("reason") or "")) for r in ev("blocked"))
         esc = bool(ev("escalated"))
         week = _week(landed[0]["at"]) if landed else None

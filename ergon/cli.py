@@ -921,7 +921,14 @@ def main():
                          "before anything merges")
     fi.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     fi.add_argument("--timeout", type=int, default=60, help="--resolve: minutes for the resolver's call (default 60)")
-    a = sub.add_parser("approve")
+    a = sub.add_parser("approve", help="HUMAN ONLY: approve proposed tasks or epics; on one human task with a Commands block, y also runs the block, verifies the work and closes it", description=(
+        "Approve proposed tasks or epic briefs. Run it from your own terminal. "
+        "A human task named alone with a Commands block is different. y approves it, then runs the block with `sh -e` "
+        "in the main checkout, and a read-only agent verifies the work. Only an explicit pass closes the task. "
+        "A failure writes a Note and exits nonzero. The task stays approved and ready. "
+        "Run the same command again to retry. A block that ran to its end is skipped, and only the verification runs again. "
+        "Nothing runs for an epic ID, several IDs, `review -i`, a task that waits for its dependencies or another approver, or a block that already runs. "
+        "A signed project asks for a key touch to approve and another to close."))
     a.add_argument("ids", nargs="+")
     sub.add_parser("accept").add_argument("ids", nargs="+")
     o = sub.add_parser("order", help="HUMAN ONLY: set the order approved tasks start in; no signature, no prompt")
