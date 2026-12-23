@@ -13,10 +13,11 @@ branch = "ergon-state"       # orphan branch holding items/ and epics/
 
 **Setup.**
 
-1. One person runs `ergon sync --init`. It warns if the remote is the trunk's own remote or can be read without logging in, shows how many files it will publish and asks before pushing. Then commit `[shared]` to the trunk.
-2. Everyone else pulls and runs `ergon sync --join`. It needs an `<state>/` with no task files (it refuses otherwise: move them out, join, and file them again with `ergon new`).
-3. Each approver sets up SSH commit signing in their clone (git 2.34+): `git config gpg.format ssh` and `git config user.signingkey ~/.ssh/id_ed25519.pub`. Use a key that needs a touch or a confirmation (a hardware key, `ssh-add -c`, an agent that prompts). A key sitting unlocked in an `ssh-agent` lets an agent in your shell sign for you, and then the signature proves nothing.
-4. Add `.ergon/approvers` to the trunk: a git `allowed_signers` file, one line per approver (`you@example.com namespaces="git" ssh-ed25519 AAAA…`). A person with two keys puts each key on its own line with the same principal (the first field); lines with the same principal count as one approver:
+1. Remove the `[signing]` table from `.ergon.toml`. `ergon init` writes one by default. `[shared]` signs every approval itself, so the two tables together are an error, and every command refuses to run.
+2. One person runs `ergon sync --init`. It warns if the remote is the trunk's own remote or can be read without logging in, shows how many files it will publish and asks before pushing. Then commit `[shared]` to the trunk.
+3. Everyone else pulls and runs `ergon sync --join`. It needs an `<state>/` with no task files (it refuses otherwise: move them out, join, and file them again with `ergon new`).
+4. Each approver sets up SSH commit signing in their clone (git 2.34+): `git config gpg.format ssh` and `git config user.signingkey ~/.ssh/id_ed25519.pub`. Use a key that needs a touch or a confirmation (a hardware key, `ssh-add -c`, an agent that prompts). A key sitting unlocked in an `ssh-agent` lets an agent in your shell sign for you, and then the signature proves nothing.
+5. Add `.ergon/approvers` to the trunk: a git `allowed_signers` file, one line per approver (`you@example.com namespaces="git" ssh-ed25519 AAAA…`). Each line must allow the `git` namespace, because shared approvals are signed git commits. A line with only `namespaces="ergon"`, as local `[signing]` uses, never verifies here, so `approve` refuses it. Write `namespaces="git,ergon"` to keep one file that works in both modes, or leave out `namespaces=`. A person with two keys puts each key on its own line with the same principal (the first field); lines with the same principal count as one approver:
 
    ```
    you@example.com namespaces="git" ssh-ed25519 AAAA…
@@ -31,7 +32,8 @@ branch = "ergon-state"       # orphan branch holding items/ and epics/
    min_tier = "human"
    ```
 
-5. Keep the policies file on the trunk. In local mode it defaults to `<state>/policies.md`, which is yours alone. In shared mode only `items/` and `epics/` travel on the state branch, and policies are inlined into every worker's and reviewer's prompt, so they don't go on the unsigned state branch. Set `policies = ".ergon/policies.md"` (or any trunk path) and commit the file through normal code review. `ergon sync --init` and `--join` print a hint while it is unset or points into `<state>/`.
+6. Approve open work again. Shared mode doesn't read the signatures in `<state>/approvals/`, so after `ergon sync --init` no local approval counts. Once your approvers line is on the remote's trunk, approve your `ready` and `blocked` tasks and open epics again: `ergon approve T-001 T-002 E-001`.
+7. Keep the policies file on the trunk. In local mode it defaults to `<state>/policies.md`, which is yours alone. In shared mode only `items/` and `epics/` travel on the state branch, and policies are inlined into every worker's and reviewer's prompt, so they don't go on the unsigned state branch. Set `policies = ".ergon/policies.md"` (or any trunk path) and commit the file through normal code review. `ergon sync --init` and `--join` print a hint while it is unset or points into `<state>/`.
 
 **Privacy.** Syncing publishes every brief and every Note. If the code repo is public, an `ergon-state` branch on the same remote is public too. Set `remote` to the URL of a separate private repo.
 

@@ -736,6 +736,33 @@ def listed(blob, text):
     return any(blob in l.split() for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#"))
 
 
+def key_lines(blob, text, namespace):
+    """[(line number, namespaces= value or None, allowed)] for each allowed_signers line of `text`
+    that lists key `blob`. `allowed` says if the line lets the key sign in `namespace`. As in
+    ssh-keygen, a line with no namespaces= allows every namespace, the option's name is
+    case-insensitive, and its value is a pattern list where a `!pattern` match refuses."""
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        words = line.split()
+        if not words or words[0].startswith("#") or blob not in words:
+            continue
+        head = " ".join(words[:words.index(blob)])  # principals and options come before the key
+        m = re.search(r'(?:^|[\s,])namespaces="([^"]*)"', head, re.I)
+        if not m:
+            out.append((n, None, True))
+            continue
+        hit = False
+        for p in m.group(1).split(","):
+            neg = p.startswith("!")
+            if fnmatch.fnmatchcase(namespace, p[1:] if neg else p):
+                if neg:
+                    hit = False
+                    break
+                hit = True
+        out.append((n, m.group(1), hit))
+    return out
+
+
 def approve_problem():
     """Why approving from this clone can't make an approval that verifies, or None. Shared mode,
     or [signing] in local mode."""
@@ -755,6 +782,19 @@ def approve_problem():
     if blob and not listed(blob, text):
         return (f"your signing key ({get('user.signingkey')}) isn't in {approvers_path()} on "
                 f"{where()}, so your approval wouldn't count.\n" + signing_howto())
+    # T-889: shared mode signs git commits (namespace `git`), local [signing] signs in `ergon`.
+    # A key listed only for the other one would sign an approval that never verifies. A pre-check
+    # only: what counts is still the verify after signing, so a parse that allows too much fails
+    # there, closed.
+    ns = "git" if _config.SHARED else SIGN_NAMESPACE
+    lines = key_lines(blob, text, ns) if blob else []
+    if lines and not any(ok for _, _, ok in lines):
+        bad = ", ".join(f"line {n} (namespaces=\"{v}\")" for n, v, _ in lines)
+        mode = "shared mode" if _config.SHARED else "[signing] in local mode"
+        return (f"your signing key ({get('user.signingkey')}) can't sign here: {approvers_path()} on "
+                f"{where()} lists it on {bad}, and {mode} signs in the \"{ns}\" namespace, so your "
+                f"approval wouldn't verify. Add {ns} to that line's namespaces=. namespaces=\"git,ergon\" "
+                f"works in both modes.\n" + signing_howto())
     return None
 
 

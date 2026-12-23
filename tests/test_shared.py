@@ -1541,6 +1541,67 @@ class TestSignedApprovals(Shared):
         self.signed_by_hand(self.a, "T-001", "x")  # what approve refused to make
         self.doesnt_count(self.a, "T-001", "approval not signed by an approver")
 
+    # ---- T-889: the approvers line must allow the `git` namespace; a failed approval isn't counted ----
+
+    def push_approvers(self, *opts):
+        """A's key on one approvers line per entry of `opts` (its options, "" for none), B's as before;
+        committed and pushed to the remote's trunk, where approve reads it from."""
+        pub = lambda n: (self.keys / f"{n}.pub").read_text().strip()
+        lines = [f"a@example.com {o} {pub('a')}".replace("  ", " ") for o in opts]
+        lines.append(f'b@example.com namespaces="git" {pub("b")}')
+        (self.a / ".ergon" / "approvers").write_text("".join(l + "\n" for l in lines))
+        sh("git", "add", ".ergon/approvers", cwd=self.a)
+        sh("git", "commit", "-q", "--no-verify", "--allow-empty", "-m", "approvers", cwd=self.a)
+        sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
+
+    def test_a_key_listed_only_for_ergon_is_refused_before_anything_is_written(self):
+        self.start()
+        self.push_approvers('namespaces="ergon"')
+        before = self.head(self.a, "%H")
+        r = self.ergon(self.a, "approve", "T-001", check=False, inp="y\n")
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn(f'.ergon/approvers on {self.remote} main lists it on line 1 (namespaces="ergon")', r.stderr)
+        self.assertIn('signs in the "git" namespace', r.stderr)
+        self.assertIn('namespaces="git,ergon" works in both modes', r.stderr)
+        self.assertNotIn("Approve these", r.stdout)  # refused before the prompt
+        self.assertIn("status: proposed", self.task(self.a, "T-001").read_text())
+        self.assertEqual(self.head(self.a, "%H"), before)  # no state commit
+
+    def test_git_lines_and_lines_without_namespaces_still_approve(self):
+        for opts in ('namespaces="git"', 'namespaces="git,ergon"', "", 'NAMESPACES="ergon,g*t"'):
+            with self.subTest(opts=opts):
+                self.setUp()
+                self.start()
+                self.push_approvers(opts)
+                r = self.ergon(self.a, "approve", "T-001", inp="y\n")
+                self.assertIn("approved 1", r.stdout)
+                self.counts(self.a, "T-001")
+
+    def test_a_key_on_two_lines_approves_when_one_allows_git(self):
+        self.start()
+        self.push_approvers('namespaces="ergon"', 'namespaces="git"')
+        r = self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.assertIn("approved 1", r.stdout)
+        self.counts(self.a, "T-001")
+
+    def unchecked_key(self, where, key):
+        """Sign with `key`'s private half from a path with no .pub beside it, so approve can't check
+        the key before it signs: only the verify after signing can tell."""
+        hidden = Path(self.tmp.name) / f"hidden-{key}"
+        hidden.mkdir()
+        shutil.copy(self.keys / key, hidden / "key")
+        (hidden / "key").chmod(0o600)
+        sh("git", "config", "user.signingkey", str(hidden / "key"), cwd=where)
+
+    def test_an_approval_that_fails_after_signing_isnt_counted_and_exits_non_zero(self):
+        self.start()
+        self.unchecked_key(self.a, "x")  # not in the approvers file
+        r = self.ergon(self.a, "approve", "T-001", check=False, inp="y\n")
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("warning: T-001's approval doesn't verify", r.stdout)
+        self.assertIn("approved 0; 1 don't verify: T-001", r.stdout)
+        self.assertIn("the approval of T-001 doesn't verify, so it doesn't count", r.stderr)
+
     def test_an_approval_of_a_brief_edited_afterwards_doesnt_count(self):
         self.start()
         self.ergon(self.a, "approve", "T-001", inp="y\n")
@@ -2010,6 +2071,21 @@ class TestTwoPerson(Shared):
         self.assertRegex(text, rf"\n- \d{{4}}-\d\d-\d\d approve: approved by {who} \(1 of 2\)\n")
         self.assertNotIn(f"  {tid}  ", self.ergon(where, "next").stdout)
         self.assertNotIn(f"would run  {tid}", self.ergon(where, "dispatch", "--dry-run").stdout)
+
+    def test_a_failed_first_approval_is_an_error_but_waiting_for_a_second_isnt(self):
+        """T-889: with no approval that verifies, a two-person task isn't waiting for a second one."""
+        self.start()
+        self.ergon(self.a, "set", "T-001", "tier=hard")
+        TestSignedApprovals.unchecked_key(self, self.a, "x")
+        r = self.ergon(self.a, "approve", "T-001", check=False, inp="y\n")
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("approved 0; 1 don't verify: T-001", r.stdout)
+        self.signing(self.a, "a")
+        r = self.ergon(self.a, "approve", "T-001", check=False, inp="y\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("approved 0; 1 wait for another approver: T-001", r.stdout)
+        self.assertNotIn("don't verify", r.stdout)
+        self.waits(self.a, "T-001", "Tester")
 
     def test_one_principal_leaves_it_proposed_and_a_second_makes_it_ready(self):
         self.start()

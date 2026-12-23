@@ -423,6 +423,11 @@ def stamp_approved(todo, me=None, ratify=frozenset()):
     `ratify`: the IDs of done or dropped tasks approved after the fact (ratify_due). Each is stamped
     and signed like any other; its status stays and its `approved` row says `ratified: true`.
 
+    T-889: each target whose approval was signed but doesn't verify gets `_unverified` (why) on its
+    copy in `todo`, such as one from a key approve_ready couldn't check first. A two-person task
+    with no approval that verifies gets it too, and stays in the returned list as before: it isn't
+    waiting for a second approver, as its first one failed. The caller decides what that means.
+
     T-514: under the lock each target is read again from its file (reread), and the stamp is
     written onto that copy, so a field another writer set while the human read the prompt stays.
     One whose status or brief digest changed meanwhile is left out: the human approved the brief
@@ -490,6 +495,8 @@ def stamp_approved(todo, me=None, ratify=frozenset()):
     if signed:  # e.g. a key user.signingkey didn't name, so approve_ready couldn't check it
         for t in todo:
             why = apr.approval_problem(t)
+            if why and (t["id"] not in two or apr.error or not apr.signers(t)):
+                t["_unverified"] = why
             if t["id"] in two and why:
                 waiting.append(t["id"])
             if t["id"] in two and (not why or apr.signers(t)):
@@ -674,11 +681,15 @@ def approve(args):
                       if run else f"Approve these {what} as {me}?"):
         raise SystemExit("aborted")
     waiting = stamp_approved(todo, me, ratify=set(ratify))
-    print(f"approved {len(todo) - len(waiting)}"
-          + (f"; {len(waiting)} wait for another approver: {', '.join(waiting)}" if waiting else ""))
+    # T-889: signed, but the approval doesn't verify, so it doesn't count and isn't "waiting"
+    failed = [t["id"] for t in todo if t.get("_unverified")]
+    waiting = [i for i in waiting if i not in failed]
+    print(f"approved {len(todo) - len(waiting) - len(failed)}"
+          + (f"; {len(waiting)} wait for another approver: {', '.join(waiting)}" if waiting else "")
+          + (f"; {len(failed)} don't verify: {', '.join(failed)}" if failed else ""))
     batch = [i for i in dict.fromkeys(args.ids) if i in tasks]
     if len(batch) > 1:  # T-775: two or more task IDs on one line set the start order
-        placed = {t["id"] for t in todo if not _tasks.is_epic(t) and t["id"] not in waiting}
+        placed = {t["id"] for t in todo if not _tasks.is_epic(t) and t["id"] not in waiting + failed}
         batch = [i for i in batch if i in placed and tasks[i]["status"] not in ("done", "dropped")]
         if batch:
             place_order(batch, "back", me)
@@ -690,10 +701,13 @@ def approve(args):
                   f"`ergon approve {e['id']}` again approves them")
     if count:  # publish, so the other approvers see this approval
         sync_for_count([t["id"] for t in todo], after=True)
-    if run:
+    if run and run["id"] not in failed:
         commands_after_approval(run["id"], digest, block, waiting, me)
-    else:
-        point_to_commands([t for t in todo if t["id"] not in waiting])
+    elif not run:
+        point_to_commands([t for t in todo if t["id"] not in waiting + failed])
+    if failed:
+        raise SystemExit(f"error: the approval of {', '.join(failed)} doesn't verify, so it doesn't count. "
+                         f"The warning above says why.")
 
 
 # ---------- running a human task's Commands block on approval (T-843) ----------
