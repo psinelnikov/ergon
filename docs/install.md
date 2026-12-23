@@ -16,6 +16,7 @@ See the [Claude Code effort requirements](configuration.md#claude-code-worker-ef
 | `hooks/hooks.json` | PreToolUse guard and Stop-time `check`. Both do nothing in a repo without `.ergon.toml` |
 | `agents/task-{easy,medium,hard}.md` | worker agents: one task, commit citing its ID, end with `RESULT: done/blocked/asking` |
 | `agents/task-diagnose.md` | read-only agent behind `ergon diagnose T-NNN`: says why a blocked task blocked, then `NEXT: fix`, `retry`, `replan` or `close` |
+| `agents/task-verify.md` | read-only agent that checks a human task after its Commands block ran; `ergon approve` runs it and closes the task only on `VERIFY: pass` |
 | `skills/ergon/` | the workflow guide, as a skill |
 | `skills/task-audit/` | finds stale tasks and hands the human the close/drop commands |
 
