@@ -33,4 +33,4 @@ You are read-only. Never edit, create or delete a file, never commit, stage, che
 
 End with the TASK blocks in the exact format the prompt gives, then the RESULT line as your last line (or, when asking, the QUESTION: / OPTIONS: lines, then `RESULT: asking`).
 
-A human task must have `## Commands`. This section holds one fenced shell block with a comment above each command, or one sentence if none apply. Other tiers must not have `## Commands`. Commands are suggestions for a human and are never run by ergon.
+A human task must have `## Commands`. This section holds one fenced shell block with a comment above each command, or one sentence if none apply. Other tiers must not have `## Commands`. A human runs the commands through `ergon approve`, which asks first. Workers and dispatch never run them.
