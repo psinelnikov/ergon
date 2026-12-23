@@ -90,6 +90,23 @@ class LearnProject(Project):
 class TestLearn(LearnProject):
     """`ergon learn` with a stub claude: incidents become proposed harden tasks (T-107)."""
 
+    def test_with_two_providers_a_run_asks_the_chooser_once_and_its_row_names_the_pick(self):
+        import contextlib
+        import io
+        from ergon import config, learn as L
+        from test_grade import two_providers
+        config.configure(self.root)
+        reply = json.dumps({"classes": [self.bare_except(self.A, self.B, self.C)]})
+        _, choices, calls = two_providers(self, {"claude": (50, 50), "codex": (10, 10)}, helper_text=reply)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            info = L.run()
+        self.assertIn("ergon learn: asking terra about 3 incident(s)", out.getvalue())
+        self.assertEqual((calls, choices.call_count, info["filed"][0][0]), ([("codex", "terra")], 1, "T-004"))
+        [row] = self.events("learned")
+        self.assertEqual((row["provider"], row["model"]), ("codex", "terra"))
+        [rec] = list((self.runs / "learn").glob("learn-*.json"))
+        self.assertEqual(json.loads(rec.read_text())["model"], "terra")
+
     def test_three_similar_incidents_become_one_task_and_a_second_run_files_nothing(self):
         out = self.ergon("learn", env=self.reply(self.bare_except(self.A, self.B, self.C))).stdout
         self.assertIn("proposed T-004  (learn)  Lint for bare except clauses", out)
@@ -115,6 +132,7 @@ class TestLearn(LearnProject):
                          (True, 0.04, ["T-004"], sorted([self.A, self.B, self.C])))
         [row] = self.events("learned")
         self.assertEqual((row["cost"], row["filed"], row["ok"], row["by"]), (0.04, ["T-004"], True, "learn"))
+        self.assertEqual((row["provider"], row["model"]), ("claude", "sonnet"))  # T-873
         [made] = [r for r in self.events("created") if r["task"] == "T-004"]
         self.assertEqual((made["by"], made["source"]), ("learn", "learn"))
         before = sorted(p.name for p in (self.root / "tasks").rglob("T-*.md"))

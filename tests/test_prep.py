@@ -584,6 +584,70 @@ class TestHelperRoutes(PrepProject):
             self.assertEqual(seen, [("seed", None)])
 
 
+class TestPrepChooser(PrepProject):
+    """T-873: with two providers listed, each prep step asks the chooser once, and a limit on one
+    provider moves the later steps to the other."""
+
+    def prepped(self):
+        from ergon import history as H
+        return [r for r in H.read() if r.get("event") == "prepped"]
+
+    def test_each_step_asks_once_and_the_row_names_each_steps_route(self):
+        from unittest import mock
+        from ergon import config as _config, prep as P
+        from test_grade import two_providers
+        _, choices, calls = two_providers(self, {"claude": (10, 10), "codex": (5, 5)}, helper_text="[]")
+        with mock.patch.object(_config, "PREP", ["grade", "restate"]):
+            got, _ = self.quiet(P.run)
+        self.assertEqual(list(got["steps"]), ["grade", "restate"])
+        self.assertEqual(set(calls), {("codex", "terra"), ("codex", "luna")})
+        # one lookup per step, of the step's tier and kind, however many calls the step makes
+        self.assertEqual([c.args for c in choices.call_args_list], [("medium", "text"), ("easy", "text")])
+        [row] = self.prepped()
+        self.assertEqual((row["models"], row["providers"]),
+                         ({"grade": "terra", "restate": "luna"}, {"grade": "codex", "restate": "codex"}))
+
+    def test_after_a_limit_the_later_steps_run_on_the_other_provider(self):
+        from unittest import mock
+        from ergon import config as _config, prep as P, runner
+        from test_grade import two_providers
+        state, choices, calls = two_providers(self, {"claude": (10, 10), "codex": (50, 50)}, helper_text="[]")
+        state["results"].append(runner.Result(failure="claude failed (You've hit your session limit)",
+                                              limited={"text": "You've hit your session limit", "resets_at": 1797534600}))
+        with mock.patch.object(_config, "PREP", ["grade", "restate"]):
+            got, _ = self.quiet(P.run)
+        self.assertEqual(list(got["steps"]), ["grade", "restate"])
+        self.assertIn("[Claude limited", got["steps"]["grade"]["warning"])
+        self.assertEqual(calls[0], ("claude", "sonnet"))
+        self.assertEqual(set(calls[1:]), {("codex", "luna")})
+        self.assertEqual(choices.call_count, 2)
+        self.assertEqual(choices.call_args.kwargs["held"], {"claude": "waiting for the provider"})
+        [row] = self.prepped()
+        self.assertEqual((row["models"], row["providers"]),
+                         ({"grade": "sonnet", "restate": "luna"}, {"grade": "claude", "restate": "codex"}))
+
+    def test_a_step_with_no_provider_left_is_skipped_and_names_why(self):
+        from unittest import mock
+        from ergon import config as _config, prep as P
+        from test_grade import two_providers
+        state, _, calls = two_providers(self, helper_text="[]")
+        state["installed"] = set()
+        with mock.patch.object(_config, "PREP", ["grade", "restate"]):
+            got, _ = self.quiet(P.run)
+        self.assertEqual((got["steps"], calls, self.prepped()), ({}, [], []))
+        self.assertIn("no listed provider can take this text call: claude: claude is not on PATH", got["skipped"]["grade"])
+
+    def test_stats_and_the_spend_read_older_and_newer_rows(self):
+        from ergon import history as H, tasks as T
+        H.record("prepped", None, models={"grade": "sonnet"}, cost=0.5, steps={"grade": 0.5})  # before T-873
+        H.record("learned", None, by="dispatch", model="sonnet", cost=0.25, ok=True, asked=[])  # before T-873
+        H.record("prepped", None, models={"grade": "terra"}, providers={"grade": "codex"}, cost=0.5, steps={"grade": 0.5})
+        H.record("learned", None, by="dispatch", provider="codex", model="terra", cost=0.25, ok=True, asked=[])
+        self.assertEqual(sum(cost for _, cost in H.spend(H.read())), 1.5)
+        self.assertIn("dispatch", T.dispatch_view()["line"])
+        self.assertEqual(self.ergon("stats").returncode, 0)
+
+
 class TestDispatchPrep(PrepProject):
     """T-328: each dispatch scan that finds stale prep work runs one prep job in a --jobs slot,
     within --budget-total; not while the cap is spent, the usage limit holds or prep is off."""

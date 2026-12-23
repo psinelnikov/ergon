@@ -20,6 +20,8 @@ and dispatch takes the lock between steps); the writes happen under it, after ea
 again, and a task whose brief changed in between is skipped. In shared mode the lock's release
 commits them on the state branch, the same way `set` does.
 """
+import contextlib
+import contextvars
 import datetime
 import json
 import math
@@ -362,10 +364,41 @@ class CapExhausted(SystemExit):
     """A helper call was refused by the rolling cap."""
 
 
+# T-873: the route a caller chose for the calls of one helper, as (who, route). ergon prep sets it
+# for each step, and grade and learn for their run, so the step's code needs no change.
+# Invariants: inside chosen(), every call() and model_of() of that helper uses the one route and
+# asks the chooser nothing. Like budget.tag(), it holds in this thread only.
+_CHOSEN = contextvars.ContextVar("chosen_helper_route", default=None)
+
+
+@contextlib.contextmanager
+def chosen(who, route):
+    """Run the calls of helper `who` inside on `route`, which the caller picked once."""
+    token = _CHOSEN.set((who, route))
+    try:
+        yield route
+    finally:
+        _CHOSEN.reset(token)
+
+
+def route_of(who, model=None, budget=None):
+    """The route of one call of helper `who`: the one chosen() holds for it, else the chooser's
+    pick (T-873). `model` is an explicit --model or None. The intent helper takes no --model.
+    Raises SystemExit when no listed provider can take the call."""
+    held = _CHOSEN.get()
+    if held and held[0] == who:
+        return held[1]
+    try:
+        return _runner.helper_choice(who, model=None if who == "intent" else model, budget=budget)
+    except _runner.NoProvider as err:
+        raise SystemExit(f"ergon {who}: {err}") from err
+
+
 def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
     """Keep the result and cost fields that prep steps use. `who` names the helper whose
-    [helpers] line picks the route. `model` is an explicit --model or None. The intent helper takes none."""
-    route = _runner.helper_route(who, model=None if who == "intent" else model)
+    [helpers] line picks the route. `model` is an explicit --model or None. Each call takes
+    its route from route_of() once and passes that route on to the runner."""
+    route = route_of(who, model, budget)
     dispatch = _budget.dispatch_args.get()
     if who == "intent" and dispatch is not None and route.cli == "claude":
         budget = _budget.call_budget(dispatch)
@@ -383,7 +416,11 @@ def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
 
 
 def model_of(who, model=None):
-    """The model a message or a record names for helper `who`'s call: its route's model."""
+    """The model a message or a record names for helper `who`'s call. Inside chosen(), it is the
+    chosen route's model. Else it is the route of the helper's tier. The chooser is not asked."""
+    held = _CHOSEN.get()
+    if held and held[0] == who:
+        return held[1].model
     return _runner.helper_route(who, model=model).model
 
 
@@ -475,10 +512,12 @@ def run(model=None, budget=None, per=PER, epic=None, p=None):
     ask, pairs, fixed, scope = p["ask"], p["pairs"], p["fixed"], p["scope"]
     info = dict(info_of(ask), scope=list(scope), scores={}, skipped=[], dropped=0, record=None)
     digests = {i: _tasks.brief_digest(t) for i, t in ask.items()}
-    shown = model_of("grade", model)
-    print(f"ergon grade: asking {shown} about {len(pairs)} pair(s) among {len(ask)} task(s)", flush=True)
     try:
-        d = call(prompt(ask, pairs, secrets.token_hex(8)), model, budget)
+        route = route_of("grade", model, budget)  # one pick: the message, the call and the record name it
+        shown = route.model
+        print(f"ergon grade: asking {shown} about {len(pairs)} pair(s) among {len(ask)} task(s)", flush=True)
+        with chosen("grade", route):
+            d = call(prompt(ask, pairs, secrets.token_hex(8)), model, budget)
     except SystemExit as err:
         info["warning"] = str(err)
         return info

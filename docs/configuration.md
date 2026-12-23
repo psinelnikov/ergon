@@ -219,6 +219,16 @@ Else it reads the windows again and records them in a `window_read` history row.
 
 The chooser decides once per call. The cap reservation stays the final check before launch.
 
+**Helper calls.** Every helper call uses the list, through the tier of its [`[helpers]`](#helper-tiers) line.
+`fill` and `diagram` read the project with read-only tools. Every other helper call is text-only.
+A missing or signed-out provider gives way to the other one, with no error.
+
+`ergon prep` asks the chooser once for each step, and all calls of that step run on its pick.
+After a usage limit or an outage on one provider, the later steps run on the other one.
+A `prepped` history row names the model and provider of each step, and a `learned` row names both.
+Older rows have no provider field. `ergon stats` and the reports still read them.
+Dispatch's own checks and its worker launches do not use the chooser yet.
+
 **Pins.** `cli` in a `[tiers.<tier>]` table pins that tier to its CLI. The chooser does not run for it.
 With a `providers` line, ergon refuses `model` without `cli` in a tier table, because the model names no provider.
 

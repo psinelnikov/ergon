@@ -502,7 +502,10 @@ def journal_entry(eid, model=None, budget=None):
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
     if eid not in epics:
         raise GitError(f"no such epic: {eid}")
-    route = _runner.helper_route("journal", model=model)
+    try:
+        route = _runner.helper_choice("journal", model=model, budget=budget)  # one pick, passed on (T-873)
+    except _runner.NoProvider as err:
+        raise GitError(str(err)) from err
     model = route.model
     prompt = JOURNAL_PROMPT.format(inputs=journal_inputs(eid, tasks, epics, _history.read()))
     result = _runner.helper(prompt, route, budget, JOURNAL_TIMEOUT)

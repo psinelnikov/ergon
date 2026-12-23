@@ -3036,7 +3036,11 @@ def _suggestions(raw, about=""):
 
 def _claude_json(prompt):
     """Return the easy-tier helper's JSON object, or None if the call fails."""
-    result = _runner.helper(prompt, _runner.helper_route("epic_questions"), None, EPIC_ASK_TIMEOUT, question=True)
+    try:
+        route = _runner.helper_choice("epic_questions")  # one pick, passed on (T-873)
+    except _runner.NoProvider:
+        return None
+    result = _runner.helper(prompt, route, None, EPIC_ASK_TIMEOUT, question=True)
     if result.failure:
         return None
     m = re.search(r"\{.*\}", result.text, re.S)

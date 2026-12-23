@@ -175,6 +175,25 @@ def helper_route(name, *, model=None, fallback=None):
     return resolve(tier, model=model, fallback=keep)
 
 
+# The helpers that read the project with read-only tools. Every other runner.helper() call is
+# text-only (T-873). Invariant: a helper named here passes read_only_in, and no other helper does.
+# breakdown and diagnose run as agents: they keep helper_route() until T-860.
+HELPER_READERS = ("fill", "diagram")
+
+
+def helper_kind(name):
+    """The call kind that choose() takes for helper `name`: reader or text."""
+    return "reader" if name in HELPER_READERS else "text"
+
+
+def helper_choice(name, *, model=None, budget=None, held=None):
+    """The route of one call of helper `name`, picked once by choose() (T-873). Pass the route on
+    to the call: a second lookup could pick another provider. An explicit `model` skips the chooser,
+    as does a single listed provider. `held` maps a provider to why it can't take the call.
+    Raises NoProvider when no listed provider can take it."""
+    return choose(_config.HELPERS[name], helper_kind(name), budget=budget, held=held, model=model).route
+
+
 # ---------- the model lookup (T-858) ----------
 # Each CLI lists its models and their effort levels without a user message: Claude Code answers the
 # initialize control request, and Codex prints `codex debug models`.

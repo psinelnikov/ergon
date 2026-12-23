@@ -509,10 +509,12 @@ def run(model=None, budget=None, since=None, by="learn"):
     offered = open_harden(tasks)
     asked = [i for i, _ in inc]
     info["asked"] = asked
-    print(f"ergon learn: asking {_grade.model_of('learn', model)} about {len(inc)} incident(s) ({len(new)} new)"
+    route = _grade.route_of("learn", model, budget)  # one pick: the message, the call and the rows name it
+    print(f"ergon learn: asking {route.model} about {len(inc)} incident(s) ({len(new)} new)"
         + (f" and {len(offered)} open harden task(s)" if offered else ""), flush=True)
     t0 = time.time()
-    with _budget.tag("learn"):  # one call about the incidents of several tasks: it names no task
+    # one call about the incidents of several tasks: it names no task
+    with _budget.tag("learn"), _grade.chosen("learn", route):
         d = _grade.call(prompt(inc, tasks, offered, secrets.token_hex(8)), model, budget, "learn")
     info["use"] = _limits.since(t0, kinds=("learn",))  # one learn run at a time
     cost = d.get("total_cost_usd")
@@ -544,12 +546,13 @@ def run(model=None, budget=None, since=None, by="learn"):
                     continue
                 info["filed"].append((file_class(c, metas), c["title"]))
     rec = _grade.write_record({
-        "generated": _history.now(), "by": by, "model": _grade.model_of("learn", model), "cost": cost, "since": since, "ok": info["ok"],
+        "generated": _history.now(), "by": by, "model": route.model, "cost": cost, "since": since, "ok": info["ok"],
         "asked": asked, "new": new, "offered": sorted(offered), "filed": [i for i, _ in info["filed"]],
         "joined": info["joined"], "skipped": info["skipped"], "refused": info["refused"],
         "dropped": info["dropped"], "reply": d.get("result")}, "learn")
     info["record"] = rec.relative_to(_config.HOME)
-    _history.record("learned", None, by=by, model=_grade.model_of("learn", model), cost=cost, ok=info["ok"], asked=asked,
+    # T-873: the row names its provider. Older rows have no provider field, and readers allow that.
+    _history.record("learned", None, by=by, provider=route.cli, model=route.model, cost=cost, ok=info["ok"], asked=asked,
                     filed=[i for i, _ in info["filed"]], joined=info["joined"],
                     refused=len(info["refused"]), dropped=len(info["dropped"]), record=rec)
     return info
