@@ -8,6 +8,7 @@ follow_ups_default = ["bugfix", "refactor", "chore"]
 budget_cap = "off"
 
 [gates]
+jobs = 1
 tests = ["tests/**"]
 runtime = "python3 tests/run_parallel.py"
 protect = ["tests/run_parallel.py"]
