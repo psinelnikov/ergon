@@ -23,7 +23,7 @@ import ergon  # noqa: E402
 import forkcli  # noqa: E402
 from ergon import dispatch as _dispatch  # noqa: E402
 import test_shared  # noqa: E402  (a module, not its classes: their tests stay test_shared's)
-from test_ergon import fake_claude, DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_CLAUDE, FAKE_CODEX_LOOKUP, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, has_pty, has_repro_sandbox, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
+from test_ergon import fake_claude, DIAGNOSE_FIX, DispatchProject, ERGON, FAKE_CLAUDE, FAKE_CODEX_LOOKUP, FAKE_CODEX_MODELS, FAKE_DEVICE, FAKE_SHEBANG, Project, approve_epic, check_incident, clean_env, dispatch_json, events, git_init, has_pty, has_repro_sandbox, history, next_second, sh, stamp, standing_proc, wait_dispatch_json  # noqa: E402
 
 
 class TestWorkerReleaseLock(unittest.TestCase):
@@ -5896,9 +5896,20 @@ class TestStrandedInSharedMode(test_shared.Shared):
         self.assertNotIn(f"(held: {ann})", self.task(self.b, "T-001").read_text())  # the claim released it
 
 
+# T-860: a codex-newer file beside the fake `codex` makes its lookup list gpt-6.1-luna, a newer luna.
+# With "drop" in that file, the lookup no longer lists gpt-6-luna.
+_NEWER_LUNA = [{"slug": slug, "visibility": "list", "supported_reasoning_levels": [{"effort": e} for e in levels]}
+               for slug, levels in [*FAKE_CODEX_MODELS.values(), ("gpt-6.1-luna", tuple(FAKE_CODEX_MODELS["luna"][1]))]]
+NEWER_CODEX_LOOKUP = f'''_newer = os.path.join(os.path.dirname(sys.argv[0]), "codex-newer")
+if sys.argv[1:] == ["debug", "models"] and os.path.exists(_newer):
+    _drop = open(_newer).read().strip() == "drop"
+    print(json.dumps({{"models": [m for m in {_NEWER_LUNA!r} if not (_drop and m["slug"] == "gpt-6-luna")]}}))
+    sys.exit()
+'''
+
 CODEX_EXEC_FIXTURE = r"""
 import json, os, subprocess, sys, uuid
-""" + FAKE_CODEX_LOOKUP + r"""from pathlib import Path
+""" + NEWER_CODEX_LOOKUP + FAKE_CODEX_LOOKUP + r"""from pathlib import Path
 
 args = sys.argv[1:]
 prompt = args[-1]
@@ -5909,6 +5920,8 @@ home = Path(os.environ["CODEX_HOME"])
 marker = home / "fixture-call"
 attempt = int(marker.read_text()) + 1 if marker.exists() else 1
 marker.write_text(str(attempt))
+if os.environ.get("CASE_BUMP"):  # T-860: this call uses Codex up to CASE_BUMP percent
+    Path(os.environ["CASE_USED"]).write_text(os.environ["CASE_BUMP"])
 session = args[args.index("resume") + 1] if "resume" in args else str(uuid.uuid4())
 model = args[args.index("--model") + 1] if "--model" in args else "fixture-default"
 effort = json.loads(args[args.index("-c") + 1].partition("=")[2]) if "-c" in args else None
@@ -5964,7 +5977,10 @@ elif mode == "conflict" and attempt == 2:
     answer = "RESULT: done"
 else:
     value = "first attempt" if mode.startswith("verify") and attempt == 1 else "Codex fixture"
-    Path(f"{tid}.txt").write_text(value + "\n")
+    if mode == "binary":  # T-860: a change no text snapshot can hold
+        Path(f"{tid}.txt").write_bytes(b"\0Codex fixture\n")
+    else:
+        Path(f"{tid}.txt").write_text(value + "\n" + ("Codex fixture\n" * 9000 if mode == "big" else ""))
     subprocess.run(["git", "add", f"{tid}.txt"], check=True)
     subprocess.run(["git", "commit", "-qm", f"Change file ({tid})"], check=True)
     if mode == "conflict":
@@ -6010,14 +6026,16 @@ class TestCodexDispatch(DispatchProject):
         self.ergon("new", "task", "Change a file", "--tier", tier, "--touches", f"T-{number:03}.txt")
         stamp(self.task_file(f"T-{number:03}"))
 
-    def run_dispatch(self, *args, mode="", denial=""):
+    def run_dispatch(self, *args, mode="", denial="", extra=""):
         patch = '''
 import shutil, time
 from ergon import codex, codex_worker, limits, runner
 def rate_limits(**kwargs):
     if os.environ.get("CASE_MODE") == "no-window":
         return None
-    return {name: {"usedPercent": 10, "windowDurationMins": minutes,
+    used = os.environ.get("CASE_USED")  # T-860: a file with the percent Codex has used
+    used = int(open(used).read()) if used and os.path.exists(used) else 10
+    return {name: {"usedPercent": used, "windowDurationMins": minutes,
                    "resetsAt": (int(time.time()) // (minutes * 60) + 1) * minutes * 60}
             for name, minutes in (("primary", 300), ("secondary", 10080))}
 codex.rate_limits = rate_limits
@@ -6053,10 +6071,205 @@ def fixture_reset(lim):
     return reset_at(lim)
 limits.resets_at = fixture_reset
 '''
-        code = PATCHED_DISPATCH.format(root=str(ERGON.parent), patch=patch)
+        code = PATCHED_DISPATCH.format(root=str(ERGON.parent), patch=patch + extra)
         env = dict(self.env, CASE_MODE=mode, CASE_DENIAL=denial)
         return subprocess.run([sys.executable, "-c", code, "dispatch", *args], cwd=self.root, env=env,
                               text=True, capture_output=True, timeout=25)
+
+    # T-860: the chooser's checks of a signed-in Codex and of a zero-tool proof, as on a Mac with Codex.
+    # A Codex review the chooser picks runs on the tier's family model, so it passes whatever the model.
+    CHOOSER = '''
+codex.login_problem = lambda *a, **k: os.environ.get("CASE_SIGNED_OUT") or None
+codex.text_problem = lambda *a, **k: None
+def chosen_review(prompt, model, timeout):
+    with open(os.environ["CASE_TRACE"], "a") as stream:
+        print(__import__("json").dumps({"provider": "snapshot", "model": model}), file=stream)
+    return "REVIEW: pass"
+codex.text = chosen_review
+'''
+
+    def choose_config(self, cap='"off"', review=False, worker=None, reviewer=None, used=None):
+        """A providers line, so the chooser picks each provider (T-860). `worker` and `reviewer` pin
+        a tier's cli; `used` is the percent Codex has used (Claude's fake has used 10). With the cap
+        off, the room is what each window has left; under a percentage cap it is the cap's share."""
+        text = f'providers = ["claude", "codex"]\nbudget_cap = {cap}\n'
+        text += ('review = ["easy"]\n' if review else "") + self.base_config
+        if worker:
+            text += f'\n[tiers.easy]\ncli = "{worker}"\n'
+        if reviewer:
+            text += f'\n[tiers.medium]\ncli = "{reviewer}"\nmodel = "snapshot-fixture"\n'
+        (self.root / ".ergon.toml").write_text(text)
+        self.used = Path(self.tmp.name) / "codex-used"
+        self.env["CASE_USED"] = str(self.used)
+        if used is not None:
+            self.used.write_text(str(used))
+
+    def choose_dispatch(self, *args, mode=""):
+        return self.run_dispatch(*args, mode=mode, extra=self.CHOOSER)
+
+    def test_two_jobs_with_equal_room_start_one_worker_on_each_provider(self):
+        for cap, first in (('"off"', 1), ('"20%"', 3)):
+            with self.subTest(cap=cap):
+                self.choose_config(cap=cap, used=10)
+                self.add_task(number=first)
+                self.add_task(number=first + 1)
+                result = self.choose_dispatch("--jobs", "2")
+                out = result.stdout + result.stderr
+                self.assertEqual([self.status(f"T-{n:03}") for n in (first, first + 1)], ["done", "done"], out)
+                rows = [r for r in self.rows("dispatched") if r["task"] in (f"T-{first:03}", f"T-{first + 1:03}")]
+                self.assertEqual(sorted(r["cli"] for r in rows), ["claude", "codex"], out)
+
+    def test_a_fix_round_keeps_the_provider_of_its_first_round(self):
+        # Codex has more room at first. Its first call leaves it less room than Claude.
+        self.choose_config(used=5)
+        self.env["CASE_BUMP"] = "60"
+        self.add_task()
+        with (self.root / ".ergon.toml").open("a") as stream:
+            stream.write('[gates]\nruntime = "grep -q fixture T-001.txt"\n')
+        result = self.choose_dispatch("--max", "1", mode="verify")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual([(c["provider"], c["resume"]) for c in self.calls()], [("codex", False), ("codex", True)])
+        self.assertEqual([r["cli"] for r in self.rows("worker_end")], ["codex", "codex"])
+
+    def test_an_answer_in_a_new_dispatch_keeps_the_provider_of_its_first_round(self):
+        self.choose_config(used=5)
+        self.env["CASE_BUMP"] = "60"
+        self.add_task()
+        result = self.choose_dispatch("--max", "1", mode="ask")
+        self.assertEqual(self.status("T-001"), "blocked", result.stdout + result.stderr)
+        self.ergon("answer", "T-001", "Blue", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        result = self.choose_dispatch("--max", "1", mode="ask")  # Claude has more room now
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual([(c["provider"], c["resume"]) for c in self.calls()], [("codex", False), ("codex", True)])
+
+    def test_an_answer_keeps_the_codex_model_after_a_newer_release(self):
+        self.configure()
+        self.add_task()
+        self.run_dispatch("--max", "1", mode="ask")
+        self.ergon("answer", "T-001", "Blue", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        (self.bindir / "codex-newer").write_text("newer")  # the CLI now lists gpt-6.1-luna too
+        result = self.run_dispatch("--max", "1", mode="ask")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual([(c["model"], c["resume"]) for c in self.calls()], [("gpt-6-luna", False), ("gpt-6-luna", True)])
+        self.assertEqual([r["model"] for r in self.rows("worker_end")], ["gpt-6-luna", "gpt-6-luna"])
+
+    def test_an_answer_starts_fresh_on_the_newest_model_when_the_old_one_is_gone(self):
+        self.configure()
+        self.add_task()
+        self.run_dispatch("--max", "1", mode="ask")
+        self.ergon("answer", "T-001", "Blue", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+        (self.bindir / "codex-newer").write_text("drop")  # the CLI lists gpt-6.1-luna and no gpt-6-luna
+        result = self.run_dispatch("--max", "1", mode="ask")
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
+        self.assertEqual([(c["model"], c["resume"]) for c in self.calls()], [("gpt-6-luna", False), ("gpt-6.1-luna", False)])
+
+    def test_an_answer_keeps_the_claude_model_after_a_newer_release(self):
+        home = Path(self.tmp.name) / "home"  # where the fake leaves, and ergon reads, transcripts
+        home.mkdir()
+        seen = Path(self.env["FAKE_SEEN"])
+        self.env.update(HOME=str(home), FAKE_TRANSCRIPT_AGE="0", FAKE_ASK="QUESTION: Which color?")
+        stub, newer = self.bindir / "claude", self.bindir / "claude-newer"
+        # With a claude-newer file beside it, the fake lists claude-<family>-5-6. It keeps listing
+        # claude-<family>-5-5 unless the file says "drop".
+        code = (f'            if os.path.exists({str(newer)!r}):\n'
+                '                _models = [dict(m, resolvedModel=m["resolvedModel"][:-1] + "6") for m in _models]'
+                f' + ([] if open({str(newer)!r}).read() == "drop" else [dict(m, value=m["resolvedModel"]) for m in _models])\n')
+        anchor = '            print(json.dumps({"type": "control_response"'
+        self.assertIn(anchor, stub.read_text())
+        stub.write_text(stub.read_text().replace(anchor, code + anchor, 1))
+        self.configure(worker="claude")
+        for number, release, expected in ((1, "newer", ("claude-haiku-5-5", "s-1")), (2, "drop", ("claude-haiku-5-6", None))):
+            with self.subTest(release=release):
+                newer.unlink(missing_ok=True)
+                self.add_task(number=number)
+                result = self.run_dispatch("--max", "1")
+                self.assertEqual(self.status(f"T-{number:03}"), "blocked", result.stdout + result.stderr)
+                self.ergon("answer", f"T-{number:03}", "Blue", inp="y\n", env=dict(self.env, ERGON_ASK_STDIN="1"))
+                newer.write_text(release)
+                result = self.run_dispatch("--max", "1")
+                self.assertEqual(self.status(f"T-{number:03}"), "done", result.stdout + result.stderr)
+                runs = [json.loads(line) for line in seen.read_text().splitlines()]
+                self.assertEqual([(r["model"], r["resume"]) for r in runs if r["agent"] == "EASY"][-2:],
+                                 [("claude-haiku-5-5", None), expected])
+
+    def test_a_review_without_a_snapshot_runs_on_claude(self):
+        for number, mode, reviewer in ((1, "binary", "claude"), (2, "big", "claude"), (3, "", "codex")):
+            with self.subTest(mode=mode):
+                self.choose_config(review=True, worker="codex", used=5)  # Codex has more room
+                self.add_task(number=number)
+                result = self.choose_dispatch("--max", "1", mode=mode)
+                self.assertEqual(self.status(f"T-{number:03}"), "done", result.stdout + result.stderr)
+                review = self.rows("review")[-1]
+                self.assertEqual((review["task"], review["cli"]), (f"T-{number:03}", reviewer))
+                self.assertTrue(review["model"])
+                for event in ("dispatched", "worker_end"):
+                    row = [r for r in self.rows(event) if r["task"] == f"T-{number:03}"][-1]
+                    self.assertEqual((row["cli"], row["model"]), ("codex", "gpt-6-luna"))
+
+    def test_a_review_pinned_to_codex_without_a_snapshot_still_blocks(self):
+        self.choose_config(review=True, worker="codex", reviewer="codex", used=50)
+        self.add_task()
+        result = self.choose_dispatch("--max", "1", mode="binary")
+        self.assertEqual(self.status("T-001"), "blocked", result.stdout + result.stderr)
+        review, = self.rows("review")
+        self.assertEqual(review["cli"], "codex")
+        self.assertIn("the diff contains a binary change", review["reason"])
+
+    def test_a_held_codex_sends_the_next_task_to_claude(self):
+        self.choose_config(used=5)  # Codex has more room throughout
+        self.add_task()
+        self.add_task(number=2)
+        result = self.choose_dispatch("--interval", "1", "--jobs", "1", mode="limited")
+        out = result.stdout + result.stderr
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "done"], out)
+        self.assertEqual([(r["task"], r["cli"]) for r in self.rows("worker_end")],
+                         [("T-001", "codex"), ("T-002", "claude"), ("T-001", "codex")], out)
+
+    def test_a_held_claude_sends_the_next_task_to_codex(self):
+        self.choose_config(used=50)  # Claude has more room throughout
+        self.env.update(FAKE_STOPS="limit|ok", FAKE_STOPS_FILE=str(Path(self.tmp.name) / "stops"),
+                        FAKE_LIMIT_IN="3", FAKE_LIMIT_AT=str(Path(self.tmp.name) / "limit-at"),
+                        FAKE_PROBE_LIMIT="1")  # the probe finds the limit until its reset
+        self.add_task()
+        self.add_task(number=2)
+        result = self.choose_dispatch("--interval", "1", "--jobs", "1")
+        out = result.stdout + result.stderr
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "done"], out)
+        self.assertEqual([(r["task"], r["cli"]) for r in self.rows("worker_end")],
+                         [("T-001", "claude"), ("T-002", "codex"), ("T-001", "claude")], out)
+
+    def test_a_skipped_provider_is_named_once_per_run(self):
+        self.choose_config(used=5)
+        self.env["CASE_SIGNED_OUT"] = "not signed in"
+        self.add_task()
+        self.add_task(number=2)
+        result = self.choose_dispatch("--jobs", "1")
+        out = result.stdout + result.stderr
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "done"], out)
+        self.assertEqual(out.count("codex skipped: not signed in"), 1, out)
+        self.assertEqual([r["cli"] for r in self.rows("worker_end")], ["claude", "claude"])
+
+    def test_dry_run_names_the_pick_and_each_room_from_recorded_readings(self):
+        self.choose_config(review=True)
+        self.add_task()
+        old = time.time() - 1200  # 20 minutes ago
+        for provider, used in (("claude", 40), ("codex", 25)):
+            windows = {name: {"used": used, "reset": time.time() + span} for name, span in (("5h", 18000), ("7d", 604800))}
+            with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as stream:
+                stream.write(json.dumps({"at": "2026-01-01T00:00:00+00:00", "task": None, "epic": None,
+                                         "event": "window_read", "provider": provider, "read_at": old,
+                                         "windows": windows}) + "\n")
+        probes = Path(self.tmp.name) / "probes"
+        self.env["FAKE_PROBES"] = str(probes)
+        before = len(history(self.root))
+        result = self.choose_dispatch("--dry-run")
+        out = result.stdout + result.stderr
+        self.assertIn("claude 60 points of room, from a reading 20 min old; "
+                      "codex 75 points of room, from a reading 20 min old", out)
+        self.assertIn(", worker codex gpt-6-luna, reviewer codex gpt-6.1-terra", out)
+        self.assertFalse(probes.exists(), out)  # no Claude window probe
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(len(history(self.root)), before)  # no new reading recorded
 
     def calls(self):
         return [json.loads(line) for line in self.trace.read_text().splitlines()] if self.trace.exists() else []

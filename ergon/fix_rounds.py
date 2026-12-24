@@ -56,7 +56,7 @@ def reported_without_commits(t, msgs, branch, pubs):
 
 
 def gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd=None, evidence=None, prove=True,
-         found=(), waived=None, others="", decided=(), review_route=None):
+         found=(), waived=None, others="", decided=(), review_route=None, review_held=None):
     """After a worker says done, before the merge lock: its done claim holds, verify passes,
     then the reviewer passes if `review` names the task's tier or `tier`, the one that finished
     (after --escalate the lower tier's commits are on the branch too). The reviewer is one tier
@@ -93,7 +93,8 @@ def gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd=None, ev
     if review_route is None and t["tier"] not in _config.REVIEW and tier not in _config.REVIEW:
         return None, 0, False
     failed, cost, who, fixable = _review.run_review(t, tier, base, wt, branch, pubs, args,
-                                            reviewer or _review.review_agent(), settings, rnd, found, evidence, waived, others, decided, route=review_route)
+                                            reviewer or _review.review_agent(), settings, rnd, found, evidence, waived, others, decided, route=review_route,
+                                            held=review_held)
     print(f"  review   {t['id']}  {who}: " + ("pass" if not failed else "stopped by the usage limit"
                                                   if isinstance(fixable, dict) and "limited" in fixable
                                                   else "offline (couldn't reach the API)"
@@ -299,6 +300,11 @@ def resume_choice(session, wt, *, task=None, route=None):
         why = _runner.resume_effort_problem(route, previous)
         if why:
             return False, why
+        # T-860: a session never resumes on another model, as when the CLI no longer lists the old one
+        was = (previous or {}).get("model")
+        if (was and was != "unknown" and not _runner.is_family(was) and route.model
+                and not _runner.is_family(route.model) and was != route.model):
+            return False, f"the worker model changed from {was} to {route.model}"
     for cwd in dict.fromkeys([str(wt), os.path.realpath(wt)]):
         got = transcripts.last_request(session, cwd)
         if got:
@@ -309,7 +315,7 @@ def resume_choice(session, wt, *, task=None, route=None):
 
 
 def fix_round(t, tier, base, wt, branch, pubs, args, agents, settings, session, veto, rnd, verify=None, n=None,
-              kind="verify", merged="", premise=""):
+              kind="verify", merged="", premise="", route=None):
     """Hand a reviewer's veto back to a worker on the same branch: its own session resumed if
     resume_choice() allows, else a fresh worker with the retry prompt. Returns run_worker's
     (verdict, reason, info), with info["resumed"] and, for a fresh one, info["fresh_because"].
@@ -330,7 +336,8 @@ def fix_round(t, tier, base, wt, branch, pubs, args, agents, settings, session, 
     lines = ((evidence_lines if evid else weaken_lines if weaken else harden_lines if harden else prove_lines if prove
               else verify_lines)(veto)) if verify else None
     after = kind if verify else "review"
-    route = _worker.worker_route(tier, agents, t)
+    # The provider and exact model of the task's last worker at this tier (T-860).
+    route = route or _worker.kept_route(t, tier, agents) or _worker.worker_route(tier, agents, t)
     resume, fresh_because = resume_choice(session, wt, task=t, route=route)
     tt = dict(t, tier=tier)
     if resume:

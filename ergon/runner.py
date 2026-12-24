@@ -92,7 +92,8 @@ def model_provider(name):
 # - it decides once per call. budget.reserve() stays the final check before launch.
 # - each skipped provider has a reason, and NoProvider names one for each listed provider.
 # - a call counts as running from its reservation on. Reserve each pick before the next choose(),
-#   or two calls that start together can pick the same provider.
+#   or two calls that start together can pick the same provider. A scheduler that picks ahead of
+#   the reservation passes its picks as `pending` (T-860).
 # - Claude has no sign-in check of its own: a signed-out Claude reports no usage window.
 CALLS = ("worker", "reader", "text")  # the protections a call needs: see _protection_problem()
 
@@ -102,6 +103,7 @@ class Choice:
     route: Route
     busy: bool = False  # a running call holds the cap of the pick: reserve() waits for it
     skipped: dict = None  # {provider: why it can't take the call}
+    rooms: dict = None  # {provider: budget.room()'s state} of each candidate (T-860)
 
 
 def _protection_problem(route, call, permission):
@@ -127,11 +129,14 @@ def _effort_problem(route, effort):
     return None
 
 
-def choose(tier, call, *, effort=None, permission=None, budget=None, held=None, model=None, fallback=None):
+def choose(tier, call, *, effort=None, permission=None, budget=None, held=None, model=None, fallback=None,
+           pending=None, recorded=False):
     """The provider for one `call` of `tier`, as a Choice. `call` is worker, reader or text.
     `effort` and `permission` are a worker's. `held` maps a provider to the usage limit or outage
     that holds it. Picks the idle candidate with the most room, then fewer running calls, then
-    the order of the list. Raises NoProvider when no listed provider is a candidate."""
+    the order of the list. Raises NoProvider when no listed provider is a candidate.
+    `pending` maps a provider to the kinds of calls a scheduler picked for it and has not reserved
+    yet. `recorded` uses each provider's last recorded reading and reads no new one (T-860)."""
     from . import budget as caps
     from . import history as _history
     if call not in CALLS:
@@ -140,7 +145,7 @@ def choose(tier, call, *, effort=None, permission=None, budget=None, held=None, 
     if model or len(_config.PROVIDERS) < 2 or _config.TIER_SETTINGS.get(tier, {}).get("cli"):
         return Choice(resolve(tier, model=model, fallback=fallback), skipped={})
     rows, now = _history.read(), time.time()
-    picks, skipped = [], {}
+    picks, skipped, rooms = [], {}, {}
     for index, cli in enumerate(_config.PROVIDERS):
         route = provider_route(cli, tier, fallback=fallback)
         why = (held or {}).get(cli)
@@ -153,16 +158,17 @@ def choose(tier, call, *, effort=None, permission=None, budget=None, held=None, 
         if why is None and call == "worker" and effort is not None:
             why = _effort_problem(route, effort)
         if why is None:
-            state = caps.room(cli, budget, rows, now)
+            state = caps.room(cli, budget, rows, now, pending=(pending or {}).get(cli, ()), recorded=recorded)
             why = state.get("problem")
         if why is not None:
             skipped[cli] = why
             continue
+        rooms[cli] = state
         picks.append(((state["busy"], -state["room"], state["running"], index), route, state["busy"]))
     if not picks:
         raise NoProvider(f"no listed provider can take this {call} call: {_reasons(skipped)}", skipped)
     _, route, busy = min(picks, key=lambda pick: pick[0])
-    return Choice(route, busy, skipped)
+    return Choice(route, busy, skipped, rooms)
 
 
 def helper_route(name, *, model=None, fallback=None):
@@ -175,9 +181,31 @@ def helper_route(name, *, model=None, fallback=None):
     return resolve(tier, model=model, fallback=keep)
 
 
+def helper_agent(name, *, budget=None, held=None, fallback=None):
+    """The route of helper agent `name`, breakdown or diagnose, picked once at launch by choose()
+    as a reader (T-860). `fallback` is its agent file's model, as helper_route() takes it. With no
+    candidate it keeps helper_route()'s route, and that launch refuses with the reason of today."""
+    tier = _config.HELPERS[name]
+    keep = fallback if tier == _config.HELPER_TIERS[name] else None
+    try:
+        return choose(tier, "reader", budget=budget, held=held, fallback=keep).route
+    except NoProvider:
+        return helper_route(name, fallback=fallback)
+
+
+def claude_agent_model(name, fallback=None):
+    """The model of helper agent `name` in its Claude agent definition. That definition runs on
+    Claude only, so it names Claude's model even when the tier resolves to Codex (T-860)."""
+    route = helper_route(name, fallback=fallback)
+    if route.cli == "claude":
+        return route.model
+    tier = _config.HELPERS[name]
+    return provider_route("claude", tier, fallback=fallback if tier == _config.HELPER_TIERS[name] else None).model
+
+
 # The helpers that read the project with read-only tools. Every other runner.helper() call is
 # text-only (T-873). Invariant: a helper named here passes read_only_in, and no other helper does.
-# breakdown and diagnose run as agents: they keep helper_route() until T-860.
+# breakdown and diagnose run as agents: helper_agent() picks theirs (T-860).
 HELPER_READERS = ("fill", "diagram")
 
 

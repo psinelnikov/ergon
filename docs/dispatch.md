@@ -22,6 +22,28 @@ A Codex worker, snapshot reviewer or text-only helper with no `model` uses the f
 The [model families and the lookup](configuration.md#model-families-and-the-lookup) name each family and how ergon finds its model.
 Snapshot reviewers and text-only helpers run only a [proven zero-tool model](#proven-zero-tool-models) on macOS arm64.
 
+### When dispatch chooses a provider
+
+With two entries in a [`providers`](configuration.md#providers) line, the chooser picks a provider for each tier that names no `cli`.
+Dispatch asks it once for each call, and passes the pick on:
+
+- **A fresh worker:** dispatch picks when the task leaves the queue. The pick counts as a running call from then on, so two jobs that start together spread across the providers.
+- **An escalated worker:** dispatch picks again for the higher tier.
+- **A review:** dispatch picks for the reviewer's own tier when the review starts, so the reviewer can run on another provider than the worker. A Codex review reads a text snapshot, and Codex is a candidate only when ergon can build it. A review with a binary change or a snapshot over its size limit goes to Claude.
+- **Breakdown, diagnosis, learn, prep and the conflict resolver:** each picks when it launches.
+
+Dispatch keeps a provider when a call carries on earlier work, because a session cannot resume on another provider or model:
+
+- **A round that carries on:** a fix round, an answer, and a restart after a usage limit or an outage. It keeps the provider and the exact model of the task's last worker at that tier. Dispatch reads both from the history, so they survive a dispatch restart.
+- **A parked review** keeps the provider and model it was saved with.
+
+A kept round keeps its model when the CLI lists a newer one in the family, with or without a `providers` line. A changed `cli` or `model` setting still wins, and so does a changed `effort`. When the CLI no longer lists the model, the round starts a fresh worker on the newest one.
+
+A held provider stops only the work that no other provider can take. A usage limit, an outage or a missing usage window holds one provider, and the queue skips a task only when every candidate is held. When the chooser skips a listed provider, dispatch prints one line for it in each run, such as `codex skipped: not signed in`.
+
+`ergon dispatch --dry-run` names the provider and model it would pick for each task. It also shows the room of each provider. It reads the last recorded reading of each provider, shows its age and makes no model call.
+The `dispatched`, `worker_end` and `review` rows name the CLI and the exact model that ran.
+
 Sign in once with `codex login` in the Codex home your account uses.
 Before each launch, dispatch links only `auth.json` into the isolated home.
 The link does not copy the sign-in data.

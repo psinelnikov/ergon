@@ -199,7 +199,7 @@ def found_lines(found):
 
 
 def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None, found=(), evidence=None,
-               waived=None, others="", decided=(), *, route=None):
+               waived=None, others="", decided=(), *, route=None, held=None):
     """Run the reviewer on a finished task branch and record its review event. Returns (failure
     reason or None, cost, reviewer tier, fixable). Only a last line of `REVIEW: pass` passes: no
     such line, a fail, output that isn't JSON, an error, a kill, a timeout, or a reviewer that
@@ -209,7 +209,8 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None,
     returns {"limited": limits.stop()'s dict} as `fixable`, one that couldn't reach the API
     {"offline": limits.unreachable()'s dict}: the task parks, to review again."""
     start = time.monotonic()
-    route = route or _runner.resolve(reviewer_tier(tier))
+    route = route or reviewer_route(t, tier, base, wt, branch, pubs, found, evidence, waived, others, decided,
+                                    held=held, budget=_budget.call_budget(args))
     suffix = "-review" + (str(rnd) if rnd and rnd > 1 else "")
     log = _worker.call_log(_config.RUNS, t["id"], suffix, route)
     failed, cost, who, fixable, spec = _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log,
@@ -227,6 +228,27 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None,
     if failed and fixable is True:
         _weakening.save_incident(t, "review", failed, base, branch, pubs, log=log, tier=tier)
     return failed, cost, who, fixable
+
+
+def reviewer_route(t, tier, base, wt, branch, pubs, found=(), evidence=None, waived=None, others="", decided=(),
+                   *, held=None, budget=None):
+    """The reviewer's route, picked once by runner.choose() for the reviewer's own tier (T-860).
+    It can differ from the worker's provider. `held` maps a provider to why dispatch holds it,
+    or is a function that returns that map when the review starts.
+    A Codex review reads a text snapshot, so Codex is a candidate only when ergon can build it.
+    With the reviewer's tier pinned to one CLI, the chooser is off and the route is that CLI's."""
+    who = reviewer_tier(tier)
+    held = dict((held() if callable(held) else held) or {})
+    if len(_config.PROVIDERS) > 1 and "codex" in _config.PROVIDERS and "codex" not in held \
+            and not _config.TIER_SETTINGS.get(_config.difficulty(who), {}).get("cli"):
+        try:
+            review_prompt(t, tier, base, wt, branch, pubs, found, evidence, waived, others, decided, True)
+        except (SnapshotError, OSError, UnicodeError, _gitops.GitError) as err:
+            held["codex"] = f"no review snapshot: {err}"
+    try:
+        return _runner.choose(who, "text", budget=budget, held=held).route
+    except _runner.NoProvider:
+        return _runner.resolve(who)  # its launch refuses with the reason of today
 
 
 def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, found=(), evidence=None,

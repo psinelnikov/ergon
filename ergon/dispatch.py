@@ -409,7 +409,21 @@ def run_dispatch(args):
     factive = set()  # epic ids with a finish in flight: a `finish` job queued or running, or a landing task's resolver
     flock = threading.Lock()  # add-if-absent claims on factive: one finish per epic at a time
     first_ready = None  # ids ready at the run's first scan; a launch of any other says it was approved meanwhile
-    providers = {_runner.resolve(tier).cli for tier in _config.WORKER_TIERS}
+
+    def chooser_on(tier):
+        """Whether runner.choose() picks the provider of a call of `tier`: two listed, no `cli` pin."""
+        return len(_config.PROVIDERS) > 1 and not _config.TIER_SETTINGS.get(_config.difficulty(tier), {}).get("cli")
+
+    def candidates(tier):
+        """The providers a fresh call of `tier` may run on (T-860)."""
+        return list(_config.PROVIDERS) if chooser_on(tier) else [_runner.resolve(tier).cli]
+
+    providers = {cli for tier in _config.WORKER_TIERS for cli in candidates(tier)}
+    # T-860: tid -> (provider, time.time() of the pick) of a worker that left the queue and has no
+    # window reservation yet. choose() counts it as a running call, so parallel jobs spread out.
+    picks, picks_lock = {}, threading.Lock()
+    picked = {}  # tid -> the route the queue picked for its fresh worker, for one() to launch
+    skip_said = set()  # providers whose skip a line of this run has named
     limited_until = {}  # task id -> reset time of a task the usage limit still holds (this scan)
     stopped = False
     reloading = False  # T-524: a standing loop whose code changed on disk: it drains, then exits STANDING_RELOAD
@@ -441,7 +455,23 @@ def run_dispatch(args):
         if (row or {}).get("step") == "review":
             saved = row.get("review_route")
             return _runner.Route(saved["cli"], saved.get("model")) if saved else _runner.resolve(_review.reviewer_tier(tier))
-        return _worker.worker_route(tier, agents)
+        return carry_route(t, tier)
+
+    def carry_route(t, tier):
+        """The route of a round that carries on the task's work at `tier`: its last worker's (T-860)."""
+        return _worker.kept_route(t, tier, agents) or _worker.worker_route(tier, agents, t)
+
+    def launch_clis(t):
+        """The providers the next launch of `t` may run on (T-860). A launch that carries on its
+        last run (an answer, a restart after a usage limit or an outage) keeps that run's provider.
+        A review that never started picks its own, and a fresh worker picks at launch."""
+        row = pending_row(t)
+        if row and row.get("step") == "review" and not row.get("review_route"):
+            tier = row.get("tier") if row.get("tier") in _config.WORKER_TIERS else t["tier"]
+            return candidates(_review.reviewer_tier(tier))
+        if row or t.get("answered"):
+            return [task_route(t, row).cli]
+        return candidates(t["tier"])
 
     def limited_provider(t):
         row = _usage_limit.limited_row(t)
@@ -486,43 +516,114 @@ def run_dispatch(args):
             return "blocked", f"a human closed it as {now['status']}: no further round started"
         return None
 
-    def provider_hold(info, route):
-        if route.cli in unavailable_windows:
-            return "blocked", f"{route.cli} reports no verified usage window"
-        if route.cli == "codex":
-            now = time.time()
+    def held_state(cli):
+        """(kind, why, reset) while dispatch holds provider `cli`, else None (T-860). `kind` is
+        "window", "limited" or OFFLINE. Every check of a held provider asks this one function:
+        the queue scan, each launch and the chooser."""
+        now = time.time()
+        if cli in unavailable_windows:
+            return "window", f"{cli} reports no verified usage window", None
+        if cli == "codex":
             if codex_reset > now:
-                info.update(limited={"cli": "codex", "held": True, "text": "Codex usage limit",
-                                     "resets_at": codex_reset}, resets_at=codex_reset)
-                return "limited", "held by the Codex usage limit"
+                return "limited", "held by the Codex usage limit", codex_reset
             if codex_retry > now or codex_attempts >= 4:
-                info["offline"] = {"cli": "codex", "text": "Codex is waiting to retry", "held": True}
-                return OFFLINE, "held by the Codex API outage"
+                return OFFLINE, "held by the Codex API outage", None
             return None
         if outage is not None:
-            info["offline"] = {"text": outage["text"], "held": True}
-            return OFFLINE, f"held back: dispatch can't reach the API ({outage['text']})"
-        if paused > time.time():
-            info.update(limited={"cli": "claude", "held": True, "text": "Claude usage limit",
-                                 "resets_at": paused}, resets_at=paused)
-            return "limited", "held by the Claude usage limit"
+            return OFFLINE, f"held back: dispatch can't reach the API ({outage['text']})", None
+        if paused > now:
+            return "limited", "held by the Claude usage limit", paused
         return None
 
-    def helper_ready(route, name):
-        if route.cli in unavailable_windows:
+    def held_map():
+        """{provider: why} of each listed provider that dispatch holds now, for runner.choose()."""
+        return {cli: state[1] for cli in _config.PROVIDERS if (state := held_state(cli))}
+
+    def provider_hold(info, route):
+        state = held_state(route.cli)
+        if state is None:
+            return None
+        kind, why, reset = state
+        if kind == "window":
+            return "blocked", why
+        if kind == "limited":
+            info.update(limited={"cli": route.cli, "held": True, "resets_at": reset,
+                                 "text": "Codex usage limit" if route.cli == "codex" else "Claude usage limit"},
+                        resets_at=reset)
+        else:
+            info["offline"] = ({"cli": "codex", "text": "Codex is waiting to retry", "held": True}
+                               if route.cli == "codex" else {"text": outage["text"], "held": True})
+        return kind, why
+
+    def free_now(cli, name):
+        """Whether a call on `cli` may launch now: neither held nor at its cap. A Codex wait is
+        noted under `name`, so the loop polls again soon."""
+        if cli in unavailable_windows:
             return False
-        st = pstate(route.cli)
+        st = pstate(cli)
         if not st["ok"]:
-            cap_waits[route.cli] = st
+            cap_waits[cli] = st
             return False
-        if route.cli == "claude":
-            return outage is None and paused <= time.time()
-        if codex_attempts >= 4:
-            return False
-        if max(codex_retry, codex_reset) > time.time():
+        state = held_state(cli)
+        if state and cli == "codex" and codex_attempts < 4:
             codex_waiting.add(name)
-            return False
-        return True
+        return state is None
+
+    def tier_ready(tier, name):
+        """Whether a fresh call of `tier` has a provider free now (T-860): one free candidate is enough."""
+        return any([free_now(cli, name) for cli in candidates(tier)])
+
+    def tier_state(tier):
+        """pstate() of the candidate of `tier` with the most left under its cap."""
+        return max((pstate(cli) for cli in candidates(tier)), key=lambda st: st["left"])
+
+    def held_hold(info, tier):
+        """For a fresh call of `tier` with no free candidate: provider_hold() of the first held one.
+        None while a candidate is free."""
+        clis = candidates(tier)
+        if any(held_state(cli) is None for cli in clis):
+            return None
+        return provider_hold(info, _runner.provider_route(clis[0], _config.difficulty(tier)))
+
+    def say_skipped(skipped):
+        """One line per run for each listed provider the chooser skips, with its reason."""
+        for cli, why in (skipped or {}).items():
+            if cli not in skip_said:
+                skip_said.add(cli)
+                print(f"  {cli} skipped: {why}", flush=True)
+
+    def drop_pick(tid):
+        """The job of `tid` ended, or never started: its pick no longer counts as running."""
+        with picks_lock:
+            picks.pop(tid, None)
+        picked.pop(tid, None)
+
+    def pending_picks():
+        """{provider: kinds} of the workers picked but not yet reserved, for runner.choose()."""
+        rows = [r for r in _history.read() if r.get("event") == "window_call"]
+        out = {}
+        with picks_lock:
+            for tid, (cli, at) in list(picks.items()):
+                if any(r.get("task") == tid and (r.get("started") or 0) >= at for r in rows):
+                    del picks[tid]  # its reservation counts it from now on
+                else:
+                    out.setdefault(cli, []).append("worker")
+        return out
+
+    def pick_worker(t, tier):
+        """The route of a fresh worker of `t` at `tier`, picked once by the chooser (T-860), or None
+        when no provider can take it. The pick counts as a running call from now on."""
+        if not chooser_on(tier):
+            return _worker.worker_route(tier, agents, t)
+        try:
+            choice = _worker.chosen_route(tier, agents, t, args, held=held_map(), pending=pending_picks())
+        except _runner.NoProvider as err:
+            say_skipped(err.reasons)
+            return None
+        say_skipped(choice.skipped)
+        with picks_lock:
+            picks[t["id"]] = (choice.route.cli, time.time())
+        return choice.route
 
     def claude_limit(reset):
         """Launch nothing on Claude before `reset`, and say so once for each later reset. Main loop only."""
@@ -696,7 +797,8 @@ def run_dispatch(args):
                 return f"this dispatcher's breakdown claim on {eid} is gone; nothing filed"
             return None
         try:
-            info = _breakdown.run_breakdown(e, args, by="dispatch", gate=gate, sync=(lambda: _claims.sync_state()) if claims else None)
+            info = _breakdown.run_breakdown(e, args, by="dispatch", gate=gate, sync=(lambda: _claims.sync_state()) if claims else None,
+                                            held=held_map())
             _breakdown.print_breakdown(info)
         finally:
             if mine:  # filed, blocked or crashed: the claim goes, so a failed run doesn't hold the epic
@@ -773,7 +875,7 @@ def run_dispatch(args):
         learn_asked.update(sent)
         info = {"asked": [], "filed": [], "joined": {}, "skipped": [], "refused": [], "dropped": [],
                 "cost": 0, "ok": False, "warning": None, "record": None}
-        st = pstate(_runner.helper_route("learn").cli)
+        st = tier_state(_config.HELPERS["learn"])
         if not st["ok"]:
             print("  learn    skipped: " + _budget.cap_line(st), flush=True)
             return info
@@ -868,7 +970,7 @@ def run_dispatch(args):
                 print(f"  {'waiting' if step['step'] == 'wait' else 'settled'}  {t['id']}  {step['text']}", flush=True)
             return info
         budget = args.budget
-        st = pstate(_runner.helper_route("diagnose").cli)
+        st = tier_state(_config.HELPERS["diagnose"])
         if not st["ok"]:
             print(f"  diagnose {t['id']}  held: " + _budget.cap_line(st), flush=True)
             with live_lock:
@@ -878,6 +980,7 @@ def run_dispatch(args):
             got = _diagnose.run(t, row, argparse.Namespace(
                 budget=budget, timeout=args.timeout, budget_total=args.budget_total,
                 budget_pct=args.budget_pct, watch=args.watch, standing_role=getattr(args, "standing_role", None),
+                held=held_map(),
             ))
         except Exception as err:  # noqa: BLE001 - run() never raises; a diagnosis never takes dispatch down
             print(f"  warning: diagnose {t['id']} crashed: {err}", file=sys.stderr, flush=True)
@@ -1013,7 +1116,8 @@ def run_dispatch(args):
             # where a usage-limit stop (or an API outage) would park the task, and what the round was fixing
             info.update(step=f"verify {verify[0]}" if verify else f"fix {n}", kind=kind if verify else "review",
                         fixing=failed)
-            held = provider_hold(info, _worker.worker_route(tier, agents))
+            route = carry_route(t, tier)
+            held = provider_hold(info, route)
             if held:  # parks at this round, which restarts once a probe answers (T-552)
                 return held
             try:
@@ -1021,7 +1125,7 @@ def run_dispatch(args):
             except _gitops.GitError:
                 tips = None
             v, w, finfo = _fix_rounds.fix_round(t, tier, base, wt, branch, pubs, args, agents, settings,
-                                    info.get("session"), failed, rnd, verify, n, kind,
+                                    info.get("session"), failed, rnd, verify, n, kind, route=route,
                                     merged=merged[0] if merged else "", premise=premise)
             round_cost = finfo.get("cost", 0)
             info["cost"] = info.get("cost", 0) + round_cost
@@ -1060,12 +1164,15 @@ def run_dispatch(args):
                 if closed:
                     return closed
                 saved = info.get("review_route")
+                who = _review.reviewer_tier(tier)
+                # T-860: with the chooser on, run_review() picks the reviewer when the review starts
+                pick = reviewed and not saved and chooser_on(who)
                 route = (_runner.Route(saved["cli"], saved.get("model")) if saved else
-                         _runner.resolve(_review.reviewer_tier(tier))) if reviewed else None
-                held = provider_hold(info, route) if route else None
+                         None if pick else _runner.resolve(who)) if reviewed else None
+                held = provider_hold(info, route) if route else held_hold(info, who) if pick else None
                 if held:  # no reviewer during an API outage: the gate runs again from the top later (T-552)
                     info.update(step="review", kind=None, fixing=None, vfixes=vfixes, vetoes=list(vetoes),
-                                review_route=_runner.route_fields(route))
+                                review_route=_runner.route_fields(route) if route else None)
                     return held
                 try:
                     ev = _worker.copy_evidence(t, wt, info.get("evidence") or [], rnd) if info.get("evidence") else None
@@ -1074,7 +1181,8 @@ def run_dispatch(args):
                                                   found=info.get("found") or [],
                                                   decided=info.get("decided") or [],
                                                   waived=info.get("prove_waived"),
-                                                  others=info.get("other_side") or "", review_route=route)
+                                                  others=info.get("other_side") or "", review_route=route,
+                                                  review_held=held_map)
                 except _gitops.GitError as err:
                     failed, rcost, fixable = str(err), 0, False
             info["cost"] = info.get("cost", 0) + rcost
@@ -1193,11 +1301,11 @@ def run_dispatch(args):
         if others:  # the review after this round gets the same list
             info["other_side"] = "\n".join(x for x in (info.get("other_side"), others) if x)
         info.update(step=f"conflict {n}", kind="conflict", fixing=body)
-        held = provider_hold(info, _worker.worker_route(tier, agents))
+        route = carry_route(t, tier)
+        held = provider_hold(info, route)
         if held:  # parks at this round, which restarts once a probe answers; its merge gets the checks (T-552)
             info["conflict"] = _conflicts.conflict_context(found, n, body, info["conflicts"])
             return held
-        route = _worker.worker_route(tier, agents, t)
         resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=route)
         tt = dict(t, tier=tier)
         if resume:
@@ -1375,12 +1483,12 @@ def run_dispatch(args):
                     info["retry_held"] = True
                     return "blocked", why + stop
                 return "blocked", _fix_rounds.until_done_note(halts, stop)
-            held = provider_hold(info, _worker.worker_route(tier, agents))
+            route = carry_route(t, tier)
+            held = provider_hold(info, route)
             if held:  # the step it stopped in restarts once a probe answers, with no round used (T-552)
                 return held
             info["rnd"] = rnd = info.get("rnd", 1) + 1
             session = info.get("session")
-            route = _worker.worker_route(tier, agents, t)
             resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=route)
             fmt = dict(id=t["id"], n=n, rounds=rounds, why=why, branch=branch, wt=wt)
             tt = dict(t, tier=tier)
@@ -1450,7 +1558,7 @@ def run_dispatch(args):
         what = _usage_limit.limit_step_text(step)
         text = lim.get("text") or ("an API outage" if off else "the usage limit")
         conflict = _questions.limited_conflict(lim)
-        route = _worker.worker_route(tier, agents, t)
+        route = carry_route(t, tier)
         resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=route)
         tt = dict(t, tier=tier, escalated=True) if up else t
         if resume:
@@ -1613,7 +1721,7 @@ def run_dispatch(args):
                 first, why1 = t["tier"], lim.get("escalated") or (
                     "(before an API outage stopped it)" if lim.get("event") == OFFLINE else "(before the usage limit stopped it)")
         elif answered:  # a human answered its question: resume that session, or a fresh worker
-            route = _worker.worker_route(t["tier"], agents, t)
+            route = carry_route(t, t["tier"])
             resume, fresh_because = _fix_rounds.resume_choice(
                 None if answered == _questions.NO_SESSION else answered, wt, task=t,
                 route=route)
@@ -1633,8 +1741,9 @@ def run_dispatch(args):
             info["resumed"] = resume and not info["fresh_because"]
             if info["fresh_because"]:
                 _history.record("fresh_session", t, after="answer", reason=info["fresh_because"])
-        else:
-            verdict, why, info = _worker.run_worker(t, base, wt, branch, pubs, args, agents, settings)
+        else:  # a fresh worker, on the route the queue picked for it (T-860)
+            verdict, why, info = _worker.run_worker(t, base, wt, branch, pubs, args, agents, settings,
+                                                    route=picked.pop(t["id"], None))
         if not skip_gate and not regate:
             with live_lock:
                 live[t["id"]] = info.get("cost", 0)
@@ -1645,18 +1754,23 @@ def run_dispatch(args):
             # the worker itself reported blocked: retry once a tier up on the same branch
             up = _config.WORKER_TIERS[_config.WORKER_TIERS.index(t["tier"]) + 1]
             print(f"  escalate {t['id']}  {t['tier']}→{up}: {why}")
-            _history.record("escalated", t, **{"from": t["tier"], "to": up, **_runner.route_fields(_worker.worker_route(up, agents)),
+            # T-860: the higher tier picks its own provider; with none free it parks like a held one
+            info2 = dict(info, step="worker", session=None)
+            route2 = pick_worker(t, up)
+            held = (provider_hold(info2, route2) if route2 else
+                    held_hold(info2, up) or ("blocked", f"no listed provider can take the {up} worker"))
+            _history.record("escalated", t, **{"from": t["tier"], "to": up,
+                                               **_runner.route_fields(route2 or _worker.worker_route(up, agents)),
                                                "reason": why})
             first, why1 = t["tier"], why
-            info2 = dict(info, step="worker", session=None)
-            held = provider_hold(info2, _worker.worker_route(up, agents))
             if held:
                 v2, why = held
                 info2["cost"] = 0
                 for key in ("found", "policy", "decided"):
                     info2.pop(key, None)
             else:
-                v2, why, info2 = _worker.run_worker(dict(t, tier=up, escalated=True), base, wt, branch, pubs, args, agents, settings)
+                v2, why, info2 = _worker.run_worker(dict(t, tier=up, escalated=True), base, wt, branch, pubs, args, agents,
+                                                    settings, route=route2)
             info2["cost"] = info.get("cost", 0) + info2.get("cost", 0)
             info2["found"] = (info.get("found") or []) + (info2.get("found") or [])
             info2["policy"] = (info.get("policy") or []) + (info2.get("policy") or [])
@@ -1838,7 +1952,7 @@ def run_dispatch(args):
                     print(f"  proposed {hid}  (human, {t['id']} now depends on it)  {title}")
             break
         line.leave(t["id"])
-        if epic_conflict and provider_hold({}, _runner.resolve("hard")):
+        if epic_conflict and held_hold({}, "hard"):
             print(f"  paused   {epic_conflict['id']} is complete: its merge waits for the resolver's provider",
                   flush=True)
             epic_conflict = None
@@ -1984,23 +2098,60 @@ def run_dispatch(args):
             print(f"  would run  finish   {e['id']}  every task closed: merge {_gitops.epic_branch(e)} into "
                   f"{_config.MAIN} ahead of queued tasks (the resolver, or the gates on its merge with a "
                   f"moved trunk, first if it can't land as cut)  {e['title']}")
-        def routes(tier, reviewed):
+        dry_pending = {}  # T-860: each task's worker pick counts as running for the next, as at launch
+
+        def helper_model(name, agent):
+            """The model a dry run names for helper agent `name`: its Claude definition's, or the route's."""
+            route = _runner.helper_route(name)
+            return agent()["model"] if route.cli == "claude" else route.model
+
+        def dry_route(t, tier, call, count=False):
+            """"<cli> <model>" of the route a launch at `tier` would take. With the chooser on, the
+            pick reads each provider's last recorded reading and makes no model call (T-860)."""
             # T-875: name the exact model, as a launch does; pinned() keeps the family when the lookup fails
-            worker = _runner.pinned(_runner.resolve(tier, model=agents[f"task-{tier}"]["model"]))
-            text = f", worker {worker.cli} {worker.model}"
+            row = pending_row(t) if count else None
+            if count and (t.get("answered") or row) and (row or {}).get("step") != "review":
+                route = task_route(t, row)  # it carries on its last run's route
+                return f"{route.cli} {route.model}"
+            if not chooser_on(tier):
+                route = _runner.pinned(_worker.worker_route(tier, agents) if call == "worker" else _runner.resolve(tier))
+                return f"{route.cli} {route.model}"
+            worker = call == "worker"
+            try:
+                choice = _runner.choose(tier, call, budget=_budget.call_budget(args), recorded=True,
+                                        effort=_worker.worker_level(t, tier) if worker else None,
+                                        permission=args.permission_mode if worker else None,
+                                        pending=dry_pending if worker else None,
+                                        fallback=agents[f"task-{tier}"]["model"] if worker else None)
+            except _runner.NoProvider as err:
+                return "none free (" + "; ".join(f"{cli}: {why}" for cli, why in err.reasons.items()) + ")"
+            if count:
+                dry_pending.setdefault(choice.route.cli, []).append("worker")
+            route = _runner.pinned(choice.route)
+            return f"{route.cli} {route.model}"
+
+        def routes(t, tier, reviewed, count=False):
+            text = f", worker {dry_route(t, tier, 'worker', count)}"
             if reviewed:
-                review = _runner.pinned(_runner.resolve(_review.reviewer_tier(tier)))
-                text += f", reviewer {review.cli} {review.model}"
+                text += f", reviewer {dry_route(t, _review.reviewer_tier(tier), 'text')}"
             return text
 
+        if plan and len(_config.PROVIDERS) > 1:
+            rooms, now = [], time.time()
+            for cli in _config.PROVIDERS:
+                st = _budget.room(cli, _budget.call_budget(args), now=now, recorded=True)
+                rooms.append(f"{cli}: {st['problem']}" if "problem" in st else
+                             f"{cli} {st['room']:.0f} points of room, from a reading "
+                             f"{max(0, now - st['read_at']) / 60:.0f} min old")
+            print("  room       " + "; ".join(rooms) + " (the last recorded readings: a launch reads again)")
         for t in plan:
             e = epics.get(t.get("epic"))
             tier = t["tier"]
             reviewed = tier in _config.REVIEW
-            choices = routes(tier, reviewed)
+            choices = routes(t, tier, reviewed, count=True)
             if args.escalate and tier in _config.WORKER_TIERS[:-1]:
                 up = _config.WORKER_TIERS[_config.WORKER_TIERS.index(tier) + 1]
-                choices += f", if blocked at {tier}" + routes(up, reviewed or up in _config.REVIEW)
+                choices += f", if blocked at {tier}" + routes(t, up, reviewed or up in _config.REVIEW)
             print(f"  would run  {t['id']}  {t['tier']:<6}  on {_gitops.epic_branch(e) if e else _config.MAIN}"
                   + also(t) + (f", reviewed by {_review.reviewer_tier(t['tier'])} ({rounds})"
                                if t["tier"] in _config.REVIEW else "")
@@ -2027,7 +2178,7 @@ def run_dispatch(args):
                   + (f", carries on {_usage_limit.limit_step_text(offs[t['id']]['step'])} (an API outage stopped "
                      "it; a probe first)" if offs.get(t["id"]) else "") + choices + f"  {t['title']}")
         bplan = to_break(tasks)
-        bmodel = _breakdown.breakdown_agent()["model"] if bplan else ""
+        bmodel = helper_model("breakdown", _breakdown.breakdown_agent) if bplan else ""
         for e in bplan:
             print(f"  would run  breakdown {e['id']}  {bmodel}, read-only in the main checkout, "
                   f"one call  {e['title']}")
@@ -2040,7 +2191,7 @@ def run_dispatch(args):
             if drow.get("_stage"):
                 print(f"  would run  the base-red {drow['_stage']} step of {d['id']}, no agent")
                 continue
-            print(f"  would run  diagnose {d['id']}  {_diagnose.agent()['model']}, read-only, the block of "
+            print(f"  would run  diagnose {d['id']}  {helper_model('diagnose', _diagnose.agent)}, read-only, the block of "
                   f"{drow.get('at')}, in a --jobs slot")
         pstale = {s: got for s, got in _prep.due().items() if got} if _config.PREP else {}
         if pstale:
@@ -2190,25 +2341,26 @@ def run_dispatch(args):
                 _runner.kill_workers()
             stop_evt.set()
         known = _tasks.load(_config.ITEMS)
-        selected = [(t, task_route(t, pending_row(t))) for t in eligible(known)]
-        helpers = {_runner.helper_route(step).cli for step, *_ in prep_keys()} if _config.PREP else set()
+        # T-860: each launch may run on any of its candidates, so each one's window is checked
+        selected = [(t, launch_clis(t)) for t in eligible(known)]
+        helpers = {cli for step, *_ in prep_keys() for cli in candidates(_config.HELPERS[step])} if _config.PREP else set()
         if to_break(known):
-            helpers.add(_runner.helper_route("breakdown").cli)
+            helpers.update(candidates(_config.HELPERS["breakdown"]))
         if any(not row.get("_stage") for _, row in diagnose_due(known)):
-            helpers.add(_runner.helper_route("diagnose").cli)
+            helpers.update(candidates(_config.HELPERS["diagnose"]))
         if finish_due(known):  # the conflict resolver: not a helper, it stays on the hard tier
-            helpers.add(_runner.resolve("hard").cli)
+            helpers.update(candidates("hard"))
         if learn_due():
-            helpers.add(_runner.helper_route("learn").cli)
-        known_claude = any(route.cli == "claude" or
-                           (t["tier"] in _config.REVIEW and _runner.resolve(_review.reviewer_tier(t["tier"])).cli == "claude")
-                           for t, route in selected)
+            helpers.update(candidates(_config.HELPERS["learn"]))
+        known_claude = any("claude" in clis or
+                           (t["tier"] in _config.REVIEW and "claude" in candidates(_review.reviewer_tier(t["tier"])))
+                           for t, clis in selected)
         codex_only = bool(selected) and not known_claude and "claude" not in helpers and all(
-            not args.escalate or _runner.resolve(_review.reviewer_tier(t["tier"])).cli == "codex"
+            not args.escalate or "claude" not in candidates(_review.reviewer_tier(t["tier"]))
             for t, _ in selected)
         probing = (not codex_only and (not helpers or known_claude or "claude" in helpers)
                    and _runner.available() and _limits.enabled())
-        selected_providers = helpers | {route.cli for _, route in selected}
+        selected_providers = helpers | {cli for _, clis in selected for cli in clis}
         if known_claude:
             selected_providers.add("claude")
         for provider in sorted(selected_providers):
@@ -2350,22 +2502,9 @@ def run_dispatch(args):
                             queue = []
                             if not (held_by_cap or unsynced or battery_wait):
                                 for candidate in eligible(state, limit_free):
-                                    route = task_route(candidate, pending_row(candidate))
-                                    if route.cli in unavailable_windows:
-                                        continue
-                                    route_state = pstate(route.cli)
-                                    if not route_state["ok"]:
-                                        cap_waits[route.cli] = route_state
-                                        continue
-                                    if route.cli == "claude" and (limit_wait or offline_wait):
-                                        continue
-                                    if route.cli == "codex":
-                                        if codex_attempts >= 4:
-                                            continue
-                                        if max(codex_retry, codex_reset) > time.time():
-                                            codex_waiting.add(candidate["id"])
-                                            continue
-                                    queue.append(candidate)
+                                    # T-860: a held provider skips the task only when no other candidate is free
+                                    if any([free_now(cli, candidate["id"]) for cli in launch_clis(candidate)]):
+                                        queue.append(candidate)
                             if first_ready is None and not unsynced and not battery_wait and (queue or not (limit_wait or offline_wait)):
                                 first_ready = {t["id"] for t in queue}
                             # a complete epic merges ahead of more task launches: a clean finish lands
@@ -2388,7 +2527,7 @@ def run_dispatch(args):
                                                 fattempt[eid] = finish_sig(e)
                                                 print(f"  {eid} is complete but not merged: {err}")
                                                 continue
-                                            if not helper_ready(_runner.resolve("hard"), eid):
+                                            if not tier_ready("hard", eid):
                                                 continue
                                             sig = finish_sig(e)
                                             fattempt[eid] = sig
@@ -2419,6 +2558,11 @@ def run_dispatch(args):
                                     continue
                                 # running tasks it shares paths with: no shared component (hold_by =
                                 # "component") or fewer than `overlap` of them
+                                # T-860: a fresh worker's provider is picked once, here, as it leaves the queue
+                                fresh = not (t.get("answered") or _tasks.limited(t) or carried_row(t))
+                                route = pick_worker(t, t["tier"]) if fresh else carry_route(t, t["tier"])
+                                if route is None:  # no provider can take it now: it stays ready
+                                    continue
                                 beside = [o["id"] for o, _ in sharing]
                                 tried.add(t["id"])
                                 ended.pop(t["id"], None)  # T-325: its last verdict is used up
@@ -2434,6 +2578,7 @@ def run_dispatch(args):
                                     if lost:
                                         skipped[t["id"]] = lost
                                         print(f"  claimed  {t['id']}  {lost}", flush=True)
+                                        drop_pick(t["id"])
                                         continue
                                     t = _tasks.load(_config.ITEMS)[t["id"]]  # as the sync merged it
                                     # the claim's merge may have brought in an edit to the brief
@@ -2448,6 +2593,7 @@ def run_dispatch(args):
                                         skipped[t["id"]] = why
                                         print(f"  skipped  {t['id']}  {why.split(':')[0]}", flush=True)
                                         _claims.unclaim(t["id"], answered, push=True, limited=mark, held=off_held)
+                                        drop_pick(t["id"])
                                         continue
                                 try:
                                     base, wt, branch, pubs = _worker.prepare(t, epics)
@@ -2455,10 +2601,12 @@ def run_dispatch(args):
                                     skipped[t["id"]] = f"couldn't make a worktree: {err}"
                                     if claims:
                                         _claims.unclaim(t["id"], answered, push=True, limited=mark, held=off_held)
+                                    drop_pick(t["id"])
                                     continue
                                 if not claims:
                                     _worker.put_status(t["id"], "doing", drop=("answered", _usage_limit.LIMITED))
-                                route = _worker.worker_route(t["tier"], agents, t)
+                                if fresh:
+                                    picked[t["id"]] = route
                                 fields = dict(pid=os.getpid(), **_weakening.approval_record(t),
                                               **({"answered": True} if answered else {}),
                                               **({"after": "limit", "step": lim[1]} if lim else
@@ -2502,7 +2650,7 @@ def run_dispatch(args):
                             bq = [] if held_by_cap or unsynced or battery_wait \
                                 or len(running) >= args.jobs else \
                                 to_break(_tasks.load(_config.ITEMS))
-                            if bq and not helper_ready(_runner.helper_route("breakdown"), "breakdown"):
+                            if bq and not tier_ready(_config.HELPERS["breakdown"], "breakdown"):
                                 bq = []
                             while bq and len(running) < args.jobs:
                                 e = bq.pop(0)
@@ -2520,13 +2668,13 @@ def run_dispatch(args):
                             if (args.watch and not held_by_cap and not unsynced and not battery_wait
                                     and len(running) < args.jobs
                                     and "learn" not in running.values() and learn_due()
-                                    and helper_ready(_runner.helper_route("learn"), "learn")):
+                                    and tier_ready(_config.HELPERS["learn"], "learn")):
                                 running[pool.submit(slot, learn_job)] = "learn"
                             # T-337: each undiagnosed block (this run's or an earlier one's), a diagnosis in a slot
                             dq = [] if held_by_cap or unsynced or battery_wait \
                                 or len(running) >= args.jobs \
                                 else diagnose_due(_tasks.load(_config.ITEMS))
-                            if dq and not helper_ready(_runner.helper_route("diagnose"), "diagnose"):
+                            if dq and not tier_ready(_config.HELPERS["diagnose"], "diagnose"):
                                 dq = [(t, row) for t, row in dq if row.get("_stage")]
                             while dq and len(running) < args.jobs:
                                 d, drow = dq.pop(0)
@@ -2546,7 +2694,7 @@ def run_dispatch(args):
                             # stale prep work (fill, grade, tag, quiz, restate, mock, arch, diagram): one prep job in a slot, every scan
                             if (not held_by_cap and not unsynced and not battery_wait
                                     and len(running) < args.jobs and "prep" not in running.values() and prep_due()
-                                    and any(helper_ready(_runner.helper_route(step), "prep") for step, *_ in prep_keys() - prep_asked)):
+                                    and any(tier_ready(_config.HELPERS[step], "prep") for step, *_ in prep_keys() - prep_asked)):
                                 running[pool.submit(slot, prep_job)] = "prep"
                             if cap_waits and not running:
                                 held_by_cap = True
@@ -2650,6 +2798,7 @@ def run_dispatch(args):
                             with _gitops.state_lock("dispatch"):
                                 worker_locks.pop(tid).close()
                                 active.pop(tid, None)
+                            drop_pick(tid)
                         with live_lock:  # the cost moves from live to results in one step
                             results.append(res)
                             live.pop(tid, None)
@@ -2694,7 +2843,7 @@ def run_dispatch(args):
         # the pool is done, so no call runs beside the last learn job's or the journal's: each may
         # have all that's left (T-509)
         if (not stopped and not reloading and not battery_wait and learn_due()
-                and helper_ready(_runner.helper_route("learn"), "learn")):
+                and tier_ready(_config.HELPERS["learn"], "learn")):
             # the run's incidents, as proposed harden tasks (learn = true); a slot of its own, held awake
             awake.want(True)
             try:

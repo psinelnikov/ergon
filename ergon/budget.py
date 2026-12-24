@@ -266,9 +266,9 @@ def _windows_ok(windows, now):
         for w in windows.values())
 
 
-def reading(provider, rows, now, timeout=None):
-    """The newest recorded windows of `provider`, when younger than READING_SECONDS and no window
-    has reset since. Else a new reading, recorded as a window_read row. None when it reports none."""
+def recorded_reading(provider, rows, now):
+    """(time, windows) of the newest recorded reading of `provider` with no window reset since,
+    or (None, None). It reads nothing new, so `dispatch --dry-run` makes no call (T-860)."""
     newest, windows = None, None
     for r in rows:
         if r.get("provider") != provider:
@@ -282,6 +282,13 @@ def reading(provider, rows, now, timeout=None):
         for at, seen in pairs:
             if _number(at) and (newest is None or at > newest) and _windows_ok(seen, now):
                 newest, windows = at, seen
+    return newest, windows
+
+
+def reading(provider, rows, now, timeout=None):
+    """The newest recorded windows of `provider`, when younger than READING_SECONDS and no window
+    has reset since. Else a new reading, recorded as a window_read row. None when it reports none."""
+    newest, windows = recorded_reading(provider, rows, now)
     if newest is not None and now - newest < READING_SECONDS:
         return windows
     windows = _runner.usage_windows(provider, timeout=timeout)
@@ -334,26 +341,31 @@ def view(provider, rows, now):
     return kept, running, means
 
 
-def room(provider, budget=None, rows=None, now=None, timeout=None):
+def room(provider, budget=None, rows=None, now=None, timeout=None, *, pending=(), recorded=False):
     """{"room", "busy", "running"} of `provider` for runner.choose(), or {"problem": why} when it
     cannot take a call. The room is the fewest points left across its windows, under the cap, less
-    the mean points of each running call's group."""
+    the mean points of each running call's group. `pending` lists the kinds of calls that a
+    scheduler picked for `provider` and has not reserved yet: they count as running (T-860).
+    With `recorded`, the room uses the last recorded reading of any age and adds its "read_at"."""
     now = time.time() if now is None else now
     rows = _history.read() if rows is None else rows
     kept, running, means = view(provider, rows, now)
+    running += list(pending)
     st = cap_state(provider, with_dispatch(budget), kept, now)
     if not st["ok"]:
         return {"problem": cap_line(st)}
-    windows = reading(provider, rows, now, timeout)
+    read_at, windows = recorded_reading(provider, rows, now) if recorded else (None, reading(provider, rows, now, timeout))
     if not windows:
-        return {"problem": f"{provider} reports no verified usage window"}
+        return {"problem": f"{provider} has no recorded usage window" if recorded
+                else f"{provider} reports no verified usage window"}
     left = {}
     for name, w in windows.items():
         if w["used"] > 99:
             return {"problem": f"{provider} has less than one point left in its {name} window"}
         left[name] = min(100 - w["used"], st["windows"][name]["left"])
         left[name] -= sum(means[group(kind)][name] for kind in running)
-    return {"room": min(left.values()), "busy": not st["off"] and bool(running), "running": len(running)}
+    state = {"room": min(left.values()), "busy": not st["off"] and bool(running), "running": len(running)}
+    return dict(state, read_at=read_at) if recorded else state
 
 
 def with_dispatch(budget):
