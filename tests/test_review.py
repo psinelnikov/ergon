@@ -11,11 +11,12 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import DispatchProject, ERGON, Project, check_incident, events, has_repro_sandbox, history, next_second, sh, stamp  # noqa: E402
+from test_ergon import DispatchProject, ERGON, Project, check_incident, events, git_init, has_repro_sandbox, history, next_second, sh, stamp  # noqa: E402
 
 
 class TestReview(DispatchProject):
@@ -1724,3 +1725,340 @@ class TestVerifyHuman(Project):
                          ("fail", "the brief changed after its approval was shown; nothing was verified"))
         self.assertEqual(self.calls, [])
         self.assertEqual([(r["kind"], r["verdict"]) for r in self.rows()], [("human-command", "fail")] * 2)
+
+
+def codex_reply(text):
+    """What `codex exec --json` prints for a turn that ends with `text`."""
+    return "".join(json.dumps(e) + "\n" for e in (
+        {"type": "thread.started", "thread_id": "12345678-1234-1234-1234-123456789abc"},
+        {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": text}},
+        {"type": "turn.completed"})), ""
+
+
+def codex_failure(message):
+    """What `codex exec --json` prints for a turn that fails with `message`."""
+    return "".join(json.dumps(e) + "\n" for e in (
+        {"type": "thread.started", "thread_id": "12345678-1234-1234-1234-123456789abc"},
+        {"type": "turn.failed", "error": {"message": message}})), ""
+
+
+class TestReadOnlyReview(DispatchProject):
+    """T-879: both reviewers run read-only in the task's worktree, with one prompt and one agent file.
+    Claude runs with dontAsk, the read-only command list and the read-only guard and sandbox. Codex
+    runs in the read-only reader. The reviewer's process is faked at runner.run_proc, and Codex's
+    prepare writes the real read-only profile, so both real command lines are built."""
+
+    def setUp(self):
+        super().setUp()
+        self.ergon("new", "task", "Touch public", "--tier", "haiku", "--touches", "acme/public")
+        stamp(self.task_file("T-001"))
+        from ergon import codex, codex_worker, config, diagnose, review, runner, tasks, worker
+        config.configure(self.root)
+        self.codex, self.codex_worker, self.config, self.diagnose = codex, codex_worker, config, diagnose
+        self.review, self.runner, self.worker = review, runner, worker
+        self.t = tasks.load(config.ITEMS)["T-001"]
+        self.base, self.wt, self.branch, self.pubs = worker.prepare(self.t, {})
+        self.commit(self.wt, "T-001.txt", "work\n")
+        self.commit(self.pubs[0][1], "T-001.txt", "public work\n")
+        self.calls, self.out, self.prepared = [], [], []
+        self.enterContext(patch.object(runner, "run_proc", side_effect=self.run_proc))
+        self.enterContext(patch.object(runner, "usage_windows", return_value=VERIFY_WINDOWS))
+        self.enterContext(patch.object(codex_worker, "prepare", side_effect=self.prepare))
+
+    def commit(self, tree, name, data):
+        path = Path(tree) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data) if isinstance(data, bytes) else path.write_text(data)
+        sh("git", "add", name, cwd=tree, env=self.env)
+        sh("git", "commit", "-qm", f"Add {name} (T-001)", cwd=tree, env=self.env)
+
+    def run_proc(self, cmd, cwd, timeout, *, isolated_env=None, watch=None):
+        """The reviewer's process: records the call and answers with the next reply in self.out."""
+        self.calls.append({"cmd": cmd, "cwd": Path(cwd)})
+        out = self.out.pop(0)
+        return out() if callable(out) else out
+
+    def prepare(self, home, cwd, sandbox, git_dirs, *, read_only=False):
+        """Codex's launch check, faked after the real profile is built: the test reads that profile."""
+        settings, hooks = self.codex_worker.policy(home, cwd, sandbox, git_dirs, read_only=read_only)
+        self.prepared.append({"cwd": Path(cwd), "git_dirs": git_dirs, "read_only": read_only,
+                              "profile": self.codex_worker.tomllib.loads(settings), "hooks": hooks})
+        return "codex", {"CODEX_HOME": str(home)}
+
+    def route(self, cli, model="fixture"):
+        return self.runner.Route(cli, model if cli == "codex" else "sonnet")
+
+    def review_on(self, cli, reply, *, model="fixture", evidence=None):
+        """Review T-001's branch on `cli`: (run_review's result, the launch command)."""
+        text = reply if isinstance(reply, str) else None
+        self.out.append((self.claude(text) if cli == "claude" else codex_reply(text)) if text is not None else reply)
+        result = self.review.run_review(self.t, "easy", self.base, self.wt, self.branch, self.pubs,
+                                        SimpleNamespace(timeout=1, permission_mode="auto"), self.review.review_agent(),
+                                        self.worker.worker_settings(), evidence=evidence,
+                                        route=self.route(cli, model))
+        return result, self.calls[-1]["cmd"] if self.calls else None
+
+    def claude(self, text):
+        return json.dumps({"result": text, "total_cost_usd": 0.05, "session_id": "s"}), ""
+
+    def guard(self, argv, command):
+        """What Claude Code does with a Bash call under the reviewer's --settings: (decision, reason),
+        read as Claude Code reads a PreToolUse hook (exit 2 denies; exit 0 reads its JSON)."""
+        [matcher] = json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"]
+        self.assertEqual(matcher["matcher"], "*")
+        event = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(self.wt)}
+        r = subprocess.run(matcher["hooks"][0]["command"], shell=True, capture_output=True, text=True,
+                           input=json.dumps(event), env=self.env, cwd=self.wt)
+        if r.returncode == 2:
+            return "deny", r.stderr
+        out = json.loads(r.stdout)["hookSpecificOutput"] if r.returncode == 0 and r.stdout.strip() else {}
+        return out.get("permissionDecision", "allow"), out.get("permissionDecisionReason", "")
+
+    def test_codex_review_runs_the_read_only_reader_in_the_worktree(self):
+        (failed, _, who, fixable), cmd = self.review_on("codex", "Read the diff.\nREVIEW: pass")
+        self.assertEqual((failed, who, fixable), (None, "medium", False))
+        [call] = self.calls
+        self.assertEqual(call["cwd"], self.wt.resolve())
+        self.assertEqual((cmd[1], cmd[cmd.index("-C") + 1], cmd[cmd.index("--model") + 1]),
+                         ("exec", str(self.wt.resolve()), "fixture"))
+        self.assertIn("--ephemeral", cmd)  # the reader's own flags, not a worker's session
+        [prepared] = self.prepared
+        self.assertEqual((prepared["cwd"], prepared["read_only"]), (self.wt.resolve(), True))
+        # the profile: no write anywhere, no network, and the read-only guard on every tool call
+        profile = prepared["profile"]["permissions"][self.codex_worker.PROFILE]
+        self.assertNotIn("extends", profile)
+        self.assertNotIn("write", profile["filesystem"].values())
+        self.assertEqual(profile["filesystem"][str(self.wt.resolve())], "read")
+        self.assertFalse(profile["network"]["enabled"])
+        hook = prepared["hooks"]["hooks"]["PreToolUse"][0]
+        self.assertEqual(hook["matcher"], ".*")
+        self.assertTrue(hook["hooks"][0]["command"].endswith(" --read-only"))
+        [row] = [r for r in history(self.root) if r["event"] == "review"]
+        self.assertEqual((row["verdict"], row["cli"], row["model"]), ("pass", "codex", "fixture"))
+
+    def test_claude_review_launches_with_the_read_only_guard_and_command_list(self):
+        (failed, cost, _, _), argv = self.review_on("claude", "REVIEW: pass")
+        self.assertEqual((failed, cost), (None, 0.05))
+        self.assertEqual(self.calls[0]["cwd"], self.wt)
+        self.assertEqual(argv[:2], ["claude", "-p"])
+        self.assertEqual(argv[argv.index("--agent") + 1], "task-review")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")  # not the worker's mode
+        pub = self.pubs[0][1]
+        self.assertEqual(argv[argv.index("--allowedTools") + 1].split(","),
+                         self.diagnose.ALLOW + [f"Bash(git -C {pub} diff:*)"])
+        self.assertEqual(argv[argv.index("--disallowedTools") + 1].split(","), self.diagnose.DENY)
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(settings, json.loads(self.worker.worker_settings(read_only=True)))
+        self.assertIn("hook guard --worker --read-only", settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertEqual(settings["sandbox"]["filesystem"]["allowWrite"], [])
+        self.assertEqual(settings["sandbox"]["network"], {"allowedDomains": [], "allowLocalBinding": False})
+
+    def test_guard_refuses_a_shell_write_and_a_test_command(self):
+        _, argv = self.review_on("claude", "REVIEW: pass")
+        for command in ("touch T-001.txt", "echo oops > T-001.txt", "python3 tests/run_parallel.py",
+                        "python3 -m pytest", "! grep -q work T-001.txt", "grep -q work T-001.txt || exit 1"):
+            with self.subTest(command):
+                decision, reason = self.guard(argv, command)
+                self.assertEqual(decision, "deny", reason)
+                self.assertIn("this agent is read-only", reason)
+        # what the prompt and the agent file tell it to run still passes
+        pub = self.pubs[0][1]
+        for command in (f"git -C {pub} diff main...{self.branch}", "git log -1 --format=%B | grep -i work",
+                        "grep -n work T-001.txt"):
+            with self.subTest(command):
+                self.assertEqual(self.guard(argv, command), ("allow", ""))
+        # and dontAsk refuses a test command the allow list doesn't name, before the guard sees it
+        allowed = argv[argv.index("--allowedTools") + 1].split(",")
+        self.assertFalse([a for a in allowed if a in ("Bash", "Edit", "Write") or "python" in a or "pytest" in a])
+
+    def test_both_reviewers_get_the_same_prompt_and_agent_file(self):
+        self.review_on("claude", "REVIEW: pass")
+        self.review_on("codex", "REVIEW: pass")
+        argv, cmd = self.calls[0]["cmd"], self.calls[1]["cmd"]
+        prompt = argv[-1]
+        agent = json.loads(argv[argv.index("--agents") + 1])["task-review"]
+        self.assertEqual(agent["prompt"], self.review.review_agent()["prompt"])
+        self.assertEqual(cmd[-1], agent["prompt"] + "\n\n" + prompt)
+        for text in ("You are reviewing T-001", "+work", "+public work", "you run no tests",
+                     "no network and only committed files", "REVIEW: incomplete"):
+            self.assertIn(text, " ".join(prompt.split()))
+        self.assertIn("Try the command before you give it.", agent["prompt"])
+
+    def test_a_binary_change_and_a_long_diff_start_the_review(self):
+        self.commit(self.wt, "asset.bin", b"\x00\x01\x02binary\x00")
+        for cli in ("claude", "codex"):
+            with self.subTest(cli):
+                (failed, *_), cmd = self.review_on(cli, "REVIEW: pass")
+                self.assertIsNone(failed)
+                self.assertIn("Binary files /dev/null and b/asset.bin differ", cmd[-1])
+        self.commit(self.wt, "long.txt", "x" * 120 + "\n" * 1 + ("y" * 99 + "\n") * 1100)
+        for cli in ("claude", "codex"):
+            with self.subTest(cli):
+                (failed, *_), cmd = self.review_on(cli, "REVIEW: pass")
+                self.assertIsNone(failed)
+                self.assertIn("too long to inline at", cmd[-1])
+                self.assertIn("long.txt", cmd[-1])  # its --stat
+        sh("git", "reset", "-q", "--hard", "HEAD~1", cwd=self.wt, env=self.env)
+        self.commit(self.wt, "latin1.txt", "caf\xe9\n".encode("latin-1"))  # text to git, but not UTF-8
+        for cli in ("claude", "codex"):
+            with self.subTest(cli):
+                (failed, *_), cmd = self.review_on(cli, "REVIEW: pass")
+                self.assertIsNone(failed)
+                self.assertIn("not inlined, as it isn't UTF-8 text", cmd[-1])
+                self.assertIn("latin1.txt", cmd[-1])  # its --stat
+        self.assertEqual(len(self.calls), 6)
+
+    def test_the_prompt_names_each_evidence_file_by_path(self):
+        d = self.worker.evidence_dir("T-001")
+        d.mkdir(parents=True)
+        (d / "test.log").write_text("OK\n")
+        (d / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
+        kept = [{"name": "test.log", "bytes": 3, "caption": "Test output"}, {"name": "shot.png", "bytes": 10, "caption": ""}]
+        for cli in ("claude", "codex"):
+            with self.subTest(cli):
+                (failed, *_), cmd = self.review_on(cli, "REVIEW: pass", evidence=(kept, ["huge.mp4: over 5 MB"]))
+                self.assertIsNone(failed)
+                self.assertIn(f"- {d / 'test.log'}: Test output\n", cmd[-1])
+                self.assertIn(f"- {d / 'shot.png'}: (no caption)\n", cmd[-1])
+                self.assertIn("- refused, not copied: huge.mp4: over 5 MB\n", cmd[-1])
+                self.assertNotIn("OK\n", cmd[-1].split("evidence that the work runs")[1].split("The task file:")[0])
+
+    def test_both_reviewers_read_a_companion_repo_outside_the_project(self):
+        lib = Path(self.tmp.name).resolve() / "lib"  # beside the project, not in it
+        git_init(lib)
+        pub = self.wt / "lib"
+        sh("git", "worktree", "add", "-q", "-b", self.branch, str(pub), "main", cwd=lib, env=self.env)
+        self.commit(pub, "T-001.txt", "lib work\n")
+        self.pubs = [({"name": "lib", "path": lib, "rel": "lib", "trunk": "main"}, pub)]
+        diff = f"git -C {pub} diff main...{self.branch}"
+        # Codex: the profile reads the companion's Git directory, and its worktree is in the task's
+        (failed, *_), cmd = self.review_on("codex", "REVIEW: pass")
+        self.assertIsNone(failed)
+        self.assertIn(f"`{diff}`", cmd[-1])
+        [prepared] = self.prepared
+        self.assertIn((str(lib / ".git"), str(lib / ".git")), prepared["git_dirs"])
+        files = prepared["profile"]["permissions"][self.codex_worker.PROFILE]["filesystem"]
+        self.assertEqual(files[str(lib / ".git")], "read")
+        self.assertTrue(pub.resolve().is_relative_to(self.wt.resolve()))
+        self.assertEqual(files[str(self.wt.resolve())], "read")
+        self.assertNotIn("write", files.values())
+        # Claude: its allow list has the exact diff command of the prompt, and the guard lets it run
+        (failed, *_), argv = self.review_on("claude", "REVIEW: pass")
+        self.assertIsNone(failed)
+        rules = [a[len("Bash("):-len(":*)")] for a in argv[argv.index("--allowedTools") + 1].split(",")
+                 if a.startswith("Bash(")]
+        self.assertIn(f"git -C {pub} diff", rules)
+        self.assertTrue(diff.startswith(f"git -C {pub} diff "))
+        self.assertNotIn("git diff ", diff)  # diagnosis' own `git diff` rule does not match it
+        self.assertEqual(self.guard(argv, diff), ("allow", ""))
+        self.assertEqual(json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]["denyRead"],
+                         list(self.worker.SANDBOX_DENY_READ))
+
+    def test_a_reviewer_that_changes_the_branch_or_a_tracked_file_fails(self):
+        def write(cli):
+            (self.wt / "T-001.txt").write_text("rewritten\n")
+            return self.claude("REVIEW: pass") if cli == "claude" else codex_reply("REVIEW: pass")
+
+        def commit(cli):
+            sh("git", "commit", "-q", "--allow-empty", "-m", "sneaky", cwd=self.wt, env=self.env)
+            return self.claude("REVIEW: pass") if cli == "claude" else codex_reply("REVIEW: pass")
+
+        for cli in ("claude", "codex"):
+            for sneak in (write, commit):
+                with self.subTest(cli=cli, sneak=sneak.__name__):
+                    (failed, _, _, fixable), _ = self.review_on(cli, lambda: sneak(cli))
+                    self.assertIn("the reviewer changed the branch or worktree; it must stay read-only", failed)
+                    self.assertFalse(fixable)
+                    sh("git", "checkout", "-q", "T-001.txt", cwd=self.wt, env=self.env)
+                    sh("git", "reset", "-q", "--hard", f"{self.branch}@{{1}}" if sneak is commit else "HEAD",
+                       cwd=self.wt, env=self.env)
+
+    def test_an_unproven_fail_goes_to_a_human_and_repro_none_to_a_fix_round(self):
+        for cli in ("claude", "codex"):
+            with self.subTest(cli):
+                (failed, _, _, fixable), _ = self.review_on(cli, "Looked.\nREVIEW: fail — the README is wrong")
+                self.assertFalse(fixable)
+                self.assertIn("review (medium) failed: the README is wrong", failed)
+                self.assertIn("not sent to a fix round: the reviewer gave no `REPRO:` line", failed)
+                (failed, _, _, fixable), _ = self.review_on(
+                    cli, "REPRO: none — out of scope: it edits README.md\nREVIEW: fail — out of scope")
+                self.assertIs(fixable, True)
+                self.assertIn("out of scope", failed)
+        rows = [r for r in history(self.root) if r["event"] == "review"]
+        self.assertEqual([(r["cli"], r["repro"]["kept"]) for r in rows],
+                         [("claude", False), ("claude", None), ("codex", False), ("codex", None)])
+
+    @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
+    def test_a_fail_its_repro_proves_starts_a_fix_round_on_both_providers(self):
+        for cli in ("claude", "codex"):
+            with self.subTest(cli):
+                red = "REPRO: grep -q done T-001.txt\nEXPECT: T-001.txt says done\nREVIEW: fail — T-001.txt is unfinished"
+                (failed, _, _, fixable), _ = self.review_on(cli, red)
+                self.assertIs(fixable, True, failed)
+                self.assertIn("T-001.txt is unfinished", failed)
+                green = "REPRO: grep -q work T-001.txt\nREVIEW: fail — T-001.txt is wrong"
+                (failed, _, _, fixable), _ = self.review_on(cli, green)
+                self.assertFalse(fixable)
+                self.assertIn("T-001.txt is wrong", failed)
+        rows = [r for r in history(self.root) if r["event"] == "review"]
+        self.assertEqual([(r["cli"], r["repro"]["exit"], r["repro"]["kept"]) for r in rows],
+                         [("claude", 1, True), ("claude", 0, False), ("codex", 1, True), ("codex", 0, False)])
+
+    def test_incomplete_and_no_verdict_go_to_a_human_on_both_providers(self):
+        for cli in ("claude", "codex"):
+            for reply, why in (("I can't open it.\nREVIEW: incomplete — asset.bin is binary",
+                                "review incomplete: asset.bin is binary"),
+                               ("**REVIEW: incomplete**", "review incomplete: the reviewer could not judge it"),
+                               ("Looks fine to me.", "reviewer didn't end with a `REVIEW: pass` or `REVIEW: fail` line")):
+                with self.subTest(cli=cli, reply=reply):
+                    (failed, _, _, fixable), _ = self.review_on(cli, reply)
+                    self.assertIn(f"review (medium) failed: {why}", failed)
+                    self.assertFalse(fixable)
+        self.assertEqual({r["verdict"] for r in history(self.root) if r["event"] == "review"}, {"fail"})
+
+    def test_a_usage_limit_or_an_outage_parks_the_review_with_its_route(self):
+        for kind, message in (("limited", "You have hit your usage limit"),
+                              ("offline", "Connection failed: error sending request"),
+                              ("offline", "unexpected status 503 Service Unavailable")):
+            with self.subTest(message):
+                (failed, _, _, parked), _ = self.review_on("codex", codex_failure(message))
+                self.assertEqual(parked[kind]["cli"], "codex")
+                self.assertEqual(parked["review_route"], self.runner.route_fields(self.route("codex")))
+        for kind, data in (("limited", {"result": "Claude AI usage limit reached|2000000000"}),
+                           ("offline", {"is_error": True, "api_error": "connection_failed", "result": ""})):
+            with self.subTest(cli="claude", kind=kind):
+                (failed, _, _, parked), _ = self.review_on("claude", (json.dumps(dict(data, session_id="s")), ""))
+                self.assertIn(kind, parked)
+                self.assertEqual(parked["review_route"], self.runner.route_fields(self.route("claude")))
+        self.assertEqual([r["verdict"] for r in history(self.root) if r["event"] == "review"],
+                         ["limited", "offline", "offline", "limited", "offline"])
+
+    def test_a_codex_reviewer_with_no_model_uses_the_tier_default_without_a_zero_tool_proof(self):
+        with patch.object(self.codex, "text") as text:
+            (failed, *_), cmd = self.review_on("codex", "REVIEW: pass", model=None)
+        self.assertIsNone(failed)
+        self.assertNotIn("--model", cmd)  # Codex picks its default for the tier's profile
+        text.assert_not_called()  # the zero-tool path, and its proven models, are for text-only helpers
+
+
+class TestReviewAgentRepro(unittest.TestCase):
+    """T-879: the read-only guard refuses `!`, `|| exit 1` and `for`, which the REPRO examples in
+    agents/task-review.md use. Each example names, as `(try …)`, the grep or git log part to run first."""
+
+    def test_the_guard_allows_the_part_to_try_in_each_grep_and_git_log_example(self):
+        from ergon import gates
+        text = (ERGON.parent / "agents" / "task-review.md").read_text()
+        self.assertIn("Your read-only guard refuses `!`, `|| exit 1` and `for`, so run only the `grep` or `git log` "
+                      "part", " ".join(text.split()))
+        pairs = re.findall(r"`([^`\n]+)` \(try `([^`\n]+)`\)", text)
+        examples = [s for s in re.findall(r"`([^`\n]+)`", text)
+                    if re.search(r"\bgrep\b|\bgit log\b", s) and re.search(r"^!|\|\| exit|^for ", s)]
+        self.assertEqual(len(pairs), 4)
+        self.assertEqual(sorted(full for full, _ in pairs), sorted(examples))  # every example has its part to try
+        for full, part in pairs:
+            with self.subTest(full):
+                self.assertIn("this agent is read-only", gates.read_only_reason("Bash", {"command": full}))
+                self.assertIsNone(gates.read_only_reason("Bash", {"command": part}))
+                lead = "git log" if part.startswith("git log ") else part.split()[0]
+                self.assertIn(lead, ("grep", "git log"))
+                self.assertIn(lead + " ", full)  # the part is the example's own grep or git log

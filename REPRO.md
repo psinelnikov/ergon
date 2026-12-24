@@ -16,7 +16,7 @@ A reviewer ends a failed review with a `REVIEW: fail` line. Before that line, it
 
 The fail goes to a fix round only if the command exits non-zero and nothing above went wrong. The `review` row in the history records the result in its `repro` field: `cmd`, `exit`, `seconds`, `log`, `kept` and `sandbox`.
 
-Only a Claude reviewer gives a REPRO. A Codex reviewer gets a snapshot with no tools, so its fails get no rerun.
+Both reviewers give a REPRO, the Claude one and the Codex one. Both run read-only, so each fail gets the same rerun.
 
 ## What each result means
 

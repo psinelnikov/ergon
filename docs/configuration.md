@@ -107,8 +107,9 @@ For example, `[tiers.easy]` and `[tiers.haiku]` conflict even if they agree. The
 An explicit `--model` overrides the table. Model names are literal. Ergon never translates them into difficulty names.
 Without a configured model, Claude Code workers use the project agent's model or the bundled default.
 Codex uses `gpt-6-luna` for easy, `gpt-6.1-terra` for medium, and `gpt-6.2-sol` for hard.
-Codex helpers and snapshot reviews run only a [proven zero-tool model](dispatch.md#proven-zero-tool-models). All three defaults are proven.
+Codex text-only helpers run only a [proven zero-tool model](dispatch.md#proven-zero-tool-models). All three defaults are proven.
 The reviewer uses the next tier above the worker, up to `hard`. Its default is that tier's Claude model.
+On both CLIs it runs [read-only](dispatch.md#read-only-reviews) and runs no tests, so a Codex reviewer needs no zero-tool proof.
 Run `ergon dispatch --dry-run` to see the worker and reviewer choices.
 
 Breakdown and diagnosis use `hard` and keep their agent defaults.

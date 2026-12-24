@@ -713,18 +713,22 @@ def _run_codex_worker(route, prompt, cwd, timeout, log, instructions, resume, fr
     return result
 
 
-def _codex_reader(route, prompt, cwd, timeout, log=None, budget=None):
+def _codex_reader(route, prompt, cwd, timeout, log=None, budget=None, read_repos=()):
+    """Run a read-only Codex agent in cwd. read_repos: the companion repos of the task (the reviewer's).
+    Invariant: the profile reads each one's Git directory, found from its configured checkout, never
+    from a worktree the worker could rewrite. It grants nothing else on top of a read-only call."""
     from . import budget as caps
     from . import gitops as _gitops
     from . import worker as _worker
 
     cwd = Path(cwd).resolve()
     try:
-        common = _gitops.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd)
+        commons = [_gitops.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=x)
+                   for x in (cwd, *read_repos)]
         _config.RUNS.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="codex-reader-", dir=_config.RUNS) as home:
-            binary, env = _codex_worker.prepare(home, cwd, _worker.worker_sandbox(), [(common, common)],
-                                                read_only=True)
+            binary, env = _codex_worker.prepare(home, cwd, _worker.worker_sandbox(),
+                                                [(c, c) for c in dict.fromkeys(commons)], read_only=True)
             cmd = [binary, "exec", "--json", "--ephemeral", "--strict-config", "--ignore-rules", "-C", str(cwd)]
             if route.model:
                 cmd.extend(["--model", route.model])
@@ -779,16 +783,18 @@ def _cap_failure(provider, err):
 
 
 # The roles that only read. On Codex they run in the read-only reader (_codex_reader), never as a worker.
-READ_ONLY_ROLES = ("breakdown", "diagnose", "verifier")
+READ_ONLY_ROLES = ("breakdown", "diagnose", "verifier", "reviewer")
 
 
 def _agent(role, prompt, cwd, timeout, log, *, agents, name, permission, settings, budget,
-          allow=None, deny=None, resume=None, route=None, fresh_prompt=None, on_launch=None):
-    """Run a named agent. Fresh and resumed workers have identical guard and sandbox settings."""
+          allow=None, deny=None, resume=None, route=None, fresh_prompt=None, on_launch=None, read_repos=()):
+    """Run a named agent. Fresh and resumed workers have identical guard and sandbox settings.
+    read_repos: on Codex, the repos whose Git directories a read-only role may also read
+    (_codex_reader). Claude's read-only sandbox already reads them, so it ignores the list."""
     if route is not None and route.cli != "claude":
         if route.cli == "codex" and role in READ_ONLY_ROLES:
             instructions = agents.get(name, {}).get("prompt", "")
-            return _codex_reader(route, instructions + "\n\n" + prompt, cwd, timeout, log, budget)
+            return _codex_reader(route, instructions + "\n\n" + prompt, cwd, timeout, log, budget, read_repos)
         if route.cli == "codex" and role == "worker":
             if permission in ("auto", "never"):
                 instructions = agents.get(name, {}).get("prompt", "")

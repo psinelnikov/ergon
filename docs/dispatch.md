@@ -18,8 +18,9 @@ cli = "codex"
 model = "gpt-6.2-sol"
 ```
 
-A Codex worker, snapshot reviewer or text-only helper with no `model` uses its tier's default model.
-Snapshot reviewers and text-only helpers run only a [proven zero-tool model](#proven-zero-tool-models) on macOS arm64.
+A Codex worker, reviewer or text-only helper with no `model` uses its tier's default model.
+Text-only helpers run only a [proven zero-tool model](#proven-zero-tool-models) on macOS arm64.
+A reviewer needs no zero-tool proof, because it runs in the read-only reader, as breakdown and diagnosis do.
 
 Sign in once with `codex login` in the Codex home your account uses.
 Before each launch, dispatch links only `auth.json` into the isolated home.
@@ -36,7 +37,7 @@ Ergon removes API keys from the launch environment.
 
 ### Proven zero-tool models
 
-A snapshot review or text-only helper launches only a model that passed the zero-tool probe.
+A text-only helper launches only a model that passed the zero-tool probe.
 Each call gets a catalog that holds only the entry for its model.
 Ergon checks the exact bytes of that catalog before the launch.
 It refuses any other model before a CLI process starts, and the message lists the proven models.
@@ -112,7 +113,7 @@ Old USD history remains available as cost telemetry. Only recorded window points
 The worker policy supports Codex CLI 0.177.4 on macOS arm64. Dispatch checks the effective
 sandbox, shell marker, and trusted guard before each call. The guard blocks shell calls and
 patches when the guard process fails. The worker sends `FOUND` and `QUESTION` lines to dispatch
-because tracker state is read-only.
+because tracker state is read-only. [Isolation evidence](../tests/fixtures/codex/isolation.md)
 
 On Claude, the read-only agents run behind the read-only guard and Claude Code's sandbox. These agents are breakdown, diagnosis, the human-task verifier and the reviewer.
 The sandbox refuses writes to the main checkout, every worktree in it, ergon's state, the companion checkouts and the Git directories.
@@ -171,12 +172,21 @@ An escalation uses the new tier's effort unless the task provides a level.
 Review and helper calls own their settings.
 See the [Claude Code worker effort example](configuration.md#claude-code-worker-effort) for Claude Code levels.
 
-### Snapshot reviews
+### Read-only reviews
 
-The reviewer receives the brief, full diffs, and collected text evidence in one request.
-Missing, binary, or oversized review material blocks the request. The request sends zero
-tools, and dispatch rejects any tool call in the reply. A failed snapshot review goes to a
-human. [Isolation evidence](../tests/fixtures/codex/isolation.md)
+Both reviewers run read-only in the task's worktree, with the same prompt and the same agent file.
+The prompt holds the brief, each diff and the path of each evidence file. A diff over 100,000 characters comes as its `--stat`.
+A binary change, a long diff or a binary evidence file does not stop the review.
+
+- **Claude Code** runs the reviewer with `dontAsk`, the read-only command list, the read-only guard and the read-only sandbox.
+- **Codex** runs it in the read-only reader, as breakdown and diagnosis run. Its profile grants no write and no network.
+
+Both reviewers can read the task's companion worktrees and run `git -C <companion worktree> diff`.
+The Codex profile also reads each companion's Git directory, even when the companion repo is outside the project.
+
+Neither reviewer runs tests, because the gates already ran them. The reviewer reads the code and the evidence.
+On both providers, a fail with a `REPRO` goes through the same rerun before a fix round.
+`REVIEW: incomplete` and a reply with no verdict line go to a human.
 
 ## Running tasks
 
