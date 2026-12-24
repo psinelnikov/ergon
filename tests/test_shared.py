@@ -1403,6 +1403,16 @@ class TestDependencyCode(Dispatching):
         self.assertFalse((self.b / "T-001.txt").exists())
         return tip
 
+    def test_a_code_held_task_names_its_dependencys_code_in_serve_and_release_problem(self):
+        self.landed_on_a()
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from ergon import config, tasks, serve, diagnose; "
+                "config.configure(sys.argv[2]); ts = tasks.load(config.ITEMS); t = ts['T-002']; "
+                "print(serve.task_li(t, ts)); print(diagnose.release_problem(dict(t, status='blocked'), ts))")
+        r = sh(sys.executable, "-c", code, str(ERGON.parent), str(self.b), cwd=self.b, env=self.env_b)
+        page, problem = html.unescape(r.stdout).splitlines()[-2:]
+        self.assertIn("waits on <a href=\"/t/T-001\">T-001</a>'s code", page)
+        self.assertEqual(problem, "it waits for a dependency's code")
+
     def test_a_dependant_waits_for_its_dependencys_code_and_launches_once_it_is_merged(self):
         tip = self.landed_on_a()
         # the record is outside the brief digest: T-001's signed approval still verifies in B
