@@ -4849,15 +4849,24 @@ class TestKeepAwake(DispatchProject):
         self.env["FAKE_SLEEP"] = "3"
         p = TestDispatch.watch(self, "--budget-total", "5%")
         self.wait_for(lambda: self.wake_log() and self.wake_log()[0] == "up", p, "the hold comes up")
+        # the kill path needs T-001's call in flight: its window_call start row has no `ended`
+        self.wait_for(lambda: any(r["event"] == "window_call" and r["task"] == "T-001" and "ended" not in r
+                                  for r in history(self.root)), p, "T-001's worker call is recorded")
         p.send_signal(signal.SIGINT)  # --stop's signal: the worker finishes, then the run ends
+        for line in p.stdout:  # the second SIGINT only after dispatch has handled the first
+            if "no new launches" in line:
+                break
+        time.sleep(0.5)  # its handler sets the stop event after the line: a second SIGINT inside that deadlocks
         p.send_signal(signal.SIGINT)  # a second one kills the worker
-        p.communicate(timeout=30)
+        out = p.communicate(timeout=30)[0]
+        self.assertEqual(self.status("T-001"), "blocked", out)
         self.assertEqual(self.wake_log()[::2], ["up", "down"])
         sh("git", "worktree", "prune", cwd=self.root)
         self.ergon("new", "task", "Job B", "--tier", "sonnet")
         stamp(self.task_file("T-002"))
         self.wake.unlink()
-        p = TestDispatch.watch(self, "--budget-total", "5%", "--ids", "T-002")
+        # no cap: the killed call's window_call end row charges 100 points, which would hold a 5% cap
+        p = TestDispatch.watch(self, "--budget-total", "off", "--ids", "T-002")
         self.wait_for(lambda: self.wake_log()[:1] == ["up"], p, "the hold comes up")
         p.kill()  # SIGKILL: no finally runs in the loop
         p.wait()  # reaped, so its pid is gone
