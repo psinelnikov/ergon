@@ -139,6 +139,21 @@ def merge_base_in(t, s, branch, n, by):
         _nested.bump_gitlink(t, s["parent"], branch, c, by)
 
 
+def branch_heads(moved):
+    """The task branch's tip in each worktree a pass on `moved` writes to, before it merges."""
+    trees = {str(s["tree"]) for s in moved} | {str(s["parent"]) for s in moved}
+    return {tree: _gitops.git("rev-parse", "HEAD", cwd=tree) for tree in trees}
+
+
+def restore_heads(heads):
+    """Put each worktree back on the tip branch_heads() recorded, merge and bumps undone. Invariant:
+    a branch that holds a merge of its base has had the gates run on it, or the merge is not there.
+    Else the next accept sees no moved base and lands the merge with no gate run. Never raises."""
+    for tree, head in heads.items():
+        subprocess.run(["git", "-C", tree, "merge", "--abort"], capture_output=True)
+        subprocess.run(["git", "-C", tree, "reset", "--hard", "-q", head], capture_output=True)
+
+
 def merged_gates(t, base, wt, branch, pubs, rnd=None, tier=None):
     """The pass on a merge with a moved base: the done checks, the weakening check and the gates
     (run_verify), their rows marked `merged: true`. Returns (failure or None, fixable: "weaken",

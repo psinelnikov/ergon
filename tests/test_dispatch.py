@@ -286,6 +286,25 @@ class TestDispatchLines(unittest.TestCase):
         self.assertEqual([w for w in writes if w], ["  doing    T-003\n"])
 
 
+    def test_a_second_sigint_inside_the_first_handler_kills_the_workers(self):
+        """T-913: the handler takes no Event lock and kills before it prints, so a nested signal cannot hang."""
+        import threading
+        from unittest import mock
+        stops, calls, killed = [], [], []
+        handler = _dispatch.sigint_handler(stops, False)
+
+        def printing(*args, **kw):
+            calls.append(args)
+            if len(calls) == 1:  # the second signal lands while the first handler prints
+                handler(signal.SIGINT, None)
+                raise RuntimeError("reentrant call")
+
+        with mock.patch.object(_dispatch, "print", printing), \
+                mock.patch.object(_dispatch._runner, "kill_workers", lambda: killed.append(1)), \
+                mock.patch.object(threading.Event, "set", side_effect=AssertionError("Event.set in a handler")):
+            handler(signal.SIGINT, None)
+        self.assertEqual((len(stops), killed), (2, [1]))
+
     def test_the_other_worker_thread_modules_write_a_line_in_one_write(self):
         """T-717: worker, claims, prep and learn print a line with its newline in one write."""
         from ergon import claims, learn, prep, worker
@@ -3738,7 +3757,7 @@ class TestOutageHeldInSharedMode(test_shared.Shared):
         base = Path(self.tmp.name)
         bindir = base / "bin"
         bindir.mkdir()
-        (bindir / "claude-fake").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+        (bindir / "claude-fake").write_text(FAKE_CLAUDE)
         (bindir / "claude").write_text(OUTAGE_CLAUDE.replace("#!PYTHON", FAKE_SHEBANG))
         for name in ("claude", "claude-fake"):
             (bindir / name).chmod(0o755)
@@ -4042,7 +4061,7 @@ class TestDependencyReleaseShared(test_shared.Shared):
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir()
         fake = bindir / "claude"
-        fake.write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+        fake.write_text(FAKE_CLAUDE)
         fake.chmod(0o755)
         self.worker_env = dict(self.env, PATH=f"{bindir}:{os.environ['PATH']}",
                                FAKE_RESULT="RESULT: blocked — the db is down",
@@ -4849,15 +4868,24 @@ class TestKeepAwake(DispatchProject):
         self.env["FAKE_SLEEP"] = "3"
         p = TestDispatch.watch(self, "--budget-total", "5%")
         self.wait_for(lambda: self.wake_log() and self.wake_log()[0] == "up", p, "the hold comes up")
+        # the kill path needs T-001's call in flight: its window_call start row has no `ended`
+        self.wait_for(lambda: any(r["event"] == "window_call" and r["task"] == "T-001" and "ended" not in r
+                                  for r in history(self.root)), p, "T-001's worker call is recorded")
         p.send_signal(signal.SIGINT)  # --stop's signal: the worker finishes, then the run ends
+        for line in p.stdout:  # the second SIGINT only after dispatch has handled the first
+            if "no new launches" in line:
+                break
+        time.sleep(0.5)  # its handler sets the stop event after the line: a second SIGINT inside that deadlocks
         p.send_signal(signal.SIGINT)  # a second one kills the worker
-        p.communicate(timeout=30)
+        out = p.communicate(timeout=30)[0]
+        self.assertEqual(self.status("T-001"), "blocked", out)
         self.assertEqual(self.wake_log()[::2], ["up", "down"])
         sh("git", "worktree", "prune", cwd=self.root)
         self.ergon("new", "task", "Job B", "--tier", "sonnet")
         stamp(self.task_file("T-002"))
         self.wake.unlink()
-        p = TestDispatch.watch(self, "--budget-total", "5%", "--ids", "T-002")
+        # no cap: the killed call's window_call end row charges 100 points, which would hold a 5% cap
+        p = TestDispatch.watch(self, "--budget-total", "off", "--ids", "T-002")
         self.wait_for(lambda: self.wake_log()[:1] == ["up"], p, "the hold comes up")
         p.kill()  # SIGKILL: no finally runs in the loop
         p.wait()  # reaped, so its pid is gone
@@ -5843,7 +5871,7 @@ class TestStrandedInSharedMode(test_shared.Shared):
         super().setUp()
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+        (bindir / "claude").write_text(FAKE_CLAUDE)
         (bindir / "claude").chmod(0o755)
         common = dict(ERGON_ASK_STDIN="1", PATH=f"{bindir}:{os.environ['PATH']}")
         self.env_a = clean_env(USER="ann", LOGNAME="ann", **common)

@@ -1,4 +1,5 @@
 """Run headless calls. Callers own the prompts and interpret the final text."""
+import fcntl
 import hashlib
 import json
 import math
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
@@ -528,7 +530,10 @@ PROCS, PROCS_LOCK, KILL_ALL = set(), threading.Lock(), threading.Event()
 
 
 class Killed(Exception):
-    """kill_workers() ended a helper's process, or ran before it could start."""
+    """kill_workers() ended a helper's or a gate's process, or ran before it could start."""
+
+    def __str__(self):
+        return KILLED_WHY
 
 
 def _start(cmd, **options):
@@ -556,8 +561,8 @@ def kill_workers():
 
 # ---------- the process groups run_proc started (T-651) ----------
 # A worker runs in a session of its own (start_new_session), so a dispatch killed with kill -9 leaves
-# it running, maybe still writing in its worktree. run_proc writes one record per process it starts,
-# <state>/runs/dispatch/procs/<pgid>.json with the group and its cwd, and removes it when the process
+# it running, maybe still writing in its worktree. run_proc and run_gate write one record per process,
+# <state>/runs/dispatch/procs/<pgid>.json with the group and its cwd, and remove it when the process
 # ends; only a dispatch that died mid-run leaves one behind. recover_stranded (dispatch.py) asks
 # live_procs(worktree) and leaves a task at `doing` while any group recorded in its worktree is alive.
 # Invariants:
@@ -1203,6 +1208,125 @@ def run_helper(cmd, *, input, timeout, cwd, env=None, stderr=subprocess.PIPE):
     if KILL_ALL.is_set() and p.returncode == -signal.SIGKILL:
         raise Killed
     return subprocess.CompletedProcess(cmd, p.returncode, out, err or "")
+
+
+GROUP_END_SECONDS = 2  # how long run_gate waits for a group it killed to be gone
+
+
+def run_gate(cmd, *, cwd, timeout, shell=False, env=None):
+    """subprocess.run() for a gate command, in a process group that ends with it.
+
+    Invariants:
+    - A timeout or a KeyboardInterrupt kills the whole group and is raised again. The
+      TimeoutExpired carries the output captured so far, as subprocess.run()'s does.
+    - A gate that ends after kill_workers() ran raises Killed, whatever its exit code. A shell can
+      outlive a killed child and exit 0 or 1, so no exit code is a verdict by then.
+    - So a caller that gets a result, or a TimeoutExpired, has a real one."""
+    p = _start(cmd, shell=shell, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+               text=True, errors="replace")  # gate output may not be UTF-8: never let it crash the verdict
+    if p is None:
+        raise Killed
+    rec = _record_proc(p.pid, cwd)  # T-651: a closed terminal no longer ends the gate with dispatch
+    try:
+        with p:
+            try:
+                out, err = p.communicate(timeout=timeout)
+            except BaseException as error:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                p.wait()  # not communicate(): a process that left the group may hold the pipes open
+                end = time.monotonic() + GROUP_END_SECONDS
+                while group_alive(p.pid) and time.monotonic() < end:
+                    time.sleep(0.01)
+                if KILL_ALL.is_set() and isinstance(error, subprocess.TimeoutExpired):
+                    raise Killed from None
+                raise
+    finally:
+        with PROCS_LOCK:
+            PROCS.discard(p)
+        if rec is not None:
+            rec.unlink(missing_ok=True)
+    if KILL_ALL.is_set():
+        raise Killed
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+# ---------- gate slots: [gates] jobs (T-902) ----------
+# Gates that overlap slow each other down until they time out. With [gates] jobs, at most that many
+# gate commands run at once in this checkout. Invariants:
+# - Slot n is an flock on <state>/runs/dispatch/gate-slots/<n>.lock. Each take opens its own
+#   descriptor, so a slot keeps out other threads and other dispatch processes alike. The system
+#   drops an flock when its holder dies, so no slot outlives its holder.
+# - Without jobs, gate_slot takes nothing and makes no file.
+# - A thread holds at most one slot (asserted): with jobs = 1, a second take would wait for itself.
+# - No caller takes a slot under the state lock. Every gate runs outside it (weakening._run_gate,
+#   found.base_gate_log, harden.proof_run and their callers), so a waiter never stalls `ergon set`.
+# - A waiter polls, so it sees kill_workers() and raises Killed: no verdict, as for a killed gate.
+# - The gate's time limit starts once it holds the slot: callers call run_gate inside the slot.
+# - The waits add up per thread in slot_waits(), so a row's `seconds` can leave them out (gate_times).
+GATE_SLOT_POLL = 0.2  # seconds between two tries of the slots
+_SLOT = threading.local()  # .held: this thread holds a slot; .waited: its seconds spent waiting, in total
+
+
+def gate_slots_dir():
+    return _config.RUNS / "dispatch" / "gate-slots"
+
+
+def slot_waits():
+    """The seconds this thread has waited for gate slots so far."""
+    return getattr(_SLOT, "waited", 0.0)
+
+
+def gate_times(start, mark):
+    """A history row's `seconds` since `start`, less the slot waits since `mark`, and `waited`, those
+    waits, when there were any. Take `start` from time.monotonic() and `mark` from slot_waits()."""
+    waited = slot_waits() - mark
+    return {"seconds": round(time.monotonic() - start - waited, 1), **({"waited": round(waited, 1)} if waited else {})}
+
+
+@contextmanager
+def gate_slot(tid, what):
+    """Hold one of the [gates] jobs slots for a gate command (see above); a no-op without jobs.
+    Prints one line when it has to wait. Raises Killed when kill_workers() runs while it waits."""
+    jobs = _config.GATE_JOBS
+    if not jobs:
+        yield
+        return
+    assert not getattr(_SLOT, "held", False), "a gate waits for a slot while it holds another"
+    folder = gate_slots_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    start, held, waits = time.monotonic(), None, False
+    try:
+        while not held:
+            if KILL_ALL.is_set():
+                raise Killed
+            for n in range(jobs):
+                f = open(folder / f"{n}.lock", "a")
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    f.close()
+                    continue
+                except BaseException:
+                    f.close()
+                    raise
+                held = f
+                break
+            if not held:
+                if not waits:
+                    print(f"  waiting  {tid}  for a gate slot, all {jobs} in use: {what}", flush=True)
+                waits = True
+                KILL_ALL.wait(GATE_SLOT_POLL)
+        if waits:
+            _SLOT.waited = slot_waits() + time.monotonic() - start
+        _SLOT.held = True
+        yield
+    finally:
+        _SLOT.held = False
+        if held:
+            held.close()  # drops the flock
 
 
 def helper(prompt, model, budget, timeout, **kwargs):

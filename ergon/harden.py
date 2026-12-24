@@ -5,11 +5,13 @@ import re
 import shutil
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
 
 from . import config as _config
 from . import gitops as _gitops
 from . import history as _history
+from . import runner as _runner
 from . import weakening as _weakening
 from . import worker as _worker
 
@@ -216,11 +218,15 @@ def apply_patch(tree, patch):
 def proof_run(tree, cmd, log, title, wrap=None, env=None):
     """Run a gate command in the scratch tree; append its output to `log`. Returns its exit code
     (None on a timeout, which proves nothing either way). `wrap` is an argv prefix the shell runs
-    under (repro_sandbox's), `env` the environment (dispatch's own when None)."""
+    under (repro_sandbox's), `env` the environment (dispatch's own when None). Raises runner.Killed
+    when kill_workers() ended or refused the run: that proves nothing, so no caller may catch it as a red."""
     argv = [*wrap, "/bin/sh", "-c", cmd] if wrap else cmd
+    # T-902: a gate run takes a [gates] jobs slot. Invariant: only a REPRO passes `env` (its scrubbed
+    # one, repro.py), and a REPRO is no gate, so it takes none. The tree is scratch_tree's <ID>-<kind>.
+    slot = _runner.gate_slot(Path(tree).name.rsplit("-", 1)[0], title) if env is None else nullcontext()
     try:
-        r = subprocess.run(argv, shell=not wrap, cwd=tree, capture_output=True, text=True, errors="replace",
-                           env=env, timeout=_worker.VERIFY_TIMEOUT)  # gate output may not be UTF-8
+        with slot:
+            r = _runner.run_gate(argv, shell=not wrap, cwd=tree, env=env, timeout=_worker.VERIFY_TIMEOUT)
         out, code = r.stdout + r.stderr, r.returncode
     except subprocess.TimeoutExpired:
         out, code = f"timed out after {_worker.VERIFY_TIMEOUT // 60} min\n", None
@@ -311,7 +317,7 @@ def run_harden(t, base, branch, rnd=None):
         return (f"harden proof: no incident {', '.join(missing)} in {_config.RUNS.relative_to(_config.HOME)}/incidents "
                 f"(incidents stay in the clone that saw them) and no reproduction at "
                 f"{', '.join(repro_path(i) for i in missing)} on the branch"), False
-    start = time.monotonic()
+    start, mark = time.monotonic(), _runner.slot_waits()  # T-902: `seconds` leaves out slot waits
     _config.RUNS.mkdir(parents=True, exist_ok=True)
     log = _config.RUNS / f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}-harden.log"
     log.write_text(f"harden proof of {t['id']}: {layer} gate `{cmd}`, branch {tip}, base {mb}\n")
@@ -386,7 +392,7 @@ def run_harden(t, base, branch, rnd=None):
     ok = not problems
     _history.record("harden", t, ok=ok, layer=layer, cmd=cmd, incidents=ids, caught=caught, missed=missed,
                     stale=stale, base_ok=base_ok, via=via, kept=kept, kept_why=kept_why,
-                    seconds=round(time.monotonic() - start, 1), log=log, **_worker._round(rnd))
+                    **_runner.gate_times(start, mark), log=log, **_worker._round(rnd))
     tally = {o: sum(1 for v in kept.values() if v == o) for o in ("caught", "missed", "stale", "inconclusive")}
     print(f"  harden   {t['id']}  {layer}: caught {len(caught)} of {len(ids)}"
           + ("" if base_ok else ", red on the base")

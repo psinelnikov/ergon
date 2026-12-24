@@ -7,6 +7,7 @@ from . import config as _config
 from . import gitops as _gitops
 from . import harden as _harden
 from . import history as _history
+from . import runner as _runner
 from . import worker as _worker
 
 
@@ -105,7 +106,7 @@ def run_prove(t, base, branch, rnd=None, tier=None):
     if not changed:
         return None
     cmd = dict(_worker.gate_cmds(t))["runtime"]
-    start = time.monotonic()
+    start, mark = time.monotonic(), _runner.slot_waits()  # T-902: `seconds` leaves out slot waits
     _config.RUNS.mkdir(parents=True, exist_ok=True)
     log = _config.RUNS / f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}-prove.log"
     log.write_text(f"red-on-base proof of {t['id']}: runtime gate `{cmd}` on base {mb} with the test files of "
@@ -116,7 +117,7 @@ def run_prove(t, base, branch, rnd=None, tier=None):
     ok = bool(code)  # red: the tests fail without the change. None, a timeout, proves nothing
     files = changed + deleted
     _history.record("prove", t, ok=ok, cmd=cmd, files=files[:PROVE_FILES_MAX], nfiles=len(files), exit=code,
-                    seconds=round(time.monotonic() - start, 1), log=log, **_worker._round(rnd))
+                    **_runner.gate_times(start, mark), log=log, **_worker._round(rnd))
     print(f"  prove    {t['id']}  " + ("red on the base" if ok else "timed out on the base" if code is None
                                        else "GREEN on the base") + (f" (round {rnd})" if rnd and rnd > 1 else ""),
           flush=True)

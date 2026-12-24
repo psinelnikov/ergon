@@ -337,6 +337,26 @@ def dispatch(args):
         _unit.unit_revive(args)
 
 
+def sigint_handler(stops, standing):
+    """The SIGINT handler of run_dispatch: the first signal stops launching, the second kills the workers.
+
+    Invariant (T-913): the handler takes no lock the main thread may hold. A second signal can run it again
+    inside the first run, so Event.set() (its Condition lock) would hang. The stop state goes first, and the
+    kill goes before the print, because a print inside a print raises RuntimeError."""
+    def on_sigint(signum, frame):
+        stops.append(1)
+        first = len(stops) == 1
+        if not first:
+            _runner.kill_workers()
+        try:
+            print("\n  interrupt: no new launches; waiting for running workers "
+                  f"({'--stop' if standing else 'Ctrl-C'} again kills them and marks them blocked)"
+                  if first else "\n  interrupt: killing running workers", flush=True)
+        except RuntimeError:  # reentrant call inside the stdout buffer: a signal hit the first print
+            pass
+    return on_sigint
+
+
 def run_dispatch(args):
     from . import prep as _prep  # here, not at the top: prep reads config, which imports this module
     from . import diagnose as _diagnose  # likewise: diagnose imports this module
@@ -1259,7 +1279,7 @@ def run_dispatch(args):
                                                   waived=info.get("prove_waived"),
                                                   others=info.get("other_side") or "", review_route=route,
                                                   review_held=lambda: {**held_map(), **(info.get("avoid") or {})})
-                except _gitops.GitError as err:
+                except (_gitops.GitError, _runner.Killed) as err:  # a killed gate gives no verdict: it blocks
                     failed, rcost, fixable = str(err), 0, False
             info["cost"] = info.get("cost", 0) + rcost
             info["review_cost"] += rcost
@@ -1291,11 +1311,13 @@ def run_dispatch(args):
                         + "; ".join(f"round {i}: {x}" for i, x in enumerate(vetoes, 1)) if vetoes else "") if x)
                 return "done", ""
             if fixable == "verify" and outside:  # the rerun as it was is red too: the worker's reason goes to a human
-                info.update(asked=True, rounds=f" (verify still red on rerun: {failed})")
                 try:
                     layer, blog = _found.base_gate_log(t, failed, base)
                 except (_gitops.GitError, OSError):
                     layer, blog = None, None
+                except _runner.Killed as err:  # no verdict on the base: `asked` stays unset, so no task is filed
+                    return "blocked", f"{err}. {kept}"
+                info.update(asked=True, rounds=f" (verify still red on rerun: {failed})")
                 if blog:  # red on the base too: a medium task can fix that
                     info["base_red"] = (layer, base, blog)
                 elif layer:  # green there: flaky or environmental, a human gets both logs
@@ -1484,6 +1506,8 @@ def run_dispatch(args):
             failed, fixable = _landing.merged_gates(t, base, wt, branch, pubs, info.get("rnd", 1), tier)
         except _gitops.GitError as err:
             failed, fixable = str(err), False
+        except _runner.Killed as err:  # no verdict on the merge, so not a red one
+            return "blocked", f"{err}. {kept}"
         if not failed:
             said = f"merged {where}, which had moved; the gates passed on the merge"
             if said not in (info.get("fixed") or ""):  # once, however many passes
@@ -1876,7 +1900,7 @@ def run_dispatch(args):
             try:
                 moved = _landing.merged_refound(t, wt, pubs)
                 failed, fixable = _landing.merged_gates(t, base, wt, branch, pubs, tier=tier)
-            except _gitops.GitError as err:
+            except (_gitops.GitError, _runner.Killed) as err:
                 moved, (failed, fixable) = [], (str(err), False)
             if failed and fixable:
                 where = _landing.bases_text(moved) or base
@@ -2427,17 +2451,8 @@ def run_dispatch(args):
                   " or budget_cap is reached", flush=True)
         held_on = {}  # task id -> the running task it was last recorded held behind
         stops, tick = [], 0.25
-        stop_evt = threading.Event()
 
-        def on_sigint(signum, frame):
-            stops.append(1)
-            if len(stops) == 1:
-                print("\n  interrupt: no new launches; waiting for running workers "
-                      f"({'--stop' if standing else 'Ctrl-C'} again kills them and marks them blocked)", flush=True)
-            else:
-                print("\n  interrupt: killing running workers", flush=True)
-                _runner.kill_workers()
-            stop_evt.set()
+        on_sigint = sigint_handler(stops, standing)
         known = _tasks.load(_config.ITEMS)
         # T-860: each launch may run on any of its candidates, so each one's window is checked
         selected = [(t, launch_clis(t)) for t in eligible(known)]
@@ -2865,7 +2880,7 @@ def run_dispatch(args):
                     if running:
                         finished, _ = wait(running, timeout=tick, return_when=FIRST_COMPLETED)
                     else:
-                        stop_evt.wait(tick)
+                        time.sleep(tick)  # a signal handler returns here; stops is read next pass
                         finished = ()
                     for f in finished:
                         tid = running.pop(f)

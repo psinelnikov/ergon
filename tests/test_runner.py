@@ -1,4 +1,5 @@
 """Headless command and result contracts."""
+import contextlib
 import hashlib
 import json
 import os
@@ -17,7 +18,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ergon import budget as budget_rules
-from ergon import breakdown, codex, codex_worker, config, fill, found, gitops, grade, runner, tasks, worker
+from ergon import (breakdown, codex, codex_worker, config, diagnose, fill, found, gitops, grade, harden, history,
+                   runner, tasks, weakening, worker)
 from test_ergon import REAL_LOOKUPS, fake_lookups, has_repro_sandbox  # noqa: E402
 
 
@@ -1144,6 +1146,121 @@ def cli_results(reply, version="codex-cli 0.179.0"):
         subprocess.CompletedProcess([], 0, "", "Logged in using ChatGPT\n"),
         reply,
     ]
+
+
+class TestGateProcess(unittest.TestCase):
+    """T-901: the three gate callers end the gate's whole process group, and a gate that
+    kill_workers() ended or refused raises Killed: no exit code reaches them, and no row is written."""
+    CHILD = "sleep 60 & echo $! > child.tmp; mv child.tmp child; echo before; wait"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name).resolve()
+        self.t = {"id": "T-001"}
+        for target, key, value in (
+                (config, "HOME", self.cwd), (config, "RUNS", self.cwd / "runs"),
+                (runner, "KILL_ALL", threading.Event()), (history, "record", Mock()),
+                (worker, "gate_cmds", lambda t: [("runtime", self.cmd)]),
+                (harden, "scratch_tree", lambda *a: contextlib.nullcontext(self.cwd))):
+            self.enterContext(patch.object(target, key, value, create=True))
+        self.cmd = self.CHILD
+
+    def callers(self):
+        """(name, a call of the gate), each on a fresh KILL_ALL and with no child yet."""
+        for name, call in (
+                ("_run_gate", lambda: weakening._run_gate(self.t, self.cwd, "runtime", self.cmd, None)),
+                ("base_gate_log", lambda: found.base_gate_log(self.t, "verify (runtime gate)", "main")),
+                ("proof_run", lambda: harden.proof_run(self.cwd, self.cmd, self.cwd / "proof.log", "proof"))):
+            with self.subTest(name):
+                (self.cwd / "child").unlink(missing_ok=True)
+                history.record.reset_mock()
+                runner.KILL_ALL.clear()
+                yield name, call
+
+    def started(self):
+        deadline = time.monotonic() + 30
+        while not (self.cwd / "child").exists():
+            self.assertLess(time.monotonic(), deadline, "the gate never started its child")
+            time.sleep(0.02)
+
+    def assert_child_gone(self):
+        child, deadline = int((self.cwd / "child").read_text()), time.monotonic() + 5
+        with self.assertRaises(ProcessLookupError):
+            while time.monotonic() < deadline:  # a killed child is a zombie until init reaps it
+                os.kill(child, 0)
+                time.sleep(0.02)
+        self.assertFalse(runner.PROCS)
+        self.assertEqual(list(runner.procs_dir().glob("*")), [])
+
+    def test_a_timeout_ends_the_gate_and_its_child(self):
+        with patch.object(worker, "VERIFY_TIMEOUT", 2):
+            for name, call in self.callers():
+                got = call()
+                self.assert_child_gone()
+                if name == "_run_gate":
+                    self.assertIn("timed out: before |  | timed out after 0 min", got)
+                    row = history.record.call_args
+                    self.assertEqual((row.args[0], row.kwargs["ok"], row.kwargs["exit"]), ("verify", False, None))
+                    self.assertEqual(row.kwargs["log"].read_text(), "before\n\ntimed out after 0 min\n")
+                elif name == "base_gate_log":
+                    self.assertEqual(got, ("runtime", f"`{self.cmd}` timed out after 0 min"))
+                else:
+                    self.assertIsNone(got)
+                    self.assertIn("exit None\ntimed out after 0 min\n", (self.cwd / "proof.log").read_text())
+
+    def test_kill_workers_ends_a_gate_and_its_child_and_refuses_the_next(self):
+        def kill():
+            self.started()
+            runner.kill_workers()
+        for _, call in self.callers():
+            killer = threading.Thread(target=kill)
+            killer.start()
+            with self.assertRaises(runner.Killed):
+                call()
+            killer.join()
+            self.assert_child_gone()
+            with patch.object(runner.subprocess, "Popen") as start, self.assertRaises(runner.Killed):
+                call()
+            start.assert_not_called()
+            history.record.assert_not_called()
+
+    def test_a_ctrl_c_ends_the_gate_and_its_child(self):
+        def interrupted(p, *args, **kwargs):
+            self.started()
+            raise KeyboardInterrupt
+        for _, call in self.callers():
+            with patch.object(subprocess.Popen, "communicate", interrupted), self.assertRaises(KeyboardInterrupt):
+                call()
+            self.assert_child_gone()
+            history.record.assert_not_called()
+
+    def test_no_exit_code_is_a_verdict_once_kill_workers_ran(self):
+        # A shell can outlive its killed child and exit 0: that is no pass.
+        self.cmd = "touch child; while ! test -e go; do sleep 0.02; done; exit 0"
+
+        def kill():
+            self.started()
+            runner.KILL_ALL.set()
+            (self.cwd / "go").touch()
+        killer = threading.Thread(target=kill)
+        killer.start()
+        with self.assertRaises(runner.Killed):
+            runner.run_gate(self.cmd, shell=True, cwd=self.cwd, timeout=30)
+        killer.join()
+
+    def test_a_killed_base_gate_refuses_no_retry(self):
+        # The diagnosis ends with nothing written, so the next dispatch runs it again.
+        runner.KILL_ALL.set()
+        with self.assertRaises(runner.Killed):
+            diagnose.gate_check(self.t, {"gate": "runtime"}, "main")
+
+    def test_proof_run_keeps_wrap_and_env(self):
+        log = self.cwd / "proof.log"
+        code = harden.proof_run(self.cwd, "echo $WRAPPED $GIVEN $HOME; exit 3", log, "proof",
+                                ["/usr/bin/env", "WRAPPED=yes"], {"GIVEN": "too"})
+        self.assertEqual(code, 3)
+        self.assertEqual(log.read_text(), "===== proof: exit 3\nyes too\n\n")
 
 
 class TestCodexHelperCLI(unittest.TestCase):

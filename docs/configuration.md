@@ -58,6 +58,12 @@ follow_ups_default = ["bugfix", "chore"]  # written as `follow_ups:` into every 
                                    #   that `new task`, a breakdown, a FOUND line, `learn` or `import` files; only bugfix,
                                    #   refactor, chore; unset or [] writes nothing (`new task --no-follow-ups` skips it)
 
+[gates]                            # static, runtime and the gate checks: see the comments in ergon/config.py
+jobs = 1                           # gate commands that may run at once in this checkout, across dispatch runs; default: no limit
+                                   #   a gate waits for a free slot, and its time limit starts once it has one. The task gates, the
+                                   #   gates on a merge, the gate on the base and the prove and harden proofs take a slot; a REPRO doesn't.
+                                   #   Each slot is an flock on <state>/runs/dispatch/gate-slots/<n>.lock, so it frees when its holder dies
+
 [[companion]]                      # repeatable
 name = "org/product"               # how tasks name it in touches:
 path = ".product/src"              # its checkout

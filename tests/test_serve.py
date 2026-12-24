@@ -1492,25 +1492,27 @@ class TestServeUnits(unittest.TestCase):
             k.bind(("127.0.0.1", 0))
             return min(k.getsockname()[1], 65000)
 
+    def taken_server(self, bind):
+        # The server binds the port it picks, so no other suite run can take it in between.
+        # A collision with another run makes make_server fail; then the next port is tried.
+        for _ in range(50):
+            port = self.free_port()
+            try:
+                return port, S.make_server(bind, port)
+            except OSError:
+                continue
+        self.fail("no free port in 50 tries")
+
     def test_first_free_skips_a_taken_port(self):
         # 0.0.0.0: macOS would let 127.0.0.1 bind beside it, and take over its URL
         for other in ("127.0.0.1", "0.0.0.0"):
-            for _ in range(5):  # T-434: another parallel test may take the port between free_port() and bind
-                base = self.free_port()
-                try:
-                    srv = S.make_server(other, base)
-                except OSError:
-                    continue
-                break
-            else:
-                self.fail("no free port in 5 tries")
+            base, srv = self.taken_server(other)
             with srv, mock.patch.object(S, "DEFAULT_PORT", base), S.first_free("127.0.0.1") as b:
                 self.assertGreater(b.server_address[1], base, other)
 
     def test_first_free_gives_up(self):
-        base = self.free_port()
-        with mock.patch.object(S, "DEFAULT_PORT", base), mock.patch.object(S, "PORT_TRIES", 1), \
-                S.make_server("127.0.0.1", base):
+        base, srv = self.taken_server("127.0.0.1")
+        with mock.patch.object(S, "DEFAULT_PORT", base), mock.patch.object(S, "PORT_TRIES", 1), srv:
             with self.assertRaisesRegex(OSError, "all in use; pass --port"):
                 S.first_free("127.0.0.1")
 

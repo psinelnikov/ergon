@@ -84,7 +84,7 @@ def worker_active(tid):
 
 
 def git(*args, raw=False, cwd=None):
-    r = subprocess.run(["git", "-C", str(cwd or _config.REPO), *args], capture_output=True, text=True)
+    r = _config.git_run(["-C", str(cwd or _config.REPO), *args], capture_output=True, text=True)
     if r.returncode:
         raise GitError(f"git {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
     return r.stdout if raw else r.stdout.strip()
@@ -144,7 +144,7 @@ def worktree_list(repo=None):
 
 def merge_tree(base, branch, repo=None):
     """(the tree merging branch into base would give, or None on a conflict; the conflicted files)."""
-    tree = subprocess.run(["git", "-C", str(repo or _config.REPO), "merge-tree", "--write-tree", base, branch],
+    tree = _config.git_run(["-C", str(repo or _config.REPO), "merge-tree", "--write-tree", base, branch],
                           capture_output=True, text=True)
     if tree.returncode:
         return None, sorted(set(re.findall(r"CONFLICT \([^)]*\): .*? in (\S+)", tree.stdout)))
@@ -164,7 +164,7 @@ def merge_check(base, branch, repo=None):
 
 
 def is_ancestor(a, b, repo=None):
-    return subprocess.run(["git", "-C", str(repo or _config.REPO), "merge-base", "--is-ancestor", a, b],
+    return _config.git_run(["-C", str(repo or _config.REPO), "merge-base", "--is-ancestor", a, b],
                           capture_output=True).returncode == 0
 
 
@@ -172,7 +172,7 @@ def marker_files(ref, paths, repo=None):
     """Of `paths`, those whose text at `ref` still holds a conflict marker line."""
     if not paths:
         return []
-    r = subprocess.run(["git", "-C", str(repo or _config.REPO), "grep", "-I", "-l", "-E",
+    r = _config.git_run(["-C", str(repo or _config.REPO), "grep", "-I", "-l", "-E",
                         "^(<<<<<<< |>>>>>>> )", ref, "--", *paths], capture_output=True, text=True)
     if r.returncode > 1:
         raise GitError(f"git grep for conflict markers: {(r.stderr or r.stdout).strip()}")
@@ -181,7 +181,7 @@ def marker_files(ref, paths, repo=None):
 
 def merging(tree):
     """Is a merge under way (MERGE_HEAD set) in the checkout at `tree`?"""
-    return subprocess.run(["git", "-C", str(tree), "rev-parse", "-q", "--verify", "MERGE_HEAD"],
+    return _config.git_run(["-C", str(tree), "rev-parse", "-q", "--verify", "MERGE_HEAD"],
                           capture_output=True).returncode == 0
 
 
@@ -205,10 +205,10 @@ def merge_into(base, branch, msg, no_ff=False, repo=None):
         if merging(where):
             raise GitError(f"merge in {where} refused: a merge is under way there (MERGE_HEAD "
                            f"exists); conclude or abort it first")
-        r = subprocess.run(["git", "-C", where, "merge", *(["--no-ff"] if no_ff else []),
+        r = _config.git_run(["-C", where, "merge", *(["--no-ff"] if no_ff else []),
                             "--no-edit", "-m", msg, branch], capture_output=True, text=True)
         if r.returncode:
-            subprocess.run(["git", "-C", where, "merge", "--abort"], capture_output=True)
+            _config.git_run(["-C", where, "merge", "--abort"], capture_output=True)
             raise GitError(f"merge in {where} refused: {(r.stderr or r.stdout).strip()[:300]}")
         return
     old, tip = git("rev-parse", base, cwd=repo), git("rev-parse", branch, cwd=repo)
@@ -651,7 +651,7 @@ def approvers_text():
     last = _APPROVERS[0]
     if key and last and last[0] == key:
         return last[1]
-    r = subprocess.run(["git", "-C", str(_config.HOME), "show", f"{sha or ref}:{path}"],
+    r = _config.git_run(["-C", str(_config.HOME), "show", f"{sha or ref}:{path}"],
                        capture_output=True, text=True)
     text = r.stdout if r.returncode == 0 and r.stdout.strip() else None
     if key:
@@ -683,7 +683,7 @@ def signing_howto():
 
 
 def config_value(key):
-    r = subprocess.run(["git", "-C", str(_config.HOME), "config", "--get", key], capture_output=True, text=True)
+    r = _config.git_run(["-C", str(_config.HOME), "config", "--get", key], capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
@@ -691,7 +691,7 @@ def config_values():
     """config_value for any key, from one `git config --list` read now (T-453), as a function of
     the key. --list names each key in lower case and gives every value in the order --get reads
     them, so the last one wins as with --get. Every key reads empty if git can't list."""
-    r = subprocess.run(["git", "-C", str(_config.HOME), "config", "--list", "-z"], capture_output=True, text=True)
+    r = _config.git_run(["-C", str(_config.HOME), "config", "--list", "-z"], capture_output=True, text=True)
     out = {}
     for entry in (r.stdout.split("\0") if r.returncode == 0 else []):
         if entry:
@@ -929,7 +929,7 @@ def verdicts_path():
     dirs = _shared.git_dirs(_config.STATE)
     if dirs:
         return Path(dirs[1]) / VERDICTS_FILE
-    r = subprocess.run(["git", "-C", str(_config.STATE), "rev-parse", "--path-format=absolute",
+    r = _config.git_run(["-C", str(_config.STATE), "rev-parse", "--path-format=absolute",
                         "--git-common-dir"], capture_output=True, text=True)
     return Path(r.stdout.strip()) / VERDICTS_FILE if r.returncode == 0 and r.stdout.strip() else None
 
@@ -968,8 +968,8 @@ def _approve_records(text, keygen, tip, ref):
     """[(status, principal, key, name, date, trailer values)] for each Ergon-Approve commit on the
     state branch, newest first, or a failed git run. Two runs: one lists the commits without
     checking a signature, one verifies those the verdict cache lacks (T-072)."""
-    log = ["git", "-C", str(_config.STATE)]
-    r = subprocess.run(log + ["log", f"--grep=^{APPROVE_TRAILER}:", tip or ref,
+    log = ["-C", str(_config.STATE)]
+    r = _config.git_run(log + ["log", f"--grep=^{APPROVE_TRAILER}:", tip or ref,
                               f"--format=%H%x1f%an%x1f%as%x1f%(trailers:key={APPROVE_TRAILER},valueonly,separator=%x1e)%x1d"],
                        capture_output=True, text=True)
     if r.returncode:
@@ -990,7 +990,7 @@ def _approve_records(text, keygen, tip, ref):
             allowed.write_text(text)
             # Every setting that decides a verdict is given here, so no config (a repo's, say) can
             # swap the verifier or the signers list.
-            v = subprocess.run(
+            v = _config.git_run(
                 log + ["-c", f"gpg.ssh.allowedSignersFile={allowed}", "-c", f"gpg.ssh.program={keygen}",
                        "-c", "log.showSignature=false", "log", "--no-walk=unsorted", "--stdin",
                        "--format=%H%x1f%G?%x1f%GS%x1f%GK%x1d"],
@@ -1151,7 +1151,7 @@ def answer_digest(t):
 def signing_since():
     """The day [signing] was first committed to the trunk's config (YYYY-MM-DD), or today if it
     isn't committed yet. A task filed since then is held to signed decisions from the start."""
-    r = subprocess.run(["git", "-C", str(_config.HOME), "log", "--format=%cs", "-G", r"^\[signing\]",
+    r = _config.git_run(["-C", str(_config.HOME), "log", "--format=%cs", "-G", r"^\[signing\]",
                         f"refs/heads/{_config.MAIN}", "--", _config.CONFIG_FILE], capture_output=True, text=True)
     days = r.stdout.split() if r.returncode == 0 else []
     return days[-1] if days else _tasks.today()
@@ -1406,6 +1406,6 @@ def sign_state(label, trailers, paths=(), undo=True):
             return
         rel = [str(Path(p).resolve().relative_to(_config.STATE.resolve())) for p in paths]
         if rel:
-            subprocess.run(["git", "-C", str(_config.STATE), "checkout", "HEAD", "--", *rel], capture_output=True)
+            _config.git_run(["-C", str(_config.STATE), "checkout", "HEAD", "--", *rel], capture_output=True)
         raise SystemExit(f"refused: signing the state commit failed, so nothing was changed: {err}\n"
                          + signing_howto())

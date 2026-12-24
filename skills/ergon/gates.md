@@ -18,6 +18,12 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     below (counted per task, not per layer) with its layer named in the prompt, and the `verify`
     history row carries `layer`. The worker prompt lists the gate commands, and `--dry-run` prints
     them.
+  - **Gate slots.** `[gates] jobs = N` lets at most N gate commands run at once in this checkout
+    (default: no limit). Each task gate, gate on a merge, gate on the base and prove or harden
+    proof takes a slot, and a REPRO takes none. A gate prints one line when it starts to wait, and
+    its time limit starts once it has a slot. A gate stopped while it waits gives no verdict, as a
+    killed gate does. Each slot is an flock under `<state>/runs/dispatch/gate-slots/`, so the
+    system frees it when its holder dies.
   - **Decisions.** A worker ends with one `DECIDED: <what> — <why> — <evidence>` line per choice it
     made that the brief left open (evidence is a pointer: `file:line`, a commit, a command's
     result), parsed like `FOUND:`. A choice that changes behaviour a user would notice and that the
