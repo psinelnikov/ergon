@@ -1086,7 +1086,7 @@ def run_dispatch(args):
                                                   decided=info.get("decided") or [],
                                                   waived=info.get("prove_waived"),
                                                   others=info.get("other_side") or "", review_route=route)
-                except _gitops.GitError as err:
+                except (_gitops.GitError, _runner.Killed) as err:  # a killed gate gives no verdict: it blocks
                     failed, rcost, fixable = str(err), 0, False
             info["cost"] = info.get("cost", 0) + rcost
             info["review_cost"] += rcost
@@ -1118,11 +1118,13 @@ def run_dispatch(args):
                         + "; ".join(f"round {i}: {x}" for i, x in enumerate(vetoes, 1)) if vetoes else "") if x)
                 return "done", ""
             if fixable == "verify" and outside:  # the rerun as it was is red too: the worker's reason goes to a human
-                info.update(asked=True, rounds=f" (verify still red on rerun: {failed})")
                 try:
                     layer, blog = _found.base_gate_log(t, failed, base)
                 except (_gitops.GitError, OSError):
                     layer, blog = None, None
+                except _runner.Killed as err:  # no verdict on the base: `asked` stays unset, so no task is filed
+                    return "blocked", f"{err}. {kept}"
+                info.update(asked=True, rounds=f" (verify still red on rerun: {failed})")
                 if blog:  # red on the base too: a medium task can fix that
                     info["base_red"] = (layer, base, blog)
                 elif layer:  # green there: flaky or environmental, a human gets both logs
@@ -1311,6 +1313,8 @@ def run_dispatch(args):
             failed, fixable = _landing.merged_gates(t, base, wt, branch, pubs, info.get("rnd", 1), tier)
         except _gitops.GitError as err:
             failed, fixable = str(err), False
+        except _runner.Killed as err:  # no verdict on the merge, so not a red one
+            return "blocked", f"{err}. {kept}"
         if not failed:
             said = f"merged {where}, which had moved; the gates passed on the merge"
             if said not in (info.get("fixed") or ""):  # once, however many passes
@@ -1684,7 +1688,7 @@ def run_dispatch(args):
             try:
                 moved = _landing.merged_refound(t, wt, pubs)
                 failed, fixable = _landing.merged_gates(t, base, wt, branch, pubs, tier=tier)
-            except _gitops.GitError as err:
+            except (_gitops.GitError, _runner.Killed) as err:
                 moved, (failed, fixable) = [], (str(err), False)
             if failed and fixable:
                 where = _landing.bases_text(moved) or base

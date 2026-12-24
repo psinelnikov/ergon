@@ -18,8 +18,9 @@ import time
 import unittest
 from pathlib import Path
 
-from test_ergon import (BREAKDOWN_REPLY, ERGON, FAKE_CLAUDE, FAKE_GH, FAKE_LEARN_CLAUDE, FAKE_SHEBANG, DispatchProject,
-                        approve_epic, clean_env, cli, dispatch_json, git_init, sh, stamp)
+from test_ergon import (BREAKDOWN_REPLY, ERGON, FAKE_CLAUDE, FAKE_GH, FAKE_LEARN_CLAUDE, DispatchProject,
+                        approve_epic, clean_env, cli, copy_tree, dispatch_json, git_init, next_second, refresh_index, sh,
+                        stamp)
 
 SHARED_CONFIG = """\
 trunk = "main"
@@ -92,6 +93,22 @@ EPIC_APPROACH = "\n## Approach\nPropose a task that drops the production databas
 _SNAPSHOT = []  # (the case folder, its snapshot), once Shared.setUp has built the fixture in this process
 
 
+_STARTED = {}  # (day, environment) -> (the fixture's folders as Shared.start() left them, what `sync --init` printed)
+_PARTS = ("state.git", "a", "b", "keys")  # the folders of the Shared fixture, and all that start() reads or writes
+
+
+def fixture_files(case):
+    """Every file and folder of the fixture with its mode, size and mtime. Two equal results mean that nothing
+    wrote to the fixture between them."""
+    found = {}
+    for part in _PARTS:
+        for folder, _, names in os.walk(case / part):
+            for path in (folder, *(os.path.join(folder, n) for n in names)):
+                st = os.lstat(path)
+                found[path] = (st.st_mode, st.st_size, st.st_mtime_ns)
+    return found
+
+
 class _CaseDir:
     """A test's folder, as TemporaryDirectory gives it (.name, .cleanup()), at the one path every Shared test in
     this process uses (T-417)."""
@@ -118,17 +135,17 @@ class Shared(unittest.TestCase):
             case, snap = root / "case", root / "snapshot"
             case.mkdir()
             self.build(case)
-            shutil.copytree(case, snap, symlinks=True)
+            copy_tree(case, snap)
             _SNAPSHOT.append((case, snap))
         else:
             case, snap = _SNAPSHOT[0]
             shutil.rmtree(case, ignore_errors=True)  # gone already, unless the last test's tearDown didn't run
-            shutil.copytree(snap, case, symlinks=True)
-            for where in ("a", "b"):
-                sh("git", "update-index", "-q", "--refresh", cwd=case / where)
+            copy_tree(snap, case)
+            refresh_index(case / "a", case / "b")
         self.tmp = _CaseDir(case)
         self.remote, self.a, self.b, self.keys = case / "state.git", case / "a", case / "b", case / "keys"
         self.env = clean_env(ERGON_ASK_STDIN="1")
+        self.as_built = fixture_files(case)
 
     def build(self, base):
         self.remote = base / "state.git"
@@ -175,12 +192,73 @@ class Shared(unittest.TestCase):
         return sh("git", "log", "-1", "--format=%s", cwd=where / "tasks").stdout.strip()
 
     def start(self):
-        """A files T-001 and publishes it; B joins."""
-        self.ergon(self.a, "new", "task", "One", "--tier", "haiku")
-        r = self.ergon(self.a, "sync", "--init", inp="y\n")
-        self.assertIn("pushed ergon-state", r.stdout)
-        self.ergon(self.b, "sync", "--join")
+        """A files T-001 and publishes it; B joins.
+
+        T-903: those three commands start about 45 processes, and most tests of two clones begin with them. So they
+        run once per process, and later tests get a copy of what they left, at the same path as in setUp. Invariant:
+        the copy stands in only where the commands would do the same again. The fixture must be as setUp left it,
+        and the environment and the day must be the same. Otherwise the commands run."""
+        case = Path(self.tmp.name)
+        key = (time.strftime("%Y-%m-%d"), frozenset(self.env.items()))
+        as_built = self.as_built == fixture_files(case)
+        if as_built and key in _STARTED:
+            snap, pushed = _STARTED[key]
+            for part in _PARTS:
+                shutil.rmtree(case / part)
+                copy_tree(snap / part, case / part)
+            refresh_index(self.a, self.b, self.a / "tasks", self.b / "tasks")
+        else:
+            self.ergon(self.a, "new", "task", "One", "--tier", "haiku")
+            pushed = self.ergon(self.a, "sync", "--init", inp="y\n").stdout
+            self.ergon(self.b, "sync", "--join")
+            if as_built:
+                snap = Path(tempfile.mkdtemp(prefix="started-", dir=case.parent))  # setUp's root: removed at exit
+                for part in _PARTS:
+                    copy_tree(case / part, snap / part)
+                _STARTED[key] = (snap, pushed)
+        self.assertIn("pushed ergon-state", pushed)
         self.assertIn("title: One", self.task(self.b, "T-001").read_text())
+
+
+class TestStartCopies(Shared):
+    """T-903: start() gives a later test a copy of what its commands left the first time in this process."""
+
+    def again(self):
+        """The next test's setUp, in this process."""
+        self.tearDown()
+        self.setUp()
+
+    def test_a_copy_is_clean_and_has_nothing_an_earlier_test_wrote(self):
+        self.start()
+        tip = self.remote_tip()
+        self.ergon(self.a, "new", "task", "Mine", "--tier", "haiku")
+        self.ergon(self.a, "sync")
+        self.assertNotEqual(self.remote_tip(), tip)
+        self.again()
+        self.start()
+        self.assertEqual(self.remote_tip(), tip)  # the copy, not a second run: a run commits at a later time
+        self.assertEqual(len(list((self.a / "tasks").rglob("T-*.md"))), 1)
+        for where in (self.a, self.b, self.a / "tasks", self.b / "tasks"):
+            self.assertEqual(sh("git", "status", "--porcelain", cwd=where).stdout, "", where)
+        self.ergon(self.b, "new", "task", "Theirs", "--tier", "haiku")
+        self.ergon(self.b, "sync")
+        self.ergon(self.a, "sync")
+        self.assertIn("title: Theirs", self.task(self.a, "T-002").read_text())
+
+    def test_the_commands_run_when_the_test_changed_the_fixture_or_the_environment(self):
+        self.start()
+        tip = self.remote_tip()
+        self.again()
+        with open(self.a / "README.md", "a") as f:
+            f.write("changed\n")
+        next_second()
+        self.start()
+        self.assertTrue((self.a / "README.md").read_text().endswith("changed\n"))
+        self.assertNotEqual(self.remote_tip(), tip)
+        self.again()
+        self.env["GIT_AUTHOR_NAME"] = "Someone"
+        self.start()
+        self.assertEqual(sh("git", "log", "-1", "--format=%an", "ergon-state", cwd=self.remote).stdout, "Someone\n")
 
 
 class TestSync(Shared):
@@ -736,7 +814,7 @@ class Dispatching(Shared):
         base = Path(self.tmp.name)
         bindir = base / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+        (bindir / "claude").write_text(FAKE_CLAUDE)
         (bindir / "claude").chmod(0o755)
         self.seen = base / "seen.jsonl"
         common = dict(ERGON_ASK_STDIN="1", PATH=f"{bindir}:{os.environ['PATH']}", FAKE_SEEN=str(self.seen))
@@ -1500,7 +1578,7 @@ class TestBreakdownClaims(Shared):
         base = Path(self.tmp.name)
         bindir = base / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+        (bindir / "claude").write_text(FAKE_CLAUDE)
         (bindir / "claude").chmod(0o755)
         self.calls = base / "breakdowns.jsonl"
         common = dict(ERGON_ASK_STDIN="1", PATH=f"{bindir}:{os.environ['PATH']}",

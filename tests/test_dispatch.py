@@ -3738,7 +3738,7 @@ class TestOutageHeldInSharedMode(test_shared.Shared):
         base = Path(self.tmp.name)
         bindir = base / "bin"
         bindir.mkdir()
-        (bindir / "claude-fake").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+        (bindir / "claude-fake").write_text(FAKE_CLAUDE)
         (bindir / "claude").write_text(OUTAGE_CLAUDE.replace("#!PYTHON", FAKE_SHEBANG))
         for name in ("claude", "claude-fake"):
             (bindir / name).chmod(0o755)
@@ -4042,7 +4042,7 @@ class TestDependencyReleaseShared(test_shared.Shared):
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir()
         fake = bindir / "claude"
-        fake.write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+        fake.write_text(FAKE_CLAUDE)
         fake.chmod(0o755)
         self.worker_env = dict(self.env, PATH=f"{bindir}:{os.environ['PATH']}",
                                FAKE_RESULT="RESULT: blocked — the db is down",
@@ -5843,7 +5843,7 @@ class TestStrandedInSharedMode(test_shared.Shared):
         super().setUp()
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+        (bindir / "claude").write_text(FAKE_CLAUDE)
         (bindir / "claude").chmod(0o755)
         common = dict(ERGON_ASK_STDIN="1", PATH=f"{bindir}:{os.environ['PATH']}")
         self.env_a = clean_env(USER="ann", LOGNAME="ann", **common)

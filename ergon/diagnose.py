@@ -750,6 +750,8 @@ def gate_check(t, row, base):
         return None
     try:
         ran, out = _found.base_gate_log(t, f"verify ({layer} gate)", base)
+    except _runner.Killed:  # no verdict, so nothing is written: the next dispatch diagnoses the block again
+        raise
     except Exception as err:  # noqa: BLE001 - a rerun that can't run refuses the retry, never the diagnosis
         # git names the cause on its `fatal:` line, after the command and its progress: never cut that one
         fatal = " ".join(l.strip() for l in str(err).splitlines() if l.startswith("fatal: "))

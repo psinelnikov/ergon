@@ -10,6 +10,9 @@ Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discove
 import atexit
 
 
+import ctypes
+
+
 import datetime
 
 
@@ -84,7 +87,48 @@ os.environ.update(GIT_CONFIG_COUNT="3", GIT_CONFIG_KEY_0="maintenance.auto", GIT
                   GIT_CONFIG_KEY_2="receive.autogc", GIT_CONFIG_VALUE_2="false")
 
 
-FAKE_CLAUDE = r'''#!/usr/bin/env python3
+# The interpreter line of the fakes dispatch runs many times per test (claude, caffeinate). -S skips
+# site and its sitecustomize, half of Python's start here (T-408); they use the standard library only.
+FAKE_SHEBANG = f"#!{sys.executable} -S"
+
+
+# T-903: the shell for the fakes that only print a few lines. Python takes 20 to 35 ms of CPU to start, dash 3.
+FAKE_SH = "/bin/dash" if os.path.exists("/bin/dash") else "/bin/sh"
+
+
+def probe_first(script, answer, python_if_set=()):
+    """`script`, a Python fake `claude`, with the shell giving its answer to dispatch's usage-window probe (T-903).
+    Most calls to a fake `claude` are that probe (`--max-turns`), and its answer is a few constant lines.
+
+    `answer` is those lines, with $five and $seven for the times the two windows reset. Python still answers a call
+    with `--agent`, and one that has a variable of `python_if_set` in its environment.
+
+    Invariant: where `script` can answer the probe itself, as FAKE_CLAUDE can, `answer` is what it prints.
+    TestFakeClaudeProbe checks that.
+
+    The file is both languages. For sh, the first two quotes are empty and `:` does nothing, and `exec` ends the
+    script. For Python, all of it up to the closing quotes is one string. So `answer` must not hold three quotes."""
+    body = script.partition("\n")[2]
+    unset = "".join(f"${{{name}+x}}" for name in python_if_set)
+    return f"""#!{FAKE_SH}
+''':'
+probe=
+for a in "$@"; do
+  case $a in --max-turns) probe=yes ;; --agent) probe=no; break ;; esac
+done
+if [ "$probe{unset}" = yes ] && now=$(/bin/date +%s); then
+  five=$(((now / 18000 + 1) * 18000)) seven=$(((now / 604800 + 1) * 604800))
+  while read -r line; do echo "$line"; done <<END
+{answer}
+END
+  exit
+fi
+exec {FAKE_SHEBANG[2:]} "$0" "$@"
+'''
+""" + body
+
+
+FAKE_CLAUDE = probe_first(r'''#!/usr/bin/env python3
 """Stands in for `claude -p`: commits a change citing the task, in the task worktree and in
 any companion worktree inside it, then reports RESULT: done. As the task-review agent it
 reports $FAKE_REVIEW (default REVIEW: pass; $FAKE_REVIEWS, |-separated, gives the nth review the
@@ -418,7 +462,10 @@ if os.environ.get("FAKE_SILENT") and not resume:  # T-414: the turn ends, then c
             f.writelines(json.dumps(r) + "\n" for r in rows)
     sys.exit()
 print(json.dumps({"result": "did it\n" + found + evidence + os.environ.get("FAKE_RESULT_" + tier, os.environ.get("FAKE_RESULT", "RESULT: done")), "session_id": "s-1", "total_cost_usd": 0.01}))
-'''
+''', r'''{"type": "system", "subtype": "init"}
+{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.1, "resetsAt": $five, "status": "allowed"}, "seven_day": {"utilization": 0.1, "resetsAt": $seven}}}}
+{"type": "result", "result": "ok", "total_cost_usd": 0}''', python_if_set=(
+    "FAKE_PROBES", "FAKE_PROBE_LIMIT", "FAKE_WINDOW_STEP", "FAKE_FIVE_HOUR", "FAKE_SEVEN_DAY", "FAKE_RESETS_0"))
 
 
 # T-400: dispatch reads the battery (pmset) and holds the device awake (caffeinate) through whatever is on
@@ -430,28 +477,27 @@ print(json.dumps({"result": "did it\n" + found + evidence + os.environ.get("FAKE
 # T-418: the same for the lid poll: fake ioreg prints AppleClamshellState from a FAKE_LID file
 # ("closed", anything else is open; no file: open), fake system_profiler prints a FAKE_DISPLAYS file
 # verbatim (no file: the built-in panel only), and `pmset displaysleepnow` appends "dim" to FAKE_DIM_LOG.
-FAKE_PMSET = r'''#!/usr/bin/env python3
-import os, sys
-if sys.argv[1:] == ["displaysleepnow"]:
-    f = os.environ.get("FAKE_DIM_LOG")
-    if f:
-        open(f, "a").write("dim\n")
-    sys.exit()
-f = os.environ.get("FAKE_BATTERY")
-pct, state = open(f).read().split() if f and os.path.exists(f) else ("100", "charged")
-src = "Battery Power" if state == "discharging" else "AC Power"
-print(f"Now drawing from '{src}'\n -InternalBattery-0 (id=1)\t{pct}%; {state}; 3:00 remaining present: true")
+# T-903: pmset and ioreg are sh (FAKE_SH), as every scan of a dispatch runs them.
+FAKE_PMSET = f'#!{FAKE_SH}' + r'''
+if [ "$*" = displaysleepnow ]; then
+  if [ -n "$FAKE_DIM_LOG" ]; then echo dim >> "$FAKE_DIM_LOG"; fi
+  exit
+fi
+pct=100 state=charged src='AC Power'
+if [ -n "$FAKE_BATTERY" ] && [ -e "$FAKE_BATTERY" ]; then
+  read -r pct state < "$FAKE_BATTERY"
+  if [ -z "$state" ]; then echo "fake pmset: $FAKE_BATTERY needs <percent> <state>" >&2; exit 1; fi
+fi
+if [ "$state" = discharging ]; then src='Battery Power'; fi
+printf "Now drawing from '%s'\n -InternalBattery-0 (id=1)\t%s%%; %s; 3:00 remaining present: true\n" "$src" "$pct" "$state"
 '''
 
 
-FAKE_IOREG = r'''#!/usr/bin/env python3
-import os
-f = os.environ.get("FAKE_LID")
-closed = bool(f) and os.path.exists(f) and open(f).read().strip() == "closed"
-print("+-o IOPMrootDomain")
-print("    {")
-print(f'      "AppleClamshellState" = {"Yes" if closed else "No"}')
-print("    }")
+FAKE_IOREG = f'#!{FAKE_SH}' + r'''
+lid= shut=No
+if [ -n "$FAKE_LID" ] && [ -e "$FAKE_LID" ]; then read -r lid < "$FAKE_LID"; fi
+if [ "$lid" = closed ]; then shut=Yes; fi
+printf '+-o IOPMrootDomain\n    {\n      "AppleClamshellState" = %s\n    }\n' "$shut"
 '''
 
 
@@ -488,11 +534,6 @@ while True:
 '''
 
 
-# The interpreter line of the fakes dispatch runs many times per test (claude, pmset, caffeinate). -S skips
-# site and its sitecustomize, half of Python's start here (T-408); they use the standard library only.
-FAKE_SHEBANG = f"#!{sys.executable} -S"
-
-
 FAKE_DEVICE = Path(tempfile.mkdtemp(prefix="ergon-fake-device-"))
 
 
@@ -506,10 +547,22 @@ for _name, _src in (("pmset", FAKE_PMSET), ("caffeinate", FAKE_WAKE), ("ioreg", 
 os.environ["PATH"] = f"{FAKE_DEVICE}{os.pathsep}{os.environ.get('PATH', '')}"
 
 
+GIT = shutil.which("git")
+
+
 def sh(*cmd, cwd, check=True, env=None, inp=None):
     # no input: never the terminal the tests run in, where `ergon new epic` would stop to ask
-    stdin = {"stdin": subprocess.DEVNULL} if inp is None else {"input": inp}
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env, **stdin)
+    kw = {"stdin": subprocess.DEVNULL} if inp is None else {"input": inp}
+    run = cmd
+    if cmd[0] == "git" and env is None and GIT:
+        # T-903: Python uses posix_spawn, a quarter less CPU per git call than its fork, only for a full path, no
+        # cwd and close_fds=False. Python's own files are never inherited, so nothing leaks into git. A test
+        # that passes `env` may have its own git on PATH, so that call is left alone.
+        run = (GIT, "-C", str(cwd), *cmd[1:])
+        kw["close_fds"] = False
+    else:
+        kw["cwd"] = cwd
+    r = subprocess.run(run, capture_output=True, text=True, env=env, **kw)
     if check and r.returncode:
         raise AssertionError(f"{cmd} failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")
     return r
@@ -527,15 +580,9 @@ def cli(*args, cwd, check=True, env=None, inp=None):
 
 def fake_claude(script):
     """Give fake helper CLIs both subscription windows for the runner's probes."""
-    shebang, _, body = script.partition("\n")
-    return shebang + "\n" + '''import json, sys, time
-if "--max-turns" in sys.argv:
-    windows = {name: {"utilization": 0.1, "resetsAt": (int(time.time()) // span + 1) * span}
-               for name, span in (("five_hour", 18000), ("seven_day", 604800))}
-    print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": windows}}))
-    print(json.dumps({"type": "result", "result": "ok", "total_cost_usd": 0}))
-    sys.exit(0)
-''' + body
+    return probe_first(script, '''\
+{"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {"five_hour": {"utilization": 0.1, "resetsAt": $five}, "seven_day": {"utilization": 0.1, "resetsAt": $seven}}}}
+{"type": "result", "result": "ok", "total_cost_usd": 0}''')
 
 
 def clean_env(**extra):
@@ -569,8 +616,37 @@ def stamped(template, since):
     return [template.replace("{day}", d) for d in dict.fromkeys((since, today()))]
 
 
+_clonefile = getattr(ctypes.CDLL(None), "clonefile", None) if sys.platform == "darwin" else None
+
+
+def copy_tree(src, dst):
+    """Copy the folder `src` to `dst`, which must not exist (its parent must), with symlinks kept as symlinks.
+    On macOS it asks APFS for a clone of the whole tree (T-903): one call and about 1 ms of CPU, where
+    shutil.copytree takes 27 ms for a 72-file project. Invariant: a clone is a copy, never a link. The two share
+    disk blocks only until either is written, so no test sees another's writes. Where a clone can't be made
+    (another system, another volume), copytree makes the copy."""
+    if _clonefile is None or _clonefile(os.fsencode(src), os.fsencode(dst), 0):
+        shutil.copytree(src, dst, symlinks=True)
+
+
+def refresh_index(*repos):
+    """Put a copied checkout's new inodes and ctimes in git's index, so git sees a clean tree (T-408)."""
+    for repo in repos:
+        sh("git", "update-index", "-q", "--refresh", cwd=repo)
+
+
 def git_init(path):
-    path.mkdir(parents=True, exist_ok=True)
+    """A repo at `path` with one commit, "init", of a README.md. A new folder gets a copy of one repo built once per
+    process (T-903), as building it takes six git calls. A folder that exists is built in place: its files are in
+    the commit too. Invariant: a new repo holds no absolute path."""
+    if not path.exists():
+        if "init" not in _TEMPLATES:
+            _TEMPLATES["init"] = Path(tempfile.mkdtemp(prefix="ergon-init-", dir=_TEMPLATE_DIR)) / "repo"
+            _TEMPLATES["init"].mkdir()  # not the mkdtemp folder itself: a copy would keep its mode, 0700
+            git_init(_TEMPLATES["init"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        copy_tree(_TEMPLATES["init"], path)
+        return refresh_index(path)
     sh("git", "init", "-q", "-b", "main", cwd=path)
     sh("git", "config", "user.name", "Tester", cwd=path)
     sh("git", "config", "user.email", "t@example.com", cwd=path)
@@ -612,7 +688,7 @@ def end(path, status):
     hist_row(path, event="status", **{"from": old, "to": status})
 
 
-_TEMPLATES = {}  # (config, journal, prep) -> the freshly set-up project Project.setUp copies
+_TEMPLATES = {}  # (config, journal, prep) -> the freshly set-up project Project.setUp copies; "init" -> git_init's
 
 
 _TEMPLATE_DIR = tempfile.mkdtemp(prefix="ergon-templates-")
@@ -632,11 +708,10 @@ class Project(unittest.TestCase):
         # T-408: the project every test starts from is built once per process for each (config, journal,
         # prep) and copied, as building it took 7 git calls and an `ergon init` per test. A copy is the same
         # project: `ergon init` writes no absolute path (only .ergon.toml and .gitignore, checked when this
-        # was written), and the refresh below puts the copied files' new inodes and ctimes in git's index,
-        # so git sees a clean tree whether or not a command refreshes the index itself.
-        shutil.copytree(self.template(), self.root, symlinks=True)
-        for repo in self.template_repos:
-            sh("git", "update-index", "-q", "--refresh", cwd=self.root / repo)
+        # was written), and refresh_index makes git see a clean tree whether or not a command refreshes the
+        # index itself.
+        copy_tree(self.template(), self.root)
+        refresh_index(*(self.root / repo for repo in self.template_repos))
 
     template_repos = (".",)  # every git checkout in the template, relative to root: each copy refreshes its index
 
@@ -785,7 +860,7 @@ class DispatchProject(Project):
         super().setUp()
         bindir = Path(self.tmp.name) / "bin"
         bindir.mkdir()
-        (bindir / "claude").write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+        (bindir / "claude").write_text(FAKE_CLAUDE)
         (bindir / "claude").chmod(0o755)
         self.env = clean_env(PATH=f"{bindir}:{os.environ['PATH']}")
         self.env["FAKE_WINDOW_COUNT"] = str(Path(self.tmp.name) / "window-count")
@@ -1266,7 +1341,7 @@ class TestFakeClaudeHookStatus(unittest.TestCase):
     def run_fake(self, hook):
         with tempfile.TemporaryDirectory() as tmp:
             fake = Path(tmp) / "claude"
-            fake.write_text(FAKE_CLAUDE.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
+            fake.write_text(FAKE_CLAUDE)
             fake.chmod(0o755)
             settings = {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"command": hook}]}]}}
             call = {"tool_name": "Write", "tool_input": {"file_path": str(Path(tmp) / "w"), "content": "x"}}
@@ -1287,6 +1362,52 @@ class TestFakeClaudeHookStatus(unittest.TestCase):
 
     def test_exit_0_without_output_allows(self):
         self.assertEqual(self.run_fake("exit 0"), ([], True))
+
+
+class TestFakeClaudeProbe(unittest.TestCase):
+    """T-903: the shell part of the fake claude answers dispatch's window probe as its Python part does."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fake = Path(self.tmp.name) / "claude"
+        self.fake.write_text(FAKE_CLAUDE)
+        self.fake.chmod(0o755)
+
+    def probe(self, *interpreter, **env):
+        return sh(*interpreter, str(self.fake), "-p", "--max-turns", "1", cwd=self.tmp.name, env=clean_env(**env)).stdout
+
+    def test_the_shell_prints_what_python_does(self):
+        before, python, after = self.probe(), self.probe(sys.executable, "-S"), self.probe()
+        self.assertIn('"seven_day"', python)
+        self.assertIn(python, (before, after))  # two, as a window can reset between the calls
+
+    def test_python_answers_when_a_variable_changes_the_answer(self):
+        for env in ({"FAKE_FIVE_HOUR": "0.7"}, {"FAKE_FIVE_HOUR": ""}, {"FAKE_SEVEN_DAY": ""}, {"FAKE_RESETS_0": "5"},
+                    {"FAKE_PROBE_LIMIT": "1"}):
+            with self.subTest(env=env):
+                self.assertEqual(self.probe(**env), self.probe(sys.executable, "-S", **env))
+                self.assertNotEqual(self.probe(**env), self.probe())
+
+
+class TestCopies(unittest.TestCase):
+    """T-903: tests share templates, so a copy must never lead back to its source."""
+
+    def test_a_write_to_a_copy_leaves_the_source_and_other_copies_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            one, two = Path(tmp) / "one", Path(tmp) / "two"
+            for repo in (one, two):
+                git_init(repo)
+                self.assertEqual(sh("git", "status", "--porcelain", cwd=repo).stdout, "")
+            (one / "README.md").write_text("mine\n")
+            with open(one / ".git" / "config", "a") as f:
+                f.write("[user]\n\tname = Other\n")
+            sh("git", "commit", "-qam", "mine", cwd=one)
+            git_init(Path(tmp) / "three")
+            for repo in (two, Path(tmp) / "three"):
+                self.assertEqual((repo / "README.md").read_text(), "hi\n")
+                self.assertEqual(sh("git", "log", "--format=%s", cwd=repo).stdout, "init\n")
+                self.assertEqual(sh("git", "config", "user.name", cwd=repo).stdout, "Tester\n")
 
 
 if __name__ == "__main__":

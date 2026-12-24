@@ -10,6 +10,7 @@ from . import config as _config
 from . import gitops as _gitops
 from . import harden as _harden
 from . import history as _history
+from . import runner as _runner
 from . import tasks as _tasks
 from . import worker as _worker
 
@@ -299,29 +300,31 @@ def _merged(merged):
 
 
 def _run_gate(t, wt, layer, cmd, rnd, merged=False):
+    """Run one gate and record its `verify` row. Returns None when it is green, else the reason.
+    Raises runner.Killed, with no row and no log, when kill_workers() ended or refused the gate."""
     if not isinstance(cmd, str):
         # Invariant: a gate is one shell string. A list with shell=True runs only its first item.
         failed = f"verify ({layer} gate) isn't one shell command (got {type(cmd).__name__}); join the commands with `&&`"
         _history.record("verify", t, ok=False, cmd=repr(cmd), layer=layer, seconds=0, log=None, exit=None,
                         **_worker._round(rnd), **_merged(merged))
         return failed
-    start = time.monotonic()
+    start, mark = time.monotonic(), _runner.slot_waits()
     try:
-        r = subprocess.run(cmd, shell=True, cwd=wt, capture_output=True, text=True, errors="replace",
-                           timeout=_worker.VERIFY_TIMEOUT)  # gate output may not be UTF-8: never let it crash the verdict
+        with _runner.gate_slot(t["id"], f"{layer} gate" + (" on the merge" if merged else "")):
+            r = _runner.run_gate(cmd, shell=True, cwd=wt, timeout=_worker.VERIFY_TIMEOUT)
         out, code = r.stdout + r.stderr, r.returncode
     except subprocess.TimeoutExpired as e:
         text_of = lambda b: (b.decode(errors="replace") if isinstance(b, bytes) else b) or ""
         out, code = f"{text_of(e.stdout)}{text_of(e.stderr)}\ntimed out after {_worker.VERIFY_TIMEOUT // 60} min\n", None
-    seconds = round(time.monotonic() - start, 1)
+    times = _runner.gate_times(start, mark)  # `seconds` leaves out the wait for a slot, `waited` holds it
     if code == 0:
-        _history.record("verify", t, ok=True, cmd=cmd, layer=layer, seconds=seconds, log=None, **_worker._round(rnd),
+        _history.record("verify", t, ok=True, cmd=cmd, layer=layer, **times, log=None, **_worker._round(rnd),
                         **_merged(merged))
         return None
     _config.RUNS.mkdir(parents=True, exist_ok=True)
     log = _config.RUNS / f"{t['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}-verify.log"
     log.write_text(out)
-    _history.record("verify", t, ok=False, cmd=cmd, layer=layer, seconds=seconds, log=log, exit=code,
+    _history.record("verify", t, ok=False, cmd=cmd, layer=layer, **times, log=log, exit=code,
                     **_worker._round(rnd), **_merged(merged))
     tail = " | ".join(l.strip() for l in out.strip().splitlines()[-5:])[-400:]
     how = "timed out" if code is None else f"failed (exit {code})"

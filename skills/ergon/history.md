@@ -83,7 +83,9 @@ commits are).
 - **`verify`**: when a gate ran (the weakening check only records a veto). Fields beyond at / task /
   epic: `ok`, `cmd`, `layer` (`weaken`, `static` or `runtime`), `seconds`, `log` (null on a pass and
   for `weaken`), `exit` (on a fail of a command; null on a timeout), `findings` (`weaken`: one line
-  per file), `merged: true` on a row of a pass on a merge with a moved base (after `merged_base`)
+  per file), `merged: true` on a row of a pass on a merge with a moved base (after `merged_base`).
+  `seconds` leaves out any wait for a `[gates] jobs` slot. `waited` holds that wait, in seconds,
+  and is set only when there was one. The `harden` and `prove` rows do the same
 - **`harden`**: when a harden task's proof replayed its incidents (after its gates passed). Fields
   beyond at / task / epic: `ok`, `layer`, `cmd`, `incidents`, `caught`, `missed`, `stale` (couldn't
   be replayed both ways), `base_ok` (the base with only the check is green), `via` (incident → `its
