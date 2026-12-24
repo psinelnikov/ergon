@@ -549,12 +549,18 @@ while True:
 '''
 
 
+# T-917: the `claude` of a test that has no fake of its own. It answers the model lookup and fails on any other
+# call, so no test process starts the real CLI for a lookup. A test's own fake goes before it on PATH.
+FAKE_DEFAULT_CLAUDE = ("#!/usr/bin/env python3\nimport json, sys\n" + FAKE_LOOKUP
+                       + 'sys.exit("the default fake claude only answers the model lookup")\n')
+
+
 FAKE_DEVICE = Path(tempfile.mkdtemp(prefix="ergon-fake-device-"))
 
 
 atexit.register(shutil.rmtree, FAKE_DEVICE, True)
 for _name, _src in (("pmset", FAKE_PMSET), ("caffeinate", FAKE_WAKE), ("ioreg", FAKE_IOREG),
-                    ("system_profiler", FAKE_SYSPROF)):
+                    ("system_profiler", FAKE_SYSPROF), ("claude", FAKE_DEFAULT_CLAUDE)):
     (FAKE_DEVICE / _name).write_text(_src.replace("#!/usr/bin/env python3", FAKE_SHEBANG))
     (FAKE_DEVICE / _name).chmod(0o755)
 
@@ -563,7 +569,8 @@ os.environ["PATH"] = f"{FAKE_DEVICE}{os.pathsep}{os.environ.get('PATH', '')}"
 
 
 # T-858: ergon asks each provider CLI for its models. The fake `claude` answers the initialize request
-# with FAKE_CLAUDE_MODELS. In-process tests read these lists through fake_lookups(), never a real CLI.
+# with FAKE_CLAUDE_MODELS. In-process tests read these lists through fake_lookups(), or run the lookup against a
+# fake on PATH: FAKE_DEFAULT_CLAUDE when the test has none of its own.
 LEVELS = ["low", "medium", "high", "xhigh", "max"]
 FAKE_CLAUDE_MODELS = [{"value": name, "resolvedModel": f"claude-{name}-5-5", "supportedEffortLevels": LEVELS}
                       for name in ("opus", "sonnet", "haiku", "fable")]

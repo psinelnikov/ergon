@@ -1490,6 +1490,29 @@ for line in sys.stdin:
 '''
 
 
+class TestDefaultFakeClaude(unittest.TestCase):
+    def test_a_test_process_with_no_fake_of_its_own_never_reaches_a_real_claude(self):  # T-917
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # Stands in for the real CLI: it is on PATH before the process loads the shared test setup.
+        reached = Path(tmp.name) / "reached"
+        claude = Path(tmp.name) / "claude"
+        claude.write_text(f"#!/bin/sh\necho called >> '{reached}'\nexit 1\n")
+        claude.chmod(0o755)
+        tests = Path(__file__).resolve().parent
+        ask = (f"import sys; sys.path.insert(0, {str(tests.parent)!r})\n"
+               "from ergon import runner\n"
+               "print(runner._claude_models()['opus'][0], flush=True)\n")
+        # The process asks itself, then through a child, which inherits PATH as a test's CLI run does.
+        code = (f"import sys; sys.path.insert(0, {str(tests)!r})\n"
+                f"import subprocess, test_ergon\n{ask}"
+                f"subprocess.run([sys.executable, '-c', {ask!r}], check=True)\n")
+        r = subprocess.run([sys.executable, "-c", code], cwd=tmp.name, capture_output=True, text=True,
+                           env={**os.environ, "PATH": f"{tmp.name}{os.pathsep}{os.environ['PATH']}"})
+        self.assertFalse(reached.exists(), "the lookup reached the claude that stands in for the real one")
+        self.assertEqual((r.returncode, r.stdout.split()), (0, ["claude-opus-5-5"] * 2), r.stderr)
+
+
 class TestModelLookup(unittest.TestCase):
     """T-858: each tier names a family, and the provider's own CLI names its newest model."""
 
