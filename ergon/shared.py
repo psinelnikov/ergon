@@ -851,25 +851,50 @@ def sync_core(say=print, quiet=False):
         mine = commit_pending("sync")
         if mine:
             say("committed: " + ", ".join(mine))
-        fetch_trunk(say)
-        return push_rounds(say, quiet=quiet)
+        return push_rounds(say, quiet=quiet, with_trunk=True)
+
+
+def trunk_refspec():
+    return f"+refs/heads/{_config.MAIN}:{_gitops.TRUNK_REF}"
 
 
 def fetch_trunk(say=print):
     """Fetch the trunk from the remote into refs/ergon/trunk, where the approvers file is read
     (gitops.approvals). If the remote has no trunk the ref goes, so nothing verifies. On any other
     failure the last fetch stands, and that is said."""
-    r = run("fetch", "--quiet", "--no-tags", remote(), f"+refs/heads/{_config.MAIN}:{_gitops.TRUNK_REF}",
-            cwd=_config.HOME)
+    r = run("fetch", "--quiet", "--no-tags", remote(), trunk_refspec(), cwd=_config.HOME)
     if r.returncode == 0:
         return True
     if "couldn't find remote ref" in (r.stderr + r.stdout).lower():
-        run("update-ref", "-d", _gitops.TRUNK_REF, cwd=_config.HOME)
-        say(f"{remote()} has no {_config.MAIN} branch, so there is no approvers file and no approval verifies")
+        no_trunk(say)
     else:
         say(f"couldn't fetch {_config.MAIN} from {remote()} for the approvers file; using the last fetch: "
             f"{(r.stderr or r.stdout).strip()[:200]}")
     return False
+
+
+def no_trunk(say):
+    run("update-ref", "-d", _gitops.TRUNK_REF, cwd=_config.HOME)
+    say(f"{remote()} has no {_config.MAIN} branch, so there is no approvers file and no approval verifies")
+
+
+def fetch_with_trunk(say=print):
+    """fetch_trunk and then fetch, in one `git fetch`, so a sync connects to the remote once (T-908).
+    Returns what fetch returns and says what fetch_trunk says. Invariants, from git 2.54: a fetch
+    of two refspecs that fails updates neither ref, and it names only the first missing ref, in
+    refspec order. So the trunk goes first, and each failure redoes the fetches whose result it
+    doesn't know. That gives the same messages and results as the two separate calls."""
+    r = run("fetch", "--quiet", "--no-tags", remote(), trunk_refspec(),
+            f"+refs/heads/{branch()}:{remote_ref()}", cwd=_config.HOME)
+    if r.returncode == 0:
+        return rev(remote_ref())
+    m = re.search(r"couldn't find remote ref (\S+)", r.stderr + r.stdout, re.I)
+    missing = m.group(1) if m else None
+    if missing == f"refs/heads/{_config.MAIN}":
+        no_trunk(say)
+        return fetch()
+    fetch_trunk(say)
+    return None if missing == f"refs/heads/{branch()}" else fetch()
 
 
 def restamp(say=print):
@@ -903,16 +928,16 @@ def restamp(say=print):
     return changed
 
 
-def push_rounds(say=print, dropped=None, quiet=False):
+def push_rounds(say=print, dropped=None, quiet=False, with_trunk=False):
     """sync_core after its commit: fetch, renumber collisions, merge and push, and again while the
     push is rejected. The caller holds the state lock and has committed. Returns {old ID: new ID}
     for what was renumbered; raises SystemExit if it can't finish. Adds to `dropped` (a set) each
     ID whose status move here lost to the remote's as it goes, so the caller knows that even when
-    a later round raises."""
+    a later round raises. `with_trunk` fetches the trunk too in the first round (fetch_with_trunk)."""
     out, renamed = "", {}
     for n in range(1, PUSH_TRIES + 1):
         try:
-            theirs = fetch()
+            theirs = fetch_with_trunk(say) if with_trunk and n == 1 else fetch()
             if theirs:
                 moved = renumber(theirs)
                 if moved:

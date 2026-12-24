@@ -316,6 +316,66 @@ class TestSync(Shared):
         self.assertIn("title: Two", self.task(self.b, "T-002").read_text())
         self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=self.b / "tasks").stdout.strip(), self.remote_tip())
 
+    # ---- T-908: one `git fetch` gets the trunk and the state branch ----
+
+    def trunk_ref(self, where):
+        r = sh("git", "rev-parse", "--verify", "-q", "refs/ergon/trunk", cwd=where, check=False)
+        return r.stdout.strip() or None
+
+    def test_a_sync_fetches_once(self):
+        self.start()
+        base = Path(self.tmp.name)
+        bin_, log = base / "bin", base / "git.log"
+        bin_.mkdir()
+        (bin_ / "git").write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\nexec "{shutil.which("git")}" "$@"\n')
+        (bin_ / "git").chmod(0o755)
+        self.ergon(self.b, "new", "task", "Two", "--tier", "haiku")
+        r = self.ergon(self.b, "sync", env=dict(self.env, PATH=f"{bin_}{os.pathsep}{os.environ['PATH']}"))
+        self.assertIn("pushed ergon-state", r.stdout)
+        fetches = [l for l in log.read_text().splitlines() if re.match(r"-C \S+ fetch ", l)]
+        self.assertEqual(len(fetches), 1, fetches)
+
+    def test_a_remote_with_the_trunk_but_no_state_branch(self):
+        self.start()
+        self.ergon(self.a, "approve", "T-001", inp="y\n")
+        sh("git", "update-ref", "-d", "refs/heads/ergon-state", cwd=self.remote)
+        sh("git", "commit", "-q", "--no-verify", "--allow-empty", "-m", "later", cwd=self.b)
+        sh("git", "push", "-q", str(self.remote), "main", cwd=self.b)
+        r = self.ergon(self.a, "sync")
+        self.assertNotIn("no main branch", r.stdout)
+        self.assertIn("pushed ergon-state", r.stdout)
+        self.assertEqual(self.remote_tip(), sh("git", "rev-parse", "HEAD", cwd=self.a / "tasks").stdout.strip())
+        main = sh("git", "rev-parse", "main", cwd=self.remote).stdout.strip()
+        self.assertEqual(self.trunk_ref(self.a), main)  # fetched, not the trunk A had before
+        self.assertIn("  T-001  ", self.ergon(self.a, "next").stdout)  # its approval verifies
+
+    def test_a_remote_with_the_state_branch_but_no_trunk(self):
+        self.start()
+        self.assertIsNotNone(self.trunk_ref(self.a))
+        self.ergon(self.b, "new", "task", "Two", "--tier", "haiku")
+        self.ergon(self.b, "sync")
+        self.ergon(self.a, "set", "T-001", "title=Renamed")
+        sh("git", "update-ref", "-d", "refs/heads/main", cwd=self.remote)
+        r = self.ergon(self.a, "sync")
+        self.assertIn(f"{self.remote} has no main branch, so there is no approvers file and no approval verifies",
+                      r.stdout)
+        self.assertIsNone(self.trunk_ref(self.a))
+        self.assertIn("pulled: T-002 new proposed", r.stdout)
+        self.assertIn("pushed ergon-state", r.stdout)
+        self.assertEqual(self.remote_tip(), sh("git", "rev-parse", "HEAD", cwd=self.a / "tasks").stdout.strip())
+        self.assertIn("title: Renamed", sh("git", "show", "ergon-state:" + str(
+            self.task(self.a, "T-001").relative_to(self.a / "tasks")), cwd=self.remote).stdout)
+
+    def test_a_failed_fetch_keeps_the_last_trunk_and_stops(self):
+        self.start()
+        trunk = self.trunk_ref(self.a)
+        self.remote.rename(self.remote.with_name("moved.git"))
+        r = self.ergon(self.a, "sync", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"couldn't fetch main from {self.remote} for the approvers file; using the last fetch:", r.stdout)
+        self.assertIn(f"sync: fetching ergon-state from {self.remote} failed:", r.stderr)
+        self.assertEqual(self.trunk_ref(self.a), trunk)
+
 
 class TestStartUnpublishedEpic(Shared):
     def test_start_syncs_an_unpublished_epic_then_opens_it(self):  # T-513: start held state_lock while sync took it
