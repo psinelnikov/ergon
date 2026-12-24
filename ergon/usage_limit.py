@@ -32,6 +32,20 @@ LIMIT_LINES = ("An earlier run on this task was stopped by the usage limit durin
                "reset. Its commits are on this branch: carry on from where it was and finish the task.\n{round}")
 
 
+MOVE_LINES = ("An earlier run on this task stopped during {what} on {frm} ({text}). Dispatch moved the task to "
+              "this provider, so it goes on without a wait. Its commits are on this branch and its uncommitted "
+              "changes in the worktree: carry on from where it was and finish the task.\n{round}")
+
+
+def move_note(move, step):
+    """The Notes line of a parked step that moves to another provider (T-861)."""
+    what = limit_step_text(step)
+    rest = ("the review runs again there" if move["review"] else
+            "a fresh worker carries on there with the saved task context")
+    return (f"moved {what} from {move['from']} to {move['to']}: {move['from']} is {move['why']}. The branch, "
+            f"worktree, commits and round stay, and {rest}.")
+
+
 def limit_step_text(step):
     """A `limited:` step in words: `fix 2` -> `review fix round 2`."""
     kind, _, n = str(step or "worker").partition(" ")

@@ -461,11 +461,15 @@ def run_dispatch(args):
         """The route of a round that carries on the task's work at `tier`: its last worker's (T-860)."""
         return _worker.kept_route(t, tier, agents) or _worker.worker_route(tier, agents, t)
 
-    def launch_clis(t):
+    def launch_clis(t, free=False):
         """The providers the next launch of `t` may run on (T-860). A launch that carries on its
-        last run (an answer, a restart after a usage limit or an outage) keeps that run's provider.
-        A review that never started picks its own, and a fresh worker picks at launch."""
+        last run (an answer, a restart after a usage limit or an outage) keeps that run's provider,
+        unless dispatch holds it and the step may move (move_clis(), T-861). A review that never
+        started picks its own, and a fresh worker picks at launch."""
         row = pending_row(t)
+        moves = move_clis(t, row, free)
+        if moves:
+            return moves
         if row and row.get("step") == "review" and not row.get("review_route"):
             tier = row.get("tier") if row.get("tier") in _config.WORKER_TIERS else t["tier"]
             return candidates(_review.reviewer_tier(tier))
@@ -610,13 +614,15 @@ def run_dispatch(args):
                     out.setdefault(cli, []).append("worker")
         return out
 
-    def pick_worker(t, tier):
+    def pick_worker(t, tier, avoid=None):
         """The route of a fresh worker of `t` at `tier`, picked once by the chooser (T-860), or None
-        when no provider can take it. The pick counts as a running call from now on."""
+        when no provider can take it. The pick counts as a running call from now on. `avoid` maps
+        more providers to why they are held, as for a move (T-861)."""
         if not chooser_on(tier):
             return _worker.worker_route(tier, agents, t)
         try:
-            choice = _worker.chosen_route(tier, agents, t, args, held=held_map(), pending=pending_picks())
+            choice = _worker.chosen_route(tier, agents, t, args, held={**held_map(), **(avoid or {})},
+                                          pending=pending_picks())
         except _runner.NoProvider as err:
             say_skipped(err.reasons)
             return None
@@ -624,6 +630,61 @@ def run_dispatch(args):
         with picks_lock:
             picks[t["id"]] = (choice.route.cli, time.time())
         return choice.route
+
+    # T-861: a usage limit, an outage or a spent cap parks its task as before. While dispatch holds
+    # the provider that its parked step would carry on with, a scan may move the step to another free
+    # candidate. The restart is resume_limited()'s: the branch, worktree, commits and round stay, and
+    # a fresh worker gets the saved task context, as a session can't move between providers. A
+    # review chooses its reviewer again. Invariants: a held provider is never a target, so a task
+    # can't loop between two held ones; with none free it waits as before and goes to the first
+    # provider that comes free; a `cli` pin or a single provider never moves; a move uses up no
+    # round, no attempt and no --max launch.
+    def held_carry(t, row, free=False):
+        """(provider, why) while dispatch holds the provider that the parked step `row` of `t`
+        carries on with (task_route()), else None. The task's `limited:` mark holds it too while its
+        reset is ahead: a new run hasn't seen the limit. With `free`, a probe found Claude free."""
+        if not row:
+            return None
+        cli = task_route(t, row).cli
+        state = held_state(cli)
+        if state:
+            return cli, state[1]
+        lim = _tasks.limited(t)
+        if (lim and lim[0] > time.time() and row.get("cli", "claude") == cli
+                and not (free and cli == "claude")):
+            return cli, f"held by its usage limit until {_limits.clock(lim[0])}"
+        return None
+
+    def step_tier(t, row):
+        """The tier whose candidates may run the parked step `row`: a review's is the reviewer's."""
+        tier = row.get("tier") if row.get("tier") in _config.WORKER_TIERS else t["tier"]
+        return _review.reviewer_tier(tier) if row.get("step") == "review" else tier
+
+    def move_clis(t, row=None, free=False):
+        """The free providers that the parked step of `t` may move to now, or [] when it stays:
+        its provider isn't held, the chooser is off for its tier, or no other candidate is free."""
+        row = pending_row(t) if row is None else row
+        held = held_carry(t, row, free)
+        if not held or not chooser_on(step_tier(t, row)):
+            return []
+        return [cli for cli in candidates(step_tier(t, row))
+                if cli != held[0] and held_state(cli) is None and pstate(cli)["ok"]]
+
+    def pick_move(t, free=False):
+        """The move of the parked step of `t` that this launch makes: {"from", "to", "why",
+        "avoid", "review", "route"}. None when it doesn't move; False when it may only move and
+        the chooser found no provider. A worker's route is the chooser's pick; a review's is
+        None, as its reviewer picks when the review starts, with the stopped provider avoided."""
+        row = pending_row(t)
+        clis = move_clis(t, row, free)
+        if not clis:
+            return None
+        stopped, why = held_carry(t, row, free)
+        move = {"from": stopped, "why": why, "avoid": {stopped: why}, "review": row.get("step") == "review"}
+        if move["review"]:
+            return dict(move, route=None, to=" or ".join(clis))
+        route = pick_worker(t, step_tier(t, row), avoid=move["avoid"])
+        return dict(move, route=route, to=route.cli) if route else False
 
     def claude_limit(reset):
         """Launch nothing on Claude before `reset`, and say so once for each later reset. Main loop only."""
@@ -723,7 +784,7 @@ def run_dispatch(args):
                 continue
             if lim and lim[0] > now:
                 provider = limited_provider(t)
-                if provider and (not limit_free or provider != "claude"):
+                if provider and (not limit_free or provider != "claude") and not move_clis(t, None, limit_free):
                     limited_until[t["id"]] = lim[0]
                     skipped[t["id"]] = (f"limited until {_limits.clock(lim[0])}: the usage limit stopped "
                                         f"{_usage_limit.limit_step_text(lim[1])}; a dispatch at or after then resumes it")
@@ -1153,7 +1214,8 @@ def run_dispatch(args):
                     pass
             return v, w
 
-        reviewed = bool(info.get("review_route")) or (
+        # a review that moved (info["avoid"], T-861) runs again, and its reviewer avoids the stopped provider
+        reviewed = bool(info.get("review_route") or info.get("avoid")) or (
             bool(reviewer) and (t["tier"] in _config.REVIEW or tier in _config.REVIEW))
         while True:
             if first:  # the pass on the merge already ran the gates
@@ -1182,7 +1244,7 @@ def run_dispatch(args):
                                                   decided=info.get("decided") or [],
                                                   waived=info.get("prove_waived"),
                                                   others=info.get("other_side") or "", review_route=route,
-                                                  review_held=held_map)
+                                                  review_held=lambda: {**held_map(), **(info.get("avoid") or {})})
                 except _gitops.GitError as err:
                     failed, rcost, fixable = str(err), 0, False
             info["cost"] = info.get("cost", 0) + rcost
@@ -1538,7 +1600,11 @@ def run_dispatch(args):
         the gate runs again. Returns (verdict, reason, info, the escalated tier or None).
         An `offline` row (park_offline's, T-552) restarts the same way, in an outage's words; a
         resumed session gets what the round was fixing too, as an outage may have held the round
-        back before its worker ever started."""
+        back before its worker ever started.
+        With lim["_move"] (pick_move()'s, T-861) the step moves to another provider: a worker
+        starts fresh on the move's route, and a review picks its reviewer again, avoiding the
+        stopped provider."""
+        move = lim.get("_move")
         step = str(lim.get("step") or "worker")
         tier = lim.get("tier") if lim.get("tier") in _config.WORKER_TIERS else t["tier"]
         up = tier if tier != t["tier"] else None
@@ -1549,17 +1615,24 @@ def run_dispatch(args):
         off = lim.get("event") == OFFLINE
         tag, back, after = (("outage  ", "the API answers again", "outage") if off
                             else ("limit   ", "the limit has reset", "limit"))
+        if move:
+            tag, back = "move    ", f"moved from {move['from']} to {move['to']} ({move['why']})"
         if step == "review":
             print(f"  {tag} {t['id']}  {back}: reviewing again (the worker's commits are on {branch})", flush=True)
             return "done", "", dict(carried, session=session, log=lim.get("log") or "(none)", cost=0,
                                     limit_restart=True, rnd=lim.get("rnd") or 1, vfixes=lim.get("vfixes") or 0,
                                     vetoes=list(lim.get("vetoes") or []),
-                                    gate_fails=dict(lim.get("gate_fails") or {}), review_route=lim.get("review_route")), up
+                                    gate_fails=dict(lim.get("gate_fails") or {}), review_route=lim.get("review_route"),
+                                    **({"avoid": move["avoid"]} if move else {})), up
         what = _usage_limit.limit_step_text(step)
         text = lim.get("text") or ("an API outage" if off else "the usage limit")
         conflict = _questions.limited_conflict(lim)
-        route = carry_route(t, tier)
-        resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=route)
+        route = move["route"] if move else carry_route(t, tier)
+        if move:  # a session can't move between providers: resume_choice() would say so too
+            resume, fresh_because = False, (f"the worker provider changed from {move['from']} to {route.cli} "
+                                            f"({move['why']})")
+        else:
+            resume, fresh_because = _fix_rounds.resume_choice(session, wt, task=t, route=route)
         tt = dict(t, tier=tier, escalated=True) if up else t
         if resume:
             _history.record("resumed", t, session=session, tier=tier, after=after, step=step)
@@ -1572,14 +1645,16 @@ def run_dispatch(args):
                                     after=after, route=route)
         else:
             print(f"  {tag} {t['id']}  {back}: {what}, fresh session ({fresh_because})", flush=True)
-            lines = (OUTAGE_LINES if off else _usage_limit.LIMIT_LINES).format(
-                what=what, text=text, round=_usage_limit.limit_round_lines(lim)) + _fix_rounds.UNTIL_DONE_TAIL
+            lines = (_usage_limit.MOVE_LINES if move else OUTAGE_LINES if off else _usage_limit.LIMIT_LINES).format(
+                what=what, text=text, frm=(move or {}).get("from"),
+                round=_usage_limit.limit_round_lines(lim)) + _fix_rounds.UNTIL_DONE_TAIL
             v, w, info = _worker.run_worker(tt, base, wt, branch, pubs, args, agents, settings, lines=lines, after=after,
                                            fresh_because=fresh_because, route=route)
         info["fresh_because"] = info.get("fresh_because") or fresh_because
         info["resumed"] = resume and not info["fresh_because"]
         if info["fresh_because"]:
-            _history.record("fresh_session", t, after=after, reason=info["fresh_because"])
+            _history.record("fresh_session", t, after=after, reason=info["fresh_because"],
+                            **({"moved_from": move["from"], "moved_to": route.cli} if move else {}))
         for k in ("found", "evidence", "decided"):
             info[k] = carried[k] + (info.get(k) or [])
         info.update(step=step, kind=lim.get("kind"), fixing=lim.get("fixing"),
@@ -2503,7 +2578,7 @@ def run_dispatch(args):
                             if not (held_by_cap or unsynced or battery_wait):
                                 for candidate in eligible(state, limit_free):
                                     # T-860: a held provider skips the task only when no other candidate is free
-                                    if any([free_now(cli, candidate["id"]) for cli in launch_clis(candidate)]):
+                                    if any([free_now(cli, candidate["id"]) for cli in launch_clis(candidate, limit_free)]):
                                         queue.append(candidate)
                             if first_ready is None and not unsynced and not battery_wait and (queue or not (limit_wait or offline_wait)):
                                 first_ready = {t["id"] for t in queue}
@@ -2543,10 +2618,11 @@ def run_dispatch(args):
                                 t = queue.pop(0)
                                 # an auto-approved follow-up isn't one of the --max, but follow_ups bounds them
                                 follow = _tasks.is_auto(t)
-                                if follow and fu_launched >= fu_cap:
+                                moving = bool(move_clis(t, None, limit_free))  # T-861: a move is no new launch
+                                if follow and not moving and fu_launched >= fu_cap:
                                     cap_held.setdefault(f"follow_ups ({fu_cap})", []).append(t["id"])
                                     continue
-                                if not follow and launched >= args.max:
+                                if not follow and not moving and launched >= args.max:
                                     cap_held.setdefault(f"--max ({args.max})", []).append(t["id"])
                                     continue
                                 behind, why_held, sharing = beside_check(t, active.values())
@@ -2560,7 +2636,13 @@ def run_dispatch(args):
                                 # "component") or fewer than `overlap` of them
                                 # T-860: a fresh worker's provider is picked once, here, as it leaves the queue
                                 fresh = not (t.get("answered") or _tasks.limited(t) or carried_row(t))
-                                route = pick_worker(t, t["tier"]) if fresh else carry_route(t, t["tier"])
+                                move = None if fresh else pick_move(t, limit_free)  # T-861
+                                if move is False:  # it may only move, and no provider can take it now
+                                    if _tasks.limited(t):  # so --drain still waits for its reset
+                                        limited_until[t["id"]] = _tasks.limited(t)[0]
+                                    continue
+                                route = (pick_worker(t, t["tier"]) if fresh else
+                                         move["route"] if move and move["route"] else carry_route(t, t["tier"]))
                                 if route is None:  # no provider can take it now: it stays ready
                                     continue
                                 beside = [o["id"] for o, _ in sharing]
@@ -2605,10 +2687,14 @@ def run_dispatch(args):
                                     continue
                                 if not claims:
                                     _worker.put_status(t["id"], "doing", drop=("answered", _usage_limit.LIMITED))
+                                if move:  # T-861: `ergon show` shows the move in its Notes
+                                    _worker.put_status(t["id"], "doing", _usage_limit.move_note(move, lim[1] if lim else
+                                                                                               off.get("step")))
                                 if fresh:
                                     picked[t["id"]] = route
                                 fields = dict(pid=os.getpid(), **_weakening.approval_record(t),
                                               **({"answered": True} if answered else {}),
+                                              **({"moved_from": move["from"], "moved_to": move["to"]} if move else {}),
                                               **({"after": "limit", "step": lim[1]} if lim else
                                                  {"after": "outage", "step": off.get("step") or "worker"} if off else {}),
                                               **({"beside": beside,
@@ -2624,6 +2710,7 @@ def run_dispatch(args):
                                 print(f"  doing    {t['id']}  {t['tier']:<6}  {branch} from {base}"
                                       + also(t) + (f"  (after the usage limit: {_usage_limit.limit_step_text(lim[1])})" if lim else "")
                                       + (f"  (after an API outage: {_usage_limit.limit_step_text(off.get('step'))})" if off else "")
+                                      + (f"  (moved from {move['from']} to {move['to']}: {move['why']})" if move else "")
                                       + (f"  (beside {', '.join(beside)}: touches overlap, "
                                          + ("no shared component" if not any(hold(t, o) for o, _ in sharing)
                                             else f"overlap = {_config.OVERLAP}") + ")"
@@ -2631,10 +2718,14 @@ def run_dispatch(args):
                                       + f"  {t['title']}"
                                       + ("" if follow or lim or off or t["id"] in first_ready else "  (approved during this run)"))
                                 row = (_usage_limit.limited_row(t) or {"step": lim[1]}) if lim else off
+                                if move:  # resume_limited() restarts the step on the move's route
+                                    row = dict(row, _move=move, **({"review_route": None} if move["review"] else {}))
                                 worker_locks[t["id"]] = _gitops.worker_lock(t["id"])
                                 running[pool.submit(slot, in_line, t, base, wt, branch, pubs, answered, row)] = t["id"]
                                 active[t["id"]] = t
-                                if follow:
+                                if move:
+                                    pass
+                                elif follow:
                                     fu_launched += 1
                                 else:
                                     launched += 1

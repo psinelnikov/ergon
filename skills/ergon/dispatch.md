@@ -267,6 +267,12 @@ ergon board / ergon review               # both start with dispatch's state line
   each next wait twice the last, up to `limits.OUTAGE_MAX`. A run that starts while such a task
   waits probes before it launches. The task's next launch restarts the step it stopped at, resuming
   its session where `resume_choice` allows, else a fresh worker told to carry on.
+- **A move to another provider.** With a `providers` line, a parked step moves while dispatch
+  holds its provider and another candidate is free, with no wait. A worker or a round gets a fresh
+  worker with the saved task context, on the same branch, worktree, commits and round. A review
+  chooses its reviewer again, without the stopped provider. The `dispatched` and `fresh_session`
+  rows get `moved_from` and `moved_to`, and a `moved …` Notes line shows it in `ergon show`. A
+  held provider is never a target, and with none free the task parks as before (`docs/dispatch.md`).
 - **Questions.** A worker that needs a decision, rather than giving up with `RESULT: blocked`, ends
   with one `QUESTION: <text>` line per question, each optionally followed by `OPTIONS: a | b | c`,
   then `RESULT: asking`. It can do this on its first run or in any fix round. Dispatch keeps the
