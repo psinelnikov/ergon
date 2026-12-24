@@ -164,7 +164,7 @@ def found_lines(found):
     return REVIEW_FOUND.format(lines="".join(out))
 
 
-def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None, found=(), evidence=None,
+def run_review(t, tier, base, wt, branch, pubs, args, agent, rnd=None, found=(), evidence=None,
                waived=None, others="", decided=(), *, route=None):
     """Run the reviewer on a finished task branch and record its review event. Returns (failure
     reason or None, cost, reviewer tier, fixable). Only a last line of `REVIEW: pass` passes: no
@@ -179,13 +179,13 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None,
     - Both providers get the same prompt and agent file, in the task's worktree, read-only. Claude runs
       with dontAsk, review_allow(pubs), diagnosis' deny list and worker_settings(read_only=True). Codex
       runs in the read-only reader (runner.READ_ONLY_ROLES), which may also read each companion's Git
-      directory. `settings` is the worker's and is not used: a reviewer never gets the worker sandbox.
+      directory. A reviewer never gets the worker sandbox: its settings are always the read-only ones.
     - Both providers parse the reply alike, so a Codex fail is proven by its REPRO as a Claude one is."""
     start = time.monotonic()
     route = route or _runner.resolve(reviewer_tier(tier))
     suffix = "-review" + (str(rnd) if rnd and rnd > 1 else "")
     log = _worker.call_log(_config.RUNS, t["id"], suffix, route)
-    failed, cost, who, fixable, spec = _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log,
+    failed, cost, who, fixable, spec = _run_review(t, tier, base, wt, branch, pubs, args, agent, log,
                                                    found, evidence, waived, others, decided, route=route)
     seconds = round(time.monotonic() - start, 1)  # the reviewer's own time; the rerun's is the repro's
     repro = {}
@@ -202,7 +202,7 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, settings, rnd=None,
     return failed, cost, who, fixable
 
 
-def _run_review(t, tier, base, wt, branch, pubs, args, agent, settings, log, found=(), evidence=None,
+def _run_review(t, tier, base, wt, branch, pubs, args, agent, log, found=(), evidence=None,
                 waived=None, others="", decided=(), *, route):
     from . import diagnose as _diagnose  # it imports this module: read its names at call time
     who = reviewer_tier(tier)
