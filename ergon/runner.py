@@ -193,6 +193,12 @@ def helper_agent(name, *, budget=None, held=None, fallback=None):
         return helper_route(name, fallback=fallback)
 
 
+def agent_model(route, definition):
+    """The model that an agent call on `route` launches, as agent() picks it. On Claude the agent
+    definition's model wins. On another CLI the route's own model runs (T-885)."""
+    return (definition.get("model") or route.model) if route.cli == "claude" else route.model
+
+
 def claude_agent_model(name, fallback=None):
     """The model of helper agent `name` in its Claude agent definition. That definition runs on
     Claude only, so it names Claude's model even when the tier resolves to Codex (T-860)."""
