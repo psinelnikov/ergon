@@ -33,7 +33,7 @@ Dispatch asks it once for each call, and passes the pick on:
 
 - **A fresh worker:** dispatch picks when the task leaves the queue. The pick counts as a running call from then on, so two jobs that start together spread across the providers.
 - **An escalated worker:** dispatch picks again for the higher tier.
-- **A review:** dispatch picks for the reviewer's own tier when the review starts, so the reviewer can run on another provider than the worker. A Codex review reads a text snapshot, and Codex is a candidate only when ergon can build it. A review with a binary change or a snapshot over its size limit goes to Claude.
+- **A review:** dispatch picks for the reviewer's own tier when the review starts, so the reviewer can run on another provider than the worker. Both providers review read-only in the worktree, so a binary or big change does not limit the pick.
 - **Breakdown, diagnosis, learn, prep and the conflict resolver:** each picks when it launches.
 
 Dispatch keeps a provider when a call carries on earlier work, because a session cannot resume on another provider or model:

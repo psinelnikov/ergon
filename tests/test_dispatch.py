@@ -6116,7 +6116,7 @@ codex.text = chosen_review
         if worker:
             text += f'\n[tiers.easy]\ncli = "{worker}"\n'
         if reviewer:
-            text += f'\n[tiers.medium]\ncli = "{reviewer}"\nmodel = "snapshot-fixture"\n'
+            text += f'\n[tiers.medium]\ncli = "{reviewer}"\nmodel = "review-fixture"\n'
         (self.root / ".ergon.toml").write_text(text)
         self.used = Path(self.tmp.name) / "codex-used"
         self.env["CASE_USED"] = str(self.used)
@@ -6211,28 +6211,24 @@ codex.text = chosen_review
                 self.assertEqual([(r["model"], r["resume"]) for r in runs if r["agent"] == "EASY"][-2:],
                                  [("claude-haiku-5-5", None), expected])
 
-    def test_a_review_without_a_snapshot_runs_on_claude(self):
-        for number, mode, reviewer in ((1, "binary", "claude"), (2, "big", "claude"), (3, "", "codex")):
+    def test_a_review_with_a_binary_diff_runs_read_only_on_codex(self):
+        # T-879: the reviewer reads the worktree, so a binary change does not send it to Claude (T-897)
+        for number, mode in ((1, "binary"), (2, "")):
             with self.subTest(mode=mode):
                 self.choose_config(review=True, worker="codex", used=5)  # Codex has more room
                 self.add_task(number=number)
                 result = self.choose_dispatch("--max", "1", mode=mode)
                 self.assertEqual(self.status(f"T-{number:03}"), "done", result.stdout + result.stderr)
                 review = self.rows("review")[-1]
-                self.assertEqual((review["task"], review["cli"]), (f"T-{number:03}", reviewer))
-                self.assertTrue(review["model"])
-                for event in ("dispatched", "worker_end"):
-                    row = [r for r in self.rows(event) if r["task"] == f"T-{number:03}"][-1]
-                    self.assertEqual((row["cli"], row["model"]), ("codex", "gpt-6-luna"))
+                self.assertEqual((review["task"], review["cli"]), (f"T-{number:03}", "codex"))
 
-    def test_a_review_pinned_to_codex_without_a_snapshot_still_blocks(self):
+    def test_a_review_pinned_to_codex_runs_despite_a_binary_change(self):
         self.choose_config(review=True, worker="codex", reviewer="codex", used=50)
         self.add_task()
         result = self.choose_dispatch("--max", "1", mode="binary")
-        self.assertEqual(self.status("T-001"), "blocked", result.stdout + result.stderr)
+        self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
         review, = self.rows("review")
         self.assertEqual(review["cli"], "codex")
-        self.assertIn("the diff contains a binary change", review["reason"])
 
     def test_a_held_codex_sends_the_next_task_to_claude(self):
         self.choose_config(used=5)  # Codex has more room throughout
