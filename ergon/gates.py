@@ -509,6 +509,21 @@ def stamp_approved(todo, me=None, ratify=frozenset()):
     return waiting
 
 
+def unverified(todo):
+    """The IDs in `todo` whose approval stamp_approved signed, but which doesn't verify (T-889). `todo` is
+    the list it was given, as it puts fresh copies there. Invariant (T-891): every caller of stamp_approved
+    asks this before it counts an approval, and before it reads the waiting list, which holds such a
+    two-person task too."""
+    return [t["id"] for t in todo if t.get("_unverified")]
+
+
+def refuse_unverified(failed):
+    """End `approve` or `choose` with an error when an approval it signed doesn't verify."""
+    if failed:
+        raise SystemExit(f"error: the approval of {', '.join(failed)} doesn't verify, so it doesn't count. "
+                         f"The warning above says why.")
+
+
 def two_person_ids(todo):
     return {t["id"] for t in todo if _tasks.two_person(t)}
 
@@ -686,7 +701,7 @@ def approve(args):
         raise SystemExit("aborted")
     waiting = stamp_approved(todo, me, ratify=set(ratify))
     # T-889: signed, but the approval doesn't verify, so it doesn't count and isn't "waiting"
-    failed = [t["id"] for t in todo if t.get("_unverified")]
+    failed = unverified(todo)
     waiting = [i for i in waiting if i not in failed]
     print(f"approved {len(todo) - len(waiting) - len(failed)}"
           + (f"; {len(waiting)} wait for another approver: {', '.join(waiting)}" if waiting else "")
@@ -709,9 +724,7 @@ def approve(args):
         commands_after_approval(run["id"], digest, block, waiting, me)
     elif not run:
         point_to_commands([t for t in todo if t["id"] not in waiting + failed])
-    if failed:
-        raise SystemExit(f"error: the approval of {', '.join(failed)} doesn't verify, so it doesn't count. "
-                         f"The warning above says why.")
+    refuse_unverified(failed)
 
 
 # ---------- running a human task's Commands block on approval (T-843) ----------
@@ -1078,12 +1091,14 @@ def review_brief(e, at, tasks, apr, tally):
         if choice == "a":
             try:  # shared mode: refuses, approving nothing, unless the approval would verify
                 approve_ready()
-                stamp_approved([e])
+                stamped = [e]
+                stamp_approved(stamped)
             except SystemExit as err:
                 print(err)
                 e = _tasks.parse(e["_path"])  # T-514: it may have changed meanwhile; go on with what its file says
                 continue
-            tally["approved"] += 1
+            result = "don't verify" if unverified(stamped) else "approved"  # T-891: stamp_approved said why
+            tally[result] = tally.get(result, 0) + 1
             if _config.SHARED and _config.TWO_PERSON:  # publish it, as `approve` does
                 sync_for_count([e["id"]], after=True)
             return True
@@ -1233,13 +1248,16 @@ def review_interactive(args):
                         approve_ready()
                         stamped = [t]
                         waiting = stamp_approved(stamped)
-                        if not waiting:  # T-843: review -i runs no commands; it names the approval that does
+                        failed = unverified(stamped)
+                        if not waiting and not failed:  # T-843: review -i runs no commands; it names the approval that does
                             point_to_commands(stamped)
                     except SystemExit as err:
                         print(err)
                         t = _tasks.parse(t["_path"])  # T-514: it may have changed meanwhile; show what its file says
                         continue
-                    if waiting:  # a two-person task still waiting for its second approver
+                    if failed:  # T-891: signed, but it doesn't count; stamp_approved said why
+                        tally["don't verify"] = tally.get("don't verify", 0) + 1
+                    elif waiting:  # a two-person task still waiting for its second approver
                         tally["1 of 2"] = tally.get("1 of 2", 0) + 1
                     else:
                         tally["approved"] += 1
@@ -1716,9 +1734,10 @@ def choose(args):
     t = _tasks.load(_config.ITEMS).get(args.id)
     if not t:
         raise SystemExit(f"no such task: {args.id}")
-    choose_task(t, args.picks, approves=True)
+    failed = choose_task(t, args.picks, approves=True)
     if count:  # publish, so the other clones see this approval
         sync_for_count([args.id], after=True)
+    refuse_unverified(failed)  # after the sync, as in `approve`: the choice itself stands
 
 
 def choose_task(t, picks=None, approves=False):
@@ -1730,7 +1749,8 @@ def choose_task(t, picks=None, approves=False):
     (T-706): when no option fits, the human asks the agent to rewrite them.
     With `approves` (`ergon choose`) the confirmation covers the approval too, and once the choice
     is written the task is stamped as `approve` would stamp it;
-    returns stamp_approved's waiting list, and a stamping failure leaves the choice written.
+    returns the IDs whose approval doesn't verify (`unverified`), and a stamping failure leaves the
+    choice written.
     Never touches tier, touches: or accept:. Raises SystemExit, writing nothing, if any of that
     fails or isn't confirmed."""
     picks = [str(x).strip() for x in ([picks] if isinstance(picks, (str, int)) else picks or []) if str(x).strip()]
@@ -1790,15 +1810,18 @@ def choose_task(t, picks=None, approves=False):
     if not approves:
         print(f"{tid}: chose {option if lens else what} — approve it with `ergon approve {tid}` "
               "or [a] in `review -i`")
-        return None
+        return []
+    stamped = [t]
     try:
-        waiting = stamp_approved([t])
+        waiting = stamp_approved(stamped)
     except SystemExit as err:
         raise SystemExit(f"{err}\n{tid}: the choice is written; approve it from your own terminal: "
                          f"ergon approve {tid}")
+    failed = unverified(stamped)
     print(f"{tid}: chose {option if lens else what}"
-          + ("; your approval is in — it waits for another approver" if waiting else ", approved"))
-    return waiting
+          + ("; your approval doesn't verify" if failed else
+             "; your approval is in — it waits for another approver" if waiting else ", approved"))
+    return failed
 
 
 def close(args, confirmed=False):

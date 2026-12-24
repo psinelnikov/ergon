@@ -1804,6 +1804,30 @@ class TestSignedApprovals(Shared):
         self.assertIn("approved 0; 1 don't verify: T-001", r.stdout)
         self.assertIn("the approval of T-001 doesn't verify, so it doesn't count", r.stderr)
 
+    def test_review_doesnt_count_an_approval_that_fails_after_signing(self):  # T-891
+        self.ergon(self.a, "new", "epic", "Big")
+        self.ergon(self.a, "new", "task", "Part", "--tier", "haiku", "--epic", "E-001")
+        self.ergon(self.a, "sync", "--init", inp="y\n")
+        self.unchecked_key(self.a, "x")
+        r = self.ergon(self.a, "review", "-i", inp="a\na\n")  # the epic's brief, then its task
+        for i in ("E-001", "T-001"):
+            self.assertIn(f"warning: {i}'s approval doesn't verify", r.stdout)
+        self.assertRegex(r.stdout, r"\napproved 0 .*  don't verify 2\n")
+
+    def test_choose_doesnt_say_approved_when_the_approval_fails_after_signing(self):  # T-891
+        self.start()
+        self.edit(self.a, "T-001", "## Notes\n", "## Options\n1. a\n2. b\n\n## Notes\n")
+        self.ergon(self.a, "sync")
+        self.unchecked_key(self.a, "x")
+        before = self.remote_tip()
+        r = self.ergon(self.a, "choose", "T-001", "1", check=False, inp="y\n")
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn(", approved", r.stdout)
+        self.assertIn("T-001: chose 1. a; your approval doesn't verify", r.stdout)
+        self.assertIn("the approval of T-001 doesn't verify, so it doesn't count", r.stderr)
+        self.assertIn("Chosen: 1", self.task(self.a, "T-001").read_text())
+        self.assertNotEqual(self.remote_tip(), before)  # the choice is published all the same
+
     def test_an_approval_of_a_brief_edited_afterwards_doesnt_count(self):
         self.start()
         self.ergon(self.a, "approve", "T-001", inp="y\n")
@@ -2282,6 +2306,9 @@ class TestTwoPerson(Shared):
         r = self.ergon(self.a, "approve", "T-001", check=False, inp="y\n")
         self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertIn("approved 0; 1 don't verify: T-001", r.stdout)
+        r = self.ergon(self.a, "review", "-i", inp="a\n")  # T-891: nor does review -i count it as "1 of 2"
+        self.assertRegex(r.stdout, r"\napproved 0 .*  don't verify 1\n")
+        self.assertNotIn("1 of 2 1", r.stdout)
         self.signing(self.a, "a")
         r = self.ergon(self.a, "approve", "T-001", check=False, inp="y\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
