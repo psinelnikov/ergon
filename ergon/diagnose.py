@@ -854,6 +854,9 @@ def release_problem(t, tasks, rows=None):
     if not deps:
         return "it has no dependencies"
     if not _tasks.deps_done(t, tasks):
+        # all done but code missing from this clone (T-887): the dependency's code holds t
+        if all(tasks.get(d, {}).get("status") == "done" for d in deps) and _tasks.code_holds(t, tasks):
+            return "it waits for a dependency's code"
         return "its dependencies are not all done"
     rows = _history.read() if rows is None else rows
     tid = t["id"]

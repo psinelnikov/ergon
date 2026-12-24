@@ -656,7 +656,11 @@ def task_li(t, tasks, extra=""):
         flags.append(f"held on {esc(who)}")
     if t["status"] == "ready" and not _tasks.deps_done(t, tasks):
         waits = [d for d in t.get("depends") or [] if tasks.get(d, {}).get("status") != "done"]
-        flags.append("waits on " + link_ids(esc(",".join(waits)), tasks))
+        if waits:
+            flags.append("waits on " + link_ids(esc(",".join(waits)), tasks))
+        else:  # every dependency is done, but this clone lacks its code (T-887, code_holds)
+            flags.append("waits on " + ", ".join(link_ids(esc(d), tasks) + "'s code"
+                                                  for d, _ in _tasks.code_holds(t, tasks)))
     tail = f' <span class=flags>({"; ".join(flags)})</span>' if flags else ""
     sc = prio_score(t, tasks)
     if sc is not None:
