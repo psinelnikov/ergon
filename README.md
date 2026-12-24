@@ -78,6 +78,10 @@ ergon serve                 # the same, read-only, in a browser
 
 Features that agents propose follow one rule: "Build the smallest thing that meets the real requirements, and make its invariants explicit so it can be hardened or replaced later." If one approach meets it, the agent files that one (a worker's follow-up says `SINGLE: <why no second variant meets the rule>`). Only when two or more variants meet it do you get options, and you pick with `ergon choose` before approving. See [Choosing how a feature is built](docs/options.md).
 
+## License
+
+ergon is released under the [MIT License](LICENSE).
+
 ## Learn more
 
 The guide to the workflow, schema and rules is [`skills/ergon/SKILL.md`](skills/ergon/SKILL.md), or `ergon guide`. `ergon -h` lists every command.
