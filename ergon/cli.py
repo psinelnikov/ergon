@@ -784,9 +784,13 @@ def journal(args):
     if not todo:
         print("every epic's journal entry is newer than its last history row; --all writes them again")
         return
+    try:  # an unknown --model: one line that names each provider's reason (T-880, as T-878 did for prep)
+        shown = _grade.model_of('journal', args.model)
+    except _runner.NoProvider as err:
+        raise SystemExit(f"ergon journal: {err}")
     failed = 0
     for eid in todo:
-        print(f"ergon journal: asking {_grade.model_of('journal', args.model)} about {eid}", flush=True)
+        print(f"ergon journal: asking {shown} about {eid}", flush=True)
         try:
             path = _gitops.journal_entry(eid, args.model, args.budget)
         except _gitops.GitError as err:

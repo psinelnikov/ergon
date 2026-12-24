@@ -1822,3 +1822,29 @@ class TestEpicAnswersSigned(unittest.TestCase):
             self.assertIn("E-001: open, but its approval doesn't verify: brief changed after approval", r.stdout)
             epic.write_text(text)
             self.counts(self.a, "T-002")
+
+
+class TestJournalUnknownModel(unittest.TestCase):
+    """T-880: an unknown --model in ergon journal is one line that names each listed provider's reason."""
+
+    def test_an_unknown_model_with_two_providers_is_one_line_naming_each_reason(self):
+        import argparse
+        from unittest.mock import patch
+        from ergon import cli
+        from ergon import config as _config
+        from ergon import gitops
+        from test_ergon import fake_lookups
+        fake_lookups(self)
+        args = argparse.Namespace(ids=["E-042"], all=False, model="bogus", budget=None)
+        with patch.object(_config, "PROVIDERS", ["claude", "codex"]), \
+                patch.object(_config, "EPICS", "", create=True), \
+                patch.object(cli._tasks, "load", lambda path: {"E-042": {}}), \
+                patch.object(gitops, "journal_entry") as entry:
+            with self.assertRaises(SystemExit) as caught:
+                cli.journal(args)
+        message = str(caught.exception.code)
+        entry.assert_not_called()  # no call was made
+        self.assertNotIn("\n", message)
+        self.assertTrue(message.startswith("ergon journal: --model bogus: no listed provider lists this model"), message)
+        self.assertIn("claude: the Claude Code initialize lookup lists no bogus model", message)
+        self.assertIn("codex: the `codex debug models` lookup lists no bogus model", message)
