@@ -6222,8 +6222,10 @@ codex.text = chosen_review
         result = self.choose_dispatch("--interval", "1", "--jobs", "1", mode="limited")
         out = result.stdout + result.stderr
         self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "done"], out)
-        self.assertEqual([(r["task"], r["cli"]) for r in self.rows("worker_end")],
-                         [("T-001", "codex"), ("T-002", "claude"), ("T-001", "codex")], out)
+        # T-861: the parked task itself moves to the free provider; T-002's provider depends on
+        # whether Codex's short hold is still on when it leaves the queue
+        self.assertEqual([r["cli"] for r in self.rows("worker_end") if r["task"] == "T-001"],
+                         ["codex", "claude"], out)
 
     def test_a_held_claude_sends_the_next_task_to_codex(self):
         self.choose_config(used=50)  # Claude has more room throughout
@@ -6235,8 +6237,123 @@ codex.text = chosen_review
         result = self.choose_dispatch("--interval", "1", "--jobs", "1")
         out = result.stdout + result.stderr
         self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "done"], out)
-        self.assertEqual([(r["task"], r["cli"]) for r in self.rows("worker_end")],
-                         [("T-001", "claude"), ("T-002", "codex"), ("T-001", "claude")], out)
+        # T-861: the parked task itself moves to the free provider
+        self.assertEqual([r["cli"] for r in self.rows("worker_end") if r["task"] == "T-001"],
+                         ["claude", "codex"], out)
+
+    def stop_claude(self, stops):
+        """T-861: Claude's nth worker call (or a review, with FAKE_REVIEWS) hits the usage limit,
+        which the probe still finds for ten minutes."""
+        self.env.update(FAKE_STOPS=stops, FAKE_STOPS_FILE=str(Path(self.tmp.name) / "stops"),
+                        FAKE_LIMIT_IN="600", FAKE_LIMIT_AT=str(Path(self.tmp.name) / "limit-at"),
+                        FAKE_PROBE_LIMIT="1")
+
+    def red_gate(self):
+        """A gate that Claude's fake commit fails and Codex's passes, so the task gets a verify fix round."""
+        with (self.root / ".ergon.toml").open("a") as stream:
+            stream.write('[gates]\nruntime = "grep -q fixture T-001.txt"\n')
+
+    def test_a_claude_limit_moves_the_fix_round_to_codex_in_the_same_run(self):
+        self.choose_config(used=90)  # Claude has more room, so the first worker runs there
+        self.stop_claude("ok|limit")  # the verify fix round hits the limit
+        self.add_task()
+        self.red_gate()
+        result = self.choose_dispatch("--max", "1")
+        out = result.stdout + result.stderr
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual([r["cli"] for r in self.rows("worker_end")], ["claude", "claude", "codex"], out)
+        parked, = self.rows("limited")
+        self.assertEqual((parked["cli"], parked["step"]), ("claude", "verify 1"))
+        moved, = self.rows("fresh_session")
+        self.assertEqual((moved["moved_from"], moved["moved_to"]), ("claude", "codex"))
+        self.assertEqual(moved["reason"], "the worker provider changed from claude to codex "
+                                          "(held by the Claude usage limit)")
+        # the same round, with what it was fixing, on a fresh Codex worker
+        call, = self.calls()
+        self.assertFalse(call["resume"])
+        self.assertIn("stopped during verify fix round 1 on claude", call["prompt"])
+        self.assertIn("Verify failed on the last attempt", call["prompt"])
+        # the gate checks the moved worker's commit as round 2 still: the move used up no round
+        self.assertEqual([r.get("round") for r in self.rows("verify")], [None, 2], out)
+        self.assertEqual(self.rows("limited")[0].get("rnd"), 2)
+        # Claude's commit stays on the branch, under Codex's
+        log = sh("git", "log", "--format=%s", "-3", "main", cwd=self.root).stdout
+        self.assertEqual(log.count("(T-001)"), 2, log)
+        show = self.ergon("show", "T-001").stdout
+        self.assertIn("moved verify fix round 1 from claude to codex: claude is held by the Claude usage limit", show)
+        self.assertIn("(moved from claude to codex: held by the Claude usage limit)", out)
+
+    def test_a_codex_limit_moves_the_worker_to_claude(self):
+        self.choose_config(used=5)  # Codex has more room, so the first worker runs there
+        self.env["CASE_RESET"] = "600"
+        self.add_task()
+        result = self.choose_dispatch("--max", "1", mode="limited")
+        out = result.stdout + result.stderr
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual([r["cli"] for r in self.rows("worker_end")], ["codex", "claude"], out)
+        self.assertEqual(self.rows("limited")[0]["cli"], "codex")
+        self.assertIn("changed from codex to claude (held by the Codex usage limit)",
+                      self.rows("fresh_session")[0]["reason"])
+
+    def test_an_outage_and_a_spent_cap_each_move_the_task(self):
+        for number, mode, cap, event, why in ((1, "offline", '"off"', "offline", "held by the Codex API outage"),
+                                              (2, "burn", '"20%"', "limited", "held by the Codex usage limit")):
+            with self.subTest(mode=mode):
+                self.choose_config(cap=cap, used=5)
+                if mode == "burn":  # under the cap both have its whole share, so the list order picks Codex
+                    config = self.root / ".ergon.toml"
+                    config.write_text(config.read_text().replace('["claude", "codex"]', '["codex", "claude"]'))
+                self.env["CASE_RESET"] = "600"
+                self.add_task(number=number)
+                result = self.choose_dispatch("--interval", "30", mode=mode)
+                out = result.stdout + result.stderr
+                tid = f"T-{number:03}"
+                self.assertEqual(self.status(tid), "done", out)
+                self.assertEqual([r["cli"] for r in self.rows("worker_end") if r["task"] == tid],
+                                 ["codex", "claude"], out)
+                self.assertEqual([r["cli"] for r in self.rows(event) if r["task"] == tid], ["codex"])
+                moved, = [r for r in self.rows("fresh_session") if r["task"] == tid]
+                self.assertEqual((moved["moved_from"], moved["moved_to"]), ("codex", "claude"))
+                self.assertIn(why, moved["reason"])
+
+    def test_a_review_stopped_by_a_limit_runs_again_on_codex(self):
+        self.choose_config(review=True, worker="codex", used=90)  # the reviewer picks Claude first
+        self.stop_claude("ok")
+        self.env["FAKE_REVIEWS"] = "LIMIT|REVIEW: pass"
+        self.add_task()
+        result = self.choose_dispatch("--max", "1")
+        out = result.stdout + result.stderr
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual(self.rows("limited")[0]["step"], "review")
+        self.assertEqual(self.rows("review")[-1]["cli"], "codex", out)
+        self.assertIn("moved the review from claude to codex", self.task_file("T-001").read_text())
+        self.assertEqual([r["cli"] for r in self.rows("worker_end")], ["codex"])  # no worker ran again
+
+    def test_with_both_providers_held_the_task_parks_and_resumes_at_the_earlier_reset(self):
+        self.choose_config(used=90)  # Claude first
+        self.stop_claude("limit")
+        # Claude is held for 6 seconds and Codex for 2, so Codex's limit resets first. The drain
+        # waits out Claude's limit before it ends, so Claude's reset stays short.
+        self.env.update(FAKE_LIMIT_IN="6", CASE_RESET="2")
+        self.add_task()
+        result = self.choose_dispatch("--interval", "1", mode="limited")
+        out = result.stdout + result.stderr
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual([r["cli"] for r in self.rows("limited")], ["claude", "codex"], out)
+        self.assertEqual([r["cli"] for r in self.rows("worker_end")], ["claude", "codex", "codex"], out)
+        # one move, Claude to Codex; with both held it parks, then resumes its Codex session
+        self.assertEqual([(r["moved_from"], r["moved_to"]) for r in self.rows("fresh_session")], [("claude", "codex")])
+        self.assertEqual([c["resume"] for c in self.calls()], [False, True])
+        self.assertIn("limited  T-001", out)
+
+    def test_a_tier_pinned_to_one_cli_never_moves(self):
+        self.choose_config(worker="codex", used=5)
+        self.env["CASE_RESET"] = "600"
+        self.add_task()
+        result = self.choose_dispatch("--max", "1", mode="limited")
+        self.assertEqual(self.status("T-001"), "blocked", result.stdout + result.stderr)
+        self.assertEqual([r["cli"] for r in self.rows("worker_end")], ["codex"])
+        self.assertFalse(self.rows("fresh_session"))
 
     def test_a_skipped_provider_is_named_once_per_run(self):
         self.choose_config(used=5)

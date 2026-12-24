@@ -34,12 +34,28 @@ Dispatch asks it once for each call, and passes the pick on:
 
 Dispatch keeps a provider when a call carries on earlier work, because a session cannot resume on another provider or model:
 
-- **A round that carries on:** a fix round, an answer, and a restart after a usage limit or an outage. It keeps the provider and the exact model of the task's last worker at that tier. Dispatch reads both from the history, so they survive a dispatch restart.
+- **A round that carries on:** a fix round, an answer, and a restart after a usage limit or an outage. It keeps the provider and the exact model of the task's last worker at that tier. Dispatch reads both from the history, so they survive a dispatch restart. A restart moves to another provider while dispatch holds this one, as the move section below tells.
 - **A parked review** keeps the provider and model it was saved with.
 
 A kept round keeps its model when the CLI lists a newer one in the family, with or without a `providers` line. A changed `cli` or `model` setting still wins, and so does a changed `effort`. When the CLI no longer lists the model, the round starts a fresh worker on the newest one.
 
 A held provider stops only the work that no other provider can take. A usage limit, an outage or a missing usage window holds one provider, and the queue skips a task only when every candidate is held. When the chooser skips a listed provider, dispatch prints one line for it in each run, such as `codex skipped: not signed in`.
+
+#### Moving a stopped task to another provider
+
+A usage limit, an outage, a spent `budget_cap` or a stop in mid-call parks its task as before. While dispatch holds the provider that the parked step would carry on with, the next scan chooses again among the other candidates. When one is free, the step restarts there without a wait. This covers a worker, a fix round, a conflict round and a review.
+
+- **A worker or a round** starts a fresh worker on the chosen provider, as a session cannot move between providers. The branch, the worktree, the commits and the round stay. The worker gets the saved task context and what the round was fixing.
+- **A review** chooses its reviewer again and does not keep its saved provider. The stopped provider is not a candidate. The worker does not run again.
+
+The `dispatched` row and the `fresh_session` row get `moved_from` and `moved_to`. The `fresh_session` reason names both providers and why the first one is held, such as `the worker provider changed from claude to codex (held by the Claude usage limit)`. Dispatch prints `move` for the restart. A `moved …` Notes line in the task shows the move in `ergon show`.
+
+These rules keep a move safe:
+
+- A held provider is not a candidate until its limit resets or its API answers. So a task cannot loop between two held providers.
+- With no free candidate, the task parks as before. It resumes on the first provider that becomes free.
+- A move uses up no fix round, no failed attempt and no `--max` launch.
+- A tier with `cli` set never moves. Without a `providers` line, nothing moves.
 
 `ergon dispatch --dry-run` names the provider and model it would pick for each task. It also shows the room of each provider. It reads the last recorded reading of each provider, shows its age and makes no model call.
 The `dispatched`, `worker_end` and `review` rows name the CLI and the exact model that ran.
