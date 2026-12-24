@@ -2,7 +2,9 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import contextlib
 import fcntl
+import io
 import json
 import os
 import re
@@ -11,9 +13,11 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -180,6 +184,210 @@ class TestGateLayers(KilledGate, DispatchProject):
         out = self.ergon("dispatch", "--dry-run").stdout
         self.assertIn("static gate `lint-cmd`", out)
         self.assertIn("runtime gate `test-cmd`", out)
+
+    def test_jobs_takes_a_slot_outside_the_state_lock(self):  # T-902
+        # The gate takes the state lock itself: it can only if dispatch doesn't hold it around the gate.
+        lock = self.root / "tasks" / "items" / ".lock"
+        probe = f"import fcntl; fcntl.flock(open({str(lock)!r}, 'a'), fcntl.LOCK_EX | fcntl.LOCK_NB)"
+        self.gates(f"jobs = 1\nruntime = {json.dumps(shlex.join([sys.executable, '-c', probe]))}\n")
+        out = self.ergon("dispatch").stdout
+        self.assertEqual(self.status("T-001"), "done", out)
+        self.assertEqual([r["ok"] for r in self.rows()], [True], out)
+        self.assertTrue((self.root / "tasks" / "runs" / "dispatch" / "gate-slots" / "0.lock").exists())
+
+
+class TestGateSlots(Project):
+    """T-902: [gates] jobs caps the gate commands that run at once, across threads and processes."""
+    BUSY = "mkdir {d}/busy || exit 3; sleep {s}; rmdir {d}/busy"  # exit 3: another gate runs right now
+
+    def setUp(self):
+        super().setUp()
+        from ergon import config, history, runner, weakening, worker
+        self.config, self.history, self.runner, self.weakening, self.worker = config, history, runner, weakening, worker
+        saved = dict(vars(config))
+
+        def restore():
+            for k in set(vars(config)) - set(saved):
+                delattr(config, k)
+            vars(config).update(saved)
+            runner.KILL_ALL.clear()
+        self.addCleanup(restore)
+        config.configure(self.root)
+        self.slots = self.root / "tasks" / "runs" / "dispatch" / "gate-slots"
+
+    def jobs(self, n):
+        self.config.GATE_JOBS = n
+
+    def busy(self, s=0.6):
+        return self.BUSY.format(d=shlex.quote(str(self.root)), s=s)
+
+    def gate(self, tid, cmd, got):
+        """Run one task gate in a thread; its result (None: green, else the reason, or Killed) lands in got[tid]."""
+        def run():
+            try:
+                got[tid] = self.weakening._run_gate({"id": tid}, self.root, "runtime", cmd, None)
+            except self.runner.Killed as err:
+                got[tid] = err
+        t = threading.Thread(target=run)
+        t.start()
+        return t
+
+    def holder(self, release):
+        """A thread that holds a slot until `release` is set; returns once it holds it."""
+        held = threading.Event()
+
+        def run():
+            with self.runner.gate_slot("T-100", "holder"):
+                held.set()
+                release.wait(30)
+        t = threading.Thread(target=run)
+        t.start()
+        self.addCleanup(t.join, 30)
+        self.addCleanup(release.set)
+        self.assertTrue(held.wait(10))
+        return t
+
+    def rows(self, tid):
+        return [r for r in history(self.root) if r["task"] == tid and r["event"] == "verify"]
+
+    def assert_free(self):
+        for n in range(self.config.GATE_JOBS):
+            with open(self.slots / f"{n}.lock", "a") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises BlockingIOError if still held
+
+    def test_jobs_1_two_threads_never_overlap(self):
+        self.jobs(1)
+        got, out = {}, io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for t in [self.gate(tid, self.busy(), got) for tid in ("T-001", "T-002")]:
+                t.join(30)
+        self.assertEqual(got, {"T-001": None, "T-002": None})
+        self.assertEqual(out.getvalue().count("for a gate slot, all 1 in use"), 1, out.getvalue())
+        waited = [r for tid in ("T-001", "T-002") for r in self.rows(tid) if "waited" in r]
+        self.assertEqual(len(waited), 1)
+        self.assertGreater(waited[0]["waited"], 0.3)
+        self.assertLess(waited[0]["seconds"], 1.0)  # its own run only, not the other's too
+        self.assert_free()
+
+    def test_jobs_1_two_processes_never_overlap(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + "\n[gates]\njobs = 1\n")
+        script = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1])\n"
+                  "from ergon import config, weakening\nconfig.configure(Path(sys.argv[2]))\n"
+                  "print(weakening._run_gate({'id': sys.argv[3]}, Path(sys.argv[2]), 'runtime', sys.argv[4], None))\n")
+        procs = [subprocess.Popen([sys.executable, "-c", script, str(ERGON.parent), str(self.root), tid, self.busy()],
+                                  cwd=self.root, env=self.env, stdout=subprocess.PIPE, text=True)
+                 for tid in ("T-001", "T-002")]
+        outs = [p.communicate(timeout=60)[0] for p in procs]
+        self.assertEqual([o.splitlines()[-1] for o in outs], ["None", "None"], outs)
+        self.assertEqual(sum("for a gate slot" in o for o in outs), 1, outs)
+
+    def test_jobs_2_lets_two_overlap_and_a_third_waits(self):
+        self.jobs(2)
+        first, second = threading.Event(), threading.Event()
+        self.holder(first)
+        self.holder(second)  # two hold a slot at once
+        third, out = threading.Event(), io.StringIO()
+
+        def run():
+            with self.runner.gate_slot("T-003", "third"):
+                third.set()
+        with contextlib.redirect_stdout(out):
+            t = threading.Thread(target=run)
+            t.start()
+            self.assertFalse(third.wait(0.6))
+            first.set()
+            self.assertTrue(third.wait(10))
+            t.join(10)
+        self.assertIn("  waiting  T-003  for a gate slot, all 2 in use: third", out.getvalue())
+
+    def test_without_jobs_gates_overlap_and_make_no_lock_file(self):
+        got = {}
+        for t in [self.gate(tid, self.busy(1), got) for tid in ("T-001", "T-002")]:
+            t.join(30)
+        self.assertEqual(sorted(v is None for v in got.values()), [False, True], got)  # one saw the other run
+        self.assertFalse(self.slots.exists())
+        self.assertFalse([r for tid in got for r in self.rows(tid) if "waited" in r])
+
+    def test_a_long_wait_leaves_the_full_time_limit(self):
+        self.jobs(1)
+        release = threading.Event()
+        self.holder(release)
+        threading.Timer(1.5, release.set).start()
+        got = {}
+        with mock.patch.object(self.worker, "VERIFY_TIMEOUT", 1), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.gate("T-001", "sleep 0.5", got).join(30)
+        self.assertIsNone(got["T-001"])  # waited 1.5 s, past the 1 s limit, and then ran 0.5 s of it
+        (row,) = self.rows("T-001")
+        self.assertGreaterEqual(row["waited"], 1.0)
+        self.assertLess(row["seconds"], 1.0)
+        self.assertEqual(out.getvalue().count("waiting  T-001"), 1)  # one line, though it tried many times
+
+    def test_a_slot_is_free_after_a_pass_a_fail_and_a_timeout(self):
+        self.jobs(1)
+        with mock.patch.object(self.worker, "VERIFY_TIMEOUT", 1):
+            for cmd, ok in (("true", True), ("false", False), ("sleep 30", False)):
+                why = self.weakening._run_gate({"id": "T-001"}, self.root, "runtime", cmd, None)
+                self.assertEqual(why is None, ok, why)
+                self.assert_free()
+        self.assertEqual([r["exit"] for r in self.rows("T-001")[1:]], [1, None])
+
+    def test_a_slot_is_free_after_its_holder_dies(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text() + "\n[gates]\njobs = 1\n")
+        script = ("import sys, time; from pathlib import Path; sys.path.insert(0, sys.argv[1])\n"
+                  "from ergon import config, runner\nconfig.configure(Path(sys.argv[2]))\n"
+                  "with runner.gate_slot('T-001', 'dies'):\n    print('held', flush=True); time.sleep(60)\n")
+        p = subprocess.Popen([sys.executable, "-c", script, str(ERGON.parent), str(self.root)], cwd=self.root,
+                             env=self.env, stdout=subprocess.PIPE, text=True)
+        self.assertEqual(p.stdout.readline(), "held\n")
+        self.jobs(1)
+        with self.assertRaises(BlockingIOError):
+            self.assert_free()
+        p.kill()
+        p.wait()
+        p.stdout.close()
+        self.assert_free()
+
+    def test_a_waiting_gate_stops_with_the_workers_and_gives_no_verdict(self):
+        self.jobs(1)
+        self.holder(threading.Event())
+        got, out = {}, io.StringIO()
+        with contextlib.redirect_stdout(out):
+            t = self.gate("T-001", "true", got)
+            deadline = time.monotonic() + 10
+            while "waiting  T-001" not in out.getvalue() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.runner.kill_workers()
+            t.join(10)
+        self.assertIsInstance(got["T-001"], self.runner.Killed)
+        self.assertEqual(self.rows("T-001"), [])
+        self.assertFalse(list((self.root / "tasks" / "runs").glob("T-001-*-verify.log")))
+
+    def test_a_proof_takes_a_slot_and_a_repro_does_not(self):
+        from ergon import harden
+        self.jobs(1)
+        release = threading.Event()
+        self.holder(release)
+        tree, log = self.root / ".claude" / "worktrees" / "T-001-prove", self.root / "proof.log"
+        tree.mkdir(parents=True)
+        self.assertEqual(harden.proof_run(tree, "exit 4", log, "REPRO", env=dict(os.environ)), 4)  # no wait
+        threading.Timer(0.6, release.set).start()
+        start, mark = time.monotonic(), self.runner.slot_waits()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(harden.proof_run(tree, "exit 5", log, "base + the branch's test files"), 5)
+        self.assertIn("  waiting  T-001  for a gate slot, all 1 in use: base + the branch's test files", out.getvalue())
+        times = self.runner.gate_times(start, mark)  # what the prove and harden rows record
+        self.assertGreater(times["waited"], 0.3)
+        self.assertLess(times["seconds"], 0.3)
+
+    def test_a_gate_never_waits_while_it_holds_another_slot(self):
+        self.jobs(2)
+        with self.runner.gate_slot("T-001", "outer"):
+            with self.assertRaises(AssertionError):
+                with self.runner.gate_slot("T-001", "inner"):
+                    pass
+        self.assert_free()
 
 
 class TestWeakening(DispatchProject):

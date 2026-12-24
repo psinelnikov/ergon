@@ -138,6 +138,10 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 #                               # changes one must prove it: on its base with only its test files overlaid,
 #                               # runtime goes red, or the worker gets a fix round (a task's `prove: no` opts out)
 # prove_tiers = ["medium", "hard"]   # worker tiers whose branches get that proof (default: every worker tier)
+# jobs = 1                      # gate commands that may run at once in this checkout, across dispatch runs.
+#                               # A gate waits for a free slot, and its time limit starts once it has one.
+#                               # The task gates, the gates on a merge, the gate on the base and the prove and
+#                               # harden proofs take a slot; a REPRO doesn't. Default: no limit
 
 # What `ergon dispatch --standing` runs with, in place of command-line options.
 # [standing]
@@ -236,6 +240,7 @@ TESTS = []  # [gates] tests: the project's test files, for the red-on-base proof
 NESTED_SKIP = []  # nested_skip: gitlink paths dispatch never treats as companions
 GITLINKS = {}  # every gitlink path -> None (a companion) or why not ("skip", "missing", "detached")
 PROVE_TIERS = list(WORKER_TIERS)  # [gates] prove_tiers: worker tiers whose branches get that proof
+GATE_JOBS = None  # [gates] jobs: gate commands that may run at once (runner.gate_slot), or None for no limit
 PROTECT = []  # [[protect]] rules: {touches, min_tier, note}
 ACCEPT = []  # [[accept]] rules: {tiers, touches}
 EVIDENCE = []  # [[evidence]] rules: {tiers, touches}; a matching task's done needs EVIDENCE: files
@@ -653,7 +658,7 @@ def configure(start=None, need_config=True, pin=False):
     global REPO, HOME, CFG, TIER_SETTINGS, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENT_DIRS, MAIN, MAP, LOG, \
         RETIRED_FILE, WORKER_RULES, CONCEPTS, POLICIES, COMPANIONS, NESTED_SKIP, GITLINKS, TASK_FILE, TASK_DIR_IN_CMD, STATE_DIR_IN_CMD, RUNS_PATH, RUNS_IN_CMD, REVIEW, ACCEPT, EVIDENCE, \
         REVIEW_ROUNDS, VERIFY_ROUNDS, CONFLICT_ROUNDS, REMERGE_ROUNDS, OVERLAP, TOUCHES_LIMIT, RESUME_SECS, RESUME_TOKENS, CODEX_COMPACT_TOKENS, SHARED, SIGNING, TWO_PERSON, JOURNAL, LEARN, DIAGNOSE, PREP, \
-        FOLLOW_UP_DEPTH, FOLLOW_UPS, FOLLOW_UPS_DEFAULT, BUDGET_CAP, BUDGET_CALL, BUDGET_ERROR, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS
+        FOLLOW_UP_DEPTH, FOLLOW_UPS, FOLLOW_UPS_DEFAULT, BUDGET_CAP, BUDGET_CALL, BUDGET_ERROR, STANDING, GATE_FILES, SUPPRESS, REPROS, TESTS, PROVE_TIERS, GATE_JOBS
     start = Path(start or os.getcwd()).resolve()
     REPO, HOME = git_toplevels(start)
     if pin:
@@ -723,11 +728,16 @@ def configure(start=None, need_config=True, pin=False):
     GATES = CFG.get("gates") or {}
     strings = lambda v: isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v)
     if not isinstance(GATES, dict) or any(
-            k not in ("static", "runtime", "protect", "suppress", "repros", "tests", "prove_tiers")
-            or not (isinstance(v, str) if k in ("static", "runtime", "repros") else strings(v)) for k, v in GATES.items()):
+            k not in ("static", "runtime", "protect", "suppress", "repros", "tests", "prove_tiers", "jobs")
+            or not (k == "jobs" or (isinstance(v, str) if k in ("static", "runtime", "repros") else strings(v)))
+            for k, v in GATES.items()):
         raise NotConfigured(f"{CONFIG_FILE}: [gates] takes static and runtime, each a shell command, "
                             f"protect, suppress and tests, each a list of patterns, repros, a directory, "
-                            f"and prove_tiers, a list of worker tiers")
+                            f"prove_tiers, a list of worker tiers, and jobs, a whole number")
+    # How many gate commands may run at once (T-902): None takes no slot and makes no lock file.
+    GATE_JOBS = GATES.get("jobs")
+    if GATE_JOBS is not None and (isinstance(GATE_JOBS, bool) or not isinstance(GATE_JOBS, int) or GATE_JOBS < 1):
+        raise NotConfigured(f"{CONFIG_FILE}: [gates] jobs is a whole number, 1 or more (got {GATE_JOBS!r})")
     # The weakening check (T-101): gate files a branch may change only where its task's touches:
     # names the file, and markers it may add only there in a harden task (T-118). The config itself
     # is always a gate file.

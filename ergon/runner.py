@@ -1,4 +1,5 @@
 """Run headless calls. Callers own the prompts and interpret the final text."""
+import fcntl
 import hashlib
 import json
 import math
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
@@ -940,6 +942,82 @@ def run_gate(cmd, *, cwd, timeout, shell=False, env=None):
     if KILL_ALL.is_set():
         raise Killed
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+# ---------- gate slots: [gates] jobs (T-902) ----------
+# Gates that overlap slow each other down until they time out. With [gates] jobs, at most that many
+# gate commands run at once in this checkout. Invariants:
+# - Slot n is an flock on <state>/runs/dispatch/gate-slots/<n>.lock. Each take opens its own
+#   descriptor, so a slot keeps out other threads and other dispatch processes alike. The system
+#   drops an flock when its holder dies, so no slot outlives its holder.
+# - Without jobs, gate_slot takes nothing and makes no file.
+# - A thread holds at most one slot (asserted): with jobs = 1, a second take would wait for itself.
+# - No caller takes a slot under the state lock. Every gate runs outside it (weakening._run_gate,
+#   found.base_gate_log, harden.proof_run and their callers), so a waiter never stalls `ergon set`.
+# - A waiter polls, so it sees kill_workers() and raises Killed: no verdict, as for a killed gate.
+# - The gate's time limit starts once it holds the slot: callers call run_gate inside the slot.
+# - The waits add up per thread in slot_waits(), so a row's `seconds` can leave them out (gate_times).
+GATE_SLOT_POLL = 0.2  # seconds between two tries of the slots
+_SLOT = threading.local()  # .held: this thread holds a slot; .waited: its seconds spent waiting, in total
+
+
+def gate_slots_dir():
+    return _config.RUNS / "dispatch" / "gate-slots"
+
+
+def slot_waits():
+    """The seconds this thread has waited for gate slots so far."""
+    return getattr(_SLOT, "waited", 0.0)
+
+
+def gate_times(start, mark):
+    """A history row's `seconds` since `start`, less the slot waits since `mark`, and `waited`, those
+    waits, when there were any. Take `start` from time.monotonic() and `mark` from slot_waits()."""
+    waited = slot_waits() - mark
+    return {"seconds": round(time.monotonic() - start - waited, 1), **({"waited": round(waited, 1)} if waited else {})}
+
+
+@contextmanager
+def gate_slot(tid, what):
+    """Hold one of the [gates] jobs slots for a gate command (see above); a no-op without jobs.
+    Prints one line when it has to wait. Raises Killed when kill_workers() runs while it waits."""
+    jobs = _config.GATE_JOBS
+    if not jobs:
+        yield
+        return
+    assert not getattr(_SLOT, "held", False), "a gate waits for a slot while it holds another"
+    folder = gate_slots_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    start, held, waits = time.monotonic(), None, False
+    try:
+        while not held:
+            if KILL_ALL.is_set():
+                raise Killed
+            for n in range(jobs):
+                f = open(folder / f"{n}.lock", "a")
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    f.close()
+                    continue
+                except BaseException:
+                    f.close()
+                    raise
+                held = f
+                break
+            if not held:
+                if not waits:
+                    print(f"  waiting  {tid}  for a gate slot, all {jobs} in use: {what}", flush=True)
+                waits = True
+                KILL_ALL.wait(GATE_SLOT_POLL)
+        if waits:
+            _SLOT.waited = slot_waits() + time.monotonic() - start
+        _SLOT.held = True
+        yield
+    finally:
+        _SLOT.held = False
+        if held:
+            held.close()  # drops the flock
 
 
 def helper(prompt, model, budget, timeout, **kwargs):

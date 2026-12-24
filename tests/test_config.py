@@ -330,6 +330,24 @@ class TestVerifyIsOneCommand(Project):
         self.assertIn("verify is one shell command", r.stdout + r.stderr)
 
 
+class TestGateJobs(Project):
+    """T-902: [gates] jobs is a whole number of at least 1."""
+
+    def check(self, value):
+        (self.root / ".ergon.toml").write_text(f"[gates]\njobs = {value}\n")
+        return self.ergon("check", check=False)
+
+    def test_refuses_what_is_not_a_whole_number_of_at_least_1(self):
+        for value in ("0", "-1", "1.5", '"2"', "true"):
+            r = self.check(value)
+            self.assertNotEqual(r.returncode, 0, value)
+            self.assertIn("[gates] jobs is a whole number, 1 or more", r.stdout + r.stderr, value)
+
+    def test_takes_a_whole_number(self):
+        r = self.check("2")
+        self.assertNotIn("[gates]", r.stdout + r.stderr)
+
+
 class TestTierSettings(Project):
     def test_defaults_aliases_and_literal_models(self):
         from ergon import config, runner

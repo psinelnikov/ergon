@@ -602,7 +602,8 @@ def base_gate_log(t, failed, base):
         return None, None
     with _harden.scratch_tree(t, base) as tree:
         try:
-            r = _runner.run_gate(cmd, shell=True, cwd=tree, timeout=_worker.VERIFY_TIMEOUT)
+            with _runner.gate_slot(t["id"], f"{m[1]} gate on the base"):
+                r = _runner.run_gate(cmd, shell=True, cwd=tree, timeout=_worker.VERIFY_TIMEOUT)
         except subprocess.TimeoutExpired:
             return m[1], f"`{cmd}` timed out after {_worker.VERIFY_TIMEOUT // 60} min"
     if r.returncode == 0:
