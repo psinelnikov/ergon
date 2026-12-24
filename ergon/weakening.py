@@ -10,6 +10,7 @@ from . import config as _config
 from . import gitops as _gitops
 from . import harden as _harden
 from . import history as _history
+from . import runner as _runner
 from . import tasks as _tasks
 from . import worker as _worker
 
@@ -299,6 +300,8 @@ def _merged(merged):
 
 
 def _run_gate(t, wt, layer, cmd, rnd, merged=False):
+    """Run one gate and record its `verify` row. Returns None when it is green, else the reason.
+    Raises runner.Killed, with no row and no log, when kill_workers() ended or refused the gate."""
     if not isinstance(cmd, str):
         # Invariant: a gate is one shell string. A list with shell=True runs only its first item.
         failed = f"verify ({layer} gate) isn't one shell command (got {type(cmd).__name__}); join the commands with `&&`"
@@ -307,8 +310,7 @@ def _run_gate(t, wt, layer, cmd, rnd, merged=False):
         return failed
     start = time.monotonic()
     try:
-        r = subprocess.run(cmd, shell=True, cwd=wt, capture_output=True, text=True, errors="replace",
-                           timeout=_worker.VERIFY_TIMEOUT)  # gate output may not be UTF-8: never let it crash the verdict
+        r = _runner.run_gate(cmd, shell=True, cwd=wt, timeout=_worker.VERIFY_TIMEOUT)
         out, code = r.stdout + r.stderr, r.returncode
     except subprocess.TimeoutExpired as e:
         text_of = lambda b: (b.decode(errors="replace") if isinstance(b, bytes) else b) or ""

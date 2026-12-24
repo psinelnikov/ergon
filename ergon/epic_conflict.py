@@ -184,10 +184,15 @@ def resolve_epic(e, args, info=None):
                                 log=None, findings=weak)
         except _gitops.GitError as err:
             failed = str(err)
-        for layer, cmd in ([] if failed else _worker.gate_cmds({})):  # the trunk's gates: an epic has no verify: of its own
-            failed = _weakening._run_gate(e, wt, layer, cmd, None)
-            if failed:
-                break
+        try:
+            for layer, cmd in ([] if failed else _worker.gate_cmds({})):  # the trunk's gates: an epic has no verify: of its own
+                failed = _weakening._run_gate(e, wt, layer, cmd, None)
+                if failed:
+                    break
+        except _runner.Killed as err:  # no verdict: the merge stops
+            failed = str(err)
+        except KeyboardInterrupt:  # put back too: a later finish would take the merge as one the gates passed
+            raise SystemExit(f"{eid} not merged: interrupted. {put_back(wt, branch, old)}")
     if failed:
         return False, f"{failed} (log {finfo.get('log')}). {put_back(wt, branch, old)}"
     return True, f"the resolver merged {_config.MAIN} into {branch} ({what}) and the gates passed"
@@ -237,10 +242,16 @@ def gate_epic(e, args, info=None, agent=False):
     rounds = _config.CONFLICT_ROUNDS if agent else 0
     for n in range(rounds + 1):
         failed = None
-        for layer, cmd in _worker.gate_cmds({}):  # the trunk's gates: an epic has no verify: of its own
-            failed = _weakening._run_gate(e, wt, layer, cmd, n + 1, merged=True)
-            if failed:
-                break
+        try:
+            for layer, cmd in _worker.gate_cmds({}):  # the trunk's gates: an epic has no verify: of its own
+                failed = _weakening._run_gate(e, wt, layer, cmd, n + 1, merged=True)
+                if failed:
+                    break
+        except _runner.Killed as err:  # no verdict: the merge stops, with no fix worker
+            failed = str(err)
+            break
+        except KeyboardInterrupt:  # put back too: a later finish would take the merge as one the gates passed
+            raise SystemExit(f"{eid} not merged: interrupted. {put_back(wt, branch, old)}")
         if not failed:
             return True, f"{_config.MAIN} merged into {branch} and the gates passed"
         if n == rounds:

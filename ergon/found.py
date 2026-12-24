@@ -6,6 +6,7 @@ import subprocess
 from . import config as _config
 from . import harden as _harden
 from . import history as _history
+from . import runner as _runner
 from . import tasks as _tasks
 from . import weakening as _weakening
 from . import worker as _worker
@@ -594,15 +595,14 @@ def file_gate_fix(t, layer, base, why, log, epics):
 
 def base_gate_log(t, failed, base):
     """Run the gate `failed` names once on a clean worktree of `base`. Returns (layer, output
-    or None if it is green there)."""
+    or None if it is green there). Raises runner.Killed when kill_workers() ended or refused the gate."""
     m = re.search(r"verify \((\w+) gate\)", failed)
     cmd = dict(_worker.gate_cmds(t)).get(m and m[1])
     if not cmd:
         return None, None
     with _harden.scratch_tree(t, base) as tree:
         try:
-            r = subprocess.run(cmd, shell=True, cwd=tree, capture_output=True, text=True, errors="replace",
-                               timeout=_worker.VERIFY_TIMEOUT)  # gate output may not be UTF-8
+            r = _runner.run_gate(cmd, shell=True, cwd=tree, timeout=_worker.VERIFY_TIMEOUT)
         except subprocess.TimeoutExpired:
             return m[1], f"`{cmd}` timed out after {_worker.VERIFY_TIMEOUT // 60} min"
     if r.returncode == 0:
