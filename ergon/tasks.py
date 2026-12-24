@@ -2576,7 +2576,8 @@ def dispatch_view(now=None, rows=None):
         state = "stopped"
         line = f"dispatch  stopped: {'cap reached' if why == 'cap' else why or 'unknown'}"
     rows = _history.read() if rows is None else rows
-    providers = {_runner.resolve(tier).cli for tier in _config.WORKER_TIERS}
+    # Each listed provider gets a cap line, even when no tier's first route names it (T-896).
+    providers = set(_config.PROVIDERS) | {_runner.resolve(tier).cli for tier in _config.WORKER_TIERS}
     budget = rec.get("cap_points") if state in ("running", "paused") else None
     budget = _config.CAP_OFF if budget == "off" else budget
     states = [_budget.cap_state(provider, budget, rows=rows, now=now) for provider in sorted(providers)]

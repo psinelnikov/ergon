@@ -2385,6 +2385,17 @@ class TestBasics(Project):
         self.assertIn("wizard", out["reason"])
 
 
+class TestBoardProviderCaps(Project):
+    """T-896: the board shows a cap line for each listed provider, not only the first route's."""
+
+    def test_board_shows_a_cap_line_for_each_listed_provider(self):
+        cfg = self.root / ".ergon.toml"  # top level: a line above the first table
+        cfg.write_text('providers = ["claude", "codex"]\n' + cfg.read_text())
+        out = self.ergon("board").stdout
+        self.assertIn("(claude, rolling)", out)
+        self.assertIn("(codex, rolling)", out)
+
+
 class TestMapAndAudit(Project):
     config = '''
         trunk = "main"
