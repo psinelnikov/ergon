@@ -834,6 +834,32 @@ exec "{shutil.which("git")}" "$@"
         self.assertIn("only for human", result["warning"])
 
 
+class TestStandaloneDiagnoseChooser(DispatchProject):
+    """T-885: with two providers listed, `ergon diagnose` runs as an agent call on the chooser's
+    one pick, and its "asking" line names the model that runs."""
+
+    def check(self, readings, want):
+        import argparse
+        from ergon import diagnose
+        from test_breakdown import run_on_pick
+        TestDiagnose.block(self)
+        args = argparse.Namespace(id="T-001", budget=None, timeout=1)
+        reply = "DIAGNOSIS: the test database was down during the run\nNEXT: none"
+        out, routes = run_on_pick(self, diagnose.diagnose, args, readings, reply)
+        [(role, cli, model)] = routes
+        self.assertEqual((role, cli), ("diagnose", want))
+        self.assertIn(f"diagnose T-001: asking {model} (read-only", out)
+        self.assertIn("diagnosis: the test database was down during the run", out)
+
+    def test_diagnose_runs_on_codex_when_codex_has_more_room(self):
+        from test_breakdown import CODEX_ROOM
+        self.check(CODEX_ROOM, "codex")
+
+    def test_diagnose_runs_on_claude_when_claude_has_more_room(self):
+        from test_breakdown import CLAUDE_ROOM
+        self.check(CLAUDE_ROOM, "claude")
+
+
 class TestDependencyRelease(DispatchProject):
     def block(self, reason="the db is down"):
         self.ergon("dispatch", "--ids", "T-001", env=dict(self.env, FAKE_RESULT=f"RESULT: blocked — {reason}"))

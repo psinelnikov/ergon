@@ -442,6 +442,7 @@ def run_dispatch(args):
 
     codex_retry, codex_reset, codex_attempts = 0.0, 0.0, 0
     codex_waiting = set()
+    claude_waiting = set()  # like codex_waiting: what the Claude usage limit keeps from launching (this scan)
     unavailable_windows = set()
     cap_waits = {}
 
@@ -561,7 +562,8 @@ def run_dispatch(args):
 
     def free_now(cli, name):
         """Whether a call on `cli` may launch now: neither held nor at its cap. A Codex wait is
-        noted under `name`, so the loop polls again soon."""
+        noted under `name`, so the loop polls again soon. A Claude usage-limit wait is noted too.
+        --drain waits out a limit only for what is noted, so every launch must ask here first."""
         if cli in unavailable_windows:
             return False
         st = pstate(cli)
@@ -571,6 +573,8 @@ def run_dispatch(args):
         state = held_state(cli)
         if state and cli == "codex" and codex_attempts < 4:
             codex_waiting.add(name)
+        if cli == "claude" and paused > time.time():  # an outage can hide the limit in `state`
+            claude_waiting.add(name)
         return state is None
 
     def tier_ready(tier, name):
@@ -2568,7 +2572,8 @@ def run_dispatch(args):
                             cap_waits.clear()
                             limited_until.clear()
                             codex_waiting.clear()
-                            state = _tasks.load(_config.ITEMS)
+                            claude_waiting.clear()
+                            state =_tasks.load(_config.ITEMS)
                             if not unsynced:
                                 # Let a worker finish recording its verdict before releasing its block.
                                 _diagnose.release_blocked(state, active)
@@ -2831,9 +2836,11 @@ def run_dispatch(args):
                     # nothing running means no worker can file a follow-up now, and the scan above has launched any ready
                     # budget_cap ends a run that isn't --watch; --watch waits for its spend to free up
                     over = stopping or launched >= args.max or (held_by_cap and not args.watch)
-                    # drain: a task held by the usage limit keeps the run alive until its reset
+                    # drain: work held by a usage limit keeps the run alive until the reset. A limit that
+                    # holds nothing doesn't. A scan that couldn't look (no sync, low battery) still waits.
                     waiting = (args.drain and not stopping and not held_by_cap
-                               and (limit_wait or bool(limited_until) or bool(codex_waiting)))
+                               and (bool(limited_until) or bool(codex_waiting) or bool(claude_waiting)
+                                    or (limit_wait and bool(unsynced or battery_wait))))
                     if not running and (not args.watch or over) and not waiting:
                         break
                     if running:

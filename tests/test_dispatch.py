@@ -6332,12 +6332,14 @@ codex.text = chosen_review
     def test_with_both_providers_held_the_task_parks_and_resumes_at_the_earlier_reset(self):
         self.choose_config(used=90)  # Claude first
         self.stop_claude("limit")
-        # Claude is held for 6 seconds and Codex for 2, so Codex's limit resets first. The drain
-        # waits out Claude's limit before it ends, so Claude's reset stays short.
-        self.env.update(FAKE_LIMIT_IN="6", CASE_RESET="2")
+        # Claude is held for two minutes and Codex for 2 seconds, so Codex's limit resets first.
+        # T-899: the drain ends once the task lands, although Claude's reset is still ahead.
+        self.env.update(FAKE_LIMIT_IN="120", CASE_RESET="2")
         self.add_task()
+        started = time.time()
         result = self.choose_dispatch("--interval", "1", mode="limited")
         out = result.stdout + result.stderr
+        self.assertLess(time.time() - started, 100, out)
         self.assertEqual(self.status("T-001"), "done", out)
         self.assertEqual([r["cli"] for r in self.rows("limited")], ["claude", "codex"], out)
         self.assertEqual([r["cli"] for r in self.rows("worker_end")], ["claude", "codex", "codex"], out)
@@ -6345,6 +6347,20 @@ codex.text = chosen_review
         self.assertEqual([(r["moved_from"], r["moved_to"]) for r in self.rows("fresh_session")], [("claude", "codex")])
         self.assertEqual([c["resume"] for c in self.calls()], [False, True])
         self.assertIn("limited  T-001", out)
+
+    def test_a_drain_waits_for_a_ready_task_the_claude_limit_holds(self):
+        # T-899: T-001 never launched, so no `limited:` mark says that it waits for Claude's reset.
+        # The easy T-002 runs first and moves to Codex. T-001's tier is pinned to Claude.
+        self.choose_config(reviewer="claude", used=50)
+        self.stop_claude("limit|ok")
+        self.env["FAKE_LIMIT_IN"] = "8"
+        self.add_task(tier="medium")
+        self.add_task(number=2)
+        result = self.choose_dispatch("--interval", "1", "--jobs", "1")
+        out = result.stdout + result.stderr
+        self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "done"], out)
+        self.assertEqual([r["cli"] for r in self.rows("worker_end") if r["task"] == "T-001"], ["claude"], out)
+        self.assertEqual([r["task"] for r in self.rows("limited")], ["T-002"], out)
 
     def test_a_tier_pinned_to_one_cli_never_moves(self):
         self.choose_config(worker="codex", used=5)
