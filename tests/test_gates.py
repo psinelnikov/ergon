@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_ergon import (DispatchProject, ERGON, FAKE_SHEBANG, Project, approve_epic, clean_env, events,  # noqa: E402
                         fake_claude, git_init, history, sh, stamp)
+import test_dispatch  # noqa: E402  (a module: its tests stay test_dispatch's)
 import test_review  # noqa: E402
 
 
@@ -38,12 +39,17 @@ class KilledGate:
     def hang(self):
         return f"{{ touch {shlex.quote(str(self.ready))}; sleep 60; }}"
 
-    def interrupted(self, *args, times=2):
-        """Run `ergon *args`, send it `times` SIGINTs once the gate hangs, and return its output."""
+    def interrupted(self, *args, times=2, feed=None):
+        """Run `ergon *args`, send it `times` SIGINTs once the gate hangs, and return its output.
+        `feed` is a scripted answer to a prompt (ERGON_ASK_STDIN)."""
         # SIGINT back to its default: a suite started in the background has it ignored (T-718)
-        p = subprocess.Popen([sys.executable, str(ERGON), *args], cwd=self.root, env=self.env, text=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        env = dict(self.env, ERGON_ASK_STDIN="1") if feed else self.env
+        p = subprocess.Popen([sys.executable, str(ERGON), *args], cwd=self.root, env=env, text=True,
+                             stdin=subprocess.PIPE if feed else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        if feed:
+            p.stdin.write(feed)
+            p.stdin.flush()
         deadline = time.monotonic() + 60
         while not self.ready.exists() and p.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -66,6 +72,36 @@ class KilledGate:
         self.assertEqual((block["asked"], block.get("gate")), (False, None))
         self.assertEqual([p.name[:5] for p in (self.root / "tasks" / "items").rglob("T-*.md")], ["T-001"], out)
         self.assertNotIn("(T-001)", sh("git", "log", "--format=%s", "main", cwd=self.root).stdout)
+
+
+class TestAcceptInterrupted(KilledGate, DispatchProject):
+    """T-905: a Ctrl-C in the gates of the accept command on a merge with a moved base puts the branch back."""
+
+    def test_ctrl_c_in_the_gates_of_the_merge_leaves_no_ungated_merge(self):
+        # the gates hang once other.txt is in the merge; before the merge they pass
+        hang = f"test ! -e other.txt || {self.hang}"
+        test_dispatch.TestAccept.held_task_with_cleanly_moved_base(self, verify=hang)
+        tip = sh("git", "rev-parse", "task/T-001", cwd=self.root).stdout
+        main = sh("git", "rev-parse", "main", cwd=self.root).stdout
+        out = self.interrupted("accept", "T-001", times=1, feed="y\n")
+        self.assertIn("merging  T-001", out)
+        self.assertEqual(sh("git", "rev-parse", "task/T-001", cwd=self.root).stdout, tip, out)  # merge undone
+        self.assertEqual(self.status("T-001"), "review", out)
+        self.assertEqual(sh("git", "rev-parse", "main", cwd=self.root).stdout, main)
+        self.ready.unlink()
+        env = dict(self.env, ERGON_ASK_STDIN="1")
+        again = subprocess.Popen([sys.executable, str(ERGON), "accept", "T-001"], cwd=self.root, env=env, text=True,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            again.stdin.write("y\n")
+            again.stdin.flush()
+            deadline = time.monotonic() + 30
+            while not self.ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(self.ready.exists())  # the next accept runs the gates on the merge again
+        finally:
+            again.kill()
+            again.communicate()
 
 
 class TestKilledEpicGate(KilledGate, DispatchProject):

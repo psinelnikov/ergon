@@ -1617,11 +1617,16 @@ def accept(args):
             where = _landing.bases_text(moved)
             print(f"  merging  {tid}  {where} moved since it was held: merging it into {branch} and running "
                   f"the gates on the merge (pass {passes}/{_config.REMERGE_ROUNDS})", flush=True)
+            heads = _landing.branch_heads(moved)
             try:
                 for s in moved:
                     _landing.merge_base_in(t, s, branch, passes, "accept")
                 red, _fixable = _landing.merged_gates(t, base, wt, branch, pubs)
-            except _gitops.GitError as err:
+            except BaseException as err:  # a Ctrl-C (or a kill) leaves no merge that no gate ran on
+                _landing.restore_heads(heads)
+                if not isinstance(err, _gitops.GitError):
+                    raise
+
                 print(f"{tid} not landed, still in review: {err}")
                 failed += 1
                 break
