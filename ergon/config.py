@@ -193,10 +193,13 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 
 # Shared mode only: a task matching a rule needs signed approvals of its current brief from two
 # different principals in the approvers file before it leaves `proposed`. Matched like [[accept]]:
-# its tier is in tiers (when given) and a touches: entry matches (when given).
+# its tier is in tiers (when given) and a touches: entry matches (when given). signers asks for
+# more approvers than two. Under several rules, the highest count wins. Upgrade every clone first:
+# an older ergon ignores signers and counts two.
 # [[two_person]]
 # tiers = ["hard"]
 # touches = ["server/auth/**"]
+# signers = 3
 
 # [tiers] selects the CLI, model and worker effort for each difficulty.
 # [tiers.easy]
@@ -236,7 +239,7 @@ PROVE_TIERS = list(WORKER_TIERS)  # [gates] prove_tiers: worker tiers whose bran
 PROTECT = []  # [[protect]] rules: {touches, min_tier, note}
 ACCEPT = []  # [[accept]] rules: {tiers, touches}
 EVIDENCE = []  # [[evidence]] rules: {tiers, touches}; a matching task's done needs EVIDENCE: files
-TWO_PERSON = []  # [[two_person]] rules: {tiers, touches}; shared mode only
+TWO_PERSON = []  # [[two_person]] rules: {tiers, touches, signers}; shared mode only
 FOLLOW_UP_DEPTH = 3  # follow_up_depth: see tasks.decide_inheritance
 FOLLOW_UPS = 10  # follow_ups: auto-approved follow-ups one dispatch run works
 FOLLOW_UPS_DEFAULT = []  # follow_ups_default: the `follow_ups:` a new feature task is filed with (T-498)
@@ -948,6 +951,12 @@ def configure(start=None, need_config=True, pin=False):
                     or any(x not in allowed for x in tiers)):
                 raise NotConfigured(f"{CONFIG_FILE}: [[{key}]] #{n} needs tiers (from {allowed}) and/or touches")
             out.append({"tiers": list(tiers), "touches": [str(x).strip("/") for x in touches]})
+            if key == "two_person":  # T-895: how many different approvers; it can only raise the count
+                signers = rule.get("signers", 2)
+                if isinstance(signers, bool) or not isinstance(signers, int) or signers < 2:
+                    raise NotConfigured(f"{CONFIG_FILE}: [[two_person]] #{n} signers must be a whole number, "
+                                        f"2 or more, not {signers!r}")
+                out[-1]["signers"] = signers
         return out
     ACCEPT = match_rules("accept", WORKER_TIERS)
     EVIDENCE = match_rules("evidence", WORKER_TIERS)

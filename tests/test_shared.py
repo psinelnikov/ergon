@@ -2406,6 +2406,92 @@ class TestTwoPerson(Shared):
         self.waits(self.a, "T-001", "Tester")
 
 
+class TestTwoPersonSigners(Shared):
+    """T-895: a [[two_person]] rule's `signers` asks for more different approvers than two. A task
+    under several rules needs the highest count, and the count comes from the fetched trunk."""
+
+    RULES = ('\n[[two_person]]\ntouches = ["server/auth/**"]\n'
+             '\n[[two_person]]\ntiers = ["opus"]\nsigners = 3\n')
+
+    counts, text = TestSignedApprovals.counts, TestTwoPerson.text
+
+    def setUp(self):
+        super().setUp()
+        # A's second key under A's principal, and a third principal's key
+        for name, who in (("a2", "a"), ("c", "c")):
+            sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{name}@example.com", "-f",
+               str(self.keys / name), cwd=self.a)
+            with open(self.a / ".ergon" / "approvers", "a") as f:
+                f.write(f'{who}@example.com namespaces="git" {(self.keys / (name + ".pub")).read_text().strip()}\n')
+        for where in (self.a, self.b):
+            with open(where / ".ergon.toml", "a") as f:
+                f.write(self.RULES)
+        sh("git", "commit", "-qam", "rules and keys", "--no-verify", cwd=self.a)
+        sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
+        sh("git", "config", "user.name", "Dana", cwd=self.b)
+        self.env_b = clean_env(ERGON_ASK_STDIN="1", GIT_AUTHOR_NAME="Dana", GIT_COMMITTER_NAME="Dana")
+        self.env_c = clean_env(ERGON_ASK_STDIN="1", GIT_AUTHOR_NAME="Cleo", GIT_COMMITTER_NAME="Cleo")
+
+    def proposed(self, where, tid, note):
+        text = self.text(where, tid)
+        self.assertIn("status: proposed", text)
+        self.assertIn("\napproved:\n", text)
+        self.assertIn(f"approve: approved by {note}\n", text)
+
+    def test_three_signers_need_three_principals_and_one_person_counts_once(self):
+        self.start()
+        self.ergon(self.a, "set", "T-001", "tier=hard")
+        r = self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.assertIn("T-001: two-person rule, 1 of 3: Tester; needs 2 more approvers (not Tester); it stays proposed", r.stdout)
+        # A's second key is the same principal: still one of three
+        self.signing(self.a, "a2")
+        r = self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.assertIn("1 of 3: Tester;", r.stdout)
+        self.proposed(self.a, "T-001", "Tester (1 of 3)")
+        # a second principal, through review -i: two of three, and its end summary says so
+        r = self.ergon(self.b, "review", "-i", inp="a\n", env=self.env_b)
+        self.assertIn("T-001: two-person rule, 2 of 3: Tester, Dana; needs another approver (not Tester, Dana)", r.stdout)
+        self.assertRegex(r.stdout, r"\napproved 0 .*  2 of 3 1\n")
+        self.assertNotIn("1 of 2", r.stdout)
+        self.proposed(self.b, "T-001", "Tester, Dana (2 of 3)")
+        self.assertNotIn("would run  T-001", self.ergon(self.b, "dispatch", "--dry-run").stdout)
+        # the third principal moves it to ready, and the stamp names all three
+        self.ergon(self.a, "sync")
+        self.signing(self.a, "c")
+        r = self.ergon(self.a, "approve", "T-001", inp="y\n", env=self.env_c)
+        self.assertIn("T-001: two-person rule, 3 of 3: Tester, Dana, Cleo", r.stdout)
+        self.assertIn("approved 1", r.stdout)
+        self.assertIn("\nstatus: ready\n", self.text(self.a))
+        self.assertRegex(self.text(self.a), r"\napproved: Tester and Dana and Cleo \d{4}-\d\d-\d\d sha256:")
+        self.counts(self.a, "T-001")
+
+    def test_the_highest_count_of_the_rules_a_task_matches_wins(self):
+        self.start()
+        self.ergon(self.a, "new", "task", "Keys", "--tier", "haiku", "--touches", "server/auth/keys.py")
+        self.ergon(self.a, "new", "task", "Both", "--tier", "opus", "--touches", "server/auth/keys.py")
+        r = self.ergon(self.a, "approve", "T-002", "T-003", inp="y\n")
+        self.assertIn("T-002: two-person rule, 1 of 2: Tester;", r.stdout)
+        self.assertIn("T-003: two-person rule, 1 of 3: Tester;", r.stdout)
+        r = self.ergon(self.b, "approve", "T-002", "T-003", inp="y\n", env=self.env_b)
+        self.assertIn("T-002: two-person rule, 2 of 2: Tester, Dana", r.stdout)
+        self.assertIn("T-003: two-person rule, 2 of 3: Tester, Dana;", r.stdout)
+        self.assertIn("\nstatus: ready\n", self.text(self.b, "T-002"))
+        self.proposed(self.b, "T-003", "Tester, Dana (2 of 3)")
+
+    def test_lowering_signers_locally_has_no_effect(self):
+        """T-073: the count is read from the trunk as fetched, not from the working tree."""
+        self.start()
+        cfg = self.a / ".ergon.toml"
+        cfg.write_text(cfg.read_text().replace("signers = 3", "signers = 2"))
+        self.ergon(self.a, "set", "T-001", "tier=hard")
+        r = self.ergon(self.a, "approve", "T-001", inp="y\n")
+        self.assertIn("T-001: two-person rule, 1 of 3: Tester;", r.stdout)
+        self.assertEqual(r.stderr.count("warning: [[two_person]] in .ergon.toml differs from main on"), 1, r.stderr)
+        r = self.ergon(self.b, "approve", "T-001", inp="y\n", env=self.env_b)
+        self.assertIn("T-001: two-person rule, 2 of 3: Tester, Dana;", r.stdout)
+        self.proposed(self.b, "T-001", "Tester, Dana (2 of 3)")
+
+
 class TestTrunkConfig(Shared):
     """T-073: once the trunk fetched from the remote (refs/ergon/trunk) has [shared], its [shared] and
     [[two_person]] are the ones that count, not the working tree's."""
@@ -2546,6 +2632,22 @@ class TestTwoPersonConfig(unittest.TestCase):
         (root / ".ergon.toml").write_text((root / ".ergon.toml").read_text().replace('tiers = ["opus"]', 'tiers = ["gpt"]'))
         r = sh(sys.executable, str(ERGON), "board", cwd=root, env=env, check=False)
         self.assertIn("[[two_person]] #1 needs tiers", r.stderr)
+
+    def test_signers_must_be_a_whole_number_of_two_or_more(self):
+        """T-895: a `signers` that isn't one is a config error that names the rule."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve() / "proj"
+        git_init(root)
+        env = clean_env()
+        sh(sys.executable, str(ERGON), "init", cwd=root, env=env)
+        base = (root / ".ergon.toml").read_text()
+        for value in ("1", "true", '"3"'):
+            (root / ".ergon.toml").write_text(base + f'\n[[two_person]]\ntiers = ["opus"]\n\n'
+                                                     f'[[two_person]]\ntiers = ["hard"]\nsigners = {value}\n')
+            r = sh(sys.executable, str(ERGON), "board", cwd=root, env=env, check=False)
+            self.assertNotEqual(r.returncode, 0, value)
+            self.assertIn("[[two_person]] #2 signers must be a whole number, 2 or more", r.stderr, value)
 
 
 class TestDigestVersionsSignedLocal(DispatchProject):

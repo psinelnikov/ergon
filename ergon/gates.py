@@ -417,9 +417,10 @@ def stamp_approved(todo, me=None, ratify=frozenset()):
     `<ID> sha256:<digest>` goes to <state>/approvals/ before any stamp is written (T-210).
 
     A task under a [[two_person]] rule only gets its trailer in the signed commit. Then the
-    approvals that verify are counted: with two different principals it moves to ready and its
-    stamp names both; with fewer it gets a Note (`approved by Pavel (1 of 2)`), stays (or goes
-    back to) proposed, and its approved: is emptied. What verifies decides, never who this clone
+    approvals that verify are counted: with as many different principals as its rules ask for
+    (apr.needed) it moves to ready and its stamp names them all; with fewer it gets a Note
+    (`approved by Pavel (1 of 2)`) and `_count` (`1 of 2`), stays (or goes back to) proposed,
+    and its approved: is emptied. What verifies decides, never who this clone
     thinks it is, so a second key of the same person still counts once. Returns the IDs of the
     two-person tasks still waiting for an approval.
 
@@ -489,6 +490,7 @@ def stamp_approved(todo, me=None, ratify=frozenset()):
                     _worker.add_note(t, f"approved by {', '.join(n for _, n, _ in who)} "
                                           f"({len(who)} of {apr.needed(t)})", who="approve")
                 _history.record("approval", t, by=me, tier=t["tier"], count=len(who), needed=apr.needed(t))
+                t["_count"] = f"{len(who)} of {apr.needed(t)}"  # for review -i's end summary (T-895)
             _tasks.dump(t, _tasks.TASK_KEYS)
             if old == "ready" and t["status"] == "proposed":
                 _history.record("status", t, by=me, **{"from": old, "to": t["status"]})
@@ -1257,8 +1259,9 @@ def review_interactive(args):
                         continue
                     if failed:  # T-891: signed, but it doesn't count; stamp_approved said why
                         tally["don't verify"] = tally.get("don't verify", 0) + 1
-                    elif waiting:  # a two-person task still waiting for its second approver
-                        tally["1 of 2"] = tally.get("1 of 2", 0) + 1
+                    elif waiting:  # a two-person task still waiting for another approver: `2 of 3 1`
+                        count = stamped[0].get("_count", "waiting")
+                        tally[count] = tally.get(count, 0) + 1
                     else:
                         tally["approved"] += 1
                     if _config.TWO_PERSON:  # publish it, so the other approvers see it

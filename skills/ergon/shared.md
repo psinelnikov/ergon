@@ -21,6 +21,8 @@ code). Rules for agents:
   it.
 - **Two-person rule.** A task matching a `[[two_person]]` rule needs two different approvers. After
   the first it stays `proposed` with a Note (`1 of 2`); `ergon review` shows who is still needed.
+  A rule's `signers = 3` asks for three, and the highest count of the rules a task matches wins.
+  Every clone must upgrade ergon first: an older ergon ignores `signers` and counts two.
 - **Concurrent status moves lose to the remote.** If someone else moved the task first, your move is
   dropped and a Note says so. Dispatch claims each breakdown the same way, with a `breakdown:
   <user>@<host> until <deadline> (<nonce>)` field it pushes on the epic before the agent launches

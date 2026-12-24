@@ -2276,7 +2276,16 @@ def two_person(t):
     """Does t need approvals from two different approvers ([[two_person]], shared mode only)? It is
     matched against the task as it is now, so retiering it into or out of a rule changes the answer
     (and its digest, so earlier approvals stop counting either way)."""
-    return bool(_config.SHARED) and not is_epic(t) and any(rule_hit(rule, t) for rule in _config.TWO_PERSON)
+    return signers_needed(t) > 1
+
+
+def signers_needed(t):
+    """How many different approvers t's current brief needs: the highest `signers` among the
+    [[two_person]] rules it matches (each 2 or more, configure checks), and 1 when none does.
+    Invariant: a rule can only raise the count, so a task under any rule needs at least 2."""
+    if not _config.SHARED or is_epic(t):
+        return 1
+    return max([rule.get("signers", 2) for rule in _config.TWO_PERSON if rule_hit(rule, t)], default=1)
 
 
 # ---------- approval by inheritance (T-136; one decision seam, T-562) ----------

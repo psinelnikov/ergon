@@ -815,8 +815,9 @@ class Approvals:
         """Make good and seen complete for tid. Shared mode reads every approval up front."""
 
     def needed(self, t):
-        """How many different principals must approve t's current brief: 2 under [[two_person]]."""
-        return 2 if _tasks.two_person(t) else 1
+        """How many different principals must approve t's current brief: 1, or the highest
+        `signers` of the [[two_person]] rules it matches (2 when a rule gives none)."""
+        return _tasks.signers_needed(t)
 
     def signers(self, t):
         """[(principal, name, date)] of the different principals whose approval of t's current
@@ -828,14 +829,16 @@ class Approvals:
         return list(out.values())
 
     def tally(self, t):
-        """`1 of 2: Pavel; needs another approver (not Pavel)`, for `ergon review` and approve."""
+        """`1 of 2: Pavel; needs another approver (not Pavel)`, for `ergon review` and approve.
+        With 1 of 3 it says `needs 2 more approvers`."""
         if self.error:
             return f"approvals not checked: {self.error}"
         who, need = self.signers(t), self.needed(t)
         names = ", ".join(n for _, n, _ in who)
         out = f"{len(who)} of {need}" + (f": {names}" if who else "")
         if len(who) < need:
-            out += f"; needs another approver (not {names})" if who else f"; needs {need} approvers"
+            more = "another approver" if need - len(who) == 1 else f"{need - len(who)} more approvers"
+            out += f"; needs {more} (not {names})" if who else f"; needs {need} approvers"
         return out
 
     def problem(self, t):
