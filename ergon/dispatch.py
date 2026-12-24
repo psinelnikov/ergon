@@ -2214,6 +2214,9 @@ def run_dispatch(args):
                                         fallback=agents[f"task-{tier}"]["model"] if worker else None)
             except _runner.NoProvider as err:
                 return "none free (" + "; ".join(f"{cli}: {why}" for cli, why in err.reasons.items()) + ")"
+            if choice.undecided:  # no pick, so nothing counts as running for the next task
+                return "chosen at launch (" + " or ".join(
+                    f"{r.cli} {r.model}" for r in map(_runner.pinned, choice.undecided)) + ")"
             if count:
                 dry_pending.setdefault(choice.route.cli, []).append("worker")
             route = _runner.pinned(choice.route)
@@ -2226,13 +2229,19 @@ def run_dispatch(args):
             return text
 
         if plan and len(_config.PROVIDERS) > 1:
-            rooms, now = [], time.time()
+            rooms, now, read = [], time.time(), False
             for cli in _config.PROVIDERS:
                 st = _budget.room(cli, _budget.call_budget(args), now=now, recorded=True)
-                rooms.append(f"{cli}: {st['problem']}" if "problem" in st else
-                             f"{cli} {st['room']:.0f} points of room, from a reading "
-                             f"{max(0, now - st['read_at']) / 60:.0f} min old")
-            print("  room       " + "; ".join(rooms) + " (the last recorded readings: a launch reads again)")
+                if "problem" in st:
+                    rooms.append(f"{cli}: {st['problem']}")
+                elif st["room"] is None:
+                    rooms.append(f"{cli}: no usage reading yet, a launch reads it")
+                else:
+                    read = True
+                    rooms.append(f"{cli} {st['room']:.0f} points of room, from a reading "
+                                 f"{max(0, now - st['read_at']) / 60:.0f} min old")
+            print("  room       " + "; ".join(rooms)
+                  + (" (the last recorded readings: a launch reads again)" if read else ""))
         for t in plan:
             e = epics.get(t.get("epic"))
             tier = t["tier"]

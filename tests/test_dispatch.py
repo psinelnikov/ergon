@@ -6419,6 +6419,57 @@ codex.text = chosen_review
         self.assertEqual(self.calls(), [])
         self.assertEqual(len(history(self.root)), before)  # no new reading recorded
 
+    def dry_run_without_probes(self):
+        """The output of a dry run that must make no usage probe, no call and no history row."""
+        probes = Path(self.tmp.name) / "probes"
+        self.env["FAKE_PROBES"] = str(probes)
+        before = len(history(self.root))
+        result = self.choose_dispatch("--dry-run")
+        out = result.stdout + result.stderr
+        self.assertFalse(probes.exists(), out)  # no Claude window probe
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(len(history(self.root)), before)
+        return out
+
+    def test_dry_run_with_no_reading_leaves_the_pick_to_the_launch(self):
+        self.choose_config(review=True)
+        self.add_task()
+        self.add_task(number=2)
+        out = self.dry_run_without_probes()
+        self.assertNotIn("none free", out)
+        self.assertIn("room       claude: no usage reading yet, a launch reads it; "
+                      "codex: no usage reading yet, a launch reads it\n", out)
+        both = "chosen at launch (claude claude-haiku-5-5 or codex gpt-6-luna)"
+        self.assertEqual(out.count(f", worker {both}"), 2, out)
+        self.assertEqual(out.count(", reviewer chosen at launch (claude "), 2, out)
+
+    def test_dry_run_with_one_reading_shows_no_certain_pick_and_keeps_each_reason(self):
+        self.choose_config()
+        self.add_task()
+        windows = {name: {"used": 25, "reset": time.time() + span} for name, span in (("5h", 18000), ("7d", 604800))}
+        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as stream:
+            stream.write(json.dumps({"at": "2026-01-01T00:00:00+00:00", "task": None, "epic": None,
+                                     "event": "window_read", "provider": "codex", "read_at": time.time(),
+                                     "windows": windows}) + "\n")
+        out = self.dry_run_without_probes()
+        self.assertIn("claude: no usage reading yet, a launch reads it; codex 75 points of room", out)
+        self.assertIn(", worker chosen at launch (claude claude-haiku-5-5 or codex gpt-6-luna)", out)
+        # a signed-out provider is not a candidate, so the one left is the pick
+        self.env["CASE_SIGNED_OUT"] = "not signed in"
+        out = self.dry_run_without_probes()
+        self.assertIn(", worker claude claude-haiku-5-5", out)
+        self.assertNotIn("chosen at launch", out)
+        # a reading at its limit is still a reason
+        del self.env["CASE_SIGNED_OUT"]
+        windows["5h"]["used"] = 100
+        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as stream:
+            stream.write(json.dumps({"at": "2026-01-01T00:00:00+00:00", "task": None, "epic": None,
+                                     "event": "window_read", "provider": "codex", "read_at": time.time(),
+                                     "windows": windows}) + "\n")
+        out = self.dry_run_without_probes()
+        self.assertIn("codex: codex has less than one point left in its 5h window", out)
+        self.assertIn(", worker claude claude-haiku-5-5", out)
+
     def calls(self):
         return [json.loads(line) for line in self.trace.read_text().splitlines()] if self.trace.exists() else []
 

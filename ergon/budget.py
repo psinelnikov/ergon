@@ -346,7 +346,8 @@ def room(provider, budget=None, rows=None, now=None, timeout=None, *, pending=()
     cannot take a call. The room is the fewest points left across its windows, under the cap, less
     the mean points of each running call's group. `pending` lists the kinds of calls that a
     scheduler picked for `provider` and has not reserved yet: they count as running (T-860).
-    With `recorded`, the room uses the last recorded reading of any age and adds its "read_at"."""
+    With `recorded`, the room uses the last recorded reading of any age and adds its "read_at".
+    With `recorded` and no such reading, "room" and "read_at" are None: unknown, not a problem."""
     now = time.time() if now is None else now
     rows = _history.read() if rows is None else rows
     kept, running, means = view(provider, rows, now)
@@ -355,16 +356,18 @@ def room(provider, budget=None, rows=None, now=None, timeout=None, *, pending=()
     if not st["ok"]:
         return {"problem": cap_line(st)}
     read_at, windows = recorded_reading(provider, rows, now) if recorded else (None, reading(provider, rows, now, timeout))
+    busy = not st["off"] and bool(running)
     if not windows:
-        return {"problem": f"{provider} has no recorded usage window" if recorded
-                else f"{provider} reports no verified usage window"}
+        if recorded:
+            return {"room": None, "busy": busy, "running": len(running), "read_at": None}
+        return {"problem": f"{provider} reports no verified usage window"}
     left = {}
     for name, w in windows.items():
         if w["used"] > 99:
             return {"problem": f"{provider} has less than one point left in its {name} window"}
         left[name] = min(100 - w["used"], st["windows"][name]["left"])
         left[name] -= sum(means[group(kind)][name] for kind in running)
-    state = {"room": min(left.values()), "busy": not st["off"] and bool(running), "running": len(running)}
+    state = {"room": min(left.values()), "busy": busy, "running": len(running)}
     return dict(state, read_at=read_at) if recorded else state
 
 

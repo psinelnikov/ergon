@@ -100,10 +100,12 @@ CALLS = ("worker", "reader", "text")  # the protections a call needs: see _prote
 
 @dataclass(frozen=True)
 class Choice:
-    route: Route
+    route: Optional[Route]  # None only when `undecided` names the routes
     busy: bool = False  # a running call holds the cap of the pick: reserve() waits for it
     skipped: dict = None  # {provider: why it can't take the call}
     rooms: dict = None  # {provider: budget.room()'s state} of each candidate (T-860)
+    # With `recorded` only: the routes of all candidates, when one of two or more has no reading.
+    undecided: tuple = ()
 
 
 def _protection_problem(route, call, permission):
@@ -136,7 +138,9 @@ def choose(tier, call, *, effort=None, permission=None, budget=None, held=None, 
     that holds it. Picks the idle candidate with the most room, then fewer running calls, then
     the order of the list. Raises NoProvider when no listed provider is a candidate.
     `pending` maps a provider to the kinds of calls a scheduler picked for it and has not reserved
-    yet. `recorded` uses each provider's last recorded reading and reads no new one (T-860)."""
+    yet. `recorded` uses each provider's last recorded reading and reads no new one (T-860).
+    A provider with no recorded reading stays a candidate. With two or more candidates, the Choice
+    then has no route: `undecided` names them all, because only a launch can pick."""
     from . import budget as caps
     from . import history as _history
     if call not in CALLS:
@@ -164,9 +168,12 @@ def choose(tier, call, *, effort=None, permission=None, budget=None, held=None, 
             skipped[cli] = why
             continue
         rooms[cli] = state
-        picks.append(((state["busy"], -state["room"], state["running"], index), route, state["busy"]))
+        # an unknown room sorts as 0: it decides nothing, as a lone pick or as `undecided`
+        picks.append(((state["busy"], -(state["room"] or 0), state["running"], index), route, state["busy"]))
     if not picks:
         raise NoProvider(f"no listed provider can take this {call} call: {_reasons(skipped)}", skipped)
+    if len(picks) > 1 and any(state["room"] is None for state in rooms.values()):
+        return Choice(None, skipped=skipped, rooms=rooms, undecided=tuple(route for _, route, _ in picks))
     _, route, busy = min(picks, key=lambda pick: pick[0])
     return Choice(route, busy, skipped, rooms)
 

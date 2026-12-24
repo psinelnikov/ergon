@@ -62,6 +62,7 @@ These rules keep a move safe:
 - A tier with `cli` set never moves. Without a `providers` line, nothing moves.
 
 `ergon dispatch --dry-run` names the provider and model it would pick for each task. It also shows the room of each provider. It reads the last recorded reading of each provider, shows its age and makes no model call.
+Before the first reading of a provider, and after a recorded window resets, the room line says `no usage reading yet`. A launch reads it. When that leaves the pick open, the task line says `chosen at launch` and names the model of each provider that could run the call.
 The `dispatched`, `worker_end` and `review` rows name the CLI and the exact model that ran.
 
 Sign in once with `codex login` in the Codex home your account uses.
