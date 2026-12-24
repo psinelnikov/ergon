@@ -171,6 +171,10 @@ NEXT: <exactly one of the four below>
   would get past it.
 - `NEXT: replan — <what a human must change>` when only a human can settle it. Follow it with
   exactly one TASK block in the format above, with tier: human and a Commands section.
+  Direct approval can run a fenced Commands block after a human confirms. Write one only if the shell can
+  finish every step and each command is safe to repeat after a partial failure. If any step is manual, write
+  one sentence and no fenced block. Leave out the task's own approve and close commands, and never mark
+  the cause ready before someone resolves it. A reader must be able to check the result against What and Done when.
 - `NEXT: close — done — <evidence>` or `NEXT: close — dropped — <evidence>` only when closing {id} is the
   whole answer. Use done when its work already landed elsewhere, and dropped when it no longer applies.
   The evidence names the task or commit that did the work, and its branch. It becomes the close's default
@@ -853,6 +857,9 @@ def release_problem(t, tasks, rows=None):
     if not deps:
         return "it has no dependencies"
     if not _tasks.deps_done(t, tasks):
+        # all done but code missing from this clone (T-887): the dependency's code holds t
+        if all(tasks.get(d, {}).get("status") == "done" for d in deps) and _tasks.code_holds(t, tasks):
+            return "it waits for a dependency's code"
         return "its dependencies are not all done"
     rows = _history.read() if rows is None else rows
     tid = t["id"]

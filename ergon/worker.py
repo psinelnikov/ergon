@@ -220,6 +220,42 @@ def worker_sandbox():
     }
 
 
+def read_only_sandbox():
+    """Claude Code's `sandbox` settings for the Bash calls of a read-only agent (T-883): breakdown,
+    diagnosis, the human-task verifier and the reviewer. The guard already refuses every call that
+    may write (gates.read_only_reason). This sandbox makes a write the guard misses fail as well.
+
+    Invariants the tests hold:
+    - no write reaches the main checkout, which holds ergon's state and every task worktree
+      (config.configure refuses a state or worktrees path outside it), so the agent's cwd is
+      covered too. ergon's state, the companion checkouts and every Git directory are listed
+      as well. denyWrite must override Claude Code's default write access to the cwd:
+      `tests/sandbox_check.py --read-only` proves it with a real session;
+    - no network at all: no allowed domain, no local binding;
+    - the credentials in SANDBOX_DENY_READ are unreadable, as for a worker;
+    - failIfUnavailable: a host where the sandbox cannot start stops the agent at startup;
+    - no excludedCommands and allowUnsandboxedCommands off, so no command runs outside the
+      sandbox. `ergon set` and `ergon new` stay inside it and cannot write state;
+    - autoAllowBashIfSandboxed is off, so the agent's own allow list still decides which
+      commands it may run at all.
+
+    Limits: Claude Code always gives a command a temporary folder it can write to. That is
+    accepted, since nothing reads it back. The sandbox covers shell commands only: Read, Grep and
+    Glob depend on the guard and the agent's allow list alone."""
+    companions = [Path(c["path"]).resolve() for c in _config.COMPANIONS]
+    gits = [_git_common_dir(_config.HOME).resolve()] + [_git_common_dir(c["path"]).resolve() for c in _config.COMPANIONS]
+    deny = dict.fromkeys(map(str, [_config.HOME.resolve(), _config.STATE.resolve(), *companions, *gits]))
+    return {
+        "enabled": True,
+        "autoAllowBashIfSandboxed": False,
+        "failIfUnavailable": True,
+        "allowUnsandboxedCommands": False,
+        "excludedCommands": [],
+        "filesystem": {"allowWrite": [], "denyWrite": list(deny), "denyRead": list(SANDBOX_DENY_READ)},
+        "network": {"allowedDomains": [], "allowLocalBinding": False},
+    }
+
+
 # What the guard's command says on stderr when its process dies (T-521); $s is the status it ended with.
 GUARD_DIED = ("ergon guard: the guard process ended with status $s (killed or crashed) before it judged "
               "this call, so the call is refused. Retry it; if it keeps failing, stop and say so.")
@@ -240,16 +276,16 @@ def fail_closed(cmd):
 
 
 def worker_settings(read_only=False):
-    """The --settings that install the guard hook, and for a worker the Bash sandbox
-    (worker_sandbox). read_only (the breakdown and diagnosis agents', never a worker's): the guard
-    sees every tool call and refuses anything that may write (gates.read_only_reason), so they
-    get no sandbox. Either guard fails closed when its process dies (fail_closed)."""
+    """The --settings that install the guard hook and the Bash sandbox: worker_sandbox for a worker,
+    read_only_sandbox for a read-only agent (breakdown, diagnosis, the verifier, the reviewer).
+    The read-only guard sees every tool call and refuses anything that may write
+    (gates.read_only_reason); its sandbox backs it up. Either guard fails closed when its process
+    dies (fail_closed)."""
     cmd = fail_closed(f'python3 "{_config.PKG}" hook guard --worker{" --read-only" if read_only else ""} '
                       f'--project "{_config.HOME}"')
     out = {"hooks": {"PreToolUse": [
         {"matcher": "*" if read_only else _gates.WORKER_GUARD_TOOLS, "hooks": [{"type": "command", "command": cmd}]}]}}
-    if not read_only:
-        out["sandbox"] = worker_sandbox()
+    out["sandbox"] = read_only_sandbox() if read_only else worker_sandbox()
     return json.dumps(out)
 
 

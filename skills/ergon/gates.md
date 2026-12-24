@@ -230,15 +230,19 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
 - **Review.** Opt-in: `review = ["easy", "medium"]` in `.ergon.toml` lists the worker tiers whose
   branches a reviewer has to pass before they land. No key means no review. After `--escalate`, a
   task is reviewed if either its own tier or the one that finished is listed, since the lower tier's
-  commits are still on the branch. The reviewer is one tier above the tier that finished, capped at `hard`. It runs after verify and before any merge. Claude Code runs a read-only
-  reviewer in the task worktree. Codex reviews a snapshot without tools. Its prompt holds the task file, the worker rules, and `git diff <base>...task/<ID>` plus each
-  companion's diff (only the `--stat` past 100k characters).
-  - Only a last line of `REVIEW: pass` lets the task land. Anything malformed blocks it at once: no
+  commits are still on the branch. The reviewer is one tier above the tier that finished, capped at `hard`. It runs after verify and before any merge.
+  Both CLIs run the same read-only reviewer in the task worktree, with the same prompt and agent file. Claude Code runs it with
+  `dontAsk`, the read-only command list, guard and sandbox. Codex runs it in the read-only reader, as breakdown and diagnosis run.
+  Its prompt holds the task file, the worker rules, and `git diff <base>...task/<ID>` plus each
+  companion's diff (only the `--stat` past 100k characters). It also names each evidence file by its path.
+  The reviewer runs no tests, because the gates already ran them. It reads the code and the evidence.
+  - Only a last line of `REVIEW: pass` lets the task land. `REVIEW: incomplete — <what it could not judge>`
+    blocks it for a human, as for a binary file the reviewer can't read. Anything malformed blocks it at once: no
     such last line, output that isn't JSON, an error, a timeout or kill, or a reviewer that moved
     the branch or left tracked changes. That leaves no findings to fix, so no fix round runs.
   - **Measured claims.** The reviewer fails a task whose Done when holds a measured number when its
     commit message gives that number from a single run, or gives no run count, range or error count.
-  - **REPRO.** A finding survives only when a run proves it. A `REVIEW: fail` that claims a defect
+  - **REPRO.** A finding survives only when a run proves it, on both CLIs. A `REVIEW: fail` that claims a defect
     (a missed Done when, a bug, a test that doesn't test what it claims) carries, on the lines
     before it, `REPRO: <shell command>` and `EXPECT: <what the output shows when the task is
     right>`; one no run can prove (out of scope, secrets, frontmatter edits, disabled checks, a
@@ -563,3 +567,11 @@ From "One branch per epic" in `SKILL.md`:
   and tasks; it must keep each listed Done when true.
 
 A replan supplies one human TASK block with a Commands section. Missing or refused blocks file a fallback task.
+
+Ergon runs a human task's Commands block only in approve, after `y`.
+Then the read-only `task-verify` agent checks the work.
+This check sits outside the layers above.
+It writes a `review` row with `kind: human-command`, and the reviewer statistics skip that row.
+A failed verification is not a worker round.
+It writes a Note and leaves the task ready.
+The next approve verifies again and skips the block.

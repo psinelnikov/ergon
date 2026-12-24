@@ -2843,7 +2843,8 @@ class TestWorkerSandbox(Project):
     Claude Code's default; on top: temp, tool caches, the git dirs commits need; not ergon's state,
     which `ergon set` / `ergon new` write as the only commands outside the sandbox, T-472), git
     hooks/config denied, credentials unreadable, the network limited to package
-    registries plus loopback, and the choices that fail closed. The read-only agents get none.
+    registries plus loopback, and the choices that fail closed. The read-only agents get their own
+    (test_gates.TestReadOnlySandbox, T-883).
     tests/sandbox_check.py runs a real session under it (refusals and allowances on disk)."""
 
     def settings(self, read_only=False, companion=None):
@@ -2895,11 +2896,6 @@ class TestWorkerSandbox(Project):
         self.assertIn("registry.npmjs.org", net["allowedDomains"])
         self.assertFalse([d for d in net["allowedDomains"] if "github" in d or "gitlab" in d or "*" in d])
         self.assertTrue(net["allowLocalBinding"])
-
-    def test_read_only_agents_get_no_sandbox(self):
-        s = self.settings(read_only=True)
-        self.assertNotIn("sandbox", s)
-        self.assertIn("--read-only", s["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
 
 
 class TestNotesHeadingOnly(unittest.TestCase):
@@ -4196,3 +4192,24 @@ class TestDifficulty(Project):
         self.assertEqual(history.read(path), [rows[1], rows[1]])
         for tier in ("haiku", "easy"):
             self.assertEqual(fill.clean(dict(tier=tier, tier_why="small"), ["tier"])["tier"], "easy")
+
+
+class TestCommandsBlock(unittest.TestCase):
+    """T-843: commands_block finds the first fenced shell block under `## Commands`, fences included."""
+
+    def block(self, commands, other=""):
+        from ergon import tasks
+        return tasks.commands_block({"_body": f"## What\n{other}\n## Commands\n{commands}\n## Notes\n- x\n"})
+
+    def test_the_first_shell_block_is_found_exactly(self):
+        for info in ("sh", "shell", "bash", " Bash "):
+            with self.subTest(info=info):
+                self.assertEqual(self.block(f"Run:\n\n```{info}\necho a\n```\n\n```sh\necho b\n```\n"),
+                                 f"```{info}\necho a\n```\n")
+        self.assertEqual(self.block("~~~~sh\n~~~\necho a\n~~~~\n"), "~~~~sh\n~~~\necho a\n~~~~\n")
+
+    def test_other_blocks_and_other_sections_dont_count(self):
+        self.assertIsNone(self.block("Do it by hand.\n\n```text\n```sh\necho no\n```\n"))
+        self.assertIsNone(self.block("Do it by hand.", other="```sh\necho no\n```\n"))
+        self.assertIsNone(self.block("```sh\necho unclosed\n"))
+        self.assertEqual(self.block("```text\nno\n```\n```sh\nyes\n```\n"), "```sh\nyes\n```\n")

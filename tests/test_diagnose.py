@@ -807,7 +807,8 @@ exec "{shutil.which("git")}" "$@"
         self.ergon("diagnose", "T-001")
         text = self.task_file("T-003").read_text()
         self.assertIn("title: Settle what blocks T-001", text)
-        self.assertIn("## Commands\n```sh", text)
+        self.assertNotIn("```", text)  # the fallback is a sentence, with no fenced block
+        self.assertNotIn("status=ready", text)
         self.assertIn("empty or missing `## Commands`", self.task_file("T-001").read_text())
 
     def test_a_replan_without_commands_adds_no_command_list(self):
@@ -825,6 +826,17 @@ exec "{shutil.which("git")}" "$@"
         self.ergon("diagnose", "T-001")
         self.assertIn("title: Settle what blocks T-001", self.task_file("T-003").read_text())
         self.assertIn("cycle", self.task_file("T-001").read_text())
+
+    def test_commands_guidance_requires_safe_repeatable_manual_free_blocks(self):
+        from ergon import breakdown, diagnose
+        for text in (diagnose.PROMPT, breakdown.BLOCK_FORMAT,
+                     (Path(__file__).parent.parent / "agents/task-diagnose.md").read_text(),
+                     (Path(__file__).parent.parent / "agents/task-breakdown.md").read_text()):
+            flat = " ".join(text.split())
+            self.assertIn("safe to repeat after a partial failure", flat)
+            self.assertIn("no fenced block", flat)
+            self.assertIn("approve and close commands", flat)
+            self.assertNotIn("never run by ergon", flat)
 
     def test_diagnosis_refuses_commands_on_agent_block(self):
         from ergon.diagnose import parse_reply

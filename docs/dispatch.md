@@ -21,9 +21,10 @@ cli = "codex"
 model = "gpt-6.2-sol"
 ```
 
-A Codex worker, snapshot reviewer or text-only helper with no `model` uses the family of its tier.
+A Codex worker, reviewer or text-only helper with no `model` uses the family of its tier.
 The [model families and the lookup](configuration.md#model-families-and-the-lookup) name each family and how ergon finds its model.
-Snapshot reviewers and text-only helpers run only a [proven zero-tool model](#proven-zero-tool-models) on macOS arm64.
+Text-only helpers run only a [proven zero-tool model](#proven-zero-tool-models) on macOS arm64.
+A reviewer needs no zero-tool proof, because it runs in the read-only reader, as breakdown and diagnosis do.
 
 ### When dispatch chooses a provider
 
@@ -78,7 +79,7 @@ Ergon removes API keys from the launch environment.
 
 ### Proven zero-tool models
 
-A snapshot review or text-only helper launches only a model that passed the zero-tool probe.
+A text-only helper launches only a model that passed the zero-tool probe.
 Each call gets a catalog that holds only the entry for its model.
 Ergon checks the exact bytes of that catalog before the launch.
 It refuses any other model before a CLI process starts, and the message lists the proven models.
@@ -144,7 +145,17 @@ Old USD history remains available as cost telemetry. Only recorded window points
 The worker policy supports Codex CLI 0.177.4 on macOS arm64. Dispatch checks the effective
 sandbox, shell marker, and trusted guard before each call. The guard blocks shell calls and
 patches when the guard process fails. The worker sends `FOUND` and `QUESTION` lines to dispatch
-because tracker state is read-only.
+because tracker state is read-only. [Isolation evidence](../tests/fixtures/codex/isolation.md)
+
+On Claude, the read-only agents run behind the read-only guard and Claude Code's sandbox. These agents are breakdown, diagnosis, the human-task verifier and the reviewer.
+The sandbox refuses writes to the main checkout, every worktree in it, ergon's state, the companion checkouts and the Git directories.
+It refuses all network access and reads of the credentials that workers cannot read either.
+It exempts no command, so `ergon set` and `ergon new` run inside it too. When the sandbox cannot start, the agent stops at startup.
+
+The sandbox has two limits. Claude Code always gives shell commands a temporary folder they can write to.
+The sandbox covers shell commands only, so Read, Grep and Glob depend on the guard and the agent's allow list alone.
+
+After a change to this sandbox, run `python3 tests/sandbox_check.py --read-only`. It runs a real `claude -p` session and needs a host where the sandbox can start.
 
 Dispatch checks the saved Codex thread, model setting, and launch policy before resume.
 When the provider changes or the session no longer matches, dispatch starts a fresh worker with
@@ -182,12 +193,21 @@ An escalation uses the new tier's effort unless the task provides a level.
 Review and helper calls own their settings.
 See the [Claude Code worker effort example](configuration.md#claude-code-worker-effort) for Claude Code levels.
 
-### Snapshot reviews
+### Read-only reviews
 
-The reviewer receives the brief, full diffs, and collected text evidence in one request.
-Missing, binary, or oversized review material blocks the request. The request sends zero
-tools, and dispatch rejects any tool call in the reply. A failed snapshot review goes to a
-human. [Isolation evidence](../tests/fixtures/codex/isolation.md)
+Both reviewers run read-only in the task's worktree, with the same prompt and the same agent file.
+The prompt holds the brief, each diff and the path of each evidence file. A diff over 100,000 characters comes as its `--stat`.
+A binary change, a long diff or a binary evidence file does not stop the review.
+
+- **Claude Code** runs the reviewer with `dontAsk`, the read-only command list, the read-only guard and the read-only sandbox.
+- **Codex** runs it in the read-only reader, as breakdown and diagnosis run. Its profile grants no write and no network.
+
+Both reviewers can read the task's companion worktrees and run `git -C <companion worktree> diff`.
+The Codex profile also reads each companion's Git directory, even when the companion repo is outside the project.
+
+Neither reviewer runs tests, because the gates already ran them. The reviewer reads the code and the evidence.
+On both providers, a fail with a `REPRO` goes through the same rerun before a fix round.
+`REVIEW: incomplete` and a reply with no verdict line go to a human.
 
 ## Running tasks
 
@@ -238,7 +258,7 @@ human. [Isolation evidence](../tests/fixtures/codex/isolation.md)
 - `ergon diagnose T-NNN [--budget PCT] [--timeout MIN]` asks a read-only agent why a blocked task blocked. It runs in the task's kept worktree, so it sees the branch as the worker left it, uncommitted files included (the main checkout, reading the branch through git, if the worktree is gone). It reads the block's reason, the task's brief and Notes, the newest `blocked` history row, the tail of that run's log, and the branch's `git log` and `git diff` against its base. It replies `DIAGNOSIS: <cause>` and one `NEXT: fix` (with one TASK block, checked as a breakdown's block is), `NEXT: retry — <cause that has passed>`, `NEXT: replan — <note>` (with one human TASK block) or `NEXT: close — done | dropped — <evidence>`. ergon writes a `diagnosis:` line to the task's Notes and a `diagnosed` history row naming the block it read. A reply with no NEXT line, a refused fix block, or a close with no evidence or with neither word is written as `next: none` with a warning. Then it takes the next step, and leaves a `diagnosis next:` Notes line and a `diagnosis_next` history row for it:
   - **fix**: the TASK block is filed as a task with `source:` the blocked task, and the blocked task depends on it. It is `proposed`, or `ready` by inheritance under the same rules as a worker's FOUND line (a bugfix, refactor or chore, not human tier, touches declared and none protected, within `follow_up_depth`, approvals not signed, a Done when). A feature, or a fix that touches nothing, waits at `proposed` for a human. A block whose `depends:` leads back to the blocked task isn't filed.
   - **retry**: the task goes from `blocked` back to `ready`, but only if its approval still holds (an inherited one included), verifies where approvals are signed, and its brief is the one that was approved (the digest the `approved` row recorded). When the block was a red gate, ergon first reruns that gate on a clean worktree of the base, and retries only if it is green. Otherwise the retry is refused and the task waits for a human. With `diagnose = false`, a worker's `RESULT: blocked` also filed a proposed human task for its question, and the retry leaves the task depending on it: a diagnosis doesn't close a question handed to a human. The Notes line says the task waits on that task, and `ergon review` lists it under RETRIED, WAITING ON ITS QUESTION with `act: ergon reject <its question> --reason R`. That drops the question and takes it out of the task's `depends:`, so the retry runs at the next dispatch. Approving the question, doing it and closing it works too.
-  - **replan**: one checked human TASK block is filed as a proposed task, and the blocked task depends on it. Its Commands section gives suggested shell commands. Ergon never runs them. A missing or refused block files a fallback task instead.
+  - **replan**: one checked human TASK block is filed as a proposed task, and the blocked task depends on it. Its Commands section gives shell commands. Dispatch never runs them. A human runs them with `ergon approve` on that task alone, which then verifies the work (see [Commands](commands.md)). A missing or refused block files a fallback task instead.
   - **close**: the diagnosis suggests closing the task, as `done` or as `dropped`, when that is the whole answer. It files no task and adds no dependency, and the task stays `blocked`. You decide: close it, or run it again. Until then `ergon set T-NNN status=ready` and `status=doing` are refused in an agent shell. With `diagnose = false`, a worker's `RESULT: blocked` also filed a proposed human task. The suggestion then names that task and the `ergon reject` command that drops it.
   - **Once only**: a task that blocks again for the same reason after a retry gets no fix, retry or replan, whatever NEXT says. Its Notes say it waits for a human. A close is still suggested, because it moves nothing.
 

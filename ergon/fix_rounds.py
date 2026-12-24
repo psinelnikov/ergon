@@ -55,7 +55,7 @@ def reported_without_commits(t, msgs, branch, pubs):
     return not any(_gitops.git("rev-list", f"{c['trunk']}..{branch}", cwd=c["path"]) for c, _ in pubs)
 
 
-def gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd=None, evidence=None, prove=True,
+def gate(t, tier, base, wt, branch, pubs, args, reviewer, rnd=None, evidence=None, prove=True,
          found=(), waived=None, others="", decided=(), review_route=None, review_held=None):
     """After a worker says done, before the merge lock: its done claim holds, verify passes,
     then the reviewer passes if `review` names the task's tier or `tier`, the one that finished
@@ -93,7 +93,7 @@ def gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd=None, ev
     if review_route is None and t["tier"] not in _config.REVIEW and tier not in _config.REVIEW:
         return None, 0, False
     failed, cost, who, fixable = _review.run_review(t, tier, base, wt, branch, pubs, args,
-                                            reviewer or _review.review_agent(), settings, rnd, found, evidence, waived, others, decided, route=review_route,
+                                            reviewer or _review.review_agent(), rnd, found, evidence, waived, others, decided, route=review_route,
                                             held=review_held)
     print(f"  review   {t['id']}  {who}: " + ("pass" if not failed else "stopped by the usage limit"
                                                   if isinstance(fixable, dict) and "limited" in fixable

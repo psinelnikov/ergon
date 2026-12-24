@@ -101,6 +101,20 @@ class TestRunParallelTimeout(unittest.TestCase):
         self.assertIn("Ran 2 tests", out)
 
 
+class TestSigningWithShared(Project):
+    def test_both_tables_name_signing_as_the_one_to_remove(self):
+        """T-889: `ergon init` writes [signing]; adding [shared] beside it stays an error, and the
+        error says which table to remove."""
+        cfg = self.root / ".ergon.toml"
+        text = cfg.read_text()
+        if "\n[signing]" not in "\n" + text:
+            text += '\n[signing]\napprovers = ".ergon/approvers"\n'
+        cfg.write_text(text + '\n[shared]\nremote = "origin"\n')
+        r = self.ergon("board", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Remove the [signing] table from .ergon.toml to use shared mode", r.stdout + r.stderr)
+
+
 class TestProtect(Project):
     config = """
         [[protect]]

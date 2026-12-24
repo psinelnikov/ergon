@@ -24,6 +24,11 @@ Project readers and the conflict resolver use the Codex worker adapter, which re
 
 Codex calls refuse spending caps before launch. Claude plan measurements apply to Claude calls. Dispatch can retry a Codex outage without a Claude plan measurement.
 
+- `ergon approve T-NNN` on one human task with a `## Commands` block does more than approve. Its prompt shows the block and what `y` does. After `y`, ergon runs the block with `sh -e` in the main checkout, on your terminal, so a command's own prompts still ask. It prints each command first. Inside the block, `ergon approve` runs nothing. Then a read-only agent verifies the work against the brief. Only an explicit pass closes the task as done. A signed project asks for a key touch to approve and another to close, so it can need two touches.
+  - Ergon runs nothing, and says why, for an epic ID, several IDs, `ergon review -i`, a manual task that waits for its dependencies or for another approver, or a brief that changed after the prompt. Approve the task alone once the wait is over.
+  - A failed command stops the block. Ergon writes a Note that names the command number and its exit code, and exits nonzero. The task stays approved and ready.
+  - Run `ergon approve T-NNN` again to retry. If a command failed, the whole block runs again from its first command. If the block ran to its end for this brief, ergon skips it and only verifies again. A `commands` history row marks that the block ran.
+  - If the block itself closes the task, nothing verifies or closes it again.
 - A task is one change or one human action that can land on its own. An epic is a goal that takes several tasks that should land together (see [Epic or task?](../skills/ergon/dispatch.md#epic-or-task)).
 - `ergon new task` warns about likely duplicates. After the filed path, it prints `possible duplicate: T-NNN <title>` for each open task that passes two checks. Open means any status but `done` and `dropped`. The task is filed either way, and no model is called.
   - **Shared component:** a component of the new task's `--touches` is also in the other task's tags or `touches:`.

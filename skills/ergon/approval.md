@@ -302,6 +302,7 @@ cod_why: one line       # optional, why that grade: written by `ergon grade`
 graded: 2026-11-17 3f9a0c1d2e4b   # optional, `ergon grade` stamp: day and brief-hash prefix; stale once the brief changes
 concepts: [approval.guard]   # optional, component ids from the concept map: written by `ergon tag`
 tagged: 2026-11-18 3f9a0c1d2e4b   # optional, `ergon tag` stamp: day and brief-hash prefix; stale once the brief changes
+landed: 9c1e5a2f0b7d4e3c8a6f1b2d3e4f5a6b7c8d9e0f main   # written by ergon's landing only: the commit and the branch it landed on; in shared mode its dependants wait for that code (shared.md)
 ---
 ## What
 ## Done when
@@ -345,4 +346,11 @@ naming the file and line.
 
 The body sections stay short. Cite `file:line`. Don't restate the spec.
 
-Human TASK blocks include a Commands section with suggested shell commands. Ergon never runs them.
+Human TASK blocks include a Commands section with shell commands. Dispatch and agents never run them. Only a human runs them, through approve.
+
+**Commands on approval.** `ergon approve T-NNN` on one human task with a Commands block shows the block, then asks.
+After `y`, ergon runs the block with `sh -e` in the main checkout, on the human's terminal, so nested prompts still ask.
+A read-only agent then verifies the work against the brief. Only an explicit pass closes the task, through `close`.
+A signed project can need two key touches, one to approve and one to close.
+Ergon runs nothing for an epic ID, several IDs, `review -i`, a task that waits for dependencies or another approver, or a brief that changed since the prompt.
+A nonzero exit or a failed verification writes a Note, exits nonzero and leaves the task approved and ready. After a failed command, the next approve runs the whole block again. After a block that ran to its end, it only verifies again.

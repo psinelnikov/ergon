@@ -9,13 +9,14 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
 epics with progress, what waits on a human, live `doing` state; `?label=facet:value` shows only the
 tasks with that concept-map label, with facet values as links), `/review` (what to read before
 approving: proposed epics with their Why, When it's done, Goal, Out of scope and Constraints and the
-command to approve them, then proposed tasks grouped by `depends:` (linked chains together in
-dependency order, each group with its own approve command; unlinked tasks under "Independent" by
-tier), a dependency map per epic (then one for tasks with no epic), a card per task with What and
-Done when, findings from files such as missing `file:line` citations or touches, empty Done when /
-`tier_why` / touches and dead depends, a multiple-choice quiz scored in the page, and the approve
-command to copy; the page approves nothing), `/metrics` (stats, review, latency, trust pyramid,
-tokens; `?epic=&since=&until=`), `/e/E-NNN` (one epic; see below),
+command to approve them, then one line per epic that has proposed tasks, linking to its page with
+their number, then the proposed tasks with no epic, grouped by `depends:` (linked chains together
+in dependency order, each group with its own approve command; unlinked tasks under "Independent"
+by tier), a dependency map, a card per task with What and Done when, findings from files such as
+missing `file:line` citations or touches, empty Done when / `tier_why` / touches and dead
+depends, a multiple-choice quiz scored in the page, and the approve command to copy; the page
+approves nothing; a proposed task of an epic shows on its epic's page, not here), `/metrics`
+(stats, review, latency, trust pyramid, tokens; `?epic=&since=&until=`), `/e/E-NNN` (one epic; see below),
 `/t/T-NNN` (a task's brief, history, runs and `claude --resume` commands, and with a concept map the
 tasks it relates to), `/runs/NAME` (one raw file from `<state>/runs/`). It only answers GET and
 HEAD, writes nothing, runs no git and launches no agent. Task text is escaped; the Host header must
@@ -43,11 +44,15 @@ an added or removed `uses` link. Each added, removed or changed component with u
 `/t/T-NNN`, `/e/E-NNN` and `/review` draw the newest `ergon diagram` file, marked stale after
 the brief changes. With no file, a proposed task or a proposed or open epic names the command.
 
-`/e/E-NNN` shows the epic's frontmatter and brief, then a Tasks table and a Quiz section. After them
-come the dependency map, the architecture, the flow diagrams, the journal entry and the replay
-timeline. The Tasks table lists every task of the epic, done included. Each row gives the ID, title,
+`/e/E-NNN` shows the epic's frontmatter and brief, then a Tasks table. With proposed tasks, a
+"Proposed tasks" section follows: the cards with their group headers, the Findings and the approve
+commands, as `/review` shows them for tasks with no epic. A task with options and no choice shows
+under "Choose first", not in the approve command. An epic with no proposed task has no such
+section. A Quiz section follows. After them come the dependency map, the architecture, the flow
+diagrams, the journal entry and the replay timeline. The Tasks table lists every task of the epic, done included. Each row gives the ID, title,
 status, tier and depends. Open statuses come first, then done, by ID inside a status. A dropped task
-is in neither the table nor the timeline.
+is in neither the table nor the timeline. A table row has the HTML id `row-T-NNN`, and a card keeps
+the plain task ID.
 
 The Quiz section holds the current questions on the epic's proposed tasks, scored in the page as on
 `/review`. With no quiz file, or no current question for the epic, it says so in one line.
@@ -59,17 +64,17 @@ and then `ergon serve ~/code/b` just work. Ports follow the start order, so book
 `--port N` for a fixed one (a taken `--port` is an error, never moved). Every page names its project
 in the title and the header.
 
-Options: `/review` and `/t/T-NNN` show a task's `## Options` as a numbered list with none
+Options: `/review`, `/e/E-NNN` and `/t/T-NNN` show a task's `## Options` as a numbered list with none
 recommended (a lens section shows its crux and fields in lens order; every chosen lens is marked
 with who and when), with an `ergon choose T-NNN <lens>` command per lens while nothing is chosen
-(`ergon choose T-NNN N` per option on a numbered list), and none once chosen. `/review`'s approve command leaves out tasks with options and no choice (listed as
-"choose first"), findings flag a proposed feature with no options or no choice, and the board counts
+(`ergon choose T-NNN N` per option on a numbered list), and none once chosen. The approve command of `/review` and of an epic page leaves out tasks with options and no choice
+(listed as "choose first"), findings flag a proposed feature with no options or no choice, and the board counts
 and lists "awaiting choice". Serve takes no input.
 
 The quiz comes from `ergon quiz [--all] [--per 2] [--model sonnet] [--budget PCT]`, since serve
 can't launch an agent. It runs one agent call with no tools over the proposed briefs and writes
 `<state>/runs/quiz/quiz-<time>.json`. Each question carries its task ID and a hash of that task's
-brief, and `/review` hides it once the task changes or stops being `proposed`. A second run keeps
+brief, and `/review` and `/e/E-NNN` hide it once the task changes or stops being `proposed`. A second run keeps
 the questions that are still current and asks only about tasks without one. It's safe for agents to
 run (it writes only that file), but it costs a sonnet call.
 
@@ -77,7 +82,7 @@ An agent's reading of each proposed brief comes from `ergon restate [--all] [--m
 [--budget PCT]`. It runs one agent call with no tools (haiku by default) that restates each brief
 in two or three plain sentences, saying what will change for a user and what won't. Each restatement
 goes in `<state>/runs/restate/restate.json`, keyed by the hash of the brief it read. `ergon review`,
-the interactive review and `/review` show it under the brief, marked as the agent's reading, and
+the interactive review, `/review` and `/e/E-NNN` show it under the brief, marked as the agent's reading, and
 hide it once the brief changes. A second run restates only tasks with no current one; `ergon prep`
 (and dispatch's prep job) runs it as its `restate` step. A restatement with recommendation wording
 is refused with a warning, not stored. It's safe for agents to run (it writes only that file).

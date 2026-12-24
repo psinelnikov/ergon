@@ -268,16 +268,18 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                PATH: the project to serve (default: the cwd's). With no --port, the
                                first free port from 4300 up: run it once per project
                                Any --bind other than loopback warns: there is no login.
-                               /review is the page to read before approving proposed tasks
+                               /review is the page to read before approving proposed tasks with no
+                               epic; /e/E-NNN shows an epic's proposed tasks the same way
   ergon quiz [--all] [--model sonnet] [--per 2] [--budget PCT]
                                one agent call without tools writes a multiple-choice quiz on the
-                               proposed briefs to <state>/runs/quiz/, for /review. Keeps the
+                               proposed briefs to <state>/runs/quiz/, for /review (tasks with no epic)
+                               and /e/E-NNN (an epic's tasks). Keeps the
                                questions still current in the newest quiz; --all asks afresh
   ergon restate [--all] [--model haiku] [--budget PCT]
                                one agent call without tools restates each proposed brief in two or three
                                plain sentences (what changes for a user, what doesn't), to
                                <state>/runs/restate/restate.json keyed by the brief's hash. `ergon
-                               review` and /review show it under the brief as the agent's reading;
+                               review`, /review and /e/E-NNN show it under the brief as the agent's reading;
                                an edited brief hides it until this runs again. One that ranks or endorses
                                (the words `## Options` refuses) is refused with a warning, not stored.
                                --all restates afresh. `ergon prep` runs it as its restate step
@@ -509,7 +511,7 @@ def guide(args):
 
 
 # ---------- quiz ----------
-# Questions for /review, the page a human reads before approving. `ergon serve` writes nothing
+# Questions for /review (proposed tasks with no epic) and /e/E-NNN (an epic's), the pages a human reads before approving. `ergon serve` writes nothing
 # and launches no claude, so they're made here, ahead of time: one `claude -p` over the proposed
 # briefs, with no tools, from an empty folder. Each question keeps its task's brief hash, so the
 # page can hide it once the task is edited or leaves `proposed`. Questions still current in the
@@ -635,7 +637,7 @@ def quiz(args):
     new, keep = sum(map(len, info["wrote"].values())), info["kept"]
     print(f"wrote {info['path'].relative_to(_config.HOME)}: {new} new question(s)"
           + (f", {keep} kept" if keep else "") + (f", {info['dropped']} unusable dropped" if info["dropped"] else "")
-          + _grade.used(t0) + ". Open /review in `ergon serve`.")
+          + _grade.used(t0) + ". In `ergon serve`, /review shows the questions on tasks with no epic and /e/E-NNN an epic's.")
     if info["missed"]:
         print(f"no usable question on {' '.join(info['missed'])}: run `ergon quiz` again for them")
 
@@ -749,7 +751,7 @@ def restate(args):
     if info["warning"]:
         raise SystemExit(info["warning"])
     print(f"wrote {info['path'].relative_to(_config.HOME)}: {len(info['wrote'])} restatement(s)"
-          + _grade.used(t0) + ". `ergon review` and /review in `ergon serve` show them.")
+          + _grade.used(t0) + ". `ergon review` and `ergon serve` (/review, /e/E-NNN) show them.")
     missed = [i for i in ask if i not in info["wrote"]]
     if missed:
         print(f"no restatement stored for {' '.join(missed)}: run `ergon restate` again for them")
@@ -929,7 +931,14 @@ def main():
                          "before anything merges")
     fi.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     fi.add_argument("--timeout", type=int, default=60, help="--resolve: minutes for the resolver's call (default 60)")
-    a = sub.add_parser("approve")
+    a = sub.add_parser("approve", help="HUMAN ONLY: approve proposed tasks or epics; on one human task with a Commands block, y also runs the block, verifies the work and closes it", description=(
+        "Approve proposed tasks or epic briefs. Run it from your own terminal. "
+        "A human task named alone with a Commands block is different. y approves it, then runs the block with `sh -e` "
+        "in the main checkout, and a read-only agent verifies the work. Only an explicit pass closes the task. "
+        "A failure writes a Note and exits nonzero. The task stays approved and ready. "
+        "Run the same command again to retry. A block that ran to its end is skipped, and only the verification runs again. "
+        "Nothing runs for an epic ID, several IDs, `review -i`, a task that waits for its dependencies or another approver, or a block that already runs. "
+        "A signed project asks for a key touch to approve and another to close."))
     a.add_argument("ids", nargs="+")
     sub.add_parser("accept").add_argument("ids", nargs="+")
     o = sub.add_parser("order", help="HUMAN ONLY: set the order approved tasks start in; no signature, no prompt")
@@ -973,7 +982,7 @@ def main():
     sv.add_argument("--port", type=int, help=f"default: the first free port from {_serve.DEFAULT_PORT} up")
     sv.add_argument("--bind", default="127.0.0.1",
                     help="address to listen on (default 127.0.0.1); anything but loopback warns: no login")
-    qz = sub.add_parser("quiz", help="write /review's comprehension quiz on the proposed tasks")
+    qz = sub.add_parser("quiz", help="write the comprehension quiz on the proposed tasks, for /review and /e/E-NNN")
     qz.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     qz.add_argument("--per", type=int, default=2, choices=range(1, 6), metavar="N",
                     help="questions per task (1-5, default 2)")

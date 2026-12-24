@@ -169,6 +169,7 @@ For example, `[tiers.easy]` and `[tiers.haiku]` conflict even if they agree. The
 
 Model names are literal. Ergon never translates them into difficulty names.
 The reviewer uses the next tier above the worker, up to `hard`. Its default is that tier's Claude model.
+On both CLIs it runs [read-only](dispatch.md#read-only-reviews) and runs no tests, so a Codex reviewer needs no zero-tool proof.
 Run `ergon dispatch --dry-run` to see the worker and reviewer choices.
 
 ### Model families and the lookup
@@ -210,7 +211,7 @@ After a failed Claude lookup, a call without an effort launches the family alias
 Its history row names the model that Claude Code reports. A call with an effort is refused.
 
 The launch, the history rows and the board name the exact model, such as `claude-opus-5-6`.
-A text-only Codex call, such as a helper or a snapshot review, never runs the lookup.
+A text-only Codex call, such as `quiz`, never runs the lookup.
 It uses the newest model of its family with [zero-tool proof](dispatch.md#proven-zero-tool-models).
 With no proven model in the family, the call fails.
 

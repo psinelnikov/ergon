@@ -543,8 +543,8 @@ def file_human(t, why, epics, by="blocked", title=None):
     title = title or f"Settle what blocks {t['id']}"
     body = _tasks.TASK_BODY.replace("## What\n", f"## What\n{why}\n", 1)
     body = body.replace("## Done when\n", f"## Done when\nThe cause is settled and {t['id']} can run again.\n", 1)
-    body = body.replace("## Notes", f"## Commands\n```sh\n# Show the blocked task.\nergon show {t['id']}\n"
-                        f"# Make the task ready.\nergon set {t['id']} status=ready\n```\n\n## Notes", 1)
+    # No fenced block: a person settles the cause by hand, and no command may mark the task ready for them.
+    body = body.replace("## Notes", f"## Commands\nSettle the cause by hand. Run `ergon show {t['id']}` to read the blocked task.\n\n## Notes", 1)
     a = arbitrate({"title": title, "touches": [], "_body": body}, _tasks.load(_config.ITEMS), exclude=(t["id"],))
     if a.outcome == "join":  # only an exact open duplicate; anything else is filed as before
         tid = a.ids[0]

@@ -1222,7 +1222,8 @@ print("BASE", base, wt)
         self.assertIn("title: Settle what blocks T-001", text)
         self.assertIn("## What\nrotate the API key\n", text)
         self.assertIn("ergon show T-001", text)
-        self.assertIn("ergon set T-001 status=ready", text)
+        self.assertNotIn("```", text)  # a manual fallback: no fenced block
+        self.assertNotIn("status=ready", text)
         self.assertIn("depends: [T-002]", self.task_file("T-001").read_text())
         self.assertFalse(list(self.root.glob("tasks/**/T-003*")))
         stamp(self.task_file("T-002"))
@@ -4049,7 +4050,9 @@ class TestDependencyReleaseShared(test_shared.Shared):
         out = self.ergon(self.a, "dispatch", env=self.worker_env).stdout
         self.assertIn("replan — filed T-002", out)
         self.ergon(self.b, "sync")
-        self.ergon(self.b, "approve", "T-002", inp="y\n")
+        # T-843: `approve T-002` would run the human task's Commands block; review -i only approves it
+        self.ergon(self.b, "review", "-i", inp="a\n")
+        self.assertIn("status: ready", self.task(self.b, "T-002").read_text())
         self.ergon(self.b, "close", "T-002", "--as", "done", "--reason", "prepared", inp="y\n")
 
     def test_a_synced_replan_completion_releases_the_local_block(self):
@@ -5914,6 +5917,25 @@ import json, os, subprocess, sys, uuid
 args = sys.argv[1:]
 prompt = args[-1]
 assert args[0] == "exec" and "--strict-config" in args
+if "--ephemeral" in args:  # the read-only reader: a Codex review (T-879)
+    import tomllib
+    settings = tomllib.loads((Path(os.environ["CODEX_HOME"]) / "config.toml").read_text())
+    profile = settings["permissions"][settings["default_permissions"]]
+    assert "write" not in profile["filesystem"].values() and profile["network"]["enabled"] is False
+    assert prompt.startswith("You review exactly one task") and "diff --git" in prompt and "Change a file" in prompt
+    model = args[args.index("--model") + 1]
+    assert model in ("review-fixture", "gpt-6.1-terra")  # the pin, or the chooser's pick for the medium tier
+    assert args[args.index("-C") + 1] == str(Path.cwd())
+    with open(os.environ["CASE_TRACE"], "a") as stream:
+        print(json.dumps({"provider": "reader", "task": Path.cwd().name, "model": model}), file=stream)
+    print(json.dumps({"type": "thread.started", "thread_id": str(uuid.uuid4())}))
+    if os.environ.get("CASE_MODE") == "review-offline":
+        print(json.dumps({"type": "turn.failed", "error": {"message": "Connection failed: error sending request"}}))
+        sys.exit(1)
+    print(json.dumps({"type": "item.completed",
+                      "item": {"type": "agent_message", "phase": "final_answer", "text": "REVIEW: pass"}}))
+    print(json.dumps({"type": "turn.completed"}))
+    sys.exit()
 assert "Tracker state is read-only" in prompt
 tid = Path.cwd().name
 home = Path(os.environ["CODEX_HOME"])
@@ -6019,7 +6041,7 @@ class TestCodexDispatch(DispatchProject):
         if effort:
             text += f'effort = "{effort}"\n'
         if reviewer:
-            text += f'[tiers.medium]\ncli = "{reviewer}"\nmodel = "snapshot-fixture"\n'
+            text += f'[tiers.medium]\ncli = "{reviewer}"\nmodel = "review-fixture"\n'
         (self.root / ".ergon.toml").write_text(text)
 
     def add_task(self, tier="easy", number=1):
@@ -6039,11 +6061,12 @@ def rate_limits(**kwargs):
                    "resetsAt": (int(time.time()) // (minutes * 60) + 1) * minutes * 60}
             for name, minutes in (("primary", 300), ("secondary", 10080))}
 codex.rate_limits = rate_limits
-def prepare(home, cwd, sandbox, git_dirs):
+def prepare(home, cwd, sandbox, git_dirs, read_only=False):
     if os.environ.get("CASE_DENIAL"):
         raise codex_worker.PolicyError(os.environ["CASE_DENIAL"])
+    home = __import__("pathlib").Path(home)
     home.mkdir(parents=True, exist_ok=True)
-    settings, hooks = codex_worker.policy(home, cwd, sandbox, git_dirs)
+    settings, hooks = codex_worker.policy(home, cwd, sandbox, git_dirs, read_only=read_only)
     (home / "config.toml").write_text(settings)
     (home / "hooks.json").write_text(__import__("json").dumps(hooks))
     return shutil.which("codex"), {**os.environ, "CODEX_HOME": str(home)}
@@ -6055,15 +6078,11 @@ def claude_effort_args(route, cwd, command, resume):
     assert route.model == "claude-sonnet-5-5"  # the fake lookup pins the family (T-858)
     return ["--effort", route.effort]
 runner._claude_effort_args = claude_effort_args
-def review(prompt, model, timeout):
-    assert model == "snapshot-fixture"
-    assert "diff --git" in prompt and "Change a file" in prompt
+def text(prompt, model, timeout):  # a review runs in the read-only reader, never the zero-tool CLI (T-879)
     with open(os.environ["CASE_TRACE"], "a") as stream:
-        print(__import__("json").dumps({"provider": "snapshot", "model": model}), file=stream)
-    if os.environ.get("CASE_MODE") == "review-offline":
-        raise codex.TextError("connection failed", transport=True)
-    return "REVIEW: pass"
-codex.text = review
+        print(__import__("json").dumps({"provider": "text", "model": model}), file=stream)
+    raise codex.TextError("this test has no zero-tool Codex call")
+codex.text = text
 reset_at = limits.resets_at
 def fixture_reset(lim):
     if lim.get("cli") == "codex":
@@ -6410,14 +6429,14 @@ codex.text = chosen_review
     def rows(self, event):
         return [row for row in history(self.root) if row["event"] == event]
 
-    def test_codex_worker_and_snapshot_land_without_claude(self):
+    def test_codex_worker_and_review_land_without_claude(self):
         (self.bindir / "claude").unlink()
         self.env["PATH"] = f"{self.bindir}:/usr/bin:/bin"
         self.configure(reviewer="codex")
         self.add_task()
         result = self.run_dispatch("--max", "1", mode="found")
         self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
-        self.assertEqual([call["provider"] for call in self.calls()], ["codex", "snapshot"])
+        self.assertEqual([call["provider"] for call in self.calls()], ["codex", "reader"])
         run, = self.rows("worker_end")
         review, = self.rows("review")
         self.assertEqual((run["model"], run["effort"], review["verdict"]), ("gpt-6-luna", "low", "pass"))
@@ -6633,7 +6652,7 @@ codex.text = chosen_review
         self.assertEqual([row["cli"] for row in self.rows("worker_end")], ["codex", "claude"])
         self.assertIn("provider changed from codex to claude", self.rows("fresh_session")[0]["reason"])
 
-    def test_pending_snapshot_review_keeps_its_provider(self):
+    def test_pending_codex_review_keeps_its_provider(self):
         self.configure(reviewer="codex")
         self.add_task()
         result = self.run_dispatch("--max", "1", mode="review-offline")
@@ -6641,7 +6660,7 @@ codex.text = chosen_review
         self.configure(reviewer="claude")
         result = self.run_dispatch("--max", "1")
         self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
-        self.assertEqual([call["provider"] for call in self.calls()], ["codex", "snapshot", "snapshot"])
+        self.assertEqual([call["provider"] for call in self.calls()], ["codex", "reader", "reader"])
         self.assertEqual([row["verdict"] for row in self.rows("review")], ["offline", "pass"])
 
     def test_human_only_command_refuses_with_worker_marker(self):

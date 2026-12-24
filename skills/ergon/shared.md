@@ -21,6 +21,8 @@ code). Rules for agents:
   it.
 - **Two-person rule.** A task matching a `[[two_person]]` rule needs two different approvers. After
   the first it stays `proposed` with a Note (`1 of 2`); `ergon review` shows who is still needed.
+  A rule's `signers = 3` asks for three, and the highest count of the rules a task matches wins.
+  Every clone must upgrade ergon first: an older ergon ignores `signers` and counts two.
 - **Concurrent status moves lose to the remote.** If someone else moved the task first, your move is
   dropped and a Note says so. Dispatch claims each breakdown the same way, with a `breakdown:
   <user>@<host> until <deadline> (<nonce>)` field it pushes on the epic before the agent launches
@@ -29,6 +31,12 @@ code). Rules for agents:
   nothing; a claim left by a dispatcher that died lapses at its deadline (its `--timeout` plus 15
   minutes). Never write or remove `breakdown:` yourself. A task dispatch holds at `review` is
   accepted only from the clone that holds its branch (`held: user@host`).
+- **A dependency counts once its code is here.** Landing writes `landed: <commit> <branch>` on the
+  task file, and the record travels with the state branch. A done dependency with a record holds its
+  dependants until this clone has its code on the dependant's base or the branch it landed on. That
+  branch must contain the commit, or a commit that cites the dependency's ID. Dispatch prints `held`
+  once, names the branch to pull, and never pulls code itself. Never write or remove `landed:`
+  yourself: `set` and the guard refuse it.
 
 **Signed approvals in local mode (`[signing]`).** A project can have shared mode's signed approvals
 without sharing anything, and a new one does: a human's `ergon init` writes `[signing]` into a new

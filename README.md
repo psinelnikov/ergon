@@ -102,6 +102,7 @@ The guide to the workflow, schema and rules is [`skills/ergon/SKILL.md`](skills/
 - Worker effort examples for [Claude Code](docs/configuration.md#claude-code-worker-effort) and [Codex](docs/dispatch.md#codex-worker-effort).
 - Gates and verification: [guide](skills/ergon/gates.md)
 - [History](skills/ergon/history.md)
+- [The REPRO rerun](REPRO.md): what it does, how well it has worked and how to measure it
 
 **Sharing and integrations**
 

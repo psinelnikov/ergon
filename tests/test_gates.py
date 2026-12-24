@@ -2,7 +2,9 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import fcntl
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -14,7 +16,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import DispatchProject, ERGON, Project, approve_epic, clean_env, events, history, sh, stamp  # noqa: E402
+from test_ergon import (DispatchProject, ERGON, FAKE_SHEBANG, Project, approve_epic, clean_env, events,  # noqa: E402
+                        fake_claude, git_init, history, sh, stamp)
 import test_review  # noqa: E402
 
 
@@ -2770,6 +2773,47 @@ class TestGuardFailsClosed(Project):
                                   r.stderr)
 
 
+class TestReadOnlySandbox(Project):
+    """T-883: a read-only agent's --settings add Claude Code's sandbox to its guard, so a write the
+    guard misses still fails. `tests/sandbox_check.py --read-only` runs a real session under it."""
+
+    def settings(self, companion):
+        code = (f"import sys; sys.path.insert(0, {str(ERGON.parent)!r}); from ergon import config, worker; "
+                f"config.configure({str(self.root)!r}); config.COMPANIONS = [{{'name': 'pub', 'path': {str(companion)!r}}}]; "
+                f"print(worker.worker_settings(read_only=True))")
+        return json.loads(sh(sys.executable, "-c", code, cwd=self.root, env=self.env).stdout)
+
+    def test_read_only_agents_get_a_closed_sandbox(self):
+        pub = Path(self.tmp.name).resolve() / "pub"
+        git_init(pub)
+        s = self.settings(pub)
+        # the guard stays: it sees every tool call, Read, Grep and Glob included
+        self.assertIn("--read-only", s["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+        box = s["sandbox"]
+        # on, and it fails closed: no sandbox, no session, and no retry outside it. No command is
+        # exempt, so `ergon set` and `ergon new` stay sandboxed. Sandboxed Bash is not approved on
+        # its own: the agent's allow list still decides
+        self.assertEqual({k: box[k] for k in ("enabled", "failIfUnavailable", "allowUnsandboxedCommands",
+                                              "excludedCommands", "autoAllowBashIfSandboxed")},
+                         {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+                          "excludedCommands": [], "autoAllowBashIfSandboxed": False})
+        fs = box["filesystem"]
+        self.assertEqual(fs["allowWrite"], [])
+        root = self.root.resolve()
+        # writes: the main checkout (the cwd of every read-only agent is in it), the state, the
+        # companion checkout and both Git directories
+        self.assertEqual(fs["denyWrite"], [str(root), str(root / "tasks"), str(pub), str(root / ".git"), str(pub / ".git")])
+        for p in (root, root / "tasks" / "items", root / ".claude" / "worktrees" / "T-001", root / ".git" / "refs",
+                  pub / "src", pub / ".git" / "refs"):
+            self.assertTrue(any(p == Path(d) or Path(d) in p.parents for d in fs["denyWrite"]), p)
+        # reads: the same credentials a worker's shell can't read
+        self.assertEqual(fs["denyRead"], ["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc", "~/.git-credentials",
+                                          "~/.config/gh", "~/.npmrc", "~/.pypirc", "~/.cargo/credentials",
+                                          "~/.cargo/credentials.toml"])
+        # network: none, not even loopback
+        self.assertEqual(box["network"], {"allowedDomains": [], "allowLocalBinding": False})
+
+
 class TestGuardKeepsAgentEnv(Project):
     """T-528: ergon's agent-shell refusals (un-parking a limited task, an inherited approval's category /
     touches, a re-plan off a task branch, an agent's feature without options) see only CLAUDECODE /
@@ -3270,3 +3314,301 @@ class TestBadConfigSyntax(Project):
                 why = self.guard("Edit", edit, *extra)
                 self.assertIn("refuses", why or "")
                 self.assertIn(".ergon.toml", why)
+
+
+# ---------- T-843: approve runs a human task's Commands block, verifies the work and closes it ----------
+
+FAKE_VERIFIER = fake_claude(r'''#!/usr/bin/env python3
+import json, os
+with open(os.environ["VERIFY_LOG"], "a") as f:
+    f.write(os.getcwd() + "\n")
+print(json.dumps({"type": "result", "result": os.environ.get("VERIFY_REPLY", "VERIFY: pass"),
+                  "total_cost_usd": 0.01, "session_id": "s"}))
+''').replace("#!/usr/bin/env python3", FAKE_SHEBANG)
+
+# The second command fails while stop.txt exists, so a test makes it fail and a retry pass.
+HUMAN_BLOCK = "```sh\n# Record the steps.\necho one >> ran.txt\ntest ! -f stop.txt\necho three >> ran.txt\n```\n"
+HUMAN_BODY = "\n## What\n\nRecord the steps in ran.txt.\n\n## Done when\n\n- ran.txt lists the steps.\n\n## Commands\n\n{}"
+ERGON_SH = f"{shlex.quote(sys.executable)} {shlex.quote(str(ERGON))}"
+
+# Runs ergon with stamp_approved left as if each task still waits for its second approver: it stamps nothing.
+SECOND_APPROVER = textwrap.dedent('''
+    import sys
+    sys.path.insert(0, sys.argv[1])
+    sys.argv = ["ergon"] + sys.argv[2:]
+    from ergon import cli, gates
+    gates.stamp_approved = lambda todo, me=None, ratify=(): [t["id"] for t in todo]
+    cli.main()
+''')
+
+
+class HumanProject(Project):
+    """A human task T-001 with a Commands block, and a fake `claude` as the verifier: it logs its working
+    directory to $VERIFY_LOG and replies $VERIFY_REPLY (default `VERIFY: pass`)."""
+
+    def setUp(self):
+        super().setUp()
+        bindir = Path(self.tmp.name) / "bin"
+        bindir.mkdir()
+        (bindir / "claude").write_text(FAKE_VERIFIER)
+        (bindir / "claude").chmod(0o755)
+        self.verify_log = Path(self.tmp.name) / "verify.log"
+        self.env = clean_env(PATH=f"{bindir}:{os.environ['PATH']}", ERGON_ASK_STDIN="1",
+                             VERIFY_LOG=str(self.verify_log))
+        self.human("Record the steps")
+
+    def human(self, title, block=HUMAN_BLOCK, *extra):
+        self.ergon("new", "task", title, "--tier", "human", *extra)
+        tid = max(p.name[:5] for p in (self.root / "tasks").rglob("T-*.md"))
+        f = self.task_file(tid)
+        head, sep, _ = f.read_text().partition("\n---\n")
+        f.write_text(head + sep + HUMAN_BODY.format(block))
+        return tid
+
+    def approve(self, tid="T-001", inp="y\n", env=None):
+        return self.ergon("approve", tid, inp=inp, env=env, check=False)
+
+    def ran(self):
+        f = self.root / "ran.txt"
+        return f.read_text() if f.exists() else ""
+
+    def verified(self):
+        return self.verify_log.read_text().splitlines() if self.verify_log.exists() else []
+
+    def rows(self, tid="T-001"):
+        return [r for r in history(self.root) if r["task"] == tid and r["event"] != "window_call"]
+
+
+class TestHumanCommands(HumanProject):
+    def test_block_commands_splits_whole_lines_and_keeps_a_construct_whole(self):
+        from ergon import gates
+        self.assertEqual(gates.block_commands("```sh\n# c\necho a \\\n  b\n\nls\n```\n"), ["echo a \\\n  b", "ls"])
+        for script in ("if true; then\n  echo a\nfi", "cat <<EOF\nx\nEOF", "echo 'a\nb'"):
+            with self.subTest(script=script):
+                self.assertEqual(gates.block_commands(f"```sh\n{script}\n```\n"), [script])
+
+    def test_one_y_runs_the_block_in_order_from_the_main_checkout_verifies_and_closes(self):
+        from ergon import tasks as T
+        digest = T.brief_digest(T.parse(self.task_file("T-001")))  # the close's line changes it
+        r = self.ergon("approve", "T-001", inp="y\n", cwd=self.root / "tasks", check=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.root / "ran.txt").read_text(), "one\nthree\n")  # in the main checkout, not in tasks/
+        self.assertLess(r.stdout.index("+ echo one >> ran.txt"), r.stdout.index("+ test ! -f stop.txt"))
+        self.assertEqual([Path(p).resolve() for p in self.verified()], [self.root])
+        self.assertEqual(self.status("T-001"), "done")
+        events = [r["event"] for r in self.rows()]
+        self.assertEqual([e for e in events if e in ("approved", "commands", "review", "closed")],
+                         ["approved", "commands", "review", "closed"])
+        row = next(r for r in self.rows() if r["event"] == "commands")
+        self.assertEqual((row["count"], row["digest"]), (3, digest))
+        self.assertIn("task-verify agent passed", self.task_file("T-001").read_text())
+
+    def test_the_prompt_shows_the_whole_block_first_and_n_runs_and_approves_nothing(self):
+        r = self.approve(inp="n\n")
+        self.assertNotEqual(r.returncode, 0)
+        before, prompt = r.stdout.split("[y/N]")[0].rsplit("\n", 1)
+        self.assertIn(HUMAN_BLOCK, before + "\n")
+        self.assertIn("verify the work", prompt)
+        self.assertIn("close it on a pass", prompt)
+        self.assertEqual((self.ran(), self.verified(), self.status("T-001")), ("", [], "proposed"))
+        self.assertNotIn("approved", [r["event"] for r in self.rows()])
+
+    def test_a_failed_command_stops_the_block_and_a_retry_runs_the_whole_block(self):
+        (self.root / "stop.txt").write_text("")
+        r = self.approve()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((self.ran(), self.verified(), self.status("T-001")), ("one\n", [], "ready"))
+        text = self.task_file("T-001").read_text()
+        self.assertIn("commands failed: command 2 of 3, `test ! -f stop.txt`, exited 1", text)
+        self.assertNotIn("commands", [r["event"] for r in self.rows()])
+        (self.root / "stop.txt").unlink()
+        r = self.approve()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("(approved: the approval stands)", r.stdout)
+        self.assertIn("run its commands", r.stdout)
+        self.assertEqual((self.ran(), len(self.verified()), self.status("T-001")), ("one\none\nthree\n", 1, "done"))
+        self.assertEqual([r["event"] for r in self.rows()].count("approved"), 1)  # the approval is reused
+
+    def test_a_failed_verification_keeps_it_ready_and_a_retry_verifies_without_running_again(self):
+        self.env["VERIFY_REPLY"] = "Looked.\nVERIFY: fail — ran.txt lacks step two"
+        r = self.approve()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((self.ran(), len(self.verified()), self.status("T-001")), ("one\nthree\n", 1, "ready"))
+        self.assertIn("verification failed: ran.txt lacks step two", self.task_file("T-001").read_text())
+        self.assertNotIn("closed", [r["event"] for r in self.rows()])
+        self.env["VERIFY_REPLY"] = "VERIFY: pass"
+        r = self.approve()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("skip its commands", r.stdout)
+        self.assertEqual((self.ran(), len(self.verified()), self.status("T-001")), ("one\nthree\n", 2, "done"))
+        self.assertEqual([r["event"] for r in self.rows()].count("commands"), 1)
+
+    def test_a_malformed_verifier_reply_doesnt_close(self):
+        self.env["VERIFY_REPLY"] = "All good, I think: VERIFY: pass\nThanks"
+        r = self.approve()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.status("T-001"), "ready")
+        self.assertIn("verification failed: the verifier didn't end with", self.task_file("T-001").read_text())
+
+    def test_a_section_with_no_shell_block_is_approved_and_runs_nothing(self):
+        tid = self.human("By hand", "Rotate the key in the web console.\n\n```text\necho no >> ran.txt\n```\n")
+        r = self.approve(tid)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Approve these 1 task(s)", r.stdout)
+        self.assertEqual((self.ran(), self.verified(), self.status(tid)), ("", [], "ready"))
+
+    def test_an_open_dependency_waits_and_a_retry_runs_once_it_is_done(self):
+        self.ergon("new", "task", "First", "--tier", "haiku")  # T-002
+        self.ergon("set", "T-001", "depends=T-002")
+        r = self.approve()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("T-001 waits for T-002, so nothing ran", r.stdout)
+        self.assertEqual((self.ran(), self.verified(), self.status("T-001")), ("", [], "ready"))
+        r = self.approve()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("waits for T-002", r.stderr)
+        self.assertNotIn("[y/N]", r.stdout)
+        self.approve("T-002")
+        self.ergon("close", "T-002", "--as", "done", "--reason", "done elsewhere", inp="y\n")
+        r = self.approve()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.ran(), self.status("T-001")), ("one\nthree\n", "done"))
+
+    def test_a_missing_second_approver_runs_nothing(self):
+        r = sh(sys.executable, "-c", SECOND_APPROVER, str(ERGON.parent), "approve", "T-001", cwd=self.root,
+               env=self.env, inp="y\n")
+        self.assertIn("T-001 waits for another approver, so nothing ran", r.stdout)
+        self.assertIn("`ergon approve T-001` runs its commands", r.stdout)
+        self.assertEqual((self.ran(), self.verified(), self.status("T-001")), ("", [], "proposed"))
+
+    def test_an_epic_id_and_review_i_approve_and_name_the_direct_approval(self):
+        self.ergon("new", "epic", "Big thing")
+        approve_epic(self)
+        self.ergon("set", "T-001", "epic=E-001")
+        tid = self.human("Second", HUMAN_BLOCK, "--epic", "E-001")
+        r = self.approve("E-001")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for t in ("T-001", tid):
+            self.assertIn(f"{t} has a Commands block: `ergon approve {t}` runs it", r.stdout)
+            self.assertEqual(self.status(t), "ready")
+        third = self.human("Third")
+        r = self.ergon("review", "-i", inp="a\n", check=False)
+        self.assertIn(f"{third} has a Commands block: `ergon approve {third}` runs it", r.stdout, r.stderr)
+        self.assertEqual(self.status(third), "ready")
+        self.assertEqual((self.ran(), self.verified()), ("", []))
+
+    def test_a_brief_changed_at_the_prompt_runs_nothing(self):
+        f = self.task_file("T-001")
+        edit = [(f, "Record the steps in ran.txt.", "Record other steps.")]
+        r = meanwhile(self, edit, "approve", "T-001", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((self.ran(), self.verified(), self.status("T-001")), ("", [], "proposed"))
+        f.write_text(f.read_text().replace("Record other steps.", "Record the steps in ran.txt."))
+        (self.root / "stop.txt").write_text("")
+        self.assertNotEqual(self.approve().returncode, 0)  # approved, ready, the block failed
+        (self.root / "stop.txt").unlink()
+        r = meanwhile(self, edit, "approve", "T-001", check=False)  # the retry's prompt
+        self.assertIn("nothing ran", r.stderr)
+        self.assertEqual((self.ran(), self.verified(), self.status("T-001")), ("one\n", [], "ready"))
+
+    def test_an_ergon_command_in_the_block_takes_the_state_lock(self):
+        self.human("Other", "```sh\nexit 0\n```\n")  # T-002
+        block = f"```bash\n{ERGON_SH} set T-002 cod=5\necho one >> ran.txt\n```\n"
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace(HUMAN_BLOCK, block))
+        r = self.approve()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("\ncod: 5\n", self.task_file("T-002").read_text())
+        self.assertEqual((self.ran(), self.status("T-001")), ("one\n", "done"))
+
+    def test_a_block_that_approves_and_closes_its_own_task_runs_once_and_isnt_verified(self):
+        block = (f"```sh\necho ran >> ran.txt\n{ERGON_SH} approve T-001\n"
+                 f"echo y | {ERGON_SH} close T-001 --as done --reason 'closed by its block'\n```\n")
+        f = self.task_file("T-001")
+        f.write_text(f.read_text().replace(HUMAN_BLOCK, block))
+        r = self.approve()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("a Commands block is running, so nothing runs here", r.stdout)
+        self.assertIn("closed as done by its Commands block", r.stdout)
+        self.assertEqual((self.ran(), self.verified(), self.status("T-001")), ("ran\n", [], "done"))
+        self.assertEqual([r["event"] for r in self.rows()].count("closed"), 1)
+
+    def test_a_blocked_task_that_waits_on_it_goes_ready(self):
+        self.ergon("new", "task", "After", "--tier", "haiku")  # T-002
+        self.ergon("set", "T-002", "depends=T-001")
+        self.approve("T-002")
+        self.ergon("set", "T-002", "status=blocked")
+        with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as f:  # as dispatch blocks it
+            f.write(json.dumps({"event": "blocked", "task": "T-002", "id": "abcdefabcdef",
+                                "reason": "needs dependency", "at": "2026-01-01T00:00:00Z"}) + "\n")
+        r = self.approve()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.status("T-001"), self.status("T-002")), ("done", "ready"))
+
+    def test_an_agent_shell_is_refused_and_nothing_runs(self):
+        agent = dict(self.env, CLAUDECODE="1")
+        for status in ("proposed", "ready"):
+            with self.subTest(status=status):
+                r = self.approve(env=agent)
+                self.assertIn("agent shell", r.stderr)
+                self.assertEqual((self.ran(), self.verified(), self.status("T-001")), ("", [], status))
+                stamp(self.task_file("T-001"))
+
+    def test_the_epic_check_finishes_the_epic_on_the_close(self):
+        self.ergon("new", "epic", "Big thing")
+        approve_epic(self)
+        self.ergon("set", "T-001", "epic=E-001")
+        r = self.approve()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        epic = next((self.root / "tasks/epics").glob("E-001-*"))
+        self.assertIn("status: done", (epic / "EPIC.md").read_text())
+
+    def test_a_second_approve_refuses_while_the_first_runs(self):
+        stamp(self.task_file("T-001"))
+        folder = self.root / "tasks" / "runs" / "commands"
+        folder.mkdir(parents=True, exist_ok=True)
+        with open(folder / "T-001", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            r = self.approve()
+        self.assertIn("another `ergon approve T-001` runs or verifies its commands now", r.stderr)
+        self.assertEqual((self.ran(), self.verified(), self.status("T-001")), ("", [], "ready"))
+
+
+class TestHumanCommandsSigned(HumanProject):
+    """[signing] in local mode: the approval and the close made by one `y` both verify, and a retry
+    reuses the approval's signature."""
+    config = '''
+        trunk = "main"
+
+        [signing]
+        approvers = ".ergon/approvers"
+    '''
+
+    def setUp(self):
+        super().setUp()
+        keys = Path(self.tmp.name) / "keys"
+        keys.mkdir()
+        sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "a@example.com", "-f", str(keys / "a"), cwd=keys)
+        (self.root / ".ergon").mkdir()
+        (self.root / ".ergon" / "approvers").write_text(
+            f'a@example.com namespaces="ergon" {(keys / "a.pub").read_text().strip()}\n')
+        sh("git", "add", "-A", cwd=self.root)
+        sh("git", "commit", "-qm", "approvers", cwd=self.root)
+        sh("git", "config", "user.signingkey", str(keys / "a.pub"), cwd=self.root)
+
+    def signed(self):
+        texts = [p.read_text() for p in (self.root / "tasks" / "approvals").glob("*.txt")]
+        approvals = [t for t in texts if re.match(r"T-\d+ sha256(v2)?:", t)]
+        return approvals, [t for t in texts if t not in approvals]
+
+    def test_the_approval_and_the_close_both_verify_and_a_retry_reuses_the_approval(self):
+        self.env["VERIFY_REPLY"] = "VERIFY: fail — not yet"
+        self.assertNotEqual(self.approve().returncode, 0)
+        self.env["VERIFY_REPLY"] = "VERIFY: pass"
+        r = self.approve()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.status("T-001"), "done")
+        approvals, decisions = self.signed()
+        self.assertEqual(len(approvals), 1)  # the retry reused it
+        self.assertEqual([d.splitlines()[1].split()[:2] for d in decisions], [["close", "T-001"]])
+        self.assertNotIn("T-001:", self.ergon("check", check=False).stdout)

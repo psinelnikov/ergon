@@ -7,12 +7,15 @@ Dispatch installs and checks its own worker guard. The interactive hook setup be
 to personal Codex sessions. Dispatch checks the saved thread before a resume and records
 why it starts fresh. Connection failures and usage limits pause the affected provider.
 
-Codex workers require Codex CLI 0.178.0 or later on macOS arm64. Codex snapshot reviews and text-only helpers
+Codex workers require Codex CLI 0.178.0 or later on macOS arm64. Codex text-only helpers
 also require a ChatGPT login and a [proven zero-tool model](dispatch.md#proven-zero-tool-models).
 Dispatch links only `auth.json` into each isolated worker or helper home.
 Worker shells cannot read the linked sign-in data or the original Codex home.
 Dispatch refuses capped Codex calls, including watch and
 standing calls. [Configuration and recovery](dispatch.md#codex-workers-and-reviews)
+
+A Codex reviewer runs in the read-only reader, as breakdown and diagnosis do, so it needs no zero-tool proof.
+Like a Claude reviewer, it runs no tests. [Read-only reviews](dispatch.md#read-only-reviews)
 
 ## Interactive guards
 

@@ -63,7 +63,7 @@ depends: <comma-separated numbers of earlier blocks in this reply, or existing T
 <outcomes a reviewer can check>
 
 ## Commands   (human tier only; omit for other tiers)
-<human tier only: one fenced shell block with a comment above each command, or one sentence if none apply>
+<human tier only: one fenced shell block with a comment above each command, only if the shell can finish every step and each command is safe to repeat after a partial failure. If any step needs manual work, write one sentence and no fenced block. Leave out the task's own approve and close commands. The result must be checkable against What and Done when>
 ## Options   (a feature only, and only when two or more variants meet the rule; else leave it out)
 Crux: <one line: what the choice turns on; it names no option>
 - minimal: <the smallest change that meets the goal, one line>
@@ -332,7 +332,7 @@ def check_block(n, f, tasks, ids, refused):
         return "empty or missing `## What`"
     if not f.get("done when"):
         return "empty or missing `## Done when`"
-    # Commands belong only to human briefs; they are advice, never executable input.
+    # Commands belong only to human briefs; direct approval can run a fenced block after a human confirms, so write only repeatable commands.
     if f["tier"] == "human" and not f.get("commands"):
         return "empty or missing `## Commands`"
     if f["tier"] != "human" and "commands" in f:
