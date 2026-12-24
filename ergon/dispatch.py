@@ -337,6 +337,26 @@ def dispatch(args):
         _unit.unit_revive(args)
 
 
+def sigint_handler(stops, standing):
+    """The SIGINT handler of run_dispatch: the first signal stops launching, the second kills the workers.
+
+    Invariant (T-913): the handler takes no lock the main thread may hold. A second signal can run it again
+    inside the first run, so Event.set() (its Condition lock) would hang. The stop state goes first, and the
+    kill goes before the print, because a print inside a print raises RuntimeError."""
+    def on_sigint(signum, frame):
+        stops.append(1)
+        first = len(stops) == 1
+        if not first:
+            _runner.kill_workers()
+        try:
+            print("\n  interrupt: no new launches; waiting for running workers "
+                  f"({'--stop' if standing else 'Ctrl-C'} again kills them and marks them blocked)"
+                  if first else "\n  interrupt: killing running workers", flush=True)
+        except RuntimeError:  # reentrant call inside the stdout buffer: a signal hit the first print
+            pass
+    return on_sigint
+
+
 def run_dispatch(args):
     from . import prep as _prep  # here, not at the top: prep reads config, which imports this module
     from . import diagnose as _diagnose  # likewise: diagnose imports this module
@@ -2192,17 +2212,8 @@ def run_dispatch(args):
                   " or budget_cap is reached", flush=True)
         held_on = {}  # task id -> the running task it was last recorded held behind
         stops, tick = [], 0.25
-        stop_evt = threading.Event()
 
-        def on_sigint(signum, frame):
-            stops.append(1)
-            if len(stops) == 1:
-                print("\n  interrupt: no new launches; waiting for running workers "
-                      f"({'--stop' if standing else 'Ctrl-C'} again kills them and marks them blocked)", flush=True)
-            else:
-                print("\n  interrupt: killing running workers", flush=True)
-                _runner.kill_workers()
-            stop_evt.set()
+        on_sigint = sigint_handler(stops, standing)
         known = _tasks.load(_config.ITEMS)
         selected = [(t, task_route(t, pending_row(t))) for t in eligible(known)]
         helpers = {_runner.resolve("easy" if step == "restate" else "medium").cli
@@ -2612,7 +2623,7 @@ def run_dispatch(args):
                     if running:
                         finished, _ = wait(running, timeout=tick, return_when=FIRST_COMPLETED)
                     else:
-                        stop_evt.wait(tick)
+                        time.sleep(tick)  # a signal handler returns here; stops is read next pass
                         finished = ()
                     for f in finished:
                         tid = running.pop(f)

@@ -286,6 +286,25 @@ class TestDispatchLines(unittest.TestCase):
         self.assertEqual([w for w in writes if w], ["  doing    T-003\n"])
 
 
+    def test_a_second_sigint_inside_the_first_handler_kills_the_workers(self):
+        """T-913: the handler takes no Event lock and kills before it prints, so a nested signal cannot hang."""
+        import threading
+        from unittest import mock
+        stops, calls, killed = [], [], []
+        handler = _dispatch.sigint_handler(stops, False)
+
+        def printing(*args, **kw):
+            calls.append(args)
+            if len(calls) == 1:  # the second signal lands while the first handler prints
+                handler(signal.SIGINT, None)
+                raise RuntimeError("reentrant call")
+
+        with mock.patch.object(_dispatch, "print", printing), \
+                mock.patch.object(_dispatch._runner, "kill_workers", lambda: killed.append(1)), \
+                mock.patch.object(threading.Event, "set", side_effect=AssertionError("Event.set in a handler")):
+            handler(signal.SIGINT, None)
+        self.assertEqual((len(stops), killed), (2, [1]))
+
     def test_the_other_worker_thread_modules_write_a_line_in_one_write(self):
         """T-717: worker, claims, prep and learn print a line with its newline in one write."""
         from ergon import claims, learn, prep, worker
