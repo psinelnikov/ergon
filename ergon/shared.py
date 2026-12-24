@@ -73,7 +73,7 @@ def git(*args, raw=False, cwd=None):
 
 
 def run(*args, cwd=None, env=None):
-    return subprocess.run(["git", "-C", str(cwd or _config.STATE), *args], capture_output=True, text=True, env=env)
+    return _config.git_run(["-C", str(cwd or _config.STATE), *args], capture_output=True, text=True, env=env)
 
 
 # ---------- asking git less (T-453) ----------
@@ -383,7 +383,7 @@ def merge_file(base, ours, theirs):
         for name, text in (("ours", ours), ("base", base), ("theirs", theirs)):
             (Path(d) / name).write_text(text)
             names.append(str(Path(d) / name))
-        r = subprocess.run(["git", "merge-file", "-p", *names], capture_output=True, text=True)
+        r = _config.git_run(["merge-file", "-p", *names], capture_output=True, text=True)
     return (r.stdout, True) if r.returncode == 0 else (theirs, False)
 
 
@@ -669,7 +669,7 @@ def write_tree(result):
     for path, entry in sorted(result.items()):
         sha = entry[1]
         if sha is None:
-            r = subprocess.run(["git", "-C", str(_config.STATE), "hash-object", "-w", "--stdin"],
+            r = _config.git_run(["-C", str(_config.STATE), "hash-object", "-w", "--stdin"],
                                input=entry[2], capture_output=True, text=True)
             if r.returncode:
                 raise _gitops.GitError(f"git hash-object: {r.stderr.strip()}")
@@ -678,7 +678,7 @@ def write_tree(result):
     tmp = Path(tempfile.mkdtemp(prefix="ergon-index-"))
     env = dict(os.environ, GIT_INDEX_FILE=str(tmp / "index"))
     try:
-        r = subprocess.run(["git", "-C", str(_config.STATE), "update-index", "--add", "-z", "--index-info"],
+        r = _config.git_run(["-C", str(_config.STATE), "update-index", "--add", "-z", "--index-info"],
                            input="".join(lines), capture_output=True, text=True, env=env)
         if r.returncode:
             raise _gitops.GitError(f"git update-index: {r.stderr.strip()}")
@@ -1109,7 +1109,7 @@ def publicly_readable(url):
         return False
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="true", SSH_ASKPASS="true")
     try:
-        r = subprocess.run(["git", "-c", "credential.helper=", "ls-remote", "--heads", https],
+        r = _config.git_run(["-c", "credential.helper=", "ls-remote", "--heads", https],
                            capture_output=True, text=True, env=env, timeout=20)
     except (subprocess.TimeoutExpired, OSError):
         return False
@@ -1196,12 +1196,12 @@ def root_commit():
     tmp = Path(tempfile.mkdtemp(prefix="ergon-index-"))
     env = dict(os.environ, GIT_INDEX_FILE=str(tmp / "index"))
     try:
-        base = ["git", f"--git-dir={gitdir}", f"--work-tree={_config.STATE}"]
-        r = subprocess.run(base + ["add", "-A", "--", ".gitignore", "items", "epics"],
+        base = [f"--git-dir={gitdir}", f"--work-tree={_config.STATE}"]
+        r = _config.git_run(base + ["add", "-A", "--", ".gitignore", "items", "epics"],
                            cwd=_config.STATE, capture_output=True, text=True, env=env)
         if r.returncode:
             raise _gitops.GitError(f"git add: {r.stderr.strip()}")
-        tree = subprocess.run(base + ["write-tree"], cwd=_config.STATE, capture_output=True, text=True,
+        tree = _config.git_run(base + ["write-tree"], cwd=_config.STATE, capture_output=True, text=True,
                               env=env, check=True).stdout.strip()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

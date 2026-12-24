@@ -264,10 +264,31 @@ def signed():
     return SHARED is not None or SIGNING is not None
 
 
+_GIT_BIN = (None, None)  # (PATH it was found on, git's full path)
+
+
+def git_bin():
+    """git's full path on the current PATH, so a git put first on PATH still runs. A full path with
+    close_fds=False lets Python start git with posix_spawn (T-907). Cached per PATH value."""
+    global _GIT_BIN
+    path = os.environ.get("PATH")
+    if _GIT_BIN[0] != path:
+        _GIT_BIN = (path, shutil.which("git") or "git")
+    return _GIT_BIN[1]
+
+
+def git_run(args, **kw):
+    """subprocess.run of git with `args`, started by posix_spawn. Invariant: git must not inherit a
+    file of ours. Python opens files non-inheritable, and standing.py clears the one inheritable
+    descriptor it holds (the lock), so close_fds=False leaks none."""
+    kw.setdefault("close_fds", False)
+    return subprocess.run([git_bin(), *args], **kw)
+
+
 def committed_config(ref):
     """The config as committed at `ref` in the main checkout's repo, parsed; {} if there is none
     there or it can't be read. configure() sets HOME first."""
-    r = subprocess.run(["git", "-C", str(HOME), "show", f"{ref}:{CONFIG_FILE}"],
+    r = git_run(["-C", str(HOME), "show", f"{ref}:{CONFIG_FILE}"],
                        capture_output=True, text=True)
     if r.returncode:
         return {}
@@ -334,7 +355,7 @@ def marker_path():
     if dirs:
         return Path(dirs[1]) / MARKER
     try:
-        r = subprocess.run(["git", "-C", str(HOME), "rev-parse", "--git-common-dir"],
+        r = git_run(["-C", str(HOME), "rev-parse", "--git-common-dir"],
                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -474,13 +495,13 @@ def gitlink_paths(repo):
     found = index_gitlinks(repo)
     if found is not None:
         return found
-    r = subprocess.run(["git", "-C", str(repo), "ls-files", "-s"], capture_output=True, text=True)
+    r = git_run(["-C", str(repo), "ls-files", "-s"], capture_output=True, text=True)
     return [] if r.returncode else [l.split("\t", 1)[1] for l in r.stdout.splitlines() if l.startswith("160000 ")]
 
 
 def checkout_branch(path):
     """The branch the checkout at path is on, or None (detached, or no repo there)."""
-    r = subprocess.run(["git", "-C", str(path), "symbolic-ref", "-q", "--short", "HEAD"],
+    r = git_run(["-C", str(path), "symbolic-ref", "-q", "--short", "HEAD"],
                        capture_output=True, text=True)
     return r.stdout.strip() or None if not r.returncode else None
 
@@ -648,7 +669,7 @@ def git_toplevels(start):
     (T-906). The main checkout is what `git worktree list` prints first. Git finds it from the real
     path of the common dir, less a trailing `/.git` (get_main_worktree in worktree.c), and so does
     this. A submodule or a --separate-git-dir checkout gets its git dir, as that listing gives it."""
-    r = subprocess.run(["git", "-C", str(start), "rev-parse", "--path-format=absolute", "--show-toplevel",
+    r = git_run(["-C", str(start), "rev-parse", "--path-format=absolute", "--show-toplevel",
                         "--git-common-dir"], capture_output=True, text=True)
     lines = r.stdout.splitlines()
     if r.returncode or len(lines) != 2:
@@ -700,7 +721,7 @@ def enclosing_main(start):
     checkout's config, so a set/new there needs one or a human shell."""
     repo, home = git_toplevels(start)
     while repo.parent != repo:
-        up = subprocess.run(["git", "-C", str(repo.parent), "rev-parse", "--show-toplevel"],
+        up = git_run(["-C", str(repo.parent), "rev-parse", "--show-toplevel"],
                             capture_output=True, text=True)
         if up.returncode:
             break
