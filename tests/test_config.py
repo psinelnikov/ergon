@@ -433,3 +433,68 @@ class TestProjectPaths(Project):
             defs = (worker.worker_agents()["task-easy"], breakdown.breakdown_agent(),
                     diagnose.agent(), review.review_agent())
             self.assertEqual([d["description"] for d in defs], [description] * len(names))
+
+
+class TestConfigureGitCalls(Project):
+    """T-906: configure() starts at most two git processes in an unshared project, and finds the same
+    checkouts, signing table and gitlinks as `git worktree list` and `git ls-files -s` say."""
+    GITLINK = "d78645056b0e9a7e20d1de0a5116014799e40fab"
+
+    def git_calls(self, start):
+        from ergon import config
+        with mock.patch("subprocess.Popen", wraps=subprocess.Popen) as popen:
+            config.configure(start)
+        return [c.args[0] for c in popen.call_args_list if c.args and c.args[0][0] == "git"]
+
+    def ls_files_gitlinks(self, repo):
+        out = sh("git", "ls-files", "-s", cwd=repo).stdout
+        return [l.split("\t", 1)[1] for l in out.splitlines() if l.startswith("160000 ")]
+
+    def test_two_git_processes_in_the_trunk_and_a_worktree(self):
+        from ergon import config
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(cfg.read_text().replace("[signing]", "[old-signing]") + '\n[signing]\napprovers = "keys"\n')
+        sh("git", "commit", "-qam", "signing", cwd=self.root)
+        wt = self.root / ".claude" / "worktrees" / "T-001"
+        sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), cwd=self.root)
+        (wt / ".ergon.toml").write_text(cfg.read_text().replace("[signing]", "[unsigned]"))
+        for start, repo in ((self.root, self.root), (wt, wt)):
+            calls = self.git_calls(start)
+            self.assertLessEqual(len(calls), 2, calls)
+            self.assertEqual((config.REPO, config.HOME), (repo, self.root))
+            self.assertEqual(config.SIGNING, {"approvers": "keys"})  # the trunk's committed table counts
+            self.assertEqual(config.GITLINKS, {})
+
+    def test_main_checkout_is_what_worktree_list_says(self):
+        from ergon import config
+        sep = Path(self.tmp.name).resolve() / "sep"
+        sh("git", "init", "-q", "-b", "main", "--separate-git-dir", str(sep / "repo.git"), str(sep / "wt"), cwd=self.root)
+        wt = self.root / ".claude" / "worktrees" / "T-001"
+        sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), cwd=self.root)
+        (wt / "sub").mkdir()
+        for start in (self.root, wt, wt / "sub", sep / "wt"):
+            listed = sh("git", "worktree", "list", "--porcelain", cwd=start).stdout.splitlines()[0]
+            top = sh("git", "rev-parse", "--show-toplevel", cwd=start).stdout.strip()
+            self.assertEqual(config.git_toplevels(start), (Path(top), Path(listed[len("worktree "):])))
+
+    def test_gitlinks_read_from_the_index_match_ls_files(self):
+        from ergon import config
+        (self.root / "a b").mkdir()
+        (self.root / "a b" / "f").write_text("x")
+        sh("git", "add", "a b", cwd=self.root)
+        for path in ("lib/nest", "a b/deep", "zz"):
+            sh("git", "update-index", "--add", "--cacheinfo", f"160000,{self.GITLINK},{path}", cwd=self.root)
+        want = self.ls_files_gitlinks(self.root)
+        self.assertEqual(sorted(want), ["a b/deep", "lib/nest", "zz"])
+        for version in ("2", "3", "4"):
+            sh("git", "update-index", "--index-version", version, cwd=self.root)
+            self.assertEqual(config.index_gitlinks(self.root), want, version)
+        sh("git", "update-index", "--add", "--cacheinfo", f"160000,{self.GITLINK},ü", cwd=self.root)
+        self.assertIsNone(config.index_gitlinks(self.root))  # ls-files quotes this path: git reads it
+        sh("git", "update-index", "--force-remove", "ü", cwd=self.root)
+        sh("git", "update-index", "--split-index", cwd=self.root)
+        self.assertIsNone(config.index_gitlinks(self.root))  # a split index: git reads it
+        self.assertEqual(config.gitlink_paths(self.root), want)
+        sh("git", "update-index", "--no-split-index", cwd=self.root)
+        config.configure(self.root)
+        self.assertEqual(config.GITLINKS, dict.fromkeys(want, "missing"))

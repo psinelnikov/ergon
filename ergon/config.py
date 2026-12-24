@@ -3,12 +3,14 @@ import argparse
 import datetime
 import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -405,8 +407,73 @@ def shared_table(sh, where):
     return {"remote": sh["remote"].strip(), "branch": branch, "approvers": sh.get("approvers")}
 
 
+def index_gitlinks(repo):
+    """The gitlink paths in the index of the checkout at `repo`, in index order, read without git
+    (T-906). None when it can't be read plainly: then git must read it.
+
+    Invariant: a list from here is what `git ls-files -s` would list with mode 160000, so
+    gitlink_paths gives the same answer either way. So it returns None on each case it doesn't parse
+    as git does:
+    - GIT_INDEX_FILE or another git variable is set, or there is no index file;
+    - the checksum doesn't match: a torn read, or index.skipHash;
+    - the version isn't 2, 3 or 4;
+    - a split index (`link`) or a sparse one (`sdir`, or a directory entry);
+    - a gitlink path that ls-files would quote."""
+    from . import shared as _shared
+    dirs = _shared.git_dirs(repo)
+    if not dirs or os.environ.get("GIT_INDEX_FILE"):
+        return None
+    try:
+        data = (dirs[0] / "index").read_bytes()
+        size = next(n for n, algo in ((20, "sha1"), (32, "sha256"))
+                    if len(data) > 12 + n and hashlib.new(algo, data[:-n]).digest() == data[-n:])
+        sig, version, count = struct.unpack_from(">4sII", data)
+        if sig != b"DIRC" or version not in (2, 3, 4):
+            return None
+        # An entry has 40 bytes of stat data and mode, the object name and 2 bytes of flags. In v3+
+        # a flagged entry has 2 more of extended flags. Then comes the path. v4 compresses the path against the one
+        # before it, and v2/v3 pad the entry to a multiple of 8 with at least one NUL.
+        fixed, pos, end, prev, out = 42 + size, 12, len(data) - size, b"", []
+        for _ in range(count):
+            mode = struct.unpack_from(">I", data, pos + 24)[0]
+            (flags,) = struct.unpack_from(">H", data, pos + fixed - 2)
+            p = pos + fixed + (2 if version > 2 and flags & 0x4000 else 0)
+            if version == 4:
+                c = data[p]
+                strip, p = c & 127, p + 1
+                while c & 128:  # git's offset varint (varint.c)
+                    c, p = data[p], p + 1
+                    strip = ((strip + 1) << 7) | (c & 127)
+                if strip > len(prev):
+                    return None
+                nul = data.index(b"\0", p)
+                name, pos = prev[:len(prev) - strip] + data[p:nul], nul + 1
+            else:
+                nul = data.index(b"\0", p)
+                name, pos = data[p:nul], pos + ((nul - pos + 8) & ~7)
+            prev = name
+            if mode & 0o170000 == 0o040000:
+                return None
+            if mode == 0o160000:
+                if any(b < 0x20 or b >= 0x7f or b in b'"\\' for b in name):
+                    return None
+                out.append(name.decode())
+        while pos + 8 <= end:
+            ext, n = struct.unpack_from(">4sI", data, pos)
+            if ext in (b"link", b"sdir"):
+                return None
+            pos += 8 + n
+        return out if pos == end else None
+    except (OSError, StopIteration, struct.error, ValueError, IndexError):
+        return None
+
+
 def gitlink_paths(repo):
-    """The nested repos (gitlinks, mode 160000) in repo's index, as paths; [] if git can't say."""
+    """The nested repos (gitlinks, mode 160000) in repo's index, as paths; [] if git can't say.
+    index_gitlinks reads the index file itself, which spares a git process on most calls."""
+    found = index_gitlinks(repo)
+    if found is not None:
+        return found
     r = subprocess.run(["git", "-C", str(repo), "ls-files", "-s"], capture_output=True, text=True)
     return [] if r.returncode else [l.split("\t", 1)[1] for l in r.stdout.splitlines() if l.startswith("160000 ")]
 
@@ -577,14 +644,17 @@ def read_config(path, name=CONFIG_FILE):
 
 
 def git_toplevels(start):
-    """(this checkout, the main checkout) for the git repo containing `start`."""
-    r = subprocess.run(["git", "-C", str(start), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    if r.returncode:
+    """(this checkout, the main checkout) for the git repo containing `start`, from one git process
+    (T-906). The main checkout is what `git worktree list` prints first. Git finds it from the real
+    path of the common dir, less a trailing `/.git` (get_main_worktree in worktree.c), and so does
+    this. A submodule or a --separate-git-dir checkout gets its git dir, as that listing gives it."""
+    r = subprocess.run(["git", "-C", str(start), "rev-parse", "--path-format=absolute", "--show-toplevel",
+                        "--git-common-dir"], capture_output=True, text=True)
+    lines = r.stdout.splitlines()
+    if r.returncode or len(lines) != 2:
         raise NotConfigured(f"{start} isn't inside a git repository")
-    wl = subprocess.run(["git", "-C", str(start), "worktree", "list", "--porcelain"],
-                        capture_output=True, text=True).stdout
-    main = wl.splitlines()[0][len("worktree "):] if wl.startswith("worktree ") else r.stdout.strip()
-    return Path(r.stdout.strip()), Path(main)
+    main = os.path.realpath(lines[1])
+    return Path(lines[0]), Path(main[:-len("/.git")] if main.endswith("/.git") else main)
 
 
 # The commands a worker's Bash runs outside its sandbox (worker.SANDBOX_EXCLUDED, T-472): in an agent
