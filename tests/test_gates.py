@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import textwrap
@@ -21,7 +22,103 @@ from test_ergon import (DispatchProject, ERGON, FAKE_SHEBANG, Project, approve_e
 import test_review  # noqa: E402
 
 
-class TestGateLayers(DispatchProject):
+class KilledGate:
+    """T-901: a gate that a second Ctrl-C kills gives no verdict. A gate command hangs with `self.hang`,
+    which says on disk that it runs; `interrupted` then sends the signals to ergon, and to it alone."""
+
+    @property
+    def ready(self):
+        return Path(self.tmp.name) / "gate-runs"
+
+    @property
+    def hang(self):
+        return f"{{ touch {shlex.quote(str(self.ready))}; sleep 60; }}"
+
+    def interrupted(self, *args, times=2):
+        """Run `ergon *args`, send it `times` SIGINTs once the gate hangs, and return its output."""
+        # SIGINT back to its default: a suite started in the background has it ignored (T-718)
+        p = subprocess.Popen([sys.executable, str(ERGON), *args], cwd=self.root, env=self.env, text=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        deadline = time.monotonic() + 60
+        while not self.ready.exists() and p.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        for _ in range(times):
+            time.sleep(0.5)  # two signals at once count as one
+            p.send_signal(signal.SIGINT)
+        out = p.communicate(timeout=30)[0]
+        self.assertTrue(self.ready.exists(), f"the gate never hung: {out}")
+        return out
+
+    def assert_no_verdict(self, out, *verified):
+        """T-001 blocks as a killed worker's task does; its only `verify` rows are `verified`, each `ok`."""
+        rows = [r for r in history(self.root) if r["task"] == "T-001"]
+        self.assertEqual(self.status("T-001"), "blocked", out)
+        self.assertEqual([r["ok"] for r in rows if r["event"] == "verify"], list(verified), out)
+        self.assertFalse([r for r in rows if r["event"] in ("prove", "harden", "incident")], out)
+        self.assertFalse(list((self.root / "tasks" / "runs").glob("incidents/*T-001*")))
+        (block,) = [r for r in rows if r["event"] == "blocked"]
+        self.assertTrue(block["reason"].startswith("killed by a second Ctrl-C"), block)
+        self.assertEqual((block["asked"], block.get("gate")), (False, None))
+        self.assertEqual([p.name[:5] for p in (self.root / "tasks" / "items").rglob("T-*.md")], ["T-001"], out)
+        self.assertNotIn("(T-001)", sh("git", "log", "--format=%s", "main", cwd=self.root).stdout)
+
+
+class TestKilledEpicGate(KilledGate, DispatchProject):
+    """The gates on an epic's merge with a moved trunk: a kill stops the merge and puts the branch back."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "shared.txt").write_text("base\n")
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text(f"verify = {json.dumps(self.hang)}\n" + cfg.read_text())
+        self.commit(self.root, "shared file")
+        self.ergon("new", "epic", "Big thing")
+        epic = self.epic_file()
+        epic.write_text(epic.read_text().replace("## Goal\n", "## Goal\nShip the big thing.\n"))
+        approve_epic(self)
+        self.ergon("new", "task", "Part one", "--tier", "sonnet", "--epic", "E-001")
+        stamp(self.task_file("T-001"))
+        self.ergon("start", "E-001")
+        self.ewt = self.root / ".claude" / "worktrees" / "E-001"
+
+    def commit(self, tree, msg):
+        sh("git", "add", "-A", cwd=tree)
+        sh("git", "commit", "-qm", msg, cwd=tree)
+
+    def epic_file(self):
+        return next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+
+    def assert_put_back(self, *command, conflict=False, times=2):
+        (self.root / ("shared.txt" if conflict else "trunk.txt")).write_text("trunk\n")
+        self.commit(self.root, "Trunk change")
+        self.ergon("set", "T-001", "status=doing", cwd=self.ewt)
+        (self.ewt / ("shared.txt" if conflict else "epic.txt")).write_text("epic\n")
+        self.commit(self.ewt, "Part one (T-001)")
+        self.ergon("set", "T-001", "status=done", cwd=self.ewt)
+        tips = lambda: sh("git", "rev-parse", "main", "HEAD", cwd=self.ewt).stdout
+        before = tips()
+        out = self.interrupted(*command, times=times)
+        self.assertEqual(tips(), before, out)
+        self.assertIn("status: open", self.epic_file().read_text())
+        self.assertFalse([r for r in history(self.root) if r["event"] in ("verify", "incident")], out)
+        return out
+
+    def test_a_kill_during_the_gates_on_a_clean_merge(self):
+        self.assertIn("not merged: killed by a second Ctrl-C", self.assert_put_back("dispatch"))
+
+    def test_a_kill_during_the_gates_on_the_resolvers_merge(self):
+        cfg = self.root / ".ergon.toml"
+        cfg.write_text("conflict_rounds = 1\n" + cfg.read_text())
+        self.assertIn("not merged: killed by a second Ctrl-C", self.assert_put_back("dispatch", conflict=True))
+
+    def test_a_ctrl_c_during_finish(self):
+        # The next finish would else take the merge left on the branch as one the gates passed.
+        out = self.assert_put_back("finish", "E-001", times=1)
+        self.assertIn("E-001 not merged: interrupted.", out)
+
+
+class TestGateLayers(KilledGate, DispatchProject):
     """[gates] static then runtime: first red stops the rest; rounds count per task."""
     config = DispatchProject.config.replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
                                             '        verify_rounds = 2')
@@ -67,6 +164,16 @@ class TestGateLayers(DispatchProject):
         cfg.write_text('verify = "true"\n' + cfg.read_text())
         self.ergon("dispatch")
         self.assertEqual([(r["layer"], r["ok"]) for r in self.rows()], [("runtime", True)])
+
+    def test_a_killed_task_gate_saves_no_incident(self):  # T-901
+        self.gates(f"runtime = {json.dumps(self.hang)}\n")
+        self.assert_no_verdict(self.interrupted("dispatch"))
+
+    def test_a_killed_gate_on_the_merge_with_a_moved_base(self):  # T-901
+        # The first gate run moves main, so dispatch merges it in and runs the gate again.
+        moves = f"git -C {shlex.quote(str(self.root))} commit -q --allow-empty -m moved"
+        self.gates("runtime = " + json.dumps(f"if test -e ../ran; then {self.hang}; fi; touch ../ran; {moves}") + "\n")
+        self.assert_no_verdict(self.interrupted("dispatch"), True)
 
     def test_dry_run_prints_gates(self):
         self.gates('static = "lint-cmd"\nruntime = "test-cmd"\n')
@@ -617,7 +724,7 @@ class TestEvidence(DispatchProject):
         self.assertNotIn("DECIDED lines", review)
 
 
-class TestHarden(DispatchProject):
+class TestHarden(KilledGate, DispatchProject):
     """A harden task (T-106) lands only if, in a scratch worktree, its new check goes red on each
     incident's patch, the gate is green on that patch without the check, and green on the base with
     only the check. The toy lint fails any .py file holding a line of rules.txt."""
@@ -728,6 +835,18 @@ class TestHarden(DispatchProject):
         self.assertNotIn("### P-1", prompt)
         self.assertNotIn("unsafe", prompt)
         self.assertIn("### P-2 No shims", prompt)
+
+    def test_a_killed_replay_is_not_caught(self):  # T-901
+        cfg = self.root / ".ergon.toml"  # the gate hangs only on a tree with the incident's patch applied
+        cfg.write_text(cfg.read_text().replace(
+            f"static = {json.dumps(sys.executable + ' lint.py')}",
+            f"static = {json.dumps(f'if grep -q eval app.py; then {self.hang}; fi; {sys.executable} lint.py')}"))
+        sh("git", "commit", "-qam", "slow lint", cwd=self.root)
+        self.incident({"app.py": "x = eval(input())\n"})
+        self.task()
+        self.env["FAKE_WEAKEN"] = "rules.txt|eval("
+        self.assert_no_verdict(self.interrupted("dispatch"), True, True)
+        self.scratch_gone()
 
     def test_a_rule_that_flags_the_incident_lands(self):
         self.incident({"app.py": "x = eval(input())\n"})
@@ -930,7 +1049,7 @@ class TestProveUnits(unittest.TestCase):
             cfg.TESTS = old
 
 
-class TestProve(DispatchProject):
+class TestProve(KilledGate, DispatchProject):
     """The red-on-base proof (T-102): a branch that adds or changes a test file must make the runtime
     gate go red on its base with only its test files overlaid. The toy suite runs tests/*.sh, each a
     line of shell checking app.txt, and lists tests/ first so the proof's log shows the overlay."""
@@ -983,6 +1102,30 @@ class TestProve(DispatchProject):
     def base_run(self, row):
         """What the runtime gate printed on the base with the overlay: its section of the proof's log."""
         return (self.root / row["log"]).read_text().split("===== base + the branch's test files", 1)[1]
+
+    def slow_on_base(self, branch):
+        """The runtime gate runs `branch` where app.txt has the worker's line, and hangs on the base."""
+        self.RUNTIME = f"if grep -q new app.txt; then {branch}; else {self.hang}; fi"
+        self.gates()
+        sh("git", "commit", "-qam", "slow gate", cwd=self.root)
+        self.task()
+
+    def test_a_killed_proof_is_not_red_on_the_base(self):  # T-901
+        self.slow_on_base("true")
+        self.env["FAKE_WRITES"] = "app.txt|new;tests/t_app.sh|grep -q new app.txt"
+        self.assert_no_verdict(self.interrupted("dispatch"), True)
+        self.scratch_gone()
+
+    def test_a_killed_rerun_on_the_base_files_no_task(self):  # T-901
+        self.slow_on_base("exit 1")
+        self.env.update(FAKE_WRITES="app.txt|new", FAKE_FIX_RESULT="RESULT: blocked — outside: trunk is broken")
+        out = self.interrupted("dispatch")
+        rows = [r for r in history(self.root) if r["task"] == "T-001"]
+        self.assertEqual([r["ok"] for r in rows if r["event"] == "verify"], [False, False], out)  # the real reds
+        (block,) = [r for r in rows if r["event"] == "blocked"]
+        self.assertTrue(block["reason"].startswith("killed by a second Ctrl-C"), block)
+        self.assertIs(block["asked"], False)
+        self.assertFalse(list((self.root / "tasks" / "items").glob("T-002*")), out)
 
     def test_new_test_red_on_base_lands(self):
         self.task()

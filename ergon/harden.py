@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from . import config as _config
 from . import gitops as _gitops
 from . import history as _history
+from . import runner as _runner
 from . import weakening as _weakening
 from . import worker as _worker
 
@@ -216,11 +217,11 @@ def apply_patch(tree, patch):
 def proof_run(tree, cmd, log, title, wrap=None, env=None):
     """Run a gate command in the scratch tree; append its output to `log`. Returns its exit code
     (None on a timeout, which proves nothing either way). `wrap` is an argv prefix the shell runs
-    under (repro_sandbox's), `env` the environment (dispatch's own when None)."""
+    under (repro_sandbox's), `env` the environment (dispatch's own when None). Raises runner.Killed
+    when kill_workers() ended or refused the run: that proves nothing, so no caller may catch it as a red."""
     argv = [*wrap, "/bin/sh", "-c", cmd] if wrap else cmd
     try:
-        r = subprocess.run(argv, shell=not wrap, cwd=tree, capture_output=True, text=True, errors="replace",
-                           env=env, timeout=_worker.VERIFY_TIMEOUT)  # gate output may not be UTF-8
+        r = _runner.run_gate(argv, shell=not wrap, cwd=tree, env=env, timeout=_worker.VERIFY_TIMEOUT)
         out, code = r.stdout + r.stderr, r.returncode
     except subprocess.TimeoutExpired:
         out, code = f"timed out after {_worker.VERIFY_TIMEOUT // 60} min\n", None
