@@ -173,8 +173,10 @@ $FAKE_LIMIT_IN = <secs> the message's reset is that long after the first worker'
 $FAKE_LIMIT_AT, so a slow start can't put it in the past; before that stop the probe isn't limited.
 A probe stops reporting the limit once the reset its message names has passed, as a real login does.
 $FAKE_SILENT has a fresh worker commit and exit with empty stdout; = transcript leaves its final
-message (RESULT: done, cost $0.25) in a transcript at its --session-id path first."""
+message (RESULT: done, cost $0.25) in a transcript at its --session-id path first. Given --input-format
+without --agent, it is the model lookup: it lists claude-<family>-5-5 for each family and does nothing else."""
 import json, os, re, subprocess, sys, time
+#LOOKUP
 def limit_text(stop=False):
     if os.environ.get("FAKE_LIMIT_IN"):
         at_file = os.environ["FAKE_LIMIT_AT"]
@@ -466,6 +468,19 @@ print(json.dumps({"result": "did it\n" + found + evidence + os.environ.get("FAKE
 {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.1, "resetsAt": $five, "status": "allowed"}, "seven_day": {"utilization": 0.1, "resetsAt": $seven}}}}
 {"type": "result", "result": "ok", "total_cost_usd": 0}''', python_if_set=(
     "FAKE_PROBES", "FAKE_PROBE_LIMIT", "FAKE_WINDOW_STEP", "FAKE_FIVE_HOUR", "FAKE_SEVEN_DAY", "FAKE_RESETS_0"))
+# T-858's model lookup, in every fake `claude`: answer the initialize control request, as Claude Code
+# does, with claude-<family>-5-5 for each family, and do nothing else.
+FAKE_LOOKUP = r'''if "--input-format" in sys.argv and "--agent" not in sys.argv:
+    for _line in sys.stdin:
+        if json.loads(_line).get("request_id") == "initialize":
+            _models = [{"value": name, "resolvedModel": f"claude-{name}-5-5",
+                        "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]}
+                       for name in ("opus", "sonnet", "haiku", "fable")]
+            print(json.dumps({"type": "control_response", "response": {
+                "subtype": "success", "request_id": "initialize", "response": {"models": _models}}}))
+    sys.exit()
+'''
+FAKE_CLAUDE = FAKE_CLAUDE.replace("#LOOKUP\n", FAKE_LOOKUP)
 
 
 # T-400: dispatch reads the battery (pmset) and holds the device awake (caffeinate) through whatever is on
@@ -547,6 +562,49 @@ for _name, _src in (("pmset", FAKE_PMSET), ("caffeinate", FAKE_WAKE), ("ioreg", 
 os.environ["PATH"] = f"{FAKE_DEVICE}{os.pathsep}{os.environ.get('PATH', '')}"
 
 
+# T-858: ergon asks each provider CLI for its models. The fake `claude` answers the initialize request
+# with FAKE_CLAUDE_MODELS. In-process tests read these lists through fake_lookups(), never a real CLI.
+LEVELS = ["low", "medium", "high", "xhigh", "max"]
+FAKE_CLAUDE_MODELS = [{"value": name, "resolvedModel": f"claude-{name}-5-5", "supportedEffortLevels": LEVELS}
+                      for name in ("opus", "sonnet", "haiku", "fable")]
+FAKE_CODEX_MODELS = {"sol": ("gpt-6.2-sol", (*LEVELS, "ultra")), "terra": ("gpt-6.1-terra", (*LEVELS, "ultra")),
+                     "luna": ("gpt-6-luna", tuple(LEVELS))}
+
+
+# The same Codex list for a fake `codex`: put this right after its `import json, sys` line.
+FAKE_CODEX_LOOKUP = f'''if sys.argv[1:] == ["debug", "models"]:
+    print({json.dumps({"models": [
+        {"slug": slug, "visibility": "list", "supported_reasoning_levels": [{"effort": e} for e in levels]}
+        for slug, levels in FAKE_CODEX_MODELS.values()]})!r})
+    sys.exit()
+'''
+
+
+def _real_lookups():
+    from ergon import runner
+    return {"claude": runner._claude_models, "codex": runner._codex_models}
+
+
+# Read when this module loads, before any test patches them: each test module imports this one first.
+REAL_LOOKUPS = _real_lookups()
+
+
+def fake_lookups(test, claude=None, codex=None):
+    """Patch runner's model lookups for one test and clear the kept lookups."""
+    from unittest import mock
+    from ergon import runner
+    if claude is None:
+        claude = {}
+        for m in FAKE_CLAUDE_MODELS:
+            claude[m["value"]] = claude[m["resolvedModel"]] = (m["resolvedModel"], tuple(m["supportedEffortLevels"]))
+    codex = codex or {**FAKE_CODEX_MODELS, **{slug: (slug, levels) for slug, levels in FAKE_CODEX_MODELS.values()}}
+    for patcher in (mock.patch.dict(runner.LOOKUPS, clear=True),
+                    mock.patch.object(runner, "_claude_models", lambda: dict(claude)),
+                    mock.patch.object(runner, "_codex_models", lambda: dict(codex))):
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
 GIT = shutil.which("git")
 
 
@@ -579,8 +637,9 @@ def cli(*args, cwd, check=True, env=None, inp=None):
 
 
 def fake_claude(script):
-    """Give fake helper CLIs both subscription windows for the runner's probes."""
-    return probe_first(script, '''\
+    """Give fake helper CLIs both subscription windows for the runner's probes, and the model lookup."""
+    shebang, _, body = script.partition("\n")
+    return probe_first(shebang + "\nimport json, sys\n" + FAKE_LOOKUP + body, '''\
 {"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {"five_hour": {"utilization": 0.1, "resetsAt": $five}, "seven_day": {"utilization": 0.1, "resetsAt": $seven}}}}
 {"type": "result", "result": "ok", "total_cost_usd": 0}''')
 
@@ -701,6 +760,7 @@ class Project(unittest.TestCase):
     prep = False  # dispatch runs prep (claude -p) on stale proposed work (T-328); only tests of that turn it on
 
     def setUp(self):
+        fake_lookups(self)
         self.since = today()  # what the test's commands stamp is this day or a later one: see stamped()
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve() / "proj"
@@ -731,6 +791,9 @@ class Project(unittest.TestCase):
             root = Path(tempfile.mkdtemp(prefix="ergon-template-", dir=_TEMPLATE_DIR)) / "proj"
             git_init(root)
             self.ergon("init", "--unsigned", cwd=root)  # T-426: a new config is signed by default
+            # T-862: the template lists both providers. Most tests run on one fake CLI, so drop the line.
+            cfg = root / ".ergon.toml"
+            cfg.write_text("".join(l for l in cfg.read_text().splitlines(True) if not l.startswith("providers = ")))
             if self.config:
                 (root / ".ergon.toml").write_text(textwrap.dedent(self.config))
             if not self.journal:

@@ -278,7 +278,7 @@ def prompt(item, tasks, fence):
         max_messages=MAX_MESSAGES, max_text=MAX_TEXT, max_bytes=MAX_BYTES)
 
 
-def diagram_item(item, tasks, model="sonnet", budget=None):
+def diagram_item(item, tasks, model=None, budget=None):
     """Ask claude for the diagrams of task or epic `item`, check them and write them. Returns
     (path, cost); SystemExit (nothing written) when the call fails or the reply doesn't hold."""
     id = item["id"]
@@ -293,7 +293,7 @@ def diagram_item(item, tasks, model="sonnet", budget=None):
     if errs:
         raise SystemExit(f"ergon diagram: {id}: the diagrams don't hold; nothing written:\n  "
                          + "\n  ".join(errs[:20]))
-    out = {"id": id, "hash": digest, "generated": _history.now(), "model": model,
+    out = {"id": id, "hash": digest, "generated": _history.now(), "model": _grade.model_of("diagram", model),
            "cost": d.get("total_cost_usd"), "format": FORMAT, "change": got["change"],
            "diagrams": got.get("diagrams", [])}
     return write(out, id), out["cost"]
@@ -313,7 +313,7 @@ def due(tasks=None, epics=None):
     return [i for i in candidates(tasks, epics) if diagram_stale(items[i], tasks, latest_diagram(i)[1])]
 
 
-def run(model="sonnet", budget=None, todo=None):
+def run(model=None, budget=None, todo=None):
     """One diagram run over `todo` (task and epic IDs, default `due()`), one claude call each.
     Returns {ran, wrote {id: path}, cost, warning}, failed {id: message} and skipped, as mock.run does."""
     tasks, epics = _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS)
@@ -326,7 +326,7 @@ def run(model="sonnet", budget=None, todo=None):
             info["failed"][id] = f"no such task or epic: {id}"
             continue
         info["ran"].append(id)
-        print(f"ergon diagram: asking {model} about {id}", flush=True)
+        print(f"ergon diagram: asking {_grade.model_of('diagram', model)} about {id}", flush=True)
         try:
             path, cost = diagram_item(items[id], tasks, model, budget)
         except SystemExit as err:
@@ -360,7 +360,10 @@ def diagram(args):
             print(f"skip {' '.join(current)}: diagram current (name an ID to draw it again)")
         elif not todo:
             print("no proposed task and no proposed or open epic; name an ID to draw it")
-    info = run(args.model, args.budget, todo)
+    if not todo:  # nothing to call for, so the chooser is not asked
+        return
+    with _grade.chosen("diagram", _grade.route_of("diagram", args.model, args.budget)):  # T-884: one pick
+        info = run(args.model, args.budget, todo)
     if info["warning"]:
         print(info["warning"], file=sys.stderr)
         sys.exit(1)

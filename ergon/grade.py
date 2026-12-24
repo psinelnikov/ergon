@@ -20,6 +20,8 @@ and dispatch takes the lock between steps); the writes happen under it, after ea
 again, and a task whose brief changed in between is skipped. In shared mode the lock's release
 commits them on the state branch, the same way `set` does.
 """
+import contextlib
+import contextvars
 import datetime
 import json
 import math
@@ -29,6 +31,7 @@ import secrets
 import time
 
 from . import budget as _budget
+from . import codex as _codex
 from . import config as _config
 from . import runner as _runner
 from . import gitops as _gitops
@@ -362,11 +365,44 @@ class CapExhausted(SystemExit):
     """A helper call was refused by the rolling cap."""
 
 
+# T-873: the route a caller chose for the calls of one helper, as (who, route). ergon prep sets it
+# for each step, and grade and learn for their run, so the step's code needs no change.
+# Invariants: inside chosen(), every call() and model_of() of that helper uses the one route and
+# asks the chooser nothing. Like budget.tag(), it holds in this thread only.
+_CHOSEN = contextvars.ContextVar("chosen_helper_route", default=None)
+# The helpers whose calls pass read_only_in to call(). row_fields() relies on this list.
+READERS = ("fill", "diagram")
+
+
+@contextlib.contextmanager
+def chosen(who, route):
+    """Run the calls of helper `who` inside on `route`, which the caller picked once."""
+    token = _CHOSEN.set((who, route))
+    try:
+        yield route
+    finally:
+        _CHOSEN.reset(token)
+
+
+def route_of(who, model=None, budget=None):
+    """The route of one call of helper `who`: the one chosen() holds for it, else the chooser's
+    pick (T-873). `model` is an explicit --model or None. The intent helper takes no --model.
+    Raises SystemExit when no listed provider can take the call."""
+    held = _CHOSEN.get()
+    if held and held[0] == who:
+        return held[1]
+    try:
+        return _runner.helper_choice(who, model=None if who == "intent" else model, budget=budget)
+    except _runner.NoProvider as err:
+        raise SystemExit(f"ergon {who}: {err}") from err
+
+
 def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
-    """Keep the result and cost fields that prep steps use."""
-    tier = "easy" if who in ("intent", "restate") else "medium"
-    route = _runner.resolve(tier, model=None if who == "intent" else model,
-                            fallback=model if who == "intent" else None)
+    """Keep the result and cost fields that prep steps use. `who` names the helper whose
+    [helpers] line picks the route. `model` is an explicit --model or None. Each call takes
+    its route from route_of() once and passes that route on to the runner."""
+    assert read_only_in is None or who in READERS, f"{who} is not in READERS"
+    route = route_of(who, model, budget)
     dispatch = _budget.dispatch_args.get()
     if who == "intent" and dispatch is not None and route.cli == "claude":
         budget = _budget.call_budget(dispatch)
@@ -381,6 +417,28 @@ def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
             raise CapExhausted(failure) from result.refusal
         raise SystemExit(failure)
     return {"result": result.text, "total_cost_usd": result.cost}
+
+
+def named_route(who, model=None):
+    """The route that a message, a record or a row names for helper `who`'s call. Inside chosen(),
+    it is the chosen route. Else it is the route of the helper's tier. The chooser is not asked."""
+    held = _CHOSEN.get()
+    if held and held[0] == who:
+        return held[1]
+    return _runner.helper_route(who, model=model)
+
+
+def model_of(who, model=None):
+    return named_route(who, model).model
+
+
+def row_fields(who, route):
+    """The provider and the exact model that a history row names for helper `who`'s calls on `route`.
+    They follow runner.helper(). A text-only Codex call runs the newest proven model of the family.
+    A reader or a Claude call runs what pin() finds. A failed lookup keeps the family name."""
+    if route.cli == "codex" and who not in READERS:
+        return {"provider": route.cli, "model": _codex.proven(route.model)}
+    return {"provider": route.cli, "model": _runner.pinned(route).model}
 
 
 def write_record(out, kind="grade"):
@@ -456,7 +514,7 @@ def due(tasks=None, epic=None):
     return [i for i, t in ask.items() if not (current(t) and cod_of(t) is not None)]
 
 
-def run(model="sonnet", budget=None, per=PER, epic=None, p=None):
+def run(model=None, budget=None, per=PER, epic=None, p=None):
     """One grade run over what is stale (`due`), or over `p` (a plan) when given. Returns
     {ran, wrote {id: cod}, cost, warning} and, for `ergon grade`'s summary, raw_cost, scope,
     scores, skipped, dropped and record. A failed claude call or an unreadable reply is the
@@ -471,9 +529,12 @@ def run(model="sonnet", budget=None, per=PER, epic=None, p=None):
     ask, pairs, fixed, scope = p["ask"], p["pairs"], p["fixed"], p["scope"]
     info = dict(info_of(ask), scope=list(scope), scores={}, skipped=[], dropped=0, record=None)
     digests = {i: _tasks.brief_digest(t) for i, t in ask.items()}
-    print(f"ergon grade: asking {model} about {len(pairs)} pair(s) among {len(ask)} task(s)", flush=True)
     try:
-        d = call(prompt(ask, pairs, secrets.token_hex(8)), model, budget)
+        route = route_of("grade", model, budget)  # one pick: the message, the call and the record name it
+        shown = route.model
+        print(f"ergon grade: asking {shown} about {len(pairs)} pair(s) among {len(ask)} task(s)", flush=True)
+        with chosen("grade", route):
+            d = call(prompt(ask, pairs, secrets.token_hex(8)), model, budget)
     except SystemExit as err:
         info["warning"] = str(err)
         return info
@@ -503,11 +564,11 @@ def run(model="sonnet", budget=None, per=PER, epic=None, p=None):
                     "cod": scores[i], "cod_why": why, "graded": f"{stamp_day} {digests[i][:12]}"}))
                 graded[i] = scores[i]
     info["record"] = write_record({
-        "generated": _history.now(), "model": model, "cost": cost, "epic": epic, "per": per, "anchors": fixed,
+        "generated": _history.now(), "model": shown, "cost": cost, "epic": epic, "per": per, "anchors": fixed,
         "pairs": [list(p) for p in pairs], "kept": [list(k) for k in kept], "dropped": dropped,
         "scores": scores, "written": graded, "skipped": skipped,
         "digests": {i: digests[i] for i in scores}, "reply": d.get("result")})
-    _history.record("graded", None, tasks=sorted(graded), model=model, cost=cost, dropped=dropped)
+    _history.record("graded", None, tasks=sorted(graded), **row_fields("grade", route), cost=cost, dropped=dropped)
     info.update(wrote=graded, scores=scores, skipped=skipped, dropped=dropped)
     return info
 
@@ -523,7 +584,7 @@ def grade(args):
         return
     ask, pairs, scope, chosen = p["ask"], p["pairs"], p["scope"], p["chosen"]
     if args.dry_run:
-        print(f"would ask {args.model} about {len(pairs)} pair(s) among {len(ask)} task(s)"
+        print(f"would ask {model_of('grade', args.model)} about {len(pairs)} pair(s) among {len(ask)} task(s)"
               + (f" ({len(scope)} to grade against anchors {' '.join(chosen)})" if p["fixed"] else "") + ":")
         for a, b in pairs:
             print(f"  {a} vs {b}  ({ask[a]['title']}  |  {ask[b]['title']})")

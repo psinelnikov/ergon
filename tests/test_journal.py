@@ -65,7 +65,7 @@ class TestJournalPage(JournalMixin, ServeFixture):
         self.assertEqual((data["model"], data["cost"], data["epic"]), ("sonnet", 0.07, "E-001"))
         self.assertRegex(data["generated"], r"^\d{4}-\d\d-\d\dT")
         argv = json.loads((Path(self.tmp.name) / "journal-argv.json").read_text())
-        self.assertEqual(argv[:5], ["-p", "--model", "sonnet", "--tools", ""])
+        self.assertEqual(argv[:5], ["-p", "--model", "claude-sonnet-5-5", "--tools", ""])
         [p] = self.prompts()
         prompt = p.read_text()
         self.assertIn("E-001: Ship it", prompt)

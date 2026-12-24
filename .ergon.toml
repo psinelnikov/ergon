@@ -3,6 +3,7 @@ trunk = "main"
 state = "tasks"
 worktrees = ".claude/worktrees"
 concepts = "concepts.toml"
+providers = ["claude", "codex"]
 worker_rules = ".ergon/WORKER.md"
 follow_ups_default = ["bugfix", "refactor", "chore"]
 budget_cap = "off"
@@ -42,15 +43,3 @@ approvers = ".ergon/approvers"
 # `ergon check --style` lists them. The rule is in AGENTS.md.
 [style]
 max_words = 25
-
-[tiers.easy]
-cli = "claude"
-#effort = "low"
-
-[tiers.medium]
-cli = "claude"
-#effort = "medium"
-
-[tiers.hard]
-cli = "claude"
-#effort = "xhigh"

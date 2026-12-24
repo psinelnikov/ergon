@@ -145,8 +145,8 @@ def breakdown_agent():
     """Load the task-breakdown agent. Keep its four read-only tools even with an override."""
     path = _config.agent_file(BREAKDOWN_AGENT)
     m = _tasks.parse(path)
-    route = _runner.resolve("hard", fallback=m.get("model"))
-    return {"description": m["description"], "model": route.model, "prompt": m["_body"].strip(),
+    return {"description": m["description"], "model": _runner.claude_agent_model("breakdown", m.get("model")),
+            "prompt": m["_body"].strip(),
             "tools": ["Read", "Grep", "Glob", "Bash"]}
 
 
@@ -410,12 +410,13 @@ def checkout_state():
     return sorted(out)
 
 
-def run_breakdown(e, args, by="breakdown", gate=None, sync=None):
+def run_breakdown(e, args, by="breakdown", gate=None, sync=None, held=None, route=None):
     """One breakdown of epic e: run the agent, then file what passes. Returns info: verdict
     (`done` / `blocked`), reason, cost, use (limits.since() of its call), seconds, log, filed
     [(id, title)], refused [(n, title, why)]. Records the `breakdown` history row. Never raises. sync(), if given, runs just before
     the state lock is taken to file; gate(), if given, runs under it and returns why not to file
-    anything, or None."""
+    anything, or None. `held` maps a provider to why dispatch holds it, for the chooser (T-860).
+    `route`, if given, is the pick that `ergon breakdown` named. Without it the call picks its own."""
     start, t0 = time.monotonic(), time.time()
     info = {"epic": e["id"], "filed": [], "refused": [], "cost": 0}
     folder = _config.RUNS / "breakdown"
@@ -423,7 +424,7 @@ def run_breakdown(e, args, by="breakdown", gate=None, sync=None):
     log = folder / f"{e['id']}-{datetime.datetime.now():%Y%m%d-%H%M%S}.json"
     info["log"] = log.relative_to(_config.HOME)
     try:
-        verdict, why = _run_breakdown(e, args, log, info, gate, sync)
+        verdict, why = _run_breakdown(e, args, log, info, gate, sync, held, route)
     except Exception as err:  # noqa: BLE001 - a breakdown never takes dispatch down
         verdict, why = "blocked", f"breakdown crashed: {err}"
     info.update(verdict=verdict, reason=why, seconds=round(time.monotonic() - start, 1),
@@ -446,7 +447,7 @@ def run_breakdown(e, args, by="breakdown", gate=None, sync=None):
     return info
 
 
-def _run_breakdown(e, args, log, info, gate, sync):
+def _run_breakdown(e, args, log, info, gate, sync, held=None, route=None):
     tasks = _tasks.load(_config.ITEMS)
     missing = _tasks.empty_answers(e)
     if missing:
@@ -458,7 +459,9 @@ def _run_breakdown(e, args, log, info, gate, sync):
                                agents={BREAKDOWN_AGENT: agent}, name=BREAKDOWN_AGENT, permission="dontAsk",
                                allow=BREAKDOWN_ALLOW, deny=BREAKDOWN_DENY,
                                settings=_worker.worker_settings(read_only=True),
-                               budget=_budget.call_budget(args), route=_runner.resolve("hard"))
+                               budget=_budget.call_budget(args),
+                               route=route or _runner.helper_agent("breakdown", budget=_budget.call_budget(args),
+                                                                   held=held))
     info.update(offline=result.offline, limited=result.limited)
     if not (result.killed or result.invalid):
         info.update(cost=result.cost or 0, session=result.session)
@@ -571,9 +574,11 @@ def breakdown(args):
     if e.get("status") != "open":
         raise SystemExit(f"refused: epic {args.id} is {e.get('status')}, not open")
     _config.RUNS.mkdir(exist_ok=True)
-    print(f"breakdown {args.id}: asking {breakdown_agent()['model']} (read-only, in {_config.HOME})"
+    # One pick, named here and passed on: a second lookup could pick another provider (T-885).
+    route = _runner.helper_agent("breakdown", budget=_budget.call_budget(args))
+    print(f"breakdown {args.id}: asking {_runner.agent_model(route, breakdown_agent())} (read-only, in {_config.HOME})"
           + f", rolling cap {_budget.cap_text(_budget.amount(_budget.call_budget(args)))}", flush=True)
-    info = run_breakdown(e, args)
+    info = run_breakdown(e, args, route=route)
     print_breakdown(info, indent="")
     if info["filed"]:
         print(f"review and approve them from your own terminal: ergon review, then ergon approve {args.id}")

@@ -58,11 +58,13 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
     """Run each step that is on and has something stale, in order. `budget` and `cap` are
     percentage overrides of the rolling cap. Returns {steps: {step: its run's info, with its use},
     skipped: {step: why}, cost, use (limits.add() of the steps'), warnings: [..]}. A step's failure is a warning; the next step still runs. After a usage limit
-    or an outage the later steps on that provider wait; after a kill no later step runs."""
-    medium = _runner.resolve("medium", model=model)
+    or an outage the later steps on that provider wait, and run on another listed provider if
+    one can take them; after a kill no later step runs. Each step takes the tier of its own
+    [helpers] line. `model` is an explicit --model or None. Each step gets one chosen route."""
     fns = functions()
     out = {"steps": {}, "skipped": {}, "cost": 0.0, "use": {}, "warnings": []}
     stopped, killed = set(), False  # providers a step found limited or offline; a second Ctrl-C
+    routes = {}  # {step: the route it ran on}, for the prepped row
     try:
         for s in STEPS:
             if s not in _config.PREP:
@@ -74,24 +76,35 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
             if killed or _runner.KILL_ALL.is_set():
                 out["skipped"][s] = _runner.KILLED_WHY
                 continue
-            route = _runner.resolve("easy", model=model) if s == "restate" else medium
-            if route.cli in stopped or (allowed and not allowed(route)):
+            call_budget = min((v for v in (budget, cap) if v is not None), default=None)
+            # T-873: the chooser picks once per step, and grade.chosen() holds it for the step's calls.
+            # A provider that stopped an earlier step, or that `allowed` refuses, is held.
+            held = {cli: "waiting for the provider" for cli in _config.PROVIDERS
+                    if cli in stopped or (allowed and not allowed(_runner.provider_route(cli, _config.HELPERS[s])))}
+            try:
+                route = _runner.helper_choice(s, model=model, budget=call_budget, held=held)
+            except _runner.NoProvider as err:
+                if model:  # an unknown --model: prep() names each provider's reason
+                    raise
+                out["skipped"][s] = "waiting for the provider" if set(err.reasons) <= set(held) else str(err)
+                continue
+            if route.cli in stopped or (allowed and not allowed(route)):  # one provider: no chooser
                 out["skipped"][s] = "waiting for the provider"
                 continue
-            call_budget = min((v for v in (budget, cap) if v is not None), default=None)
             state = _budget.cap_state(route.cli, call_budget)
             if not state["ok"]:
                 out["skipped"][s] = _budget.cap_line(state)
                 continue
             print(f"ergon prep: {s}", flush=True)
+            routes[s] = route
             t0 = time.time()
             try:
-                step_model = medium.model if medium.cli == route.cli == "claude" else route.model
-                with _budget.tag("prep"):  # a batch for several tasks: its calls name no task
+                # a batch for several tasks: its calls name no task. Each call takes the step's route.
+                with _budget.tag("prep"), _grade.chosen(s, route):
                     if s == "tag":
-                        info = fns[s][1](step_model, call_budget, budget_total=cap)
+                        info = fns[s][1](model, call_budget, budget_total=cap)
                     else:
-                        info = fns[s][1](step_model, call_budget)
+                        info = fns[s][1](model, call_budget)
             except SystemExit as err:  # a step's own refusal: a warning, the next step still runs
                 info = {"ran": [], "wrote": {}, "cost": 0, "warning": str(err)}
             # one prep job at a time: its "prep" calls since t0 are this step's (budget.tag above)
@@ -106,13 +119,24 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
                     killed = stop["kind"] == "killed"
     finally:
         if out["steps"]:
-            _history.record("prepped", None, model=medium.model, cost=round(out["cost"], 6),
+            # T-873: two steps can run on different providers. Older rows have no providers field.
+            ran = {s: _grade.row_fields(s, routes[s]) for s in out["steps"]}
+            _history.record("prepped", None, models={s: f["model"] for s, f in ran.items()},
+                            providers={s: f["provider"] for s, f in ran.items()},
+                            cost=round(out["cost"], 6),
                             steps={s: round(i.get("cost") or 0, 6) for s, i in out["steps"].items()})
     return out
 
 
 def prep(args):
     """`ergon prep [--dry-run] [--budget PCT] [--budget-total PCT] [--model M]`."""
+    try:
+        _command(args)
+    except _runner.NoProvider as err:  # an unknown --model: one line that names each provider's reason
+        raise SystemExit(f"ergon prep: {err}")
+
+
+def _command(args):
     if not _config.PREP:
         print("ergon prep: off (prep = [] in .ergon.toml)")
         return
@@ -122,11 +146,11 @@ def prep(args):
         if not any(plan.values()):
             print("ergon prep: nothing is stale; no call would be made")
         else:
-            model = _runner.resolve("medium", model=args.model).model
-            print(f"ergon prep --dry-run: would ask {model}, in this order:")
+            print("ergon prep --dry-run: would ask, in this order:")
         for s, ids in plan.items():
             say = ("off (left out of prep in .ergon.toml)" if ids is None
-                   else f"would run on {len(ids)}: {' '.join(ids)}" if ids else "nothing stale")
+                   else f"would run on {len(ids)}: {' '.join(ids)}  ({_runner.helper_route(s, model=args.model).model})"
+                   if ids else "nothing stale")
             print(f"  {s:<{width}}  {say}")
         return
     if not any(plan.values()):

@@ -565,7 +565,7 @@ def quiz_due(tasks=None):
     return list(quiz_plan(_tasks.load(_config.ITEMS) if tasks is None else tasks)[2])
 
 
-def quiz_run(model="sonnet", budget=None, per=QUIZ_PER, all_=False):
+def quiz_run(model=None, budget=None, per=QUIZ_PER, all_=False):
     """One quiz run: one claude call over the proposed tasks with no current question (`quiz_due`;
     every proposed task with all_), writing a new quiz file that keeps the current questions.
     Returns {ran, wrote {id: [questions]}, cost, warning} and, for `ergon quiz`'s summary, raw_cost,
@@ -578,7 +578,8 @@ def quiz_run(model="sonnet", budget=None, per=QUIZ_PER, all_=False):
         return info
     hashes = {i: _serve.brief_hash(t) for i, t in ask.items()}
     prompt = QUIZ_PROMPT.format(per=per, briefs="\n".join(quiz_brief(t) for t in ask.values()))
-    print(f"ergon quiz: asking {model} about {len(ask)} task(s): {' '.join(ask)}", flush=True)
+    shown = _grade.model_of("quiz", model)
+    print(f"ergon quiz: asking {shown} about {len(ask)} task(s): {' '.join(ask)}", flush=True)
     try:
         d = _grade.call(prompt, model, budget, "quiz")
     except SystemExit as err:
@@ -602,7 +603,7 @@ def quiz_run(model="sonnet", budget=None, per=QUIZ_PER, all_=False):
     if not new:
         info["warning"] = f"ergon quiz: none of claude's {len(items)} question(s) was usable; nothing written"
         return info
-    out = {"generated": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "model": model,
+    out = {"generated": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "model": shown,
            "cost": cost, "tasks": dict({q["task"]: q["hash"] for q in keep}, **hashes),
            "questions": keep + new}
     folder = _serve.quiz_dir()
@@ -629,7 +630,8 @@ def quiz(args):
         print("every proposed task already has current questions in the newest quiz; --all to write them again")
         return
     t0 = time.time()
-    info = quiz_run(args.model, args.budget, args.per, args.all)
+    with _grade.chosen("quiz", _grade.route_of("quiz", args.model, args.budget)):  # T-884: one pick
+        info = quiz_run(args.model, args.budget, args.per, args.all)
     if info["warning"]:
         raise SystemExit(info["warning"])
     new, keep = sum(map(len, info["wrote"].values())), info["kept"]
@@ -643,7 +645,7 @@ def quiz(args):
 # ---------- restate (T-388) ----------
 # An agent's plain reading of each proposed brief, shown under it in `ergon review` and /review,
 # so a misreading shows before approval (the quiz checks the human read it; this checks an agent
-# reads it as meant). One no-tools `claude -p` (haiku by default) per batch, from an empty folder
+# reads it as meant). One no-tools call on the restate helper's tier per batch, from an empty folder
 # like quiz's. Stored in serve.restate_file() keyed by serve.brief_hash, so an edited brief hides
 # its restatement until this runs again. Invariant: a restatement with recommendation wording
 # (tasks.RECOMMEND_WORDS, the `## Options` rule) is never stored; it is refused with a warning.
@@ -672,7 +674,7 @@ def restate_due(tasks=None):
     return list(restate_plan(_tasks.load(_config.ITEMS) if tasks is None else tasks)[1])
 
 
-def restate_run(model="haiku", budget=None, all_=False):
+def restate_run(model=None, budget=None, all_=False):
     """One call over the proposed tasks due (restate_due; every proposed one with all_). Returns
     info_of's shape plus path and refused ({id: why} not stored). A failed call or a reply with no
     usable restatement is the warning; the file is then left as it was."""
@@ -683,7 +685,8 @@ def restate_run(model="haiku", budget=None, all_=False):
         return info
     hashes = {i: _serve.brief_hash(t) for i, t in ask.items()}
     prompt = RESTATE_PROMPT.format(briefs="\n".join(quiz_brief(t) for t in ask.values()))
-    print(f"ergon restate: asking {model} about {len(ask)} task(s): {' '.join(ask)}", flush=True)
+    shown = _grade.model_of("restate", model)
+    print(f"ergon restate: asking {shown} about {len(ask)} task(s): {' '.join(ask)}", flush=True)
     try:
         d = _grade.call(prompt, model, budget, "restate")
     except SystemExit as err:
@@ -710,7 +713,7 @@ def restate_run(model="haiku", budget=None, all_=False):
         elif len(text) > RESTATE_MAX:
             info["refused"][tid] = f"over {RESTATE_MAX} characters"
         else:
-            new[tid] = {"task": tid, "text": text, "model": model, "generated": now}
+            new[tid] = {"task": tid, "text": text, "model": shown, "generated": now}
     if not new:
         info["warning"] = ("ergon restate: no usable restatement in claude's reply; nothing written"
                            + "".join(f"\n  {i}: refused, {why}" for i, why in info["refused"].items()))
@@ -740,7 +743,8 @@ def restate(args):
         print("every proposed task already has a current restatement; --all to write them again")
         return
     t0 = time.time()
-    info = restate_run(args.model, args.budget, args.all)
+    with _grade.chosen("restate", _grade.route_of("restate", args.model, args.budget)):  # T-884: one pick
+        info = restate_run(args.model, args.budget, args.all)
     for i, why in info["refused"].items():
         if info["path"]:
             print(f"ergon restate: {i}: refused, {why}; not stored", file=sys.stderr)
@@ -782,9 +786,13 @@ def journal(args):
     if not todo:
         print("every epic's journal entry is newer than its last history row; --all writes them again")
         return
+    try:  # an unknown --model: one line that names each provider's reason (T-880, as T-878 did for prep)
+        shown = _grade.model_of('journal', args.model)
+    except _runner.NoProvider as err:
+        raise SystemExit(f"ergon journal: {err}")
     failed = 0
     for eid in todo:
-        print(f"ergon journal: asking {args.model} about {eid}", flush=True)
+        print(f"ergon journal: asking {shown} about {eid}", flush=True)
         try:
             path = _gitops.journal_entry(eid, args.model, args.budget)
         except _gitops.GitError as err:
@@ -975,32 +983,32 @@ def main():
     sv.add_argument("--bind", default="127.0.0.1",
                     help="address to listen on (default 127.0.0.1); anything but loopback warns: no login")
     qz = sub.add_parser("quiz", help="write the comprehension quiz on the proposed tasks, for /review and /e/E-NNN")
-    qz.add_argument("--model", help="override the medium tier model (default sonnet)")
+    qz.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     qz.add_argument("--per", type=int, default=2, choices=range(1, 6), metavar="N",
                     help="questions per task (1-5, default 2)")
     qz.add_argument("--all", action="store_true", help="ask about every proposed task, not only those without current questions")
     qz.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     rs = sub.add_parser("restate", help="write an agent's plain restatement of each proposed brief, for review")
-    rs.add_argument("--model", help="override the easy tier model (default haiku)")
+    rs.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     rs.add_argument("--all", action="store_true", help="restate every proposed task, not only those without a current one")
     rs.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     gr = sub.add_parser("grade", help="grade open tasks' cost of delay by pairwise comparison")
     gr.add_argument("--epic")
     gr.add_argument("--per", type=int, default=4, metavar="N", help="comparisons per task (default 4)")
-    gr.add_argument("--model", help="override the medium tier model (default sonnet)")
+    gr.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     gr.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     gr.add_argument("--all", action="store_true", help="regrade every open task, not only new and changed ones")
     gr.add_argument("--dry-run", action="store_true", help="print the pairs; ask nothing, write nothing")
     fl = sub.add_parser("fill", help="fill the blank parts of proposed briefs from the code")
     fl.add_argument("ids", nargs="*", metavar="ID", help="tasks, or epics meaning their tasks (default: every proposed task with a gap)")
     fl.add_argument("--epic")
-    fl.add_argument("--model", help="override the medium tier model (default sonnet)")
+    fl.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     fl.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     fl.add_argument("--dry-run", action="store_true", help="list each task's gaps; ask nothing, write nothing")
     tg = sub.add_parser("tag", help="tag tasks with components of the concept map")
     tg.add_argument("ids", nargs="*", metavar="ID", help="tasks, or epics meaning their tasks (default: those with stale tags)")
     tg.add_argument("--all", action="store_true", help="retag every task that isn't dropped")
-    tg.add_argument("--model", help="override the medium tier model (default sonnet)")
+    tg.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     tg.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     tg.add_argument("--budget-total", type=_percentage,
                     help="rolling percentage cap for the run; repeat without IDs to continue (incompatible with --all)")
@@ -1017,39 +1025,39 @@ def main():
         "files, with the evidence; writes nothing, and each suggestion needs a human's judgement"))
     ln = sub.add_parser("learn", help="propose harden tasks from recurring incidents (only proposes)")
     ln.add_argument("--since", metavar="YYYY-MM-DD", help="only incidents caught on or after this day")
-    ln.add_argument("--model", help="override the medium tier model (default sonnet)")
+    ln.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     ln.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     ln.add_argument("--dry-run", action="store_true", help="list the incidents it would send; ask nothing, write nothing")
     jn = sub.add_parser("journal", help="write each epic's journal entry, shown on /e/E-NNN")
     jn.add_argument("ids", nargs="*", metavar="E-ID", help="epics to write (default: those with no entry or newer history)")
     jn.add_argument("--all", action="store_true", help="every epic, not only those with a missing or stale entry")
-    jn.add_argument("--model", help="override the medium tier model (default sonnet)")
+    jn.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     jn.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     sd = sub.add_parser("seed", help="draft a concept map for a human to edit and commit")
-    sd.add_argument("--model", help="override the medium tier model (default sonnet)")
+    sd.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     sd.add_argument("--budget", type=_percentage, help="rolling provider window cap")
     sd.add_argument("--dry-run", action="store_true", help="print evidence without a call")
     ar = sub.add_parser("arch", help="write an epic's planned concept map next to the current one")
     ar.add_argument("id", help="the epic, E-NNN")
-    ar.add_argument("--model", help="override the medium tier model (default sonnet)")
+    ar.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     ar.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     mk = sub.add_parser("mock", help="write a script-free mock of proposed UI tasks' planned result")
     mk.add_argument("ids", nargs="*", metavar="T-ID", help="tasks to mock (default: proposed tasks that change something visible and have no current mock)")
-    mk.add_argument("--model", help="override the medium tier model (default sonnet)")
+    mk.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     mk.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     dg = sub.add_parser("diagram", help="write diagrams of what a task or epic will change")
     dg.add_argument("ids", nargs="*", metavar="ID", help="tasks or epics to draw (default: proposed tasks and proposed or open epics with no current diagram)")
-    dg.add_argument("--model", help="override the medium tier model (default sonnet)")
+    dg.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     dg.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     nr = sub.add_parser("narrow", help="ask yes/no questions until the components an idea is about are left")
     nr.add_argument("idea", help="the vague request, in your own words")
-    nr.add_argument("--model", help="override the medium tier model (default sonnet)")
+    nr.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     nr.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     nr.add_argument("--max-questions", type=int, default=12, help="default 12")
     pp = sub.add_parser("prep", help="run every stale prep step: fill, grade, tag, quiz, restate, mock, arch, diagram",
                         description="Run fill, grade, tag, quiz, restate, mock, arch and diagram, in that order, each only on what is "
                                     "stale and only if `prep` in .ergon.toml lists it (default: all eight; [] turns prep off).")
-    pp.add_argument("--model", help="override the medium tier model (default sonnet)")
+    pp.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
     pp.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     pp.add_argument("--budget-total", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     pp.add_argument("--dry-run", action="store_true", help="list, per step, what is stale; ask nothing, write nothing")
@@ -1168,9 +1176,6 @@ def main():
         raise SystemExit(f"ergon: {err}")
     if args.cmd == "init":
         return init(args)
-    if hasattr(args, "model") and args.cmd != "prep":
-        tier = "easy" if args.cmd == "restate" else "medium"
-        args.model = _runner.resolve(tier, model=args.model).model
     _config.ITEMS.mkdir(parents=True, exist_ok=True)
     _config.EPICS.mkdir(parents=True, exist_ok=True)
     bare_numbers(args)  # needs the configured store, so it can't run right after parse_args

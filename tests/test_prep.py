@@ -2,6 +2,7 @@
 
 Run: python3 tests/run_parallel.py (in parallel), or python3 -m unittest discover -s tests
 """
+import argparse
 import contextlib
 import io
 import json
@@ -13,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import ERGON, PrepProject, clean_env, sh, skill_docs, stamp, window_call  # noqa: E402
+from test_ergon import ERGON, PrepProject, clean_env, fake_lookups, sh, skill_docs, stamp, window_call  # noqa: E402
 
 
 class TestPrepFunctions(PrepProject):
@@ -374,6 +375,23 @@ class TestPrep(PrepProject):
             self.assertIn("ergon prep", text, doc)
             self.assertIn('prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram"]', text, doc)
 
+    def test_an_unknown_model_with_two_providers_is_one_line_naming_each_reason(self):
+        import argparse
+        from unittest.mock import patch
+        from ergon import config as _config
+        from ergon import prep as P
+        fake_lookups(self)
+        args = argparse.Namespace(dry_run=False, model="bogus", budget=1.0, budget_total=None)
+        with patch.object(_config, "PROVIDERS", ["claude", "codex"]), self.patched():
+            with self.assertRaises(SystemExit) as caught:
+                self.quiet(P.prep, args)
+        message = str(caught.exception.code)
+        self.assertEqual(self.calls, [])  # no call was made
+        self.assertNotIn("\n", message)
+        self.assertTrue(message.startswith("ergon prep: --model bogus: no listed provider lists this model"), message)
+        self.assertIn("claude: the Claude Code initialize lookup lists no bogus model", message)
+        self.assertIn("codex: the `codex debug models` lookup lists no bogus model", message)
+
 
 class TestStops(PrepProject):
     """T-765: a usage limit, an outage or a second Ctrl-C ends a prep run's loop of calls."""
@@ -465,6 +483,278 @@ class TestStops(PrepProject):
             self.assertEqual(self.quiet(P.run)[0]["steps"], {})
         start.assert_not_called()
         run.assert_not_called()
+
+
+class TestHelperRoutes(PrepProject):
+    """T-855: every helper call reads its tier from the [helpers] table, and a default is never
+    passed on as an explicit model."""
+    HELPERS = {"intent": "easy", "restate": "easy", "epic_questions": "easy",
+               "fill": "medium", "grade": "medium", "tag": "medium", "quiz": "medium", "mock": "medium",
+               "arch": "medium", "diagram": "medium", "learn": "medium", "narrow": "medium", "seed": "medium",
+               "journal": "medium", "breakdown": "hard", "diagnose": "hard"}
+
+    def configure(self, text):
+        """Configure the project with `text` after its own config. The module's routing state comes back after the test."""
+        from unittest import mock
+        from ergon import config as _config
+        for name in ("HELPERS", "TIER_SETTINGS", "MODELS"):
+            patched = mock.patch.object(_config, name, getattr(_config, name))
+            patched.start()
+            self.addCleanup(patched.stop)
+        f = self.root / ".ergon.toml"
+        self.base = getattr(self, "base", None) or f.read_text()
+        f.write_text(self.base + text)
+        _config.configure(self.root)
+
+    def routes(self, text='{"change": false}'):
+        """runner.helper stood in for: it records each call's (cli, model) and replies `text`."""
+        from unittest import mock
+        from ergon import runner
+        seen = []
+
+        def helper(prompt, route, budget, timeout, **kw):
+            seen.append((route.cli, route.model))
+            return runner.Result(text=text, cost=0.1)
+        patched = mock.patch.object(runner, "helper", side_effect=helper)
+        patched.start()
+        self.addCleanup(patched.stop)
+        return seen
+
+    def models(self):
+        """grade.call stood in for: it records the model each call was given, then replies as self.fake."""
+        seen = []
+
+        def call(text, model, budget, who="grade", **kw):
+            seen.append((who, model))
+            return self.fake(text, model, budget, who, **kw)
+        return seen, self.patched(call)
+
+    def test_a_helpers_line_runs_arch_on_the_hard_tiers_provider_and_model(self):
+        import argparse
+        from ergon import concepts as C
+        for cli, model in (("claude", "claude-hard-test"), ("codex", "gpt-hard-test")):
+            with self.subTest(cli=cli):
+                self.configure(f'[helpers]\narch = "hard"\n[tiers.hard]\ncli = "{cli}"\nmodel = "{model}"\n')
+                seen = self.routes()
+                _, out = self.quiet(C.arch, argparse.Namespace(id="E-001", model=None, budget=None))
+                self.assertEqual(seen, [(cli, model)])
+                self.assertIn(f"ergon arch: asking {model} about E-001", out)
+
+    def test_with_no_helpers_table_each_helper_takes_its_default_tier(self):
+        from ergon import config as _config, runner
+        self.configure('[tiers.easy]\ncli = "codex"\nmodel = "m-easy"\n[tiers.medium]\nmodel = "m-medium"\n'
+                       '[tiers.hard]\ncli = "codex"\nmodel = "m-hard"\n')
+        self.assertEqual(_config.HELPERS, self.HELPERS)
+        want = {"easy": ("codex", "m-easy"), "medium": ("claude", "m-medium"), "hard": ("codex", "m-hard")}
+        for name, tier in self.HELPERS.items():
+            route = runner.helper_route(name)
+            self.assertEqual((route.cli, route.model), want[tier], name)
+
+    def test_prep_gives_each_step_the_route_of_its_own_line(self):
+        from unittest import mock
+        from ergon import config as _config, prep as P
+        self.configure('[helpers]\ngrade = "hard"\nrestate = "medium"\n[tiers.easy]\nmodel = "m-easy"\n'
+                       '[tiers.medium]\nmodel = "m-medium"\n[tiers.hard]\nmodel = "m-hard"\n')
+        seen = self.routes("[]")
+        with mock.patch.object(_config, "PREP", ["grade", "restate"]), mock.patch.object(_config, "BUDGET_CAP", None):
+            _, out = self.quiet(P.run)
+        self.assertEqual(seen, [("claude", "m-hard"), ("claude", "m-medium")])
+        self.assertIn("ergon grade: asking m-hard about", out)
+        self.assertIn("ergon restate: asking m-medium about", out)
+
+    def test_without_model_the_call_gets_no_explicit_model(self):
+        import argparse
+        from unittest import mock
+        from ergon import cli, config as _config, prep as P, seed as S
+        seen, patched = self.models()
+        old = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, old)
+        with patched:
+            for argv, want in ((["restate"], None), (["restate", "--all", "--model", "custom"], "custom")):
+                with mock.patch.object(sys, "argv", ["ergon", *argv]):
+                    self.quiet(cli.main)
+                self.assertEqual(seen.pop(), ("restate", want))
+            self.edit("T-001")
+            with mock.patch.object(_config, "PREP", ["grade", "restate"]), mock.patch.object(_config, "BUDGET_CAP", None):
+                self.quiet(P.run)
+            self.assertEqual(seen, [("grade", None), ("restate", None)])
+            seen.clear()
+            with mock.patch.object(_config, "CONCEPTS", None), self.assertRaises(SystemExit):
+                self.quiet(S.seed, argparse.Namespace(model=None, budget=None, dry_run=False))
+            self.assertEqual(seen, [("seed", None)])
+
+
+class TestPrepChooser(PrepProject):
+    """T-873: with two providers listed, each prep step asks the chooser once, and a limit on one
+    provider moves the later steps to the other."""
+
+    def prepped(self):
+        from ergon import history as H
+        return [r for r in H.read() if r.get("event") == "prepped"]
+
+    def test_each_step_asks_once_and_the_row_names_each_steps_route(self):
+        from unittest import mock
+        from ergon import config as _config, prep as P
+        from test_grade import two_providers
+        _, choices, calls = two_providers(self, {"claude": (10, 10), "codex": (5, 5)}, helper_text="[]")
+        with mock.patch.object(_config, "PREP", ["grade", "restate"]):
+            got, _ = self.quiet(P.run)
+        self.assertEqual(list(got["steps"]), ["grade", "restate"])
+        self.assertEqual(set(calls), {("codex", "terra"), ("codex", "luna")})
+        # one lookup per step, of the step's tier and kind, however many calls the step makes
+        self.assertEqual([c.args for c in choices.call_args_list], [("medium", "text"), ("easy", "text")])
+        [row] = self.prepped()
+        self.assertEqual((row["models"], row["providers"]),  # T-915: the exact models
+                         ({"grade": "gpt-6.1-terra", "restate": "gpt-6-luna"}, {"grade": "codex", "restate": "codex"}))
+
+    def test_after_a_limit_the_later_steps_run_on_the_other_provider(self):
+        from unittest import mock
+        from ergon import config as _config, prep as P, runner
+        from test_grade import two_providers
+        state, choices, calls = two_providers(self, {"claude": (10, 10), "codex": (50, 50)}, helper_text="[]")
+        state["results"].append(runner.Result(failure="claude failed (You've hit your session limit)",
+                                              limited={"text": "You've hit your session limit", "resets_at": 1797534600}))
+        with mock.patch.object(_config, "PREP", ["grade", "restate"]):
+            got, _ = self.quiet(P.run)
+        self.assertEqual(list(got["steps"]), ["grade", "restate"])
+        self.assertIn("[Claude limited", got["steps"]["grade"]["warning"])
+        self.assertEqual(calls[0], ("claude", "sonnet"))
+        self.assertEqual(set(calls[1:]), {("codex", "luna")})
+        self.assertEqual(choices.call_count, 2)
+        self.assertEqual(choices.call_args.kwargs["held"], {"claude": "waiting for the provider"})
+        [row] = self.prepped()
+        self.assertEqual((row["models"], row["providers"]),
+                         ({"grade": "claude-sonnet-5-5", "restate": "gpt-6-luna"}, {"grade": "claude", "restate": "codex"}))
+
+    def test_a_step_with_no_provider_left_is_skipped_and_names_why(self):
+        from unittest import mock
+        from ergon import config as _config, prep as P
+        from test_grade import two_providers
+        state, _, calls = two_providers(self, helper_text="[]")
+        state["installed"] = set()
+        with mock.patch.object(_config, "PREP", ["grade", "restate"]):
+            got, _ = self.quiet(P.run)
+        self.assertEqual((got["steps"], calls, self.prepped()), ({}, [], []))
+        self.assertIn("no listed provider can take this text call: claude: claude is not on PATH", got["skipped"]["grade"])
+
+    def test_stats_and_the_spend_read_older_and_newer_rows(self):
+        from ergon import history as H, tasks as T
+        H.record("prepped", None, models={"grade": "sonnet"}, cost=0.5, steps={"grade": 0.5})  # before T-873
+        H.record("learned", None, by="dispatch", model="sonnet", cost=0.25, ok=True, asked=[])  # before T-873
+        H.record("prepped", None, models={"grade": "terra"}, providers={"grade": "codex"}, cost=0.5, steps={"grade": 0.5})
+        H.record("learned", None, by="dispatch", provider="codex", model="terra", cost=0.25, ok=True, asked=[])
+        for event in ("graded", "filled", "tagged"):  # before T-915: a family name and no provider
+            H.record(event, None, tasks=[], model="sonnet", cost=0.25, dropped=0)
+        self.assertEqual(sum(cost for _, cost in H.spend(H.read())), 1.5)
+        self.assertIn("dispatch", T.dispatch_view()["line"])
+        self.assertEqual(self.ergon("stats").returncode, 0)
+        self.assertEqual(self.ergon("report").returncode, 0)
+
+
+class TestStandaloneChooser(PrepProject):
+    """T-884: with two providers listed, each standalone prep command asks the chooser once. Its
+    "asking" message and its record name the route its calls used."""
+
+    def run_command(self, who, command, **args):
+        """Run `command` where the chooser picks codex, not the tier's own claude route.
+        Returns (output, model) after checking the one lookup and the one route."""
+        from unittest import mock
+        from ergon import runner
+        from test_grade import two_providers
+        _, choices, _ = two_providers(self, {"claude": (10, 80), "codex": (50, 50)})
+        routes = []
+
+        def helper(prompt, route, budget, timeout, **kw):
+            routes.append((route.cli, route.model))
+            return runner.Result(text=self.fake(prompt, None, budget, who)["result"], cost=0.01)
+
+        args = argparse.Namespace(model=None, budget=None, dry_run=False, **args)
+        with mock.patch.object(runner, "helper", side_effect=helper):
+            _, out = self.quiet(command, args)
+        self.assertEqual(choices.call_count, 1, routes)
+        [(cli, model)] = set(routes)
+        self.assertEqual(cli, "codex")
+        self.calls_made = len(routes)
+        return out, model
+
+    def records(self, folder):
+        from ergon import config as _config
+        return [json.loads(p.read_text()) for p in sorted((_config.RUNS / folder).glob("*.json"))]
+
+    def test_fill_runs_every_batch_on_one_route(self):
+        from unittest import mock
+        from ergon import fill as F
+        with mock.patch.object(F, "BATCH", 2):
+            out, model = self.run_command("fill", F.fill, ids=[], epic=None)
+        self.assertEqual(self.calls_made, 2)
+        self.assertEqual(out.count(f"ergon fill: asking {model} about"), 2)
+        self.assertEqual(self.records("fill")[0]["model"], model)
+        self.assertEqual(self.row("filled"), ("codex", "gpt-6.1-terra"))
+
+    def row(self, event):
+        """The provider and model of the run's one `event` row (T-915)."""
+        from ergon import history as H
+        [row] = [r for r in H.read() if r.get("event") == event]
+        return row["provider"], row["model"]
+
+    def test_the_graded_row_names_the_exact_codex_model(self):
+        from ergon import grade as G
+        self.run_command("grade", G.grade, per=4, epic=None, all=False)
+        self.assertEqual(self.row("graded"), ("codex", "gpt-6.1-terra"))
+
+    def test_a_reader_row_and_a_text_row_name_the_model_their_call_launches(self):
+        from ergon import grade as G, runner
+        from test_ergon import fake_lookups
+        fake_lookups(self, claude={}, codex={"terra": ("gpt-9-terra", None)})
+        route = runner.Route("codex", "terra")
+        self.assertEqual(G.row_fields("fill", route)["model"], "gpt-9-terra")  # the CLI's lookup
+        self.assertEqual(G.row_fields("grade", route)["model"], "gpt-6.1-terra")  # the proven catalog
+        # a Claude alias that the lookup cannot find stays as written
+        self.assertEqual(G.row_fields("grade", runner.Route("claude", "sonnet")),
+                         {"provider": "claude", "model": "sonnet"})
+
+    def test_tag_runs_every_batch_on_one_route(self):
+        from unittest import mock
+        from ergon import concepts as C
+        with mock.patch.object(C, "BATCH", 2):
+            out, model = self.run_command("tag", C.tag, ids=[], all=False, budget_total=None)
+        self.assertGreater(self.calls_made, 1)
+        self.assertEqual(out.count(f"ergon tag: asking {model} about"), self.calls_made)
+        self.assertEqual(self.records("tag")[0]["model"], model)
+        self.assertEqual(self.row("tagged"), ("codex", "gpt-6.1-terra"))
+
+    def test_mock_runs_every_task_on_one_route(self):
+        from ergon import mock as M
+        out, model = self.run_command("mock", M.mock, ids=["T-001", "T-003"])
+        self.assertEqual(self.calls_made, 2)
+        self.assertEqual(out.count(f"ergon mock: asking {model} about"), 2)
+        self.assertEqual([M.latest_mock(i)[1]["model"] for i in ("T-001", "T-003")], [model, model])
+
+    def test_diagram_runs_every_item_on_one_route(self):
+        from ergon import diagram as D
+        out, model = self.run_command("diagram", D.diagram, ids=["T-001", "T-002"])
+        self.assertEqual(self.calls_made, 2)
+        self.assertEqual(out.count(f"ergon diagram: asking {model} about"), 2)
+        self.assertEqual([D.latest_diagram(i)[1]["model"] for i in ("T-001", "T-002")], [model, model])
+
+    def test_quiz_names_the_route_it_used(self):
+        from ergon import cli, serve
+        out, model = self.run_command("quiz", cli.quiz, all=False, per=cli.QUIZ_PER)
+        self.assertIn(f"ergon quiz: asking {model} about", out)
+        self.assertEqual(serve.latest_quiz()[1]["model"], model)
+
+    def test_restate_names_the_route_it_used(self):
+        from ergon import cli, serve
+        out, model = self.run_command("restate", cli.restate, all=False)
+        self.assertIn(f"ergon restate: asking {model} about", out)
+        self.assertEqual({e["model"] for e in serve.load_restatements().values()}, {model})
+
+    def test_arch_names_the_route_it_used(self):
+        from ergon import concepts as C
+        out, model = self.run_command("arch", C.arch, id="E-001")
+        self.assertIn(f"ergon arch: asking {model} about E-001", out)
+        self.assertEqual(C.latest_arch("E-001")[1]["model"], model)
 
 
 class TestDispatchPrep(PrepProject):

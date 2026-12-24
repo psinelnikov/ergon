@@ -4,15 +4,21 @@ The workflow guide on this: [`SKILL.md`](../skills/ergon/SKILL.md), [`concepts.m
 
 ## Helper CLI selection
 
-Helpers use the configured `cli` and `model` for their difficulty tier. Claude is the default CLI. A command's `--model` flag overrides the model.
+Each helper runs on a tier. The tier, with the `providers` line, then picks the provider and the model. Claude is the default CLI. A command's `--model` flag overrides the model. The `intent` helper takes no `--model`.
 
-- The easy tier runs restate, epic questions and intent checks.
-- The medium tier runs fill, grade, tag, quiz, mock, arch, diagram, learn, narrow and journal.
-- The hard tier runs breakdown, diagnose and the `finish --resolve` worker.
+These are the default tiers. A `[helpers]` line in `.ergon.toml` changes one, see [Helper tiers](configuration.md#helper-tiers).
+
+| Tier | Helpers |
+| --- | --- |
+| easy | `intent`, `restate`, `epic_questions` |
+| medium | `fill`, `grade`, `tag`, `quiz`, `mock`, `arch`, `diagram`, `learn`, `narrow`, `seed`, `journal` |
+| hard | `breakdown`, `diagnose` |
+
+`ergon prep` runs each step on the tier of its own line. The `finish --resolve` worker is not a helper. It always uses the hard tier.
 
 Codex project readers require verified read-only access. The conflict resolver uses the worker protections. Ergon refuses a launch if it cannot verify the required protections.
 
-Text-only helpers use the ChatGPT sign-in for Codex CLI on macOS arm64. They run only a [proven zero-tool model](dispatch.md#proven-zero-tool-models), and each tier's default model is proven. Ergon disables tools and runs the call in an empty, read-only folder.
+Text-only helpers use the ChatGPT sign-in for Codex CLI on macOS arm64. They run only a [proven zero-tool model](dispatch.md#proven-zero-tool-models) of the tier's family. See [model families and the lookup](configuration.md#model-families-and-the-lookup). Ergon disables tools and runs the call in an empty, read-only folder.
 
 Project readers and the conflict resolver use the Codex worker adapter, which requires Codex CLI 0.177.4 on macOS arm64.
 
@@ -44,7 +50,7 @@ Codex calls refuse spending caps before launch. Claude plan measurements apply t
   A reply that isn't JSON or doesn't pass the fixed schema writes nothing, and the command exits non-zero. Work that changes no behaviour gets `change: false` and no diagrams. The command never writes a task or epic file.
 
   Each file is `<state>/runs/diagram/<ID>-<time>.json` with `{id, hash, generated, model, cost, format, change, diagrams}`.
-- `ergon narrow "<idea>" [--model sonnet] [--budget PCT] [--max-questions N]` turns a vague idea into a proposed task or epic by asking you yes/no questions until the [concept map](../skills/ergon/concepts.md) components it is about are left. It is for a human: with stdin redirected or in an agent shell it refuses, and it also refuses without a concept map, or with one that doesn't hold, before it calls the agent. The idea is one line, and it becomes the title. Answer each question `y` / `yes`, `n` / `no`, or `?` / `don't know`. Yes keeps only the components the question is true for, no drops those, and don't know leaves the set as it was. The questions stop when `--max-questions` have been asked (default 12), when 2 answers in a row are don't know, or when no question splits what is left (one component left, for example). One agent call (no tools, `--model`, default sonnet) runs before each question, and `--budget` caps each call, not the run. A reply with no usable question exits non-zero and files nothing.
+- `ergon narrow "<idea>" [--model sonnet] [--budget PCT] [--max-questions N]` turns a vague idea into a proposed task or epic by asking you yes/no questions until the [concept map](../skills/ergon/concepts.md) components it is about are left. It is for a human: with stdin redirected or in an agent shell it refuses, and it also refuses without a concept map, or with one that doesn't hold, before it calls the agent. The idea is one line, and it becomes the title. Answer each question `y` / `yes`, `n` / `no`, or `?` / `don't know`. Yes keeps only the components the question is true for, no drops those, and don't know leaves the set as it was. The questions stop when `--max-questions` have been asked (default 12), when 2 answers in a row are don't know, or when no question splits what is left (one component left, for example). One agent call runs before each question. It has no tools and uses the `narrow` helper's tier, or `--model`, and `--budget` caps each call, not the run. A reply with no usable question exits non-zero and files nothing.
 
   Then it asks `Can one worker finish this in one session?` (`y` or `n` only). Yes files a task (tier `human`, for you to change), no files an epic, after asking for its Why and When it's done as `ergon new epic` does. Either is `proposed` and unapproved. Its `touches:` come only from the `files` the concept map lists for the kept components (an epic lists them in its Goal), so nothing you or the agent writes becomes a path. The brief (the epic's Goal) keeps every question asked, word for word, with your answer, and the Done-when line of each yes becomes what done means.
 

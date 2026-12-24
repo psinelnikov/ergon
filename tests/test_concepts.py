@@ -938,7 +938,7 @@ class TestTag(ConceptProject):
         out = self.ergon("tag", "T-001", "T-002", "T-003", env=dict(self.env, TAG_REPLY=json.dumps(reply))).stdout
         self.assertIn("tagged 3 task(s); 2 reply entries dropped", out)
         argv = json.loads((Path(self.tmp.name) / "tag-argv.json").read_text())
-        self.assertEqual(argv["argv"][:5], ["-p", "--model", "sonnet", "--tools", ""])
+        self.assertEqual(argv["argv"][:5], ["-p", "--model", "claude-sonnet-5-5", "--tools", ""])
         prompt = (Path(self.tmp.name) / "tag-prompt-0.txt").read_text()
         self.assertIn("- approval.guard (approval): terms: guard, heredoc; files: ergon/gates.py, hooks/*.json; "
                       "functions: guard_reason", prompt)
@@ -956,7 +956,7 @@ class TestTag(ConceptProject):
         self.assertIsNone(row["task"])
         self.assertEqual(row["tasks"], {"T-001": ["approval.guard"], "T-002": ["approval.guard", "ui.board"], "T-003": []})
         self.assertEqual(row["dropped"], 2)
-        self.assertEqual(row["model"], "sonnet")
+        self.assertEqual((row["provider"], row["model"]), ("claude", "claude-sonnet-5-5"))  # T-915
         self.assertTrue(list((self.runs / "tag").glob("tag-*.json")))
         # current tags aren't asked about again; a changed brief makes them stale
         out = self.ergon("tag", "--dry-run").stdout

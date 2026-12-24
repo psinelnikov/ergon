@@ -4,23 +4,66 @@ The workflow guide on this: [`dispatch.md`](../skills/ergon/dispatch.md), [`gate
 
 ## Codex workers and reviews
 
-Set the provider for each tier in `.ergon.toml`. Dispatch resolves the worker at its task tier.
+List both CLIs in a [`providers`](configuration.md#providers) line in `.ergon.toml`. Dispatch resolves the worker at its task tier.
 When review is enabled, dispatch resolves the reviewer one tier higher, up to `hard`.
+Ergon picks the provider and finds the model for each call.
 
 ```toml
+providers = ["claude", "codex"]
 review = ["easy"]
+```
 
-[tiers.easy]
-cli = "claude"
+To pin one tier to a provider and a model, add a tier table:
 
+```toml
 [tiers.medium]
 cli = "codex"
 model = "gpt-6.2-sol"
 ```
 
-A Codex worker, reviewer or text-only helper with no `model` uses its tier's default model.
+A Codex worker, reviewer or text-only helper with no `model` uses the family of its tier.
+The [model families and the lookup](configuration.md#model-families-and-the-lookup) name each family and how ergon finds its model.
 Text-only helpers run only a [proven zero-tool model](#proven-zero-tool-models) on macOS arm64.
 A reviewer needs no zero-tool proof, because it runs in the read-only reader, as breakdown and diagnosis do.
+
+### When dispatch chooses a provider
+
+With two entries in a [`providers`](configuration.md#providers) line, the chooser picks a provider for each tier that names no `cli`.
+Dispatch asks it once for each call, and passes the pick on:
+
+- **A fresh worker:** dispatch picks when the task leaves the queue. The pick counts as a running call from then on, so two jobs that start together spread across the providers.
+- **An escalated worker:** dispatch picks again for the higher tier.
+- **A review:** dispatch picks for the reviewer's own tier when the review starts, so the reviewer can run on another provider than the worker. Both providers review read-only in the worktree, so a binary or big change does not limit the pick.
+- **Breakdown, diagnosis, learn, prep and the conflict resolver:** each picks when it launches.
+
+Dispatch keeps a provider when a call carries on earlier work, because a session cannot resume on another provider or model:
+
+- **A round that carries on:** a fix round, an answer, and a restart after a usage limit or an outage. It keeps the provider and the exact model of the task's last worker at that tier. Dispatch reads both from the history, so they survive a dispatch restart. A restart moves to another provider while dispatch holds this one, as the move section below tells.
+- **A parked review** keeps the provider and model it was saved with.
+
+A kept round keeps its model when the CLI lists a newer one in the family, with or without a `providers` line. A changed `cli` or `model` setting still wins, and so does a changed `effort`. When the CLI no longer lists the model, the round starts a fresh worker on the newest one.
+
+A held provider stops only the work that no other provider can take. A usage limit, an outage or a missing usage window holds one provider, and the queue skips a task only when every candidate is held. When the chooser skips a listed provider, dispatch prints one line for it in each run, such as `codex skipped: not signed in`.
+
+#### Moving a stopped task to another provider
+
+A usage limit, an outage, a spent `budget_cap` or a stop in mid-call parks its task as before. While dispatch holds the provider that the parked step would carry on with, the next scan chooses again among the other candidates. When one is free, the step restarts there without a wait. This covers a worker, a fix round, a conflict round and a review.
+
+- **A worker or a round** starts a fresh worker on the chosen provider, as a session cannot move between providers. The branch, the worktree, the commits and the round stay. The worker gets the saved task context and what the round was fixing.
+- **A review** chooses its reviewer again and does not keep its saved provider. The stopped provider is not a candidate. The worker does not run again.
+
+The `dispatched` row and the `fresh_session` row get `moved_from` and `moved_to`. The `fresh_session` reason names both providers and why the first one is held, such as `the worker provider changed from claude to codex (held by the Claude usage limit)`. Dispatch prints `move` for the restart. A `moved …` Notes line in the task shows the move in `ergon show`.
+
+These rules keep a move safe:
+
+- A held provider is not a candidate until its limit resets or its API answers. So a task cannot loop between two held providers.
+- With no free candidate, the task parks as before. It resumes on the first provider that becomes free.
+- A move uses up no fix round, no failed attempt and no `--max` launch.
+- A tier with `cli` set never moves. Without a `providers` line, nothing moves.
+
+`ergon dispatch --dry-run` names the provider and model it would pick for each task. It also shows the room of each provider. It reads the last recorded reading of each provider, shows its age and makes no model call.
+Before the first reading of a provider, and after a recorded window resets, the room line says `no usage reading yet`. A launch reads it. When that leaves the pick open, the task line says `chosen at launch` and names the model of each provider that could run the call.
+The `dispatched`, `worker_end` and `review` rows name the CLI and the exact model that ran.
 
 Sign in once with `codex login` in the Codex home your account uses.
 Before each launch, dispatch links only `auth.json` into the isolated home.
@@ -42,17 +85,7 @@ Each call gets a catalog that holds only the entry for its model.
 Ergon checks the exact bytes of that catalog before the launch.
 It refuses any other model before a CLI process starts, and the message lists the proven models.
 
-| Model | Oldest Codex CLI | Evidence |
-| --- | --- | --- |
-| `gpt-6.2-sol` | 0.178.0 | [T-750](../tests/fixtures/codex/zero-tool-live.md) |
-| `gpt-6-luna` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-6.1-terra` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-6.3-astra` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-6.2-astra` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-6.1-sol` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-6-astra` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-6-sol` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
-| `gpt-5.6-luna` | 0.179.0 | [T-856](../tests/fixtures/codex/zero-tool-models.md) |
+The verdict table in [`zero-tool-models.md`](../tests/fixtures/codex/zero-tool-models.md) lists each proven model, its oldest Codex CLI and its evidence.
 
 To add a model, follow these steps:
 
@@ -151,20 +184,9 @@ effort = "low"
 ```
 
 The task's `effort:` wins over the active tier's `effort`. If neither is set, dispatch leaves the level to Codex.
-An explicit level requires a model in the table below. Unfamiliar models can use the provider default.
+An explicit level needs a model whose levels the Codex lookup lists. Unfamiliar models can use the provider default.
 Codex checks the effective configuration before launch and the recorded turn after launch.
-
-| Model in Codex CLI 0.178.0 or later | Levels |
-| --- | --- |
-| `gpt-6.2-sol` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
-| `gpt-5.5` | `low`, `medium`, `high`, `xhigh` |
-
-These levels come from the [T-739 catalog fixture](../tests/fixtures/codex/models.json).
-The [session fixture](../tests/fixtures/codex/session.json) records `low` on fresh and resumed turns.
-Model access depends on your account.
-A new Codex release needs no update in ergon. Update the table in `ergon/runner.py` only when OpenAI changes the levels.
-`codex debug models --bundled` lists them.
-Verify the settings probe and recorded effort on fresh and resumed turns before you update the table.
+Model access depends on your account. `codex debug models --bundled` lists the models and their levels.
 
 Both CLIs reuse the effort on compatible fixes and resumes.
 Dispatch starts a fresh session and records a reason if the effort changes or the previous effort cannot be verified.

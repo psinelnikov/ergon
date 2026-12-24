@@ -165,7 +165,7 @@ def found_lines(found):
 
 
 def run_review(t, tier, base, wt, branch, pubs, args, agent, rnd=None, found=(), evidence=None,
-               waived=None, others="", decided=(), *, route=None):
+               waived=None, others="", decided=(), *, route=None, held=None):
     """Run the reviewer on a finished task branch and record its review event. Returns (failure
     reason or None, cost, reviewer tier, fixable). Only a last line of `REVIEW: pass` passes: no
     such line, a fail, `REVIEW: incomplete`, output that isn't JSON, an error, a kill, a timeout, or
@@ -182,7 +182,7 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, rnd=None, found=(),
       directory. A reviewer never gets the worker sandbox: its settings are always the read-only ones.
     - Both providers parse the reply alike, so a Codex fail is proven by its REPRO as a Claude one is."""
     start = time.monotonic()
-    route = route or _runner.resolve(reviewer_tier(tier))
+    route = route or reviewer_route(tier, held=held, budget=_budget.call_budget(args))
     suffix = "-review" + (str(rnd) if rnd and rnd > 1 else "")
     log = _worker.call_log(_config.RUNS, t["id"], suffix, route)
     failed, cost, who, fixable, spec = _run_review(t, tier, base, wt, branch, pubs, args, agent, log,
@@ -200,6 +200,20 @@ def run_review(t, tier, base, wt, branch, pubs, args, agent, rnd=None, found=(),
     if failed and fixable is True:
         _weakening.save_incident(t, "review", failed, base, branch, pubs, log=log, tier=tier)
     return failed, cost, who, fixable
+
+
+def reviewer_route(tier, *, held=None, budget=None):
+    """The reviewer's route, picked once by runner.choose() for the reviewer's own tier (T-860).
+    It can differ from the worker's provider. `held` maps a provider to why dispatch holds it,
+    or is a function that returns that map when the review starts.
+    The call kind is reader, because both providers review read-only in the worktree (T-879).
+    With the reviewer's tier pinned to one CLI, the chooser is off and the route is that CLI's."""
+    who = reviewer_tier(tier)
+    held = dict((held() if callable(held) else held) or {})
+    try:
+        return _runner.choose(who, "reader", budget=budget, held=held).route
+    except _runner.NoProvider:
+        return _runner.resolve(who)  # its launch refuses with the reason of today
 
 
 def _run_review(t, tier, base, wt, branch, pubs, args, agent, log, found=(), evidence=None,

@@ -359,6 +359,45 @@ class TestTierSettings(Project):
         with mock.patch.object(config, "TIER_SETTINGS", {}):
             self.assertEqual(runner.resolve("easy"), runner.Route("claude", "haiku"))
 
+    def test_models_tables_replace_the_family_and_mini_toml_reads_them(self):  # T-858
+        from ergon import config, runner
+        text = '[tiers.hard]\ncli = "codex"\n[models.claude]\nhard = "fable"\n[models.codex]\nhard = "astra"\nsonnet = "gpt-6.1-terra"\n'
+        tables = ergon.mini_toml(text)
+        self.assertEqual(tables["models"], {"claude": {"hard": "fable"}, "codex": {"hard": "astra", "sonnet": "gpt-6.1-terra"}})
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            pass
+        else:
+            self.assertEqual(tables, tomllib.loads(text))
+        models = config.model_settings(tables["models"])
+        self.assertEqual(models, {"claude": {"hard": "fable"}, "codex": {"hard": "astra", "medium": "gpt-6.1-terra"}})
+        with mock.patch.object(config, "TIER_SETTINGS", config.tier_settings(tables["tiers"])), \
+                mock.patch.object(config, "MODELS", models):
+            self.assertEqual(runner.resolve("hard", fallback="opus"), runner.Route("codex", "astra"))
+            self.assertEqual(runner.resolve("medium", fallback="opus"), runner.Route("claude", "opus"))
+        (self.root / ".ergon.toml").write_text(text)
+        with mock.patch.dict(sys.modules, {"tomllib": None}):  # Python before 3.11: mini_toml reads it
+            self.assertEqual(config.read_config(self.root / ".ergon.toml")["models"], tables["models"])
+
+    def test_helpers_table_sets_tiers_and_mini_toml_reads_it(self):  # T-855
+        from ergon import config, runner
+        text = '[helpers]\narch = "hard"\nrestate = "sonnet"\n[tiers.hard]\ncli = "codex"\n'
+        tables = ergon.mini_toml(text)
+        self.assertEqual(tables["helpers"], {"arch": "hard", "restate": "sonnet"})
+        (self.root / ".ergon.toml").write_text(text)
+        with mock.patch.dict(sys.modules, {"tomllib": None}):  # Python before 3.11: mini_toml reads it
+            self.assertEqual(config.read_config(self.root / ".ergon.toml")["helpers"], tables["helpers"])
+        helpers = config.helper_settings(tables["helpers"])
+        self.assertEqual((helpers["arch"], helpers["restate"], helpers["grade"]), ("hard", "medium", "medium"))
+        with mock.patch.object(config, "HELPERS", helpers), \
+                mock.patch.object(config, "TIER_SETTINGS", config.tier_settings(tables["tiers"])):
+            self.assertEqual(runner.helper_route("arch"), runner.Route("codex", "sol"))
+            self.assertEqual(runner.helper_route("arch", model="x"), runner.Route("codex", "x"))  # --model still wins
+            # an agent file's model counts only while the helper keeps its default tier
+            self.assertEqual(runner.helper_route("grade", fallback="sonnet-file"), runner.Route("claude", "sonnet-file"))
+            self.assertEqual(runner.helper_route("restate", fallback="haiku-file"), runner.Route("claude", "sonnet"))
+
     def test_invalid_config_stops_before_launch(self):
         for text, expected in (
             ('[tiers.easy]\n[tiers.haiku]\n', ("tiers.easy", "tiers.haiku")),
@@ -367,6 +406,17 @@ class TestTierSettings(Project):
             ('[tiers.medium]\ncli = "other"', ("other", "claude")),
             ('[tiers.medium]\ncommand = "exec"', ("cli", "model")),
             ('[tiers.medium]\nmodel = 1', ("model",)),
+            ('[models.gemini]\nhard = "x"', ("models.gemini", "claude", "codex")),
+            ('[models.codex]\nhuman = "astra"', ("models.codex", "human", "easy")),
+            ('[models.codex]\nhard = "-x"', ("models.codex", "hard", "model name")),
+            ('[models.claude]\nopus = "a"\nhard = "b"', ("models.claude", "hard", "each once")),
+            ('[helpers]\nbogus = "easy"', ("[helpers] bogus", "intent", "restate", "diagnose")),  # T-855
+            ('[helpers]\narch = "human"', ("[helpers] arch", "human", "easy, medium, hard")),
+            ('[helpers]\narch = "codex/gpt-6.2-sol"', ("[helpers] arch", "codex/gpt-6.2-sol", "easy, medium, hard")),
+            ('providers = []', ("providers", "claude, codex")),  # T-859
+            ('providers = ["claude", "claude"]', ("providers", "twice", "claude, codex")),
+            ('providers = ["claude", "gemini"]', ("providers", "'gemini'", "claude, codex")),
+            ('providers = ["codex"]\n[tiers.hard]\nmodel = "opus"', ("[tiers.hard]", "model without cli", "claude, codex")),
         ):
             (self.root / ".ergon.toml").write_text(text)
             r = self.ergon("dispatch", "--dry-run", check=False)
@@ -374,12 +424,31 @@ class TestTierSettings(Project):
             for word in (".ergon.toml", *expected):
                 self.assertIn(word, r.stderr)
 
+    def test_providers_line_reads_and_moves_the_default_cli(self):  # T-859
+        from ergon import config, runner
+        text = 'providers = ["codex", "claude"]\n[tiers.hard]\ncli = "claude"\nmodel = "fable"\n'
+        tables = ergon.mini_toml(text)
+        self.assertEqual(config.provider_list(tables["providers"]), ["codex", "claude"])
+        self.assertEqual(config.provider_list(None), [])
+        with mock.patch.object(config, "PROVIDERS", ["codex"]), \
+                mock.patch.object(config, "TIER_SETTINGS", config.tier_settings(tables["tiers"], ["codex"])):
+            self.assertEqual(runner.resolve("hard"), runner.Route("claude", "fable"))  # cli pins the tier
+            self.assertEqual(runner.resolve("easy"), runner.Route("codex", "luna"))
+
+    def test_init_template_lists_both_providers(self):  # T-862
+        from ergon import config
+        tables = ergon.mini_toml(ergon.CONFIG_TEMPLATE)
+        self.assertEqual(config.provider_list(tables.get("providers")), ["claude", "codex"])
+        (self.root / ".ergon.toml").write_text(ergon.CONFIG_TEMPLATE)
+        self.ergon("dispatch", "--dry-run")  # the written config loads
+
     def test_prep_distinguishes_explicit_default_from_omitted_model(self):
         env = clean_env(PATH=grade_bin(self.tmp.name), GRADE_TMP=self.tmp.name, GRADE_RANK="T-001,T-002")
         (self.root / ".ergon.toml").write_text('prep = ["grade"]\n[tiers.sonnet]\nmodel = "custom"\n')
         for title in ("A", "B"):
             self.ergon("new", "task", title, "--tier", "easy")
-        for flags, want in (([], "custom"), (["--model", "sonnet"], "sonnet")):
+        # --model sonnet launches the exact model the lookup lists for the alias (T-858)
+        for flags, want in (([], "custom"), (["--model", "sonnet"], "claude-sonnet-5-5")):
             self.ergon("prep", *flags, env=env)
             argv = json.loads((Path(self.tmp.name) / "grade-argv.json").read_text())
             self.assertEqual(argv[argv.index("--model") + 1], want)
@@ -398,11 +467,12 @@ class TestDispatchModels(DispatchProject):
         stamp(self.task_file("T-001"))
         cfg.write_text(original)
         dry = self.ergon("dispatch", "--dry-run").stdout
-        self.assertIn("worker claude project, reviewer claude sonnet", dry)
+        # T-875: the exact model, as a launch names it; a name the lookup does not list stays as written
+        self.assertIn("worker claude project, reviewer claude claude-sonnet-5-5", dry)
         cfg.write_text(original + '\n[tiers.haiku]\nmodel = "first"\n[tiers.medium]\nmodel = "second"\n')
         dry = self.ergon("dispatch", "--dry-run", "--escalate").stdout
         self.assertIn("worker claude first, reviewer claude second", dry)
-        self.assertIn("worker claude second, reviewer claude opus", dry)
+        self.assertIn("worker claude second, reviewer claude claude-opus-5-5", dry)
         seen = Path(self.tmp.name) / "seen"
         self.ergon("dispatch", env=dict(self.env, FAKE_SEEN=str(seen)))
         self.assertEqual([json.loads(line)["model"] for line in seen.read_text().splitlines()], ["first", "second"])

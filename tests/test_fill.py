@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import fake_claude, Project, approve_epic, clean_env, stamp  # noqa: E402
+from test_ergon import fake_claude, fake_lookups, Project, approve_epic, clean_env, stamp  # noqa: E402
 
 FAKE_FILL_CLAUDE = r'''#!PYTHON
 """Stands in for `claude -p` under `ergon fill`: replies with $FILL_REPLY (a JSON object for the
@@ -97,7 +97,8 @@ class TestFillUnits(unittest.TestCase):
         """T-764: effort is a gap of a proposed AI task alone, and apply() writes it only when the
         final tier's worker model supports it."""
         from ergon.fill import apply, clean, gaps
-        base = {"_body": "\n## What\nx\n\n## Done when\n- y\n", "touches": ["a"], "tier_why": "w",
+        fake_lookups(self)
+        base ={"_body": "\n## What\nx\n\n## Done when\n- y\n", "touches": ["a"], "tier_why": "w",
                 "category": "bugfix", "tier": "medium", "status": "proposed"}
         self.assertEqual(gaps(base), ["effort"])  # the tier and every other part are complete
         self.assertEqual(gaps({**base, "effort": "low"}), [])  # explicit effort is no gap
@@ -117,6 +118,19 @@ class TestFillUnits(unittest.TestCase):
         kept = apply(text.replace("tier_why: w", "tier_why: w\neffort: low"), {"effort": "high"}, "m")[0]
         self.assertIn("effort: low\n", kept)
         self.assertNotIn("effort: high", kept)
+
+    def test_fill_offers_the_effort_levels_the_cli_reports(self):  # T-858
+        from unittest import mock
+        from ergon import config
+        from ergon.fill import apply, effort_levels
+        fake_lookups(self, claude={"opus": ("claude-opus-9-1", ("low", "deep")), "sonnet": ("claude-sonnet-9", None),
+                                   "haiku": ("claude-haiku-9", ("low",))})
+        text = ("---\nid: T-9\ntitle: t\ntier: hard\ncategory: bugfix\nstatus: proposed\ntouches: [a]\n"
+                "tier_why: w\n---\n\n## What\nx\n\n## Done when\n- y\n")
+        with mock.patch.object(config, "TIER_SETTINGS", {}), mock.patch.object(config, "PROTECT", [], create=True):
+            self.assertEqual([effort_levels(tier) for tier in ("easy", "medium", "hard")], [("low",), None, ("low", "deep")])
+            self.assertIn("effort: deep\n", apply(text, {"effort": "deep"}, "m")[0])
+            self.assertNotIn("effort:", apply(text, {"effort": "high"}, "m")[0])  # the CLI lists no high for opus
 
     def test_clean_category(self):
         from ergon.fill import clean
@@ -273,6 +287,7 @@ class TestFill(Project):
         self.assertEqual(row["tasks"], {"T-001": ["Done when", "touches", "tier", "effort", "category"],
                                     "T-002": ["Done when", "tier", "effort", "category"]})
         self.assertEqual(row["dropped"], 2)  # T-404 and (T-649) the approved T-003 weren't asked
+        self.assertEqual((row["provider"], row["model"]), ("claude", "claude-sonnet-5-5"))  # T-915
         rec = json.loads(next((self.runs / "fill").glob("fill-*.json")).read_text())
         self.assertEqual(rec["batches"][0]["written"], row["tasks"])
 

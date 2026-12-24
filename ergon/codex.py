@@ -35,6 +35,30 @@ def meets_minimum(output, minimum):
     return installed is not None and installed >= _version_key(minimum)
 
 
+# A Codex model name is gpt-<version>-<family>, such as gpt-6.2-sol. A bare word names a family.
+MODEL_NAME = re.compile(r"gpt-([0-9]{1,9}(?:\.[0-9]{1,9})*)-([a-z]+)")
+
+
+def family_version(slug, family):
+    """The version of `slug` as numbers when it belongs to `family`, else None."""
+    found = MODEL_NAME.fullmatch(slug)
+    return tuple(map(int, found[1].split("."))) if found and found[2] == family else None
+
+
+def newest(slugs, family):
+    """The highest version of `family` among `slugs`, or None."""
+    found = [(version, slug) for slug in slugs if (version := family_version(slug, family))]
+    return max(found)[1] if found else None
+
+
+def proven(name):
+    """The model a text-only call uses: an exact name as written, else the newest proven model of
+    the family. A family with no proven model stays as written, and text() refuses it."""
+    if not name or "-" in name:
+        return name
+    return newest(CATALOGS, name) or name
+
+
 class TextError(Exception):
     """A text-only call could not return a verified reply."""
 
@@ -70,24 +94,71 @@ def _reply(result):
     return final
 
 
+def _env():
+    return {key: os.environ[key] for key in ("PATH", "HOME", "CODEX_HOME", "TMPDIR", "LANG") if key in os.environ}
+
+
+def _version(binary, cwd, env):
+    out = subprocess.run([binary, "--version"], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=5)
+    return "" if out.returncode else out.stdout
+
+
+def _login_problem(binary, cwd, env):
+    if any(env.get(k) for k in ("OPENAI_API_KEY", "CODEX_API_KEY")):
+        return "an API key in the environment replaces the ChatGPT sign-in"
+    if not meets_minimum(_version(binary, cwd, env), VERSION):
+        return f"the Codex CLI is older than {VERSION}"
+    login = subprocess.run([binary, "login", "status"], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=5)
+    if login.returncode or (login.stdout + login.stderr).strip() != "Logged in using ChatGPT":
+        return "codex is not signed in with ChatGPT"
+    return None
+
+
+def login_problem(binary=None, env=None):
+    """Why the Codex CLI on this machine cannot run a signed-in call, or None when it can (T-859)."""
+    binary = binary or shutil.which("codex")
+    if not binary:
+        return "codex is not on PATH"
+    try:
+        with tempfile.TemporaryDirectory() as cwd:
+            return _login_problem(binary, cwd, _env() if env is None else env)
+    except (OSError, subprocess.SubprocessError):
+        return "could not run the Codex CLI"
+
+
+def text_problem(model, binary=None):
+    """Why a text-only call cannot run `model` here, or None: the checks of text() before its launch.
+    `model` is a family or an exact name, as proven() takes it (T-859)."""
+    model = proven(model)
+    if model not in CATALOGS:
+        return f"the Codex model {model} has no zero-tool proof"
+    if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+        return "the zero-tool Codex CLI is verified only on macOS arm64"
+    binary = binary or shutil.which("codex")
+    minimum = CATALOGS[model][0]
+    try:
+        with tempfile.TemporaryDirectory() as cwd:
+            if binary and meets_minimum(_version(binary, cwd, _env()), minimum):
+                return None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return f"the zero-tool settings for {model} require {minimum} or later"
+
+
 def rate_limits(binary=None, env=None):
     """Read the signed-in account's current windows without a model turn."""
     from . import codex_worker
 
     binary = binary or shutil.which("codex")
     if env is None:
-        env = {key: os.environ[key] for key in ("PATH", "HOME", "CODEX_HOME", "TMPDIR", "LANG")
-               if key in os.environ}
-    if not binary or any(env.get(k) for k in ("OPENAI_API_KEY", "CODEX_API_KEY")):
+        env = _env()
+    if not binary:
         return None
     try:
         with tempfile.TemporaryDirectory() as cwd:
-            opts = dict(cwd=cwd, env=env, capture_output=True, text=True, timeout=5)
-            version = subprocess.run([binary, "--version"], **opts)
-            if version.returncode or not meets_minimum(version.stdout, VERSION):
-                return None
-            login = subprocess.run([binary, "login", "status"], **opts)
-            if login.returncode or (login.stdout + login.stderr).strip() != "Logged in using ChatGPT":
+            if _login_problem(binary, cwd, env):
                 return None
             reply, = codex_worker._request(binary, cwd, env, (
                 {"id": 2, "method": "account/rateLimits/read"},

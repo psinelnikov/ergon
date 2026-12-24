@@ -240,6 +240,146 @@ def consumption(before, after, read_at=None):
     return measure(before, after, read_at)[0]
 
 
+# ---------- the chooser's view of a provider (T-859) ----------
+# Invariants:
+# - a call runs from its start row until its end row, while its process lives and before its deadline.
+#   A call with no live process holds its points until cap_state() frees them: its provider is full.
+# - a running call is left out of the one-point check. Under a percentage cap, it makes its
+#   provider busy, not full, and reserve() waits for it.
+# - a mean takes only measured windows of finished calls, so an unmeasured 100 never counts as usage.
+READING_SECONDS = 600  # a recorded reading younger than this, with no window reset since, is reused
+MEAN_CALLS = 10
+WORKER_KINDS = ("worker", "fix", "resolve")  # one group; every other kind is the helper group
+
+
+def group(kind):
+    return "worker" if kind in WORKER_KINDS else "helper"
+
+
+def _number(value):
+    return type(value) in (int, float)
+
+
+def _windows_ok(windows, now):
+    return isinstance(windows, dict) and set(windows) == set(SPANS) and all(
+        isinstance(w, dict) and _number(w.get("used")) and _number(w.get("reset")) and w["reset"] > now
+        for w in windows.values())
+
+
+def recorded_reading(provider, rows, now):
+    """(time, windows) of the newest recorded reading of `provider` with no window reset since,
+    or (None, None). It reads nothing new, so `dispatch --dry-run` makes no call (T-860)."""
+    newest, windows = None, None
+    for r in rows:
+        if r.get("provider") != provider:
+            continue
+        if r.get("event") == "window_call":
+            pairs = ((r.get("started"), r.get("before")), (r.get("ended"), r.get("after")))
+        elif r.get("event") == "window_read":
+            pairs = ((r.get("read_at"), r.get("windows")),)
+        else:
+            continue
+        for at, seen in pairs:
+            if _number(at) and (newest is None or at > newest) and _windows_ok(seen, now):
+                newest, windows = at, seen
+    return newest, windows
+
+
+def reading(provider, rows, now, timeout=None):
+    """The newest recorded windows of `provider`, when younger than READING_SECONDS and no window
+    has reset since. Else a new reading, recorded as a window_read row. None when it reports none."""
+    newest, windows = recorded_reading(provider, rows, now)
+    if newest is not None and now - newest < READING_SECONDS:
+        return windows
+    windows = _runner.usage_windows(provider, timeout=timeout)
+    if windows:
+        _history.record("window_read", None, provider=provider, read_at=time.time(), windows=windows)
+    return windows
+
+
+def _alive(pid):
+    """Whether process `pid` runs. A row without a pid counts as running."""
+    if not isinstance(pid, int) or isinstance(pid, bool):
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def view(provider, rows, now):
+    """(rows for cap_state, kinds of the running calls, means) of `provider`.
+    means is {group: {window: mean points of its last MEAN_CALLS measured finished calls}}."""
+    calls = {}
+    for r in rows:
+        if r.get("event") == "window_call" and r.get("provider") == provider and "call" in r:
+            calls[r["call"]] = r
+    kept, running, finished = [], [], []
+    for r in calls.values():
+        if "ended" in r:
+            kept.append(r)
+            if _number(r["ended"]) and isinstance(r.get("unmeasured"), list):
+                finished.append(r)
+        elif not _number(r.get("deadline")):
+            continue
+        elif _alive(r.get("pid")) and r["deadline"] > now:
+            running.append(r.get("kind"))
+        else:
+            kept.append(r)
+    finished.sort(key=lambda r: r["ended"], reverse=True)
+    means = {}
+    for name in ("worker", "helper"):
+        mine = [r for r in finished if group(r.get("kind")) == name]
+        means[name] = {}
+        for window in SPANS:
+            points = [p for r in mine if window not in r["unmeasured"]
+                      and _number(p := (r.get("points") or {}).get(window))][:MEAN_CALLS]
+            means[name][window] = sum(points) / len(points) if points else 0.0
+    return kept, running, means
+
+
+def room(provider, budget=None, rows=None, now=None, timeout=None, *, pending=(), recorded=False):
+    """{"room", "busy", "running"} of `provider` for runner.choose(), or {"problem": why} when it
+    cannot take a call. The room is the fewest points left across its windows, under the cap, less
+    the mean points of each running call's group. `pending` lists the kinds of calls that a
+    scheduler picked for `provider` and has not reserved yet: they count as running (T-860).
+    With `recorded`, the room uses the last recorded reading of any age and adds its "read_at".
+    With `recorded` and no such reading, "room" and "read_at" are None: unknown, not a problem."""
+    now = time.time() if now is None else now
+    rows = _history.read() if rows is None else rows
+    kept, running, means = view(provider, rows, now)
+    running += list(pending)
+    st = cap_state(provider, with_dispatch(budget), kept, now)
+    if not st["ok"]:
+        return {"problem": cap_line(st)}
+    read_at, windows = recorded_reading(provider, rows, now) if recorded else (None, reading(provider, rows, now, timeout))
+    busy = not st["off"] and bool(running)
+    if not windows:
+        if recorded:
+            return {"room": None, "busy": busy, "running": len(running), "read_at": None}
+        return {"problem": f"{provider} reports no verified usage window"}
+    left = {}
+    for name, w in windows.items():
+        if w["used"] > 99:
+            return {"problem": f"{provider} has less than one point left in its {name} window"}
+        left[name] = min(100 - w["used"], st["windows"][name]["left"])
+        left[name] -= sum(means[group(kind)][name] for kind in running)
+    state = {"room": min(left.values()), "busy": busy, "running": len(running)}
+    return dict(state, read_at=read_at) if recorded else state
+
+
+def with_dispatch(budget):
+    """`budget` lowered by the dispatch's --budget or --budget-total, as reserve() applies it."""
+    dispatch = dispatch_args.get()
+    override = call_budget(dispatch) if dispatch is not None else None
+    if override is None:
+        return budget
+    return min(budget, override) if budget is not None else override
+
+
 def record(call, item=None, **fields):
     _history.record("window_call", item, call=call, **fields)
     # A failed history write must not create an unaccounted launch.
@@ -249,11 +389,9 @@ def record(call, item=None, **fields):
 
 
 def launched_model(provider, model):
-    """The model a call's rows name. A Claude alias reads as the model ID ergon launches for it,
-    so one model has one name. A launch that names no model and no CLI report reads as unknown."""
-    if not model:
-        return "unknown"
-    return _runner.CLAUDE_ALIASES.get(model, model) if provider == "claude" else model
+    """The model a call's rows name. Callers pass the exact model that runner.pin() found, or the
+    one the CLI reports (T-858). A launch that names no model and no CLI report reads as unknown."""
+    return model or "unknown"
 
 
 @contextmanager
@@ -276,11 +414,7 @@ def reserve(provider, budget, timeout, *, kind=None, model=None, **snapshot_opti
         raise Refused("no configured history store for the provider window cap")
     tagged = call_for.get() or {}
     item = tagged.get("item")
-    dispatch = dispatch_args.get()
-    if dispatch is not None:
-        override = call_budget(dispatch)
-        if override is not None:
-            budget = min(budget, override) if budget is not None else override
+    budget = with_dispatch(budget)
     _config.RUNS.mkdir(parents=True, exist_ok=True)
     with open(_config.RUNS / f"budget-{provider}.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

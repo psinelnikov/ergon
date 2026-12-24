@@ -8,9 +8,11 @@ import secrets
 import shutil
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from . import budget as _budget
+from . import codex as _codex
 from . import config as _config
 from . import runner as _runner
 from . import found as _found
@@ -61,6 +63,8 @@ def worker_agents():
         path = _config.agent_file(f"task-{tier}", f"task-{legacy}")
         m = _tasks.parse(path)
         route = _runner.resolve(tier, fallback=m.get("model"))
+        if route.cli != "claude":  # these definitions run on Claude only, even when the chooser picks Codex (T-860)
+            route = _runner.provider_route("claude", tier, fallback=m.get("model"))
         out[f"task-{tier}"] = {"description": m["description"], "model": route.model, "prompt": m["_body"].strip()}
     return out
 
@@ -68,6 +72,76 @@ def worker_agents():
 def worker_route(tier, agents, task=None):
     route = _runner.resolve(tier, fallback=agents[f"task-{tier}"]["model"])
     return _runner.worker_effort(route, task, tier) if task is not None else route
+
+
+def worker_level(task, tier):
+    """The effort a worker of `tier` asks for: the task's own, else the tier's, else None."""
+    return (task or {}).get("effort") or _config.TIER_SETTINGS.get(_config.difficulty(tier), {}).get("effort")
+
+
+def chosen_route(tier, agents, task, args, *, held=None, pending=None):
+    """runner.choose()'s Choice for a fresh worker of `tier`, with its route's effort and exact
+    model (T-860). Pick once and pass the route on: a second pick could differ. Raises NoProvider."""
+    choice = _runner.choose(tier, "worker", effort=worker_level(task, tier), permission=args.permission_mode,
+                            budget=_budget.call_budget(args), held=held, pending=pending,
+                            fallback=agents[f"task-{tier}"]["model"])
+    route = _runner.worker_effort(choice.route, task, tier) if task is not None else _runner.pinned(choice.route)
+    return replace(choice, route=route)
+
+
+def _in_family(cli, model, family):
+    if cli == "codex":
+        return _codex.family_version(model, family) is not None
+    return family in model.split("-")
+
+
+def _listed(cli, model):
+    """Whether the CLI's model lookup lists the exact `model` today."""
+    try:
+        _runner.model_info(cli, model)
+    except _runner.LookupFailed:
+        return False
+    return model in _runner.LOOKUPS.get(cli, (None, {}))[1]
+
+
+def last_worker(t, tier, rows=None):
+    """The newest worker row of task `t` at `tier` that names its CLI, or None."""
+    tier = _config.difficulty(tier)
+    rows = _history.read() if rows is None else rows
+    return next((r for r in reversed(rows) if r.get("task") == t["id"] and r.get("cli")
+                 and r.get("event") in ("worker_end", "dispatched", "dispatch_claimed")
+                 and _config.difficulty(r.get("tier") or t["tier"]) == tier), None)
+
+
+def kept_route(t, tier, agents, rows=None):
+    """The route of a round that carries on the task's work at `tier` (T-860): a fix round, an
+    answer or a restart after a usage limit or an outage. A session cannot resume on another
+    provider or model, so the round keeps the CLI and exact model of the task's last worker at
+    `tier`, read from history: they survive a dispatch restart. Returns None when no worker ran.
+
+    Invariants:
+    - with the chooser off for `tier` (one provider, or a `cli` in the tier table), a changed CLI
+      setting wins: the round runs on today's route, and resume_choice() starts it fresh.
+    - a model setting that names an exact model wins. A family keeps the last model while it is in
+      that family and the CLI still lists it, so a new release does not end a session mid-task.
+    - effort is today's setting, as before: a changed one starts the round fresh."""
+    last = last_worker(t, tier, rows)
+    if last is None:
+        return None
+    tier = _config.difficulty(tier)
+    fallback = agents[f"task-{tier}"]["model"]
+    today = _runner.resolve(tier, fallback=fallback)
+    pinned_cli = _config.TIER_SETTINGS.get(tier, {}).get("cli")
+    cli = last["cli"]
+    if len(_config.PROVIDERS) < 2 or pinned_cli or cli not in _config.PROVIDERS:
+        cli = today.cli
+    elif cli != today.cli:
+        today = _runner.provider_route(cli, tier, fallback=fallback)
+    model = last.get("model")
+    if (cli == last["cli"] and model and not _runner.is_family(model) and _runner.is_family(today.model)
+            and _in_family(cli, model, today.model) and _listed(cli, model)):
+        today = replace(today, model=model)
+    return _runner.worker_effort(today, t, tier)
 
 
 # T-464: what a worker's sandboxed Bash may reach beyond its cwd (the task's worktree, which
@@ -556,7 +630,15 @@ def _run_worker(t, wt, args, agents, settings, prompt, resume=None, rnd=None, lo
     suffix = f"-fix{rnd}" if rnd and rnd > 1 else ("-" + t["tier"] if t.get("escalated") else "")
     logs = logs or _config.RUNS  # an epic's resolver logs apart (resolve_dir()), as breakdowns do
     logs.mkdir(parents=True, exist_ok=True)
-    route = route or worker_route(t["tier"], agents)
+    if route is None:  # an epic's resolver or gate fixer: a fresh worker, picked at launch (T-860)
+        try:
+            route = chosen_route(t["tier"], agents, None, args).route
+        except _runner.NoProvider:
+            route = worker_route(t["tier"], agents)  # its launch refuses with the reason of today
+    name = f"task-{t['tier']}"
+    if route.cli == "claude" and route.model and agents.get(name, {}).get("model") != route.model:
+        # The route names the model: a fix round keeps its worker's exact model (T-860).
+        agents = {**agents, name: {**agents[name], "model": route.model}}
     log = call_log(logs, t["id"], suffix, route)
     with _budget.tag(kind or ("fix" if rnd and rnd > 1 else "worker"), t):
         result = _runner.agent("worker", prompt, wt, args.timeout * 60, log, agents=agents, name=f"task-{t['tier']}",

@@ -22,7 +22,7 @@ class TestGradeUnits(unittest.TestCase):
         # T-856 proved gpt-6-luna for zero-tool calls, so intent keeps the configured easy model.
         for cli, configured, expected in (("codex", "gpt-6-luna", "gpt-6-luna"),
                                            ("codex", "gpt-6.3-astra", "gpt-6.3-astra"),
-                                           ("codex", None, "gpt-6-luna"),
+                                           ("codex", None, "luna"),  # helper() picks the newest proven luna (T-858)
                                            ("claude", "haiku-custom", "haiku-custom")):
             with self.subTest(cli=cli, configured=configured), \
                     patch.object(config, "TIER_SETTINGS", {"easy": {"cli": cli, "model": configured}}), \
@@ -31,6 +31,17 @@ class TestGradeUnits(unittest.TestCase):
                 self.assertEqual(grade.call("classify", "sonnet", 1, "intent")["result"], "ok")
                 route = helper.call_args.args[1]
                 self.assertEqual((route.cli, route.model), (cli, expected))
+
+    def test_intent_follows_its_own_helpers_line_on_both_providers(self):  # T-855
+        from types import SimpleNamespace
+        from ergon import config, grade, runner
+        for cli in ("claude", "codex"):
+            with self.subTest(cli=cli), patch.object(config, "HELPERS", dict(config.HELPER_TIERS, intent="hard")), \
+                    patch.object(config, "TIER_SETTINGS", {"hard": {"cli": cli, "model": f"{cli}-hard"}}), \
+                    patch.object(runner, "helper", return_value=SimpleNamespace(failure=None, text="ok", cost=0)) as helper:
+                grade.call("classify", "haiku", 1, "intent")  # intent takes no model: "haiku" is ignored
+                route = helper.call_args.args[1]
+                self.assertEqual((route.cli, route.model), (cli, f"{cli}-hard"))
 
     def test_grade_uses_the_configured_cli_for_budget_refusal(self):
         from ergon import codex, config, grade, runner
@@ -166,7 +177,7 @@ class TestGrade(Project):
                    GRADE_EXTRA=json.dumps({"why": {"T-003": "users\nstay blocked " + "x" * 200}}))
         out = self.ergon("grade", "--per", "4", env=env).stdout
         argv = json.loads((Path(self.tmp.name) / "grade-argv.json").read_text())
-        self.assertEqual(argv[:5], ["-p", "--model", "sonnet", "--tools", ""])
+        self.assertEqual(argv[:5], ["-p", "--model", "claude-sonnet-5-5", "--tools", ""])
         prompt = (Path(self.tmp.name) / "grade-prompt.txt").read_text()
         fence = re.search(r"<<<brief T-002 (\w+)>>>", prompt)[1]
         inside = prompt.split(f"<<<brief T-002 {fence}>>>")[1].split(f"<<<end {fence}>>>")[0]
@@ -188,8 +199,8 @@ class TestGrade(Project):
         self.assertEqual(data["scores"]["T-003"], 100)
         self.assertIn('"winner"', data["reply"])
         [row] = [r for r in self.events() if r["event"] == "graded"]
-        self.assertEqual((row["tasks"], row["model"], row["cost"], row["dropped"]),
-                         (["T-001", "T-002", "T-003", "T-004"], "sonnet", 0.03, 0))
+        self.assertEqual((row["tasks"], row["provider"], row["model"], row["cost"], row["dropped"]),
+                         (["T-001", "T-002", "T-003", "T-004"], "claude", "claude-sonnet-5-5", 0.03, 0))
         self.ergon("check")
         self.assertEqual(re.findall(r"(?m)^  (T-\d+)", self.ergon("next").stdout), ["T-002"])
 
@@ -363,3 +374,111 @@ class TestGradeKeepsSignedApproval(unittest.TestCase):
         changed = [l for l in show.splitlines() if re.match(r"^[+-](?![+-])", l)]
         self.assertTrue(changed)
         self.assertTrue(all(re.match(r"^\+(cod|cod_why|graded): ", l) for l in changed), changed)
+
+
+def two_providers(test, readings=None, helper_text="{}"):
+    """List claude and codex, both on PATH and signed in, for one test (T-873). `readings` maps a
+    provider to its used points (5h, 7d). runner.helper is stood in for: it replies `helper_text`.
+    Returns (state, choices, calls). Set state["installed"] or state["signed_out"] to take a
+    provider away. Results put in state["results"] answer the next calls, in turn. choices counts runner.choose(). calls lists the (helper, cli, model) of each call."""
+    import tempfile
+    import time
+    from ergon import budget, codex, config, runner
+    from test_ergon import fake_lookups
+    state = {"installed": {"claude", "codex"}, "signed_out": None,
+             "readings": readings or {"claude": (10, 10), "codex": (10, 10)}, "results": []}
+    if not hasattr(test, "root"):  # a unit test: its own history. A project keeps the project's.
+        tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(tmp.cleanup)
+        test.enterContext(patch.object(config, "RUNS", Path(tmp.name), create=True))
+    fake_lookups(test)
+    for name, value in (("PROVIDERS", ["claude", "codex"]), ("BUDGET_CAP", config.CAP_OFF), ("BUDGET_ERROR", None),
+                        ("TIER_SETTINGS", {}), ("MODELS", {"claude": {}, "codex": {}}),
+                        ("HELPERS", dict(config.HELPER_TIERS))):
+        test.enterContext(patch.object(config, name, value, create=True))
+    test.enterContext(patch.object(runner.shutil, "which",
+                                   lambda name: f"/lab/{name}" if name in state["installed"] else None))
+    test.enterContext(patch.object(codex, "login_problem", lambda: state["signed_out"]))
+    test.enterContext(patch.object(codex, "_version", return_value="codex-cli 0.179.0"))
+    test.enterContext(patch.object(codex.platform, "system", return_value="Darwin"))
+    test.enterContext(patch.object(codex.platform, "machine", return_value="arm64"))
+
+    def read(provider, timeout=None, **options):
+        return {name: {"used": used, "reset": time.time() + span}
+                for (name, span), used in zip(budget.SPANS.items(), state["readings"][provider])}
+    test.enterContext(patch.object(runner, "usage_windows", side_effect=read))
+    choices = test.enterContext(patch.object(runner, "choose", wraps=runner.choose))
+    calls = []
+
+    def helper(prompt, route, budget, timeout, **kw):
+        calls.append((route.cli, route.model))
+        return state["results"].pop(0) if state["results"] else runner.Result(text=helper_text, cost=0.01)
+    test.enterContext(patch.object(runner, "helper", side_effect=helper))
+    return state, choices, calls
+
+
+class TestHelperChooser(unittest.TestCase):
+    """T-873: with two providers listed, each helper call asks the chooser once and runs on its pick."""
+
+    def test_a_standalone_call_goes_to_the_provider_with_more_room_after_one_lookup(self):
+        from ergon import grade
+        for readings, want in (({"claude": (10, 80), "codex": (50, 50)}, ("codex", "terra")),
+                               ({"claude": (10, 10), "codex": (50, 50)}, ("claude", "sonnet"))):
+            with self.subTest(readings=readings):
+                _, choices, calls = two_providers(self, readings)
+                self.assertEqual(grade.call("hi", None, None, "quiz"), {"result": "{}", "total_cost_usd": 0.01})
+                self.assertEqual((calls, choices.call_count), ([want], 1))
+                self.assertEqual(choices.call_args.args, ("medium", "text"))
+
+    def test_a_project_reader_and_a_text_only_helper_pass_their_kind(self):
+        from ergon import grade, runner
+        _, choices, _ = two_providers(self)
+        grade.call("hi", None, None, "fill", read_only_in=".")
+        grade.call("hi", None, None, "restate")
+        self.assertEqual([c.args for c in choices.call_args_list], [("medium", "reader"), ("easy", "text")])
+        self.assertEqual(runner.HELPER_READERS, ("fill", "diagram"))
+
+    def test_a_missing_or_signed_out_provider_gives_way_without_an_error(self):
+        import contextlib
+        import io
+        from ergon import grade
+        state, _, calls = two_providers(self, {"claude": (10, 10), "codex": (60, 60)})
+        for gone, want in (({"installed": {"codex"}}, "codex"), ({"signed_out": "codex is not signed in"}, "claude"),
+                           ({"installed": {"claude"}}, "claude")):
+            with self.subTest(gone=gone):
+                state.update({"installed": {"claude", "codex"}, "signed_out": None}, **gone)
+                calls.clear()
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    grade.call("hi", None, None, "quiz")
+                self.assertEqual(([cli for cli, _ in calls], err.getvalue()), ([want], ""))
+
+    def test_with_no_provider_left_the_call_names_each_reason(self):
+        from ergon import grade
+        state, _, calls = two_providers(self)
+        state["installed"] = set()
+        with self.assertRaises(SystemExit) as caught:
+            grade.call("hi", None, None, "quiz")
+        self.assertIn("ergon quiz: no listed provider can take this text call: claude: claude is not on PATH",
+                      str(caught.exception))
+        self.assertEqual(calls, [])
+
+    def test_an_explicit_model_selects_the_provider_that_lists_it(self):
+        from ergon import grade
+        _, _, calls = two_providers(self, {"claude": (10, 10), "codex": (90, 90)})
+        grade.call("hi", "gpt-6.1-terra", None, "quiz")
+        grade.call("hi", "claude-sonnet-5-5", None, "quiz")
+        self.assertEqual(calls, [("codex", "gpt-6.1-terra"), ("claude", "claude-sonnet-5-5")])
+
+    def test_inside_chosen_every_call_takes_the_one_route(self):
+        from ergon import grade, runner
+        _, choices, calls = two_providers(self)
+        route = runner.Route("codex", "terra")
+        with grade.chosen("quiz", route):
+            grade.call("a", None, None, "quiz")
+            grade.call("b", None, None, "quiz")
+            self.assertEqual(grade.model_of("quiz"), "terra")
+            grade.call("c", None, None, "restate")  # another helper still asks the chooser
+        self.assertEqual(calls[:2], [("codex", "terra")] * 2)
+        self.assertEqual(choices.call_count, 1)
+        self.assertEqual(grade.model_of("quiz"), "sonnet")

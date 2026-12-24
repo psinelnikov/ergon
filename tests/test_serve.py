@@ -1240,7 +1240,7 @@ class TestReview(ServeFixture):
         self.assertIn("2 new question(s)", out)
         self.assertIn("2 unusable dropped", out)  # the one on T-001 and the broken one
         argv = json.loads((Path(self.tmp.name) / "quiz-argv.json").read_text())
-        self.assertEqual(argv[:5], ["-p", "--model", "sonnet", "--tools", ""])  # no tools at all
+        self.assertEqual(argv[:5], ["-p", "--model", "claude-sonnet-5-5", "--tools", ""])  # no tools at all
         prompt = (Path(self.tmp.name) / "quiz-prompt.txt").read_text()
         self.assertIn("=== T-004 ===", prompt)
         self.assertIn("=== T-005 ===", prompt)
@@ -1307,7 +1307,7 @@ class TestReview(ServeFixture):
         self.assertIn("T-005: refused, recommendation wording (best, recommend); not stored", r.stderr)
         self.assertIn("no restatement stored for T-005", r.stdout)
         argv = json.loads((Path(self.tmp.name) / "restate-argv.json").read_text())
-        self.assertEqual(argv[:5], ["-p", "--model", "haiku", "--tools", ""])  # haiku, no tools at all
+        self.assertEqual(argv[:5], ["-p", "--model", "claude-haiku-5-5", "--tools", ""])  # haiku, no tools at all
         prompt = (Path(self.tmp.name) / "restate-prompt.txt").read_text()
         self.assertIn("=== T-004 ===", prompt)
         self.assertNotIn("Done thing", prompt)  # T-001 isn't proposed

@@ -15,7 +15,7 @@ It can save tokens too: an agent that starts with a full brief should need fewer
 ## The core idea
 
 - **One markdown file per task** and per epic (a goal that takes several tasks). Frontmatter is the state; the body is the brief. The files are local and gitignored by default, so a team that wants one queue and one record must [share them](docs/teams.md).
-- **Every task has a tier**, the cheapest model that can do it: `haiku`, `sonnet`, `opus` or `human`.
+- **Every task has a tier**, a difficulty: `easy`, `medium`, `hard` or `human`. Ergon finds the cheapest model that can do it, on the CLIs of the `providers` line in `.ergon.toml`.
 - **A task goes proposed → approved (`ready`) → worked (`doing`) → `done`.** In a repo with `.ergon.toml`, a request for work is filed as a task by default, and the agent waits for approval.
 - **Agents never approve.** They can propose tasks, but only a human can approve one. The one exception is a narrow rule for [follow-ups approved by inheritance](docs/approvals.md). How strictly this holds depends on [signed approvals](docs/signed-approvals.md): without them it's a speed bump, not a security boundary.
 - **Dispatch runs approved tasks** headless and in parallel: one git worktree, one `task/<ID>` branch and one headless worker per task. It never pushes code.

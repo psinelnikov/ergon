@@ -132,7 +132,7 @@ class TestDiagnose(DispatchProject):
         self.assertFalse([a for a in allowed if a in ("Edit", "Write", "Bash")], allowed)
         self.assertIn("Write", argv[argv.index("--disallowedTools") + 1].split(","))
         agent = json.loads(argv[argv.index("--agents") + 1])["task-diagnose"]
-        self.assertEqual((agent["model"], agent["tools"]), ("opus", ["Read", "Grep", "Glob", "Bash"]))
+        self.assertEqual((agent["model"], agent["tools"]), ("claude-opus-5-5", ["Read", "Grep", "Glob", "Bash"]))
         hooks = json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"]
         self.assertEqual(hooks[0]["matcher"], "*")
         self.assertIn("hook guard --worker --read-only", hooks[0]["hooks"][0]["command"])
@@ -844,6 +844,32 @@ exec "{shutil.which("git")}" "$@"
         result = parse_reply(reply, {})
         self.assertEqual(result["next"], "none")
         self.assertIn("only for human", result["warning"])
+
+
+class TestStandaloneDiagnoseChooser(DispatchProject):
+    """T-885: with two providers listed, `ergon diagnose` runs as an agent call on the chooser's
+    one pick, and its "asking" line names the model that runs."""
+
+    def check(self, readings, want):
+        import argparse
+        from ergon import diagnose
+        from test_breakdown import run_on_pick
+        TestDiagnose.block(self)
+        args = argparse.Namespace(id="T-001", budget=None, timeout=1)
+        reply = "DIAGNOSIS: the test database was down during the run\nNEXT: none"
+        out, routes = run_on_pick(self, diagnose.diagnose, args, readings, reply)
+        [(role, cli, model)] = routes
+        self.assertEqual((role, cli), ("diagnose", want))
+        self.assertIn(f"diagnose T-001: asking {model} (read-only", out)
+        self.assertIn("diagnosis: the test database was down during the run", out)
+
+    def test_diagnose_runs_on_codex_when_codex_has_more_room(self):
+        from test_breakdown import CODEX_ROOM
+        self.check(CODEX_ROOM, "codex")
+
+    def test_diagnose_runs_on_claude_when_claude_has_more_room(self):
+        from test_breakdown import CLAUDE_ROOM
+        self.check(CLAUDE_ROOM, "claude")
 
 
 class TestDependencyRelease(DispatchProject):

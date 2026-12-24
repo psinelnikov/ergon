@@ -2705,7 +2705,8 @@ def dispatch_view(now=None, rows=None):
         state = "stopped"
         line = f"dispatch  stopped: {'cap reached' if why == 'cap' else why or 'unknown'}"
     rows = _history.read() if rows is None else rows
-    providers = {_runner.resolve(tier).cli for tier in _config.WORKER_TIERS}
+    # Each listed provider gets a cap line, even when no tier's first route names it (T-896).
+    providers = set(_config.PROVIDERS) | {_runner.resolve(tier).cli for tier in _config.WORKER_TIERS}
     budget = rec.get("cap_points") if state in ("running", "paused") else None
     budget = _config.CAP_OFF if budget == "off" else budget
     states = [_budget.cap_state(provider, budget, rows=rows, now=now) for provider in sorted(providers)]
@@ -3167,7 +3168,11 @@ def _suggestions(raw, about=""):
 
 def _claude_json(prompt):
     """Return the easy-tier helper's JSON object, or None if the call fails."""
-    result = _runner.helper(prompt, _runner.resolve("easy"), None, EPIC_ASK_TIMEOUT, question=True)
+    try:
+        route = _runner.helper_choice("epic_questions")  # one pick, passed on (T-873)
+    except _runner.NoProvider:
+        return None
+    result = _runner.helper(prompt, route, None, EPIC_ASK_TIMEOUT, question=True)
     if result.failure:
         return None
     m = re.search(r"\{.*\}", result.text, re.S)

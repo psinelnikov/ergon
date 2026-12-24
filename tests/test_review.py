@@ -107,7 +107,7 @@ class TestReview(DispatchProject):
                 self.assertEqual(self.status("T-001"), want, out)
                 calls = self.calls()
                 self.assertEqual([c["agent"] for c in calls], ["EASY", "REVIEW"])
-                self.assertEqual(calls[1]["model"], "sonnet")  # one tier above the worker
+                self.assertEqual(calls[1]["model"], "claude-sonnet-5-5")  # one tier above the worker
                 prompt = calls[1]["prompt"]
                 self.assertIn("You are reviewing T-001", prompt)
                 self.assertIn("title: Reviewed", prompt)
@@ -147,7 +147,7 @@ class TestReview(DispatchProject):
         self.assertEqual(self.status("T-001"), "done", out)  # medium isn't in review: no reviewer
         self.assertEqual(self.status("T-002"), "blocked", out)
         reviews = [c for c in self.calls() if c["agent"] == "REVIEW"]
-        self.assertEqual([c["model"] for c in reviews], ["opus"])  # capped: opus reviews opus
+        self.assertEqual([c["model"] for c in reviews], ["claude-opus-5-5"])  # capped: opus reviews opus
         # A human moves it back to ready; the retry is told what the reviewer said.
         f = self.task_file("T-002")
         f.write_text(re.sub(r"^status: blocked$", "status: ready", f.read_text(), flags=re.M))
@@ -185,7 +185,7 @@ class TestReview(DispatchProject):
         self.assertEqual(self.status("T-001"), "done", out)  # medium isn't listed, easy is
         # the easy worker blocks twice: its own run, then its quit round (T-828)
         self.assertEqual([(c["agent"], c["model"]) for c in self.calls()],
-                         [("EASY", "haiku"), ("EASY", "haiku"), ("MEDIUM", "sonnet"), ("REVIEW", "opus")])
+                         [("EASY", "claude-haiku-5-5"), ("EASY", "claude-haiku-5-5"), ("MEDIUM", "claude-sonnet-5-5"), ("REVIEW", "claude-opus-5-5")])
         self.assertIn("A medium-tier worker says", self.calls()[3]["prompt"])
 
     def test_both_tier_spellings_choose_the_same_agents(self):
@@ -198,7 +198,7 @@ class TestReview(DispatchProject):
             stamp(self.task_file(f"T-{n:03}"))
             self.ergon("dispatch", "--tier", tier)
         self.assertEqual([(c["agent"], c["model"]) for c in self.calls()],
-                         [("EASY", "haiku"), ("REVIEW", "sonnet")] * 2)
+                         [("EASY", "claude-haiku-5-5"), ("REVIEW", "claude-sonnet-5-5")] * 2)
 
     def test_bad_review_config(self):
         (self.root / ".ergon.toml").write_text('review = ["human"]\n')
@@ -1615,7 +1615,7 @@ class TestVerifyHuman(Project):
         self.assertEqual(hooks[0]["matcher"], "*")
         self.assertIn("hook guard --worker --read-only", hooks[0]["hooks"][0]["command"])
         agent = json.loads(argv[argv.index("--agents") + 1])["task-verify"]
-        self.assertEqual((agent["model"], agent["tools"]), ("opus", ["Read", "Grep", "Glob", "Bash"]))  # the hard route
+        self.assertEqual((agent["model"], agent["tools"]), ("claude-opus-5-5", ["Read", "Grep", "Glob", "Bash"]))  # the hard route
         self.assertIn("VERIFY: fail — <reason>", agent["prompt"])
         # the approved brief is the instruction; the exact block and the Notes are fenced evidence
         fence = re.search(r"<<<brief ([0-9a-f]{16})>>>", prompt)[1]
@@ -1651,7 +1651,7 @@ class TestVerifyHuman(Project):
                   {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer",
                                                       "text": "Looked.\nVERIFY: pass"}},
                   {"type": "turn.completed"})
-        self.enterContext(patch.object(self.config, "TIER_SETTINGS", {"hard": {"cli": "codex", "model": "fixture"}}))
+        self.enterContext(patch.object(self.config, "TIER_SETTINGS", {"hard": {"cli": "codex", "model": "review-fixture"}}))
         self.enterContext(patch.object(codex_worker, "prepare", side_effect=prepare))
         self.enterContext(patch.object(worker, "worker_sandbox", return_value={}))
         info = self.verify(("".join(json.dumps(e) + "\n" for e in events), ""))
@@ -1660,12 +1660,12 @@ class TestVerifyHuman(Project):
         [call] = self.calls
         cmd = call["cmd"]
         self.assertEqual((cmd[1], cmd[cmd.index("-C") + 1], cmd[cmd.index("--model") + 1]),
-                         ("exec", str(self.root), "fixture"))
+                         ("exec", str(self.root), "review-fixture"))
         self.assertTrue(cmd[-1].startswith("You verify exactly one human ergon task."), cmd[-1][:80])
         self.assertIn(VERIFY_BLOCK, cmd[-1])
         [row] = self.rows()
         self.assertEqual((row["kind"], row["verdict"], row["cli"], row["model"], row["cost"]),
-                         ("human-command", "pass", "codex", "fixture", None))
+                         ("human-command", "pass", "codex", "review-fixture", None))
 
     def test_only_a_last_verify_pass_line_passes_and_each_attempt_writes_a_row(self):
         cases = (
@@ -1785,10 +1785,10 @@ class TestReadOnlyReview(DispatchProject):
                               "profile": self.codex_worker.tomllib.loads(settings), "hooks": hooks})
         return "codex", {"CODEX_HOME": str(home)}
 
-    def route(self, cli, model="fixture"):
+    def route(self, cli, model="review-fixture"):
         return self.runner.Route(cli, model if cli == "codex" else "sonnet")
 
-    def review_on(self, cli, reply, *, model="fixture", evidence=None):
+    def review_on(self, cli, reply, *, model="review-fixture", evidence=None):
         """Review T-001's branch on `cli`: (run_review's result, the launch command)."""
         text = reply if isinstance(reply, str) else None
         self.out.append((self.claude(text) if cli == "claude" else codex_reply(text)) if text is not None else reply)
@@ -1820,7 +1820,7 @@ class TestReadOnlyReview(DispatchProject):
         [call] = self.calls
         self.assertEqual(call["cwd"], self.wt.resolve())
         self.assertEqual((cmd[1], cmd[cmd.index("-C") + 1], cmd[cmd.index("--model") + 1]),
-                         ("exec", str(self.wt.resolve()), "fixture"))
+                         ("exec", str(self.wt.resolve()), "review-fixture"))
         self.assertIn("--ephemeral", cmd)  # the reader's own flags, not a worker's session
         [prepared] = self.prepared
         self.assertEqual((prepared["cwd"], prepared["read_only"]), (self.wt.resolve(), True))
@@ -1834,7 +1834,7 @@ class TestReadOnlyReview(DispatchProject):
         self.assertEqual(hook["matcher"], ".*")
         self.assertTrue(hook["hooks"][0]["command"].endswith(" --read-only"))
         [row] = [r for r in history(self.root) if r["event"] == "review"]
-        self.assertEqual((row["verdict"], row["cli"], row["model"]), ("pass", "codex", "fixture"))
+        self.assertEqual((row["verdict"], row["cli"], row["model"]), ("pass", "codex", "review-fixture"))
 
     def test_claude_review_launches_with_the_read_only_guard_and_command_list(self):
         (failed, cost, _, _), argv = self.review_on("claude", "REVIEW: pass")
