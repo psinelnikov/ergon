@@ -199,8 +199,8 @@ class TestGrade(Project):
         self.assertEqual(data["scores"]["T-003"], 100)
         self.assertIn('"winner"', data["reply"])
         [row] = [r for r in self.events() if r["event"] == "graded"]
-        self.assertEqual((row["tasks"], row["model"], row["cost"], row["dropped"]),
-                         (["T-001", "T-002", "T-003", "T-004"], "sonnet", 0.03, 0))
+        self.assertEqual((row["tasks"], row["provider"], row["model"], row["cost"], row["dropped"]),
+                         (["T-001", "T-002", "T-003", "T-004"], "claude", "claude-sonnet-5-5", 0.03, 0))
         self.ergon("check")
         self.assertEqual(re.findall(r"(?m)^  (T-\d+)", self.ergon("next").stdout), ["T-002"])
 

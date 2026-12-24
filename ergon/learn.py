@@ -552,7 +552,7 @@ def run(model=None, budget=None, since=None, by="learn"):
         "dropped": info["dropped"], "reply": d.get("result")}, "learn")
     info["record"] = rec.relative_to(_config.HOME)
     # T-873: the row names its provider. Older rows have no provider field, and readers allow that.
-    _history.record("learned", None, by=by, provider=route.cli, model=route.model, cost=cost, ok=info["ok"], asked=asked,
+    _history.record("learned", None, by=by, **_grade.row_fields("learn", route), cost=cost, ok=info["ok"], asked=asked,
                     filed=[i for i, _ in info["filed"]], joined=info["joined"],
                     refused=len(info["refused"]), dropped=len(info["dropped"]), record=rec)
     return info
