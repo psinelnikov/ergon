@@ -4,15 +4,18 @@ The workflow guide on this: [`dispatch.md`](../skills/ergon/dispatch.md), [`gate
 
 ## Codex workers and reviews
 
-Set the provider for each tier in `.ergon.toml`. Dispatch resolves the worker at its task tier.
+List both CLIs in a [`providers`](configuration.md#providers) line in `.ergon.toml`. Dispatch resolves the worker at its task tier.
 When review is enabled, dispatch resolves the reviewer one tier higher, up to `hard`.
+Ergon picks the provider and finds the model for each call.
 
 ```toml
+providers = ["claude", "codex"]
 review = ["easy"]
+```
 
-[tiers.easy]
-cli = "claude"
+To pin one tier to a provider and a model, add a tier table:
 
+```toml
 [tiers.medium]
 cli = "codex"
 model = "gpt-6.2-sol"

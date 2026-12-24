@@ -119,7 +119,7 @@ ergon board / ergon review               # both start with dispatch's state line
   the empty sections and the questions with their suggestions), and `ergon stats` prints their runs
   and share of the limits on a line of their own (`--epic E` limits it to that epic).
 - **Per task:** a worktree at `<worktrees>/<ID>` on branch `task/<ID>`, cut from the epic branch
-  (created as a ref if needed, never checked out) or from the trunk. A headless agent works the task there. The tier selects the worker CLI and model.
+  (created as a ref if needed, never checked out) or from the trunk. A headless agent works the task there. The tier sets the difficulty, and the `providers` line in `.ergon.toml` lets ergon pick the CLI and model.
   Put project overrides in `.ergon/agents/`. Ergon falls back to `.claude/agents/`, then to the
   bundled worker definitions. The project's `worker_rules` file is inlined into every worker's
   prompt. So is the **policies file** (`policies` in `.ergon.toml`, default `<state>/policies.md`:

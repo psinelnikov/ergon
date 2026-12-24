@@ -403,6 +403,13 @@ class TestTierSettings(Project):
             self.assertEqual(runner.resolve("hard"), runner.Route("claude", "fable"))  # cli pins the tier
             self.assertEqual(runner.resolve("easy"), runner.Route("codex", "luna"))
 
+    def test_init_template_lists_both_providers(self):  # T-862
+        from ergon import config
+        tables = ergon.mini_toml(ergon.CONFIG_TEMPLATE)
+        self.assertEqual(config.provider_list(tables.get("providers")), ["claude", "codex"])
+        (self.root / ".ergon.toml").write_text(ergon.CONFIG_TEMPLATE)
+        self.ergon("dispatch", "--dry-run")  # the written config loads
+
     def test_prep_distinguishes_explicit_default_from_omitted_model(self):
         env = clean_env(PATH=grade_bin(self.tmp.name), GRADE_TMP=self.tmp.name, GRADE_RANK="T-001,T-002")
         (self.root / ".ergon.toml").write_text('prep = ["grade"]\n[tiers.sonnet]\nmodel = "custom"\n')

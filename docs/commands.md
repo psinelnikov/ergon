@@ -4,7 +4,7 @@ The workflow guide on this: [`SKILL.md`](../skills/ergon/SKILL.md), [`concepts.m
 
 ## Helper CLI selection
 
-Each helper runs on a tier. The tier's `cli` and `model` then pick the provider and the model. Claude is the default CLI. A command's `--model` flag overrides the model. The `intent` helper takes no `--model`.
+Each helper runs on a tier. The tier, with the `providers` line, then picks the provider and the model. Claude is the default CLI. A command's `--model` flag overrides the model. The `intent` helper takes no `--model`.
 
 These are the default tiers. A `[helpers]` line in `.ergon.toml` changes one, see [Helper tiers](configuration.md#helper-tiers).
 

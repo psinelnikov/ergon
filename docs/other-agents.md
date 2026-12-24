@@ -2,7 +2,7 @@
 
 ## Codex dispatch
 
-Configure `cli = "codex"` on a worker or reviewer tier in `.ergon.toml`.
+Add `"codex"` to the `providers` line in `.ergon.toml`. To pin a worker or reviewer tier to Codex, set `cli = "codex"` in its tier table.
 Dispatch installs and checks its own worker guard. The interactive hook setup below applies
 to personal Codex sessions. Dispatch checks the saved thread before a resume and records
 why it starts fresh. Connection failures and usage limits pause the affected provider.

@@ -68,6 +68,8 @@ CONFIG_TEMPLATE = """\
 trunk = "main"                  # epics branch from and merge back into this
 state = "tasks"                 # task files: <state>/items, <state>/epics, dispatch logs <state>/runs
 worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
+providers = ["claude", "codex"]  # with two, each call goes to the one with the most room in its usage windows;
+#                               # ergon skips a CLI that is missing, so a clone with one CLI needs no edit
 # map = "map"                   # cards whose "-> task T-NNN" links `check` keeps honest
 # log = "TODO.md"               # the log a task's `source: TODO.md:<line>` cites
 # retired = ".ergon/audit-retired.txt"  # `term | gate | note` rows for `audit`
@@ -110,7 +112,7 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 # prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram"]  # the steps `ergon prep` runs, in this order,
 #                               # each only when something is stale; leave one out to turn it off, [] turns prep off
 # limit_probe = true            # required for Claude's usage window readings
-# providers = ["claude", "codex"]  # with two, each call of a tier without cli goes to the one with
+# providers (above): with two entries, each call of a tier without cli goes to the one with
 #                               # the most room in its usage windows; one entry runs every call
 # budget_cap = "20%"            # rolling points of each provider window, from history (default 20%)
 #                               # Each call reserves the remaining points. A Codex worker call
@@ -219,10 +221,9 @@ worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 # tiers = ["hard"]
 # touches = ["server/auth/**"]
 
-# [tiers] selects the CLI, model and worker effort for each difficulty.
+# [tiers.<tier>] sets the worker effort for a difficulty, and pins a CLI or a model.
 # [tiers.easy]
-# cli = "claude"
-# model = "haiku"
+# cli = "claude"                # a pin: this tier always runs on this CLI
 # effort = "low"
 
 # [models] replaces a tier's built-in model family, per CLI, with a family or an exact model name.

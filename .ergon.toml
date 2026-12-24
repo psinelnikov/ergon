@@ -3,7 +3,8 @@ trunk = "main"
 state = "tasks"
 worktrees = ".claude/worktrees"
 concepts = "concepts.toml"
-budget_cap = 200
+providers = ["claude", "codex"]
+budget_cap = "off"
 worker_rules = ".ergon/WORKER.md"
 follow_ups_default = ["bugfix", "refactor", "chore"]
 
@@ -14,7 +15,7 @@ protect = ["tests/run_parallel.py"]
 
 [standing]
 jobs = 3
-budget = 5
+budget = "off"
 interval = 30
 
 # An approval counts only if `ergon approve` signed it and the signature verifies

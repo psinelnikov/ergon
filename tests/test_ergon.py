@@ -715,6 +715,9 @@ class Project(unittest.TestCase):
             root = Path(tempfile.mkdtemp(prefix="ergon-template-", dir=_TEMPLATE_DIR)) / "proj"
             git_init(root)
             self.ergon("init", "--unsigned", cwd=root)  # T-426: a new config is signed by default
+            # T-862: the template lists both providers. Most tests run on one fake CLI, so drop the line.
+            cfg = root / ".ergon.toml"
+            cfg.write_text("".join(l for l in cfg.read_text().splitlines(True) if not l.startswith("providers = ")))
             if self.config:
                 (root / ".ergon.toml").write_text(textwrap.dedent(self.config))
             if not self.journal:
