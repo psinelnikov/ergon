@@ -483,7 +483,8 @@ def run(model=None, budget=None, todo=None):
             info["wrote"] = {i: w for r in rows for i, w in r["written"].items()}
             info["record"] = _grade.write_record({"generated": _history.now(), "model": _grade.model_of("fill", model), "cost": cost,
                                                   "batches": rows}, "fill")
-            _history.record("filled", None, tasks=info["wrote"], model=_grade.model_of("fill", model), cost=cost,
+            _history.record("filled", None, tasks=info["wrote"], cost=cost,
+                            **_grade.row_fields("fill", _grade.named_route("fill", model)),
                             dropped=sum(len(r["dropped"]) for r in rows))
     return info
 

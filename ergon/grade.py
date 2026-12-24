@@ -31,6 +31,7 @@ import secrets
 import time
 
 from . import budget as _budget
+from . import codex as _codex
 from . import config as _config
 from . import runner as _runner
 from . import gitops as _gitops
@@ -369,6 +370,8 @@ class CapExhausted(SystemExit):
 # Invariants: inside chosen(), every call() and model_of() of that helper uses the one route and
 # asks the chooser nothing. Like budget.tag(), it holds in this thread only.
 _CHOSEN = contextvars.ContextVar("chosen_helper_route", default=None)
+# The helpers whose calls pass read_only_in to call(). row_fields() relies on this list.
+READERS = ("fill", "diagram")
 
 
 @contextlib.contextmanager
@@ -398,6 +401,7 @@ def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
     """Keep the result and cost fields that prep steps use. `who` names the helper whose
     [helpers] line picks the route. `model` is an explicit --model or None. Each call takes
     its route from route_of() once and passes that route on to the runner."""
+    assert read_only_in is None or who in READERS, f"{who} is not in READERS"
     route = route_of(who, model, budget)
     dispatch = _budget.dispatch_args.get()
     if who == "intent" and dispatch is not None and route.cli == "claude":
@@ -415,13 +419,26 @@ def call(text, model, budget, who="grade", read_only_in=None, timeout=TIMEOUT):
     return {"result": result.text, "total_cost_usd": result.cost}
 
 
-def model_of(who, model=None):
-    """The model a message or a record names for helper `who`'s call. Inside chosen(), it is the
-    chosen route's model. Else it is the route of the helper's tier. The chooser is not asked."""
+def named_route(who, model=None):
+    """The route that a message, a record or a row names for helper `who`'s call. Inside chosen(),
+    it is the chosen route. Else it is the route of the helper's tier. The chooser is not asked."""
     held = _CHOSEN.get()
     if held and held[0] == who:
-        return held[1].model
-    return _runner.helper_route(who, model=model).model
+        return held[1]
+    return _runner.helper_route(who, model=model)
+
+
+def model_of(who, model=None):
+    return named_route(who, model).model
+
+
+def row_fields(who, route):
+    """The provider and the exact model that a history row names for helper `who`'s calls on `route`.
+    They follow runner.helper(). A text-only Codex call runs the newest proven model of the family.
+    A reader or a Claude call runs what pin() finds. A failed lookup keeps the family name."""
+    if route.cli == "codex" and who not in READERS:
+        return {"provider": route.cli, "model": _codex.proven(route.model)}
+    return {"provider": route.cli, "model": _runner.pinned(route).model}
 
 
 def write_record(out, kind="grade"):
@@ -551,7 +568,7 @@ def run(model=None, budget=None, per=PER, epic=None, p=None):
         "pairs": [list(p) for p in pairs], "kept": [list(k) for k in kept], "dropped": dropped,
         "scores": scores, "written": graded, "skipped": skipped,
         "digests": {i: digests[i] for i in scores}, "reply": d.get("result")})
-    _history.record("graded", None, tasks=sorted(graded), model=shown, cost=cost, dropped=dropped)
+    _history.record("graded", None, tasks=sorted(graded), **row_fields("grade", route), cost=cost, dropped=dropped)
     info.update(wrote=graded, scores=scores, skipped=skipped, dropped=dropped)
     return info
 

@@ -216,17 +216,24 @@ commits are).
   (the whole gap, whole seconds)
 - **`epic_finished`**: when the epic merged into the trunk and closed (`task` is null). Fields
   beyond at / task / epic: `branch`, `commit` (the merge commit; both null if it never had a branch)
+- In the `graded`, `prepped`, `filled`, `tagged` and `learned` rows, a model is the exact model
+  that the helper launches. A failed lookup of a Claude alias keeps the alias. Older rows can name
+  a family, and `graded`, `filled` and `tagged` rows had no `provider`.
 - **`graded`**: when `ergon grade` wrote cost-of-delay grades (`task` is null). Fields beyond at /
-  task / epic: `tasks` (the IDs it wrote), `model`, `cost`, `dropped` (comparison replies it threw
-  away)
+  task / epic: `tasks` (the IDs it wrote), `provider`, `model`, `cost`, `dropped` (comparison
+  replies it threw away)
+- **`prepped`**: when `ergon prep`, from the CLI or dispatch, ran at least one step (`task` is null).
+  Fields beyond at / task / epic: `models` ({step: model}), `providers` ({step: provider}), `cost`,
+  `steps` ({step: cost}). Rows from before T-873 have no `providers`
 - **`filled`**: when `ergon fill` wrote blank parts of proposed briefs (`task` is null). Fields
-  beyond at / task / epic: `tasks` ({ID: [parts written]}), `model`, `cost`, `dropped` (reply
-  entries for tasks it wasn't asked about)
+  beyond at / task / epic: `tasks` ({ID: [parts written]}), `provider`, `model`, `cost`, `dropped`
+  (reply entries for tasks it wasn't asked about)
 - **`tagged`**: when `ergon tag` wrote `concepts:` from the concept map (`task` is null). Fields
-  beyond at / task / epic: `tasks` ({ID: [component ids written]}), `model`, `cost`, `dropped`
-  (reply entries it threw away: ids not in the map, tasks it wasn't asked about, malformed answers)
+  beyond at / task / epic: `tasks` ({ID: [component ids written]}), `provider`, `model`, `cost`,
+  `dropped` (reply entries it threw away: ids not in the map, tasks it wasn't asked about,
+  malformed answers)
 - **`learned`**: when `ergon learn` asked the agent, from the CLI or dispatch (`task` is null). Fields
-  beyond at / task / epic: `by`: `learn` / `dispatch`, `model`, `cost`, `ok` (the reply parsed),
+  beyond at / task / epic: `by`: `learn` / `dispatch`, `provider`, `model`, `cost`, `ok` (the reply parsed),
   `asked` (the incident ids sent), `filed` (the IDs it proposed), `joined` (task ID → incident ids
   added to its `harden:`), `refused` and `dropped` (counts: classes refused, incident ids in the
   reply it threw away), `record`

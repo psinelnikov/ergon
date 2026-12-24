@@ -287,6 +287,7 @@ class TestFill(Project):
         self.assertEqual(row["tasks"], {"T-001": ["Done when", "touches", "tier", "effort", "category"],
                                     "T-002": ["Done when", "tier", "effort", "category"]})
         self.assertEqual(row["dropped"], 2)  # T-404 and (T-649) the approved T-003 weren't asked
+        self.assertEqual((row["provider"], row["model"]), ("claude", "claude-sonnet-5-5"))  # T-915
         rec = json.loads(next((self.runs / "fill").glob("fill-*.json")).read_text())
         self.assertEqual(rec["batches"][0]["written"], row["tasks"])
 

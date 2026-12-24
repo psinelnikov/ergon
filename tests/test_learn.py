@@ -103,7 +103,7 @@ class TestLearn(LearnProject):
         self.assertIn("ergon learn: asking terra about 3 incident(s)", out.getvalue())
         self.assertEqual((calls, choices.call_count, info["filed"][0][0]), ([("codex", "terra")], 1, "T-004"))
         [row] = self.events("learned")
-        self.assertEqual((row["provider"], row["model"]), ("codex", "terra"))
+        self.assertEqual((row["provider"], row["model"]), ("codex", "gpt-6.1-terra"))  # T-915
         [rec] = list((self.runs / "learn").glob("learn-*.json"))
         self.assertEqual(json.loads(rec.read_text())["model"], "terra")
 
@@ -132,7 +132,7 @@ class TestLearn(LearnProject):
                          (True, 0.04, ["T-004"], sorted([self.A, self.B, self.C])))
         [row] = self.events("learned")
         self.assertEqual((row["cost"], row["filed"], row["ok"], row["by"]), (0.04, ["T-004"], True, "learn"))
-        self.assertEqual((row["provider"], row["model"]), ("claude", "sonnet"))  # T-873
+        self.assertEqual((row["provider"], row["model"]), ("claude", "claude-sonnet-5-5"))  # T-873, T-915
         [made] = [r for r in self.events("created") if r["task"] == "T-004"]
         self.assertEqual((made["by"], made["source"]), ("learn", "learn"))
         before = sorted(p.name for p in (self.root / "tasks").rglob("T-*.md"))

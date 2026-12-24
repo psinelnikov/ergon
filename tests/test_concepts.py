@@ -956,7 +956,7 @@ class TestTag(ConceptProject):
         self.assertIsNone(row["task"])
         self.assertEqual(row["tasks"], {"T-001": ["approval.guard"], "T-002": ["approval.guard", "ui.board"], "T-003": []})
         self.assertEqual(row["dropped"], 2)
-        self.assertEqual(row["model"], "sonnet")
+        self.assertEqual((row["provider"], row["model"]), ("claude", "claude-sonnet-5-5"))  # T-915
         self.assertTrue(list((self.runs / "tag").glob("tag-*.json")))
         # current tags aren't asked about again; a changed brief makes them stale
         out = self.ergon("tag", "--dry-run").stdout

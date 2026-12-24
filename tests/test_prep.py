@@ -605,8 +605,8 @@ class TestPrepChooser(PrepProject):
         # one lookup per step, of the step's tier and kind, however many calls the step makes
         self.assertEqual([c.args for c in choices.call_args_list], [("medium", "text"), ("easy", "text")])
         [row] = self.prepped()
-        self.assertEqual((row["models"], row["providers"]),
-                         ({"grade": "terra", "restate": "luna"}, {"grade": "codex", "restate": "codex"}))
+        self.assertEqual((row["models"], row["providers"]),  # T-915: the exact models
+                         ({"grade": "gpt-6.1-terra", "restate": "gpt-6-luna"}, {"grade": "codex", "restate": "codex"}))
 
     def test_after_a_limit_the_later_steps_run_on_the_other_provider(self):
         from unittest import mock
@@ -625,7 +625,7 @@ class TestPrepChooser(PrepProject):
         self.assertEqual(choices.call_args.kwargs["held"], {"claude": "waiting for the provider"})
         [row] = self.prepped()
         self.assertEqual((row["models"], row["providers"]),
-                         ({"grade": "sonnet", "restate": "luna"}, {"grade": "claude", "restate": "codex"}))
+                         ({"grade": "claude-sonnet-5-5", "restate": "gpt-6-luna"}, {"grade": "claude", "restate": "codex"}))
 
     def test_a_step_with_no_provider_left_is_skipped_and_names_why(self):
         from unittest import mock
@@ -644,9 +644,12 @@ class TestPrepChooser(PrepProject):
         H.record("learned", None, by="dispatch", model="sonnet", cost=0.25, ok=True, asked=[])  # before T-873
         H.record("prepped", None, models={"grade": "terra"}, providers={"grade": "codex"}, cost=0.5, steps={"grade": 0.5})
         H.record("learned", None, by="dispatch", provider="codex", model="terra", cost=0.25, ok=True, asked=[])
+        for event in ("graded", "filled", "tagged"):  # before T-915: a family name and no provider
+            H.record(event, None, tasks=[], model="sonnet", cost=0.25, dropped=0)
         self.assertEqual(sum(cost for _, cost in H.spend(H.read())), 1.5)
         self.assertIn("dispatch", T.dispatch_view()["line"])
         self.assertEqual(self.ergon("stats").returncode, 0)
+        self.assertEqual(self.ergon("report").returncode, 0)
 
 
 class TestStandaloneChooser(PrepProject):
@@ -687,6 +690,29 @@ class TestStandaloneChooser(PrepProject):
         self.assertEqual(self.calls_made, 2)
         self.assertEqual(out.count(f"ergon fill: asking {model} about"), 2)
         self.assertEqual(self.records("fill")[0]["model"], model)
+        self.assertEqual(self.row("filled"), ("codex", "gpt-6.1-terra"))
+
+    def row(self, event):
+        """The provider and model of the run's one `event` row (T-915)."""
+        from ergon import history as H
+        [row] = [r for r in H.read() if r.get("event") == event]
+        return row["provider"], row["model"]
+
+    def test_the_graded_row_names_the_exact_codex_model(self):
+        from ergon import grade as G
+        self.run_command("grade", G.grade, per=4, epic=None, all=False)
+        self.assertEqual(self.row("graded"), ("codex", "gpt-6.1-terra"))
+
+    def test_a_reader_row_and_a_text_row_name_the_model_their_call_launches(self):
+        from ergon import grade as G, runner
+        from test_ergon import fake_lookups
+        fake_lookups(self, claude={}, codex={"terra": ("gpt-9-terra", None)})
+        route = runner.Route("codex", "terra")
+        self.assertEqual(G.row_fields("fill", route)["model"], "gpt-9-terra")  # the CLI's lookup
+        self.assertEqual(G.row_fields("grade", route)["model"], "gpt-6.1-terra")  # the proven catalog
+        # a Claude alias that the lookup cannot find stays as written
+        self.assertEqual(G.row_fields("grade", runner.Route("claude", "sonnet")),
+                         {"provider": "claude", "model": "sonnet"})
 
     def test_tag_runs_every_batch_on_one_route(self):
         from unittest import mock
@@ -696,6 +722,7 @@ class TestStandaloneChooser(PrepProject):
         self.assertGreater(self.calls_made, 1)
         self.assertEqual(out.count(f"ergon tag: asking {model} about"), self.calls_made)
         self.assertEqual(self.records("tag")[0]["model"], model)
+        self.assertEqual(self.row("tagged"), ("codex", "gpt-6.1-terra"))
 
     def test_mock_runs_every_task_on_one_route(self):
         from ergon import mock as M

@@ -120,8 +120,9 @@ def run(model=None, budget=None, cap=None, *, allowed=None):
     finally:
         if out["steps"]:
             # T-873: two steps can run on different providers. Older rows have no providers field.
-            _history.record("prepped", None, models={s: routes[s].model for s in out["steps"]},
-                            providers={s: routes[s].cli for s in out["steps"]},
+            ran = {s: _grade.row_fields(s, routes[s]) for s in out["steps"]}
+            _history.record("prepped", None, models={s: f["model"] for s, f in ran.items()},
+                            providers={s: f["provider"] for s, f in ran.items()},
                             cost=round(out["cost"], 6),
                             steps={s: round(i.get("cost") or 0, 6) for s, i in out["steps"].items()})
     return out
