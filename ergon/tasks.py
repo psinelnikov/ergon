@@ -2737,6 +2737,8 @@ def board(args):
              if (not args.tier or t["tier"] == args.tier)
              and (not args.epic or t.get("epic") == args.epic)
              and (args.all or t["status"] not in ("done", "dropped"))]
+    for text in _shared.sync_lines():
+        print(text)
     print_dispatch()
     for status in TASK_STATUSES:
         group = sorted((t for t in shown if t["status"] == status),

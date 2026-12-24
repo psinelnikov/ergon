@@ -86,6 +86,7 @@ from . import priority as _priority
 from . import questions as _questions
 from . import report as _report
 from . import runner as _runner
+from . import shared as _shared
 from . import tasks as _tasks
 from . import timeline as _timeline
 from . import transcripts as _transcripts
@@ -771,6 +772,7 @@ def board_page(nonce, query=""):
                                ("answer", "awaiting answer", "#answer")):
         b.append(f'<a class="count{" hot" if c[key] else ""}" href="{anchor}"><b id="count-{key}">{c[key]}</b>{label}</a>')
     b.append("</div>")
+    b.extend(f"<p class=muted>{esc(text)}</p>" for text in _shared.sync_lines())
     b.extend(label_parts)
     b.append('<h2>Live <span id=live-at class=muted></span></h2>'
              f'<p id=live-empty{" hidden" if lv else ""}>no task is doing</p>'

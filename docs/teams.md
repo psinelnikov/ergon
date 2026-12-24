@@ -49,6 +49,8 @@ branch = "ergon-state"       # orphan branch holding items/ and epics/
 
 In your clone, a done dependency with a record holds its dependants until your local branches have the code. Two branches count: the dependant's base, and the branch the dependency landed on. The code is there when one of them contains the recorded commit, or a commit that cites the dependency's ID. The second case covers a rebase or a squash; commits on the state branch never count.
 
+In shared mode, `ergon board` starts with two lines. `last sync: 2026-12-23 14:05` is the time of the last successful sync on this clone, or `none on this clone yet`. `not published: T-012 new proposed, T-009 proposed->ready; run ergon sync` lists the tasks and epics with changes that the remote does not have yet, including hand edits that are not committed. It shows five and says how many more there are. The board uses no network. It compares with the remote state branch as last fetched, from the merge base, so a change that a teammate published does not show here.
+
 Dispatch prints `held  T-002  waits for T-001's code, which landed on main as … : pull main` once per hold. It never fetches or merges code itself, and a fetch alone is not enough. Merge or pull the code into your local branch, and the next scan launches the task. `next`, `board`, `dispatch --dry-run`, `ergon serve` and the release of blocked tasks all agree on the hold.
 
 A dependency with no record is judged by its status, as before. That covers human tasks, `report_only` tasks, tasks closed by hand and tasks that landed before this check. Only this repo's commit is recorded, so pull a companion repo's trunk yourself. The record is outside the brief digest, so it never un-approves a task, and only ergon's landing writes it.
