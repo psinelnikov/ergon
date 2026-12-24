@@ -588,10 +588,11 @@ def note_text(info, row):
             f"{_limits.text(info.get('use'))}, log {info['log']})")
 
 
-def run(t, row, args):
+def run(t, row, args, route=None):
     """One diagnosis of task t's block `row`. Returns info: ok, reason (why nothing was written),
     diagnosis, next, note, block, warning, cost, use (limits.since() of its call), seconds, log,
-    where. Records the `diagnosed` row (or `diagnose_failed`). Never raises."""
+    where. Records the `diagnosed` row (or `diagnose_failed`). Never raises. `route`, if given, is
+    the pick that `ergon diagnose` named. Without it the call picks its own."""
     start = time.monotonic()
     folder = _config.RUNS / "diagnose"
     folder.mkdir(parents=True, exist_ok=True)
@@ -599,7 +600,7 @@ def run(t, row, args):
     info = {"ok": False, "cost": 0, "log": log.relative_to(_config.HOME), "next": "none", "warning": None,
             "start": start, "t0": time.time(), "step": None}
     try:
-        info["reason"] = _run(t, row, args, log, info)
+        info["reason"] = _run(t, row, args, log, info, route)
     except Exception as err:  # noqa: BLE001 - a diagnosis is advice, never a traceback
         info["reason"] = f"diagnose crashed: {err}"
     if "use" not in info:
@@ -619,7 +620,7 @@ def record_diagnosed(t, row, info):
                     where=info.get("where"))
 
 
-def _run(t, row, args, log, info):
+def _run(t, row, args, log, info, route=None):
     """Run the agent and write what it says; returns why nothing was written, or None."""
     epics, tasks = _tasks.load(_config.EPICS), _tasks.load(_config.ITEMS)
     branch, base = _config.TASK_BRANCH + t["id"], base_of(t, epics)
@@ -632,8 +633,8 @@ def _run(t, row, args, log, info):
                                agents={AGENT: agent()}, name=AGENT, permission="dontAsk",
                                allow=ALLOW, deny=DENY, settings=_worker.worker_settings(read_only=True),
                                budget=_budget.call_budget(args),
-                               route=_runner.helper_agent("diagnose", budget=_budget.call_budget(args),
-                                                          held=getattr(args, "held", None)))
+                               route=route or _runner.helper_agent("diagnose", budget=_budget.call_budget(args),
+                                                                   held=getattr(args, "held", None)))
     # the call's window_call rows are written by now: the note below names its use
     info.update(offline=result.offline, limited=result.limited,
                 use=_limits.since(info["t0"], kinds=("diagnose",), item=t["id"]))
@@ -1066,10 +1067,12 @@ def diagnose(args):
     _config.RUNS.mkdir(exist_ok=True)
     branch = _config.TASK_BRANCH + args.id
     where, wt, _ = places(t, branch)
-    print(f"diagnose {args.id}: asking {agent()['model']} (read-only, in "
+    # One pick, named here and passed on: a second lookup could pick another provider (T-885).
+    route = _runner.helper_agent("diagnose", budget=_budget.call_budget(args))
+    print(f"diagnose {args.id}: asking {_runner.agent_model(route, agent())} (read-only, in "
           + (f"its worktree {wt}" if wt else f"the main checkout {where}: its worktree is gone") + ") about the "
           f"block of {row.get('at')}, rolling cap {_budget.cap_text(_budget.amount(_budget.call_budget(args)))}", flush=True)
-    info = run(t, row, args)
+    info = run(t, row, args, route=route)
     if not info["ok"]:
         print(f"diagnose {args.id} failed: {info['reason']} ({_limits.text(info['use'])}, log {info['log']})")
         sys.exit(1)
