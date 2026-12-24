@@ -1080,7 +1080,7 @@ def run_dispatch(args):
                     return held
                 try:
                     ev = _worker.copy_evidence(t, wt, info.get("evidence") or [], rnd) if info.get("evidence") else None
-                    failed, rcost, fixable = _fix_rounds.gate(t, tier, base, wt, branch, pubs, args, reviewer, settings, rnd, ev,
+                    failed, rcost, fixable = _fix_rounds.gate(t, tier, base, wt, branch, pubs, args, reviewer, rnd, ev,
                                                   prove=not info.get("prove_waived"),
                                                   found=info.get("found") or [],
                                                   decided=info.get("decided") or [],

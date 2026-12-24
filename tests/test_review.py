@@ -1794,7 +1794,7 @@ class TestReadOnlyReview(DispatchProject):
         self.out.append((self.claude(text) if cli == "claude" else codex_reply(text)) if text is not None else reply)
         result = self.review.run_review(self.t, "easy", self.base, self.wt, self.branch, self.pubs,
                                         SimpleNamespace(timeout=1, permission_mode="auto"), self.review.review_agent(),
-                                        self.worker.worker_settings(), evidence=evidence,
+                                        evidence=evidence,
                                         route=self.route(cli, model))
         return result, self.calls[-1]["cmd"] if self.calls else None
 
