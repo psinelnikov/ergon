@@ -265,6 +265,7 @@ def standing_supervise(args):
         if (st.st_dev, st.st_ino) != (want.st_dev, want.st_ino):
             raise OSError("not the lock file")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # already ours (the launcher's open file): a no-op
+        os.set_inheritable(fd, False)  # pass_fds made it inheritable: no git or child of ours may keep the lock (T-907)
     except (OSError, TypeError) as err:
         raise SystemExit(f"refused: --standing-role supervisor runs only as --standing starts it ({err})")
     sc, me = _config.STANDING, os.getpid()
