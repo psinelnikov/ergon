@@ -723,8 +723,14 @@ def _codex_reader(route, prompt, cwd, timeout, log=None, budget=None, read_repos
 
     cwd = Path(cwd).resolve()
     try:
-        commons = [_gitops.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=x)
-                   for x in (cwd, *read_repos)]
+        # A task worktree's .git file is the worker's to rewrite: grant the main checkout's common
+        # directory, and refuse a cwd whose .git names any other, as _run_codex_worker does.
+        common = _gitops.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd)
+        trusted = _gitops.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=_config.HOME)
+        if Path(common).resolve() != Path(trusted).resolve():
+            raise _codex_worker.PolicyError("the worktree does not belong to its configured repository")
+        commons = [trusted] + [_gitops.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=x)
+                               for x in read_repos]
         _config.RUNS.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="codex-reader-", dir=_config.RUNS) as home:
             binary, env = _codex_worker.prepare(home, cwd, _worker.worker_sandbox(),

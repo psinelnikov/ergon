@@ -362,6 +362,7 @@ class TestRunner(unittest.TestCase):
         sandbox = {"filesystem": {"allowWrite": [], "denyRead": [], "denyWrite": []}}
         self.enterContext(patch.object(worker, "worker_sandbox", return_value=sandbox))
         with patch.object(config, "BUDGET_CAP", None), patch.object(runner, "run_proc") as run, \
+                patch.object(config, "HOME", self.cwd, create=True), \
                 patch.object(gitops, "git", return_value=self.cwd / ".git"), \
                 patch.object(config, "RUNS", self.cwd / "runs", create=True), patch.object(codex, "text") as request, \
                 patch.object(codex_worker, "prepare", side_effect=codex_worker.PolicyError("untrusted hook")):
@@ -384,6 +385,7 @@ class TestRunner(unittest.TestCase):
         sandbox = {"filesystem": {"allowWrite": [], "denyRead": [], "denyWrite": []}}
         self.enterContext(patch.object(worker, "worker_sandbox", return_value=sandbox))
         with patch.object(config, "BUDGET_CAP", None), patch.object(config, "RUNS", self.cwd / "runs", create=True), \
+                patch.object(config, "HOME", self.cwd, create=True), \
                 patch.object(gitops, "git", return_value=self.cwd / ".git"), \
                 patch.object(codex_worker, "prepare", return_value=("codex", {})) as prepare, \
                 patch.object(runner, "run_proc", return_value=("", "")) as run:
@@ -393,6 +395,41 @@ class TestRunner(unittest.TestCase):
             "codex", "exec", "--json", "--ephemeral", "--strict-config", "--ignore-rules",
             "-C", str(self.cwd.resolve()), "--model", "reader-model", "--", "read project",
         ])
+
+    def test_codex_reader_refuses_a_worktree_whose_git_file_names_another_repository(self):
+        # T-893: the worker can rewrite its worktree's .git file, so the reader checks the common
+        # directory against the main checkout's before it grants read on it.
+        def git(*args, cwd):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd,
+                           check=True, capture_output=True)
+        main, other, wt = self.cwd / "main", self.cwd / "other", self.cwd / "wt"
+        for repo in (main, other):
+            repo.mkdir()
+            git("init", "-q", cwd=repo)
+            git("commit", "-q", "--allow-empty", "-m", "init", cwd=repo)
+        git("worktree", "add", "-q", "-b", "task/T-001", str(wt), cwd=main)
+        route = runner.Route("codex", "reader-model")
+        sandbox = {"filesystem": {"allowWrite": [], "denyRead": [], "denyWrite": []}}
+        self.enterContext(patch.object(worker, "worker_sandbox", return_value=sandbox))
+        self.enterContext(patch.object(config, "HOME", main, create=True))
+        self.enterContext(patch.object(config, "BUDGET_CAP", None))
+        with patch.object(codex_worker, "prepare", return_value=("codex", {})) as prepare, \
+                patch.object(runner, "run_proc", return_value=("", "")) as run:
+            result = runner.agent("reviewer", "review", wt, 60, self.log, agents={}, name="task-review",
+                                  permission="dontAsk", settings="{}", budget=None, route=route)
+        run.assert_called_once()  # a sound worktree launches, with read on the main common directory only
+        self.assertEqual(prepare.call_args.args[3], [(str((main / ".git").resolve()),) * 2])
+        (wt / ".git").write_text(f"gitdir: {other / '.git'}\n")
+        for call in (lambda: runner.agent("reviewer", "review", wt, 60, self.log, agents={}, name="task-review",
+                                          permission="dontAsk", settings="{}", budget=None, route=route),
+                     lambda: runner.helper("read project", route, None, 60, read_only_in=wt)):
+            with self.subTest(call=call), patch.object(codex_worker, "prepare") as prepare, \
+                    patch.object(runner, "run_proc") as run:
+                result = call()
+                self.assertIn("read-only helper launch refused: the worktree does not belong", result.failure)
+                self.assertTrue(result.invalid)
+                prepare.assert_not_called()
+                run.assert_not_called()
 
     def test_project_helpers_launch_a_fake_codex_with_a_read_only_policy(self):
         binary = self.cwd / "codex"
