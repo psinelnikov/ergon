@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_narrow  # noqa: E402  (the module, so its test classes aren't collected twice)
-from test_ergon import fake_claude, Project, clean_env, sh, stamp  # noqa: E402
+from test_ergon import fake_claude, Project, clean_env, own_map, sh, stamp  # noqa: E402
 from ergon import config as _config  # noqa: E402
 from ergon import fill  # noqa: E402
 from ergon import mock as M  # noqa: E402
@@ -76,16 +76,16 @@ GOOD = {"where": "/review", "nodes": [
         {"type": "table", "columns": ["task", "cost"], "rows": [["T-042", "$0.12"]]},
         {"type": "list", "items": ["one", "two"]},
     ]},
-    {"type": "text", "text": "$ ergon mock\nwrote tasks/runs/mock/T-042-....json", "mono": True},
+    {"type": "text", "text": "$ ergon mock\nwrote .ergon/tasks/runs/mock/T-042-....json", "mono": True},
 ]}
 
 
 class MockProject(Project):
-    config = 'concepts = "concepts.toml"\n'
+    config = 'concepts = ".ergon/concepts.toml"\n'
 
     def setUp(self):
         super().setUp()
-        (self.root / "concepts.toml").write_text(MAP)
+        (self.root / ".ergon/concepts.toml").write_text(MAP)
         sh("git", "add", "-A", cwd=self.root)
         sh("git", "commit", "-qm", "map", cwd=self.root)
         bindir = Path(self.tmp.name) / "mockbin"
@@ -99,7 +99,7 @@ class MockProject(Project):
                                ("Board tweak", "ergon/serve.css")):
             self.ergon("new", "task", title, "--tier", "sonnet", "--touches", touches)
         stamp(self.task_file("T-005"))
-        self.dir = self.root / "tasks" / "runs" / "mock"
+        self.dir = self.root / ".ergon/tasks" / "runs" / "mock"
 
     def mock(self, *ids, reply=None, check=True):
         return self.ergon("mock", *ids, check=check, env=dict(self.env, MOCK_REPLY=reply or json.dumps(GOOD)))
@@ -121,7 +121,7 @@ class TestMock(MockProject):
         out = self.mock("T-001", reply="Here:\n```json\n" + json.dumps(GOOD) + "\n```").stdout
         [p] = self.files()
         self.assertRegex(p.name, r"^T-001-\d{8}-\d{6}\.json$")
-        self.assertIn(f"wrote tasks/runs/mock/{p.name}", out)
+        self.assertIn(f"wrote .ergon/tasks/runs/mock/{p.name}", out)
         d = json.loads(p.read_text())
         self.assertEqual(set(d), {"task", "hash", "generated", "model", "cost", "format", "body"})
         self.assertEqual((d["task"], d["model"], d["cost"], d["format"], d["body"]),
@@ -147,8 +147,8 @@ class TestMock(MockProject):
         self.assertEqual([i for i in sorted(tasks) if M.visible(tasks[i])], ["T-001", "T-002", "T-003", "T-005"])
 
     def test_without_a_map_only_the_cli_counts(self):
-        cfg = self.root / ".ergon.toml"
-        cfg.write_text(cfg.read_text().replace('concepts = "concepts.toml"\n', ""))
+        cfg = self.root / ".ergon/config.toml"
+        cfg.write_text(cfg.read_text().replace('concepts = ".ergon/concepts.toml"\n', ""))
         self.mock()
         self.assertEqual(self.asked(), ["T-002"])
 
@@ -251,7 +251,7 @@ class TestOptionMocks(MockProject):
         out = self.mock("T-001", reply=self.reply(minimal=GOOD, defer=OTHER)).stdout
         self.assertEqual(self.asked(), ["T-001"])  # one call for the task
         [p] = self.files()
-        self.assertIn(f"wrote tasks/runs/mock/{p.name}", out)
+        self.assertIn(f"wrote .ergon/tasks/runs/mock/{p.name}", out)
         d = json.loads(p.read_text())
         self.assertEqual(set(d), {"task", "hash", "generated", "model", "cost", "format", "options"})
         self.assertEqual(list(d["options"]), ["minimal", "defer"])
@@ -343,15 +343,15 @@ class TestNarrowWireframe(Project):
         bindir.mkdir()
         (bindir / "claude").write_text(fake_claude(test_narrow.FAKE_CLAUDE.replace("#!PYTHON", f"#!{sys.executable}")))
         (bindir / "claude").chmod(0o755)
-        (self.root / "concepts.toml").write_text(test_narrow.MAP + test_narrow.WEB)
-        cfg = self.root / ".ergon.toml"
-        cfg.write_text('concepts = "concepts.toml"\n' + cfg.read_text())
+        (self.root / ".ergon/concepts.toml").write_text(test_narrow.MAP + test_narrow.WEB)
+        cfg = self.root / ".ergon/config.toml"
+        cfg.write_text('concepts = ".ergon/concepts.toml"\n' + cfg.read_text())
         env = clean_env(
             PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", NARROW_TMP=str(self.root.parent), ERGON_ASK_STDIN="1",
             NARROW_REPLY=json.dumps({"questions": [{"text": "Web?", "yes": ["ui.serve"], "then": "it changes"}]}),
             NARROW_PARTS=json.dumps({"where": "/stats", "parts": test_narrow.PARTS}))
         self.ergon("narrow", "make it better", env=env, inp="y\ny\ny\ny\n")
-        runs = self.root / "tasks" / "runs" / "mock"
+        runs = self.root / ".ergon/tasks" / "runs" / "mock"
         [wireframe] = runs.glob("*.json")
         entry = json.loads(wireframe.read_text())
         tid = entry["task"]
@@ -381,7 +381,7 @@ class TestDocs(unittest.TestCase):
         out = sh(sys.executable, "-m", "ergon", "--help", cwd=REPO, env=clean_env()).stdout
         self.assertIn("ergon mock [T-ID ...]", out)
         self.assertIn("`ergon mock [T-NNN ...]", (REPO / "docs" / "commands.md").read_text())
-        self.assertIn('"ergon/mock.py"', (REPO / "concepts.toml").read_text())
+        self.assertIn('"ergon/mock.py"', own_map().read_text())
 
 
 if __name__ == "__main__":

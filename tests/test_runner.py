@@ -513,7 +513,7 @@ print(json.dumps({"type": "turn.completed"}))
         sandbox = {"filesystem": {"allowWrite": [], "denyRead": [], "denyWrite": []}}
         self.enterContext(patch.object(worker, "worker_sandbox", return_value=sandbox))
         with patch.dict(os.environ, {"PATH": str(self.cwd)}), patch.object(config, "TIER_SETTINGS", tiers), \
-                patch.object(config, "HOME", self.cwd, create=True), patch.object(config, "STATE", self.cwd / "tasks", create=True), \
+                patch.object(config, "HOME", self.cwd, create=True), patch.object(config, "STATE", self.cwd / ".ergon/tasks", create=True), \
                 patch.object(config, "BUDGET_CAP", None), patch.object(config, "RUNS", runs, create=True), \
                 patch.object(gitops, "git", return_value=common), patch.object(codex_worker, "prepare", side_effect=prepare):
             self.assertFalse(runner.available())
@@ -532,7 +532,7 @@ print(json.dumps({"type": "turn.completed"}))
         project = self.cwd / "project"
         common = project / ".git"
         sandbox = {"filesystem": {"allowWrite": [str(project)], "denyWrite": [], "denyRead": []}}
-        with patch.object(config, "HOME", project, create=True), patch.object(config, "STATE", project / "tasks", create=True):
+        with patch.object(config, "HOME", project, create=True), patch.object(config, "STATE", project / ".ergon/tasks", create=True):
             for value, expected in ((None, 150000), (90000, 90000), (0, None)):
                 with self.subTest(value=value), patch.object(config, "CODEX_COMPACT_TOKENS", value or (0 if value == 0 else 150000)):
                     declared, _ = codex_worker.policy(self.cwd / "settings", project, sandbox, [(common, common)], read_only=True)
@@ -550,7 +550,7 @@ print(json.dumps({"type": "turn.completed"}))
         common = project / ".git"
         sandbox = {"filesystem": {"allowWrite": [str(project)], "denyWrite": [], "denyRead": []}}
         with patch.object(config, "HOME", project, create=True), \
-                patch.object(config, "STATE", project / "tasks", create=True):
+                patch.object(config, "STATE", project / ".ergon/tasks", create=True):
             declared, hooks = codex_worker.policy(home, project, sandbox, [(common, common)], read_only=True)
         active = tomllib.loads(declared)
         codex_worker._check_settings(active, declared)
@@ -574,7 +574,7 @@ print(json.dumps({"type": "turn.completed"}))
         select = ["/usr/bin/xcode-select", "--print-path"]
         shell_path = os.environ.get("PATH", os.defpath)
         with patch.object(config, "HOME", project, create=True), \
-                patch.object(config, "STATE", project / "tasks", create=True), \
+                patch.object(config, "STATE", project / ".ergon/tasks", create=True), \
                 patch.dict(os.environ, {"CODEX_HOME": str(host), "DEVELOPER_DIR": str(self.cwd)}), \
                 patch.object(codex_worker.platform, "system", return_value="Darwin"), \
                 patch.object(codex_worker.subprocess, "run") as run:
@@ -833,7 +833,7 @@ print(json.dumps({"type": "turn.completed"}))
                              version=codex_worker.VERSION, refusal=None):
         project = self.cwd / "project"
         project.mkdir(exist_ok=True)
-        state = project / "tasks"
+        state = project / ".ergon/tasks"
         runs = self.cwd / "runs"
         home = runs / "worker"
         host = self.cwd / "host-codex"
@@ -971,7 +971,7 @@ print(json.dumps({"type": "turn.completed"}))
                    "network": {"allowedDomains": []}}
         with patch.dict(os.environ, {"CODEX_HOME": str(host)}), \
                 patch.object(config, "HOME", project, create=True), \
-                patch.object(config, "STATE", project / "tasks", create=True):
+                patch.object(config, "STATE", project / ".ergon/tasks", create=True):
             settings, _ = codex_worker.policy(home, worker_dir, sandbox, [(common, linked)])
         (home / "config.toml").write_text(settings)
 
@@ -1010,7 +1010,7 @@ print(json.dumps({"type": "turn.completed"}))
         sandbox = {"filesystem": {"allowWrite": [], "denyWrite": [], "denyRead": []}}
         with patch.dict(os.environ, {"CODEX_HOME": str(host), "PATH": "/usr/bin:/bin"}), \
                 patch.object(config, "HOME", project, create=True), \
-                patch.object(config, "STATE", project / "tasks", create=True):
+                patch.object(config, "STATE", project / ".ergon/tasks", create=True):
             settings, _ = codex_worker.policy(home, project, sandbox, [(common, common)], read_only=True)
         (home / "config.toml").write_text(settings)
         env = {"PATH": "/usr/bin:/bin", "HOME": str(self.cwd), "TMPDIR": tempfile.gettempdir(),
@@ -1065,7 +1065,7 @@ print(json.dumps({"type": "turn.completed"}))
                    "network": {"allowedDomains": []}}
         with patch.dict(os.environ, {"CODEX_HOME": str(host)}), \
                 patch.object(config, "HOME", project, create=True), \
-                patch.object(config, "STATE", project / "tasks", create=True), \
+                patch.object(config, "STATE", project / ".ergon/tasks", create=True), \
                 self.assertRaisesRegex(codex_worker.PolicyError, "auth file must stay outside the project"):
             codex_worker.policy(self.cwd / "isolated", self.cwd / "worker", sandbox,
                                 [(project / ".git", project / ".git/worktrees/worker")])

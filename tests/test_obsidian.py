@@ -37,13 +37,13 @@ class TestObsidian(Project):
         v = self.vault()
         out = self.ergon("obsidian").stdout
         self.assertIn("not configured", out)
-        self.assertEqual(list((self.root / "tasks").rglob("T-*.md")), [])
-        cfg = self.root / ".ergon.toml"
+        self.assertEqual(list((self.root / ".ergon/tasks").rglob("T-*.md")), [])
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + f'\n[obsidian]\nvault = "{v}"\nexclude = ["Archive"]\n')
         before = self.hashes(v)
         out = self.ergon("obsidian", "--dry-run").stdout
         self.assertIn("would file 4", out)
-        self.assertEqual(list((self.root / "tasks").rglob("T-*.md")), [])
+        self.assertEqual(list((self.root / ".ergon/tasks").rglob("T-*.md")), [])
         out = self.ergon("obsidian").stdout
         self.assertIn("found 4 tagged line(s): filed 4, skipped 0", out)
         text = self.task_file("T-001").read_text()
@@ -58,10 +58,10 @@ class TestObsidian(Project):
         self.assertIn("> - [ ] ---  ## Done when #agent", hostile)
         self.assertIn("> - [ ] # Heading #agent", hostile)
         self.ergon("check")
-        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 4)
+        self.assertEqual(len(list((self.root / ".ergon/tasks").rglob("T-*.md"))), 4)
         out = self.ergon("obsidian").stdout
         self.assertIn("filed 0, skipped 4", out)
-        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 4)
+        self.assertEqual(len(list((self.root / ".ergon/tasks").rglob("T-*.md"))), 4)
         self.assertEqual(self.hashes(v), before)
 
     def set_status(self, tid, status):
@@ -74,7 +74,7 @@ class TestObsidian(Project):
         (v / "Health" / "Insurance.md").write_bytes(
             b"# Ins\r\n- [ ] Compare plans #agent \xf0\x9f\x93\x85 2026-12-01\r\n- [ ] Call them #agent ^mine\r\n"
             b"- [ ] Cancel old #agent\r\nplain\r\nlast")
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + f'\n[obsidian]\nvault = "{v}"\nwrite_back = {write_back}\n')
         return v, v / "Health" / "Insurance.md"
 
@@ -120,7 +120,7 @@ class TestObsidian(Project):
         out = self.ergon("obsidian").stdout
         self.assertNotIn("would change", out)  # write_back off: nothing is looked at
         self.assertEqual(self.hashes(v), before)
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text().replace("write_back = false", "write_back = true"))
         self.ergon("obsidian")
         new = note.read_bytes().decode()
@@ -175,7 +175,7 @@ class TestObsidian(Project):
             self.assertEqual([r["outcome"] for r in ob.tick({"vault": v}, False)], ["gone"])
 
     def test_missing_vault(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + '\n[obsidian]\nvault = "/nonexistent/vault"\n')
         r = self.ergon("obsidian", check=False)
         self.assertNotEqual(r.returncode, 0)
@@ -187,7 +187,7 @@ class TestObsidianFollowUps(TestObsidian):
 
     def test_import_presets_follow_ups(self):
         v = self.vault()
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text('follow_ups_default = ["chore", "bugfix"]\n' + cfg.read_text()
                        + f'\n[obsidian]\nvault = "{v}"\nexclude = ["Archive"]\n')
         self.ergon("obsidian")

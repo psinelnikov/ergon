@@ -248,7 +248,7 @@ def reviews_table(rows, tasks, limit=RECENT_REVIEWS):
     if not revs:
         tiers = ", ".join(_config.REVIEW)
         return ('<p class=muted>no review has run yet: dispatch reviews a task\'s branch when '
-                '<code>review</code> in .ergon.toml names its tier'
+                '<code>review</code> in .ergon/config.toml names its tier'
                 + (f' (now: {esc(tiers)})' if tiers else " (now: none)") + '</p>')
     o = ['<div class=table><table><thead><tr><th>at</th><th>task</th><th>round</th><th>verdict</th>'
          '<th class=hide-narrow>reviewer</th><th>reason</th><th class=hide-narrow>log</th></tr></thead><tbody>']
@@ -313,7 +313,7 @@ def log_href(path):
     isn't a file directly in <state>/runs/."""
     if not path:
         return None
-    p = _config.HOME / str(path)
+    p = _history.log_path(path)
     parent = p.parent.resolve()
     if parent == (_config.RUNS / "breakdown").resolve() and LOG_NAME.fullmatch(p.name):
         return "/runs/breakdown/" + urllib.parse.quote(p.name)

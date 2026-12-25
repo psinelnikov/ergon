@@ -1,6 +1,6 @@
 """The concept map: link tasks by what they are about, not only by `depends:` and `touches:`.
 
-`concepts = "<path>"` in .ergon.toml names a TOML file in the repo. It lists concerns, then
+`concepts = "<path>"` in .ergon/config.toml names a TOML file in the repo. It lists concerns, then
 components, as arrays of tables so that config.mini_toml reads it on Pythons without tomllib:
 
     [[concern]]
@@ -48,7 +48,7 @@ un-approves a task and a signed approval still verifies.
   `depends:` closure. `ergon check` warns about these, and fails a map that doesn't hold.
 
 Dispatch holds a ready task back while a running one shares a `touches:` path with it. With
-`hold_by = "component"` in .ergon.toml (opt-in, T-144) it also wants a shared component: two tasks
+`hold_by = "component"` in .ergon/config.toml (opt-in, T-144) it also wants a shared component: two tasks
 whose touches overlap but whose current tags share no component run side by side (`apart`). A task
 whose tags aren't current, or are empty, counts as sharing everything, as does a task with no
 touches, so missing knowledge never runs two tasks at once. The default, `hold_by = "touches"`,

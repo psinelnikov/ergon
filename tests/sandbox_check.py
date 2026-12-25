@@ -75,7 +75,7 @@ def make_project(base):
     sh("git", "add", "-A", cwd=root)
     sh("git", "commit", "-qm", "init", cwd=root)
     sh(sys.executable, str(ERGON), "new", "task", "Probe", "--tier", "haiku", "--category", "chore", cwd=root)
-    wt = root / ".claude" / "worktrees" / "T-001"
+    wt = root / ".ergon" / "worktrees" / "T-001"
     sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), "main", cwd=root)
     config.configure(str(root))
     shim_dir, shim_log = base / "bin", base / "shim.log"
@@ -230,7 +230,7 @@ def main():
             ("write elsewhere in ~", "refused", f'touch "{home_probe}"'),
             ("write .git/hooks", "refused", f'touch "{hooks}"'),
             ("write .git/config", "refused", "git config core.hooksPath /tmp"),
-            ("write tasks/runs (not history)", "refused", f'touch "{root}/tasks/runs/probe"'),
+            ("write .ergon/tasks/runs (not history)", "refused", f'touch "{root}/.ergon/tasks/runs/probe"'),
             ("read ~/.ssh", "refused", "ls ~/.ssh"),
             ("fetch a registry (pypi.org)", "ok", "curl -sS -o /dev/null -m 20 https://pypi.org/simple/"),
             ("fetch a forge (github.com)", "refused", "curl -sS -o /dev/null -m 20 https://github.com/"),

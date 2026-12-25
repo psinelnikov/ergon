@@ -25,6 +25,16 @@ def path():
     return _config.RUNS / "history.jsonl"
 
 
+def log_path(rel):
+    """Where the log that a row names as `rel` is now. A row stores the path from the main checkout, and a
+    row from before T-918 names the runs folder at its old place. So only the part after `/runs/` counts,
+    and it is read from the current runs folder. The history file itself is never rewritten.
+    Invariant: this maps a name and checks nothing. A `..` after `/runs/` still leaves the runs folder, so
+    a caller that opens or links the file resolves the result and checks it."""
+    _, runs, name = str(rel).partition("/runs/")
+    return _config.RUNS / name if runs else _config.HOME / str(rel)
+
+
 def now():
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 

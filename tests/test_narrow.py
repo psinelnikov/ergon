@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_ergon import fake_claude, Project, clean_env, history  # noqa: E402
+from test_ergon import fake_claude, Project, clean_env, history, own_map  # noqa: E402
 from ergon import concepts as _concepts  # noqa: E402
 from ergon import narrow as N  # noqa: E402
 from ergon import tasks as T  # noqa: E402
@@ -152,7 +152,7 @@ class TestEngine(unittest.TestCase):
                          [{"text": "Known?[2J", "yes": {"a"}, "then": "it works"}])
 
     def test_narrow_py_is_covered_by_the_map(self):
-        cmap, errs = _concepts.read_map(REPO / "concepts.toml")
+        cmap, errs = _concepts.read_map(own_map())
         self.assertEqual(errs, [])
         self.assertEqual(_concepts.uncovered(cmap, ["ergon/narrow.py"]), [])
 
@@ -173,9 +173,9 @@ class TestCommand(Project):
         self.env["NARROW_REPLY"] = json.dumps({"questions": questions})
 
     def use_map(self):
-        (self.root / "concepts.toml").write_text(MAP)
-        cfg = self.root / ".ergon.toml"
-        cfg.write_text('concepts = "concepts.toml"\n' + cfg.read_text())
+        (self.root / ".ergon/concepts.toml").write_text(MAP)
+        cfg = self.root / ".ergon/config.toml"
+        cfg.write_text('concepts = ".ergon/concepts.toml"\n' + cfg.read_text())
 
     def calls(self):
         return self.log.read_text().split("\0")[:-1] if self.log.exists() else []
@@ -243,8 +243,8 @@ class TestCommand(Project):
     ]
 
     def state(self):
-        tasks = sorted((self.root / "tasks").rglob("T-*.md"))
-        epics = sorted((self.root / "tasks").rglob("EPIC.md"))
+        tasks = sorted((self.root / ".ergon/tasks").rglob("T-*.md"))
+        epics = sorted((self.root / ".ergon/tasks").rglob("EPIC.md"))
         return tasks, epics
 
     def test_files_one_proposed_task_from_the_answers(self):
@@ -276,7 +276,7 @@ class TestCommand(Project):
 
     def test_touches_are_the_kept_files_in_map_order(self):
         self.use_map()
-        cmap = self.root / "concepts.toml"
+        cmap = self.root / ".ergon/concepts.toml"
         cmap.write_text(cmap.read_text().replace('["x/2.py"]', '["x/2.py", "x/1.py"]'))
         self.reply(self.QUESTIONS[:1])
         r = self.narrow("y\ny\n")
@@ -310,7 +310,7 @@ class TestCommand(Project):
 
     def test_nothing_kept_files_nothing(self):
         self.use_map()
-        (self.root / "concepts.toml").write_text('[[concern]]\nid = "c"\n')
+        (self.root / ".ergon/concepts.toml").write_text('[[concern]]\nid = "c"\n')
         r = self.narrow("")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("No component is kept", r.stdout)
@@ -329,7 +329,7 @@ class TestCommand(Project):
     def visual(self, answers, parts=PARTS, *args):
         """A run over MAP plus ui.serve that answers "is it the web page?" first."""
         self.use_map()
-        (self.root / "concepts.toml").write_text(MAP + WEB)
+        (self.root / ".ergon/concepts.toml").write_text(MAP + WEB)
         self.reply([{"text": "Is it the web page?", "yes": ["ui.serve"], "then": "the page changes"}])
         self.env["NARROW_PARTS"] = json.dumps({"where": "/stats", "parts": parts})
         r = self.narrow(answers, *args)
@@ -337,7 +337,7 @@ class TestCommand(Project):
         return r
 
     def mocks(self):
-        return sorted((self.root / "tasks" / "runs" / "mock").glob("*"))
+        return sorted((self.root / ".ergon/tasks" / "runs" / "mock").glob("*"))
 
     def test_visible_work_asks_about_parts_and_writes_the_wireframe(self):
         r = self.visual("y\ny\nn\n?\n")

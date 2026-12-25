@@ -6,13 +6,13 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
 
 ## After the worker: verify and review
 
-- **Verify.** An optional `verify = "<shell command>"` in `.ergon.toml` (a task's `verify:`
+- **Verify.** An optional `verify = "<shell command>"` in `.ergon/config.toml` (a task's `verify:`
   frontmatter overrides it) runs in the task worktree after the done checks and before any merge,
   with a 15-minute timeout. A non-zero exit or timeout blocks the task: the last lines of output go
   in Notes, the full output in `<state>/runs/<ID>-<time>-verify.log`, and the worktree and branch
   stay. No key, no check. Keep `#` out of a task's `verify:` value (frontmatter treats ` #` as a
   comment).
-  - **Layers.** `[gates]` in `.ergon.toml` takes `static` (lint, types, import boundaries) and
+  - **Layers.** `[gates]` in `.ergon/config.toml` takes `static` (lint, types, import boundaries) and
     `runtime` (tests). They run in that order and stop at the first red; `verify` is an alias for
     `runtime`, and a task's `verify:` overrides `runtime` only. Each red feeds the verify rounds
     below (counted per task, not per layer) with its layer named in the prompt, and the `verify`
@@ -39,7 +39,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     `<state>/runs/<ID>-evidence/` and records an `evidence` history row (`files`, `refused`). The
     reviewer prompt lists the files with their captions and tells the reviewer to read them; `ergon
     serve`'s `/t/T-NNN` shows them (images inline, other files linked through `/runs/`, all
-    escaped). `evidence: yes` on a task, or an `[[evidence]]` rule in `.ergon.toml`
+    escaped). `evidence: yes` on a task, or an `[[evidence]]` rule in `.ergon/config.toml`
     (`tiers`/`touches`, matched like `[[accept]]`), makes evidence required: a done with none goes
     to a fix round that uses up `verify_rounds`.
   - **Weakening check.** The cheapest way past a gate is to edit the gate, so before `static` a
@@ -47,7 +47,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     each companion's against its trunk). Three things count as weakening: changing a **gate file**
     (`[gates] protect = ["ruff.toml", ".eslintrc*", "tests/arch/**"]`, fnmatch patterns where a
     directory covers what's under it and a pattern with no `/` also matches that name in any
-    directory; `.ergon.toml` is always one; list every file your gate commands read, such as a lint
+    directory; `.ergon/config.toml` is always one; list every file your gate commands read, such as a lint
     script or the `pyproject.toml` that holds rules), and **changing or deleting a kept
     reproduction** (a file under `<[gates] repros>/` that exists on the base, vetoed unless
     `touches:` names that file; a harden task adding its own new reproduction is unaffected, T-161),
@@ -119,7 +119,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     not code already there (a branch that rewrites existing code to pass its own check fails this;
     fix that code in a task of its own). A patch that can't be replayed both ways is reported, never
     passed: the worker is asked for a minimal reproduction, a `git diff` against the branch that the
-    check must flag, committed at `<[gates] repros>/<incident id>.patch` (default `tests/harden`).
+    check must flag, committed at `<[gates] repros>/<incident id>.patch` (default `.ergon/repros`).
     The proof replays it where the incident's patch can't be, and it lands with the task as the
     check's test. Since a harden task may change gate files, one that adds a check can quietly
     weaken an older one, so once its own proof holds, dispatch replays **every other reproduction
@@ -196,12 +196,12 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     `<state>/runs/learn/learn-<time>.json` (incidents asked, the reply, what it filed, the cost) and
     a `learned` history row. It asks only when an uncited incident is waiting that no earlier
     successful run asked about, so a rerun costs nothing until something new is caught. It only
-    proposes, so agents may run it. With `learn = true` in `.ergon.toml`, dispatch runs it when the
+    proposes, so agents may run it. With `learn = true` in `.ergon/config.toml`, dispatch runs it when the
     run ends (not after a Ctrl-C), and with `--watch` from each scan that finds a new incident (in a
     `--jobs` slot, one at a time). The call counts toward the rolling provider cap. A failure only warns, and `--dry-run` lists it as
     `would run  learn`.
 
-    With a concept map (`concepts` in `.ergon.toml`), learn also groups incidents by component. An
+    With a concept map (`concepts` in `.ergon/config.toml`), learn also groups incidents by component. An
     incident's components are the ones in its task's `concepts:`. `ergon learn` and `--dry-run`
     print the count of incidents per component, most first. An incident whose task has two
     components counts under both. An incident with no task, or whose task is in no component,
@@ -210,7 +210,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     Each incident in the prompt has a `components:` line. Without a map, or with a map that has no
     component, learn prints and sends neither.
   - **Verify rounds.** A red verify goes back to the worker, inside the same dispatch, up to
-    `verify_rounds` times (`.ergon.toml`, default 2; 0 blocks on the first red, as before). The
+    `verify_rounds` times (`.ergon/config.toml`, default 2; 0 blocks on the first red, as before). The
     worker's session is resumed (or a fresh worker started, by the same rules as review fix rounds)
     with the last ~200 lines of output and the full log path, then the done checks and verify run
     again. Rounds out: the task blocks with the last output in Notes. **Premise round** (T-384, from
@@ -233,7 +233,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     instead of filing another. Green there (flaky or environmental): it files a `human` task with
     the worker's reason and both logs, the way any `RESULT: blocked` does. This is sclaude's
     regression rule.
-- **Review.** Opt-in: `review = ["easy", "medium"]` in `.ergon.toml` lists the worker tiers whose
+- **Review.** Opt-in: `review = ["easy", "medium"]` in `.ergon/config.toml` lists the worker tiers whose
   branches a reviewer has to pass before they land. No key means no review. After `--escalate`, a
   task is reviewed if either its own tier or the one that finished is listed, since the lower tier's
   commits are still on the branch. The reviewer is one tier above the tier that finished, capped at `hard`. It runs after verify and before any merge.
@@ -295,7 +295,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     should ask for the same lines (the review prompt reminds the reviewer too); without them every
     fail blocks for a human.
   - **Fix rounds.** A `REVIEW: fail — <why>` whose REPRO holds (above) goes back to the worker,
-    inside the same dispatch, up to `review_rounds` times (`.ergon.toml`, default 2). Each fix round
+    inside the same dispatch, up to `review_rounds` times (`.ergon/config.toml`, default 2). Each fix round
     hands the reviewer's reason and review log to a worker on the same branch, waits for its
     `RESULT:` line, then runs the done checks, verify and the review again (fix round N is review
     round N+1). A worker that says done but committed nothing since the review blocks the task, and
@@ -363,7 +363,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
       broken merge.
     - **Under the lock**, just before it lands: if a base moved again since the gates ran (another
       task landed meanwhile), the task goes back outside the lock for another pass, as conflict
-      rounds do, up to `remerge_rounds` passes in all (`.ergon.toml`, default 3). Out of passes, it
+      rounds do, up to `remerge_rounds` passes in all (`.ergon/config.toml`, default 3). Out of passes, it
       blocks: `the base kept moving: <base> moved again after N pass(es) …`, worktree and branch
       kept. With `remerge_rounds = 0` a branch whose base moved blocks at once. A pass that finds a
       conflict goes to conflict rounds. `--dry-run` says `gates rerun on its merge if its base
@@ -374,7 +374,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
       verify worker answering `outside:` and a prove waiver.
   - **Conflict rounds.** A branch that won't merge cleanly into its base (or a companion's trunk),
     because the base moved while it was worked, goes back to its worker before it blocks, up to
-    `conflict_rounds` times (`.ergon.toml`, default 1; 0 blocks at once for a hand merge, as
+    `conflict_rounds` times (`.ergon/config.toml`, default 1; 0 blocks at once for a hand merge, as
     before). Dispatch checks with `git merge-tree` after the gate passes, outside the state lock,
     and again under the lock just before it merges. On a conflict it resumes the worker's session
     (or starts a fresh one, by the same rules as fix rounds) with each conflicted repo's base, the
@@ -486,7 +486,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     parked by the usage limit (`limited:`) or on a worker's question (`asking:`, which a human's
     `ergon answer` settles), one with no `blocked` row (blocked by hand), and a block that already
     has a `diagnosed` row: the next block can be diagnosed once the task blocks again. Logs go in
-    `<state>/runs/diagnose/`. **From dispatch:** with `diagnose = true` in `.ergon.toml` (the
+    `<state>/runs/diagnose/`. **From dispatch:** with `diagnose = true` in `.ergon/config.toml` (the
     default; `false` turns it off), each dispatch scan runs this on every blocked task whose newest
     block has no `diagnosed` row (this run's blocks and earlier runs' alike), except a usage-limit
     park, a question or a block a second Ctrl-C left, each in a `--jobs` slot. Its cost counts in
@@ -517,7 +517,7 @@ The rest of dispatch (launching, workers, questions, limits, overlap) is in `dis
     for a ready one or a retry, the full `ergon close <ID> --as … --reason …` command for a close
     (the evidence is model output, so it is quoted for the shell), else `ergon show <ID>` then `ergon set <ID> status=ready` or `ergon
     close`. A block with no `diagnosed` row says `diagnosis pending`, `diagnose = false` (when
-    `.ergon.toml` sets it) or `diagnosis failed: <reason>`, with the block's log path, and act
+    `.ergon/config.toml` sets it) or `diagnosis failed: <reason>`, with the block's log path, and act
     `ergon diagnose <ID>`. Only rows naming the newest `blocked` row's `at` count. The board's
     BLOCKED group and `/t/T-NNN` (a Blocked section) show the same lines, escaped, the filed task
     linked; the full text stays in Notes. `ergon review -i` walks the tasks with a close suggestion.

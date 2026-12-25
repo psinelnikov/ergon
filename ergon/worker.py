@@ -192,7 +192,7 @@ def worker_sandbox():
       every Bash call. Assumed, not enforced: no directory on the worker shell's PATH is one the
       sandbox lets it write (else its own `ergon` would run unsandboxed). An exempt `set`/`new`
       reads the config and state of the main checkout run_proc names in config.MAIN_CHECKOUT_ENV
-      (T-490), not those of the cwd's .ergon.toml or `.git` file, which the worker can write;
+      (T-490), not those of the cwd's .ergon/config.toml or `.git` file, which the worker can write;
     - failIfUnavailable: a host where the sandbox can't start (no bwrap) fails the worker at
       startup instead of running its shell open: it fails closed;
     - allowUnsandboxedCommands is off, so `dangerouslyDisableSandbox` can't retry a refused command
@@ -702,7 +702,7 @@ VERIFY_TIMEOUT = 15 * 60  # seconds
 
 def gate_cmds(t):
     """The ordered gates dispatch runs: [(layer, command)], static then runtime. `[gates]` in
-    .ergon.toml sets `static` and `runtime`; top-level `verify` is an alias for `runtime`, and a
+    .ergon/config.toml sets `static` and `runtime`; top-level `verify` is an alias for `runtime`, and a
     task's `verify:` overrides the runtime layer only."""
     gates = _config.CFG.get("gates") or {}
     out = []

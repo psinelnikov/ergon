@@ -52,7 +52,7 @@ ergon board / ergon review               # both start with dispatch's state line
 - **`--standing`** (human only; an agent shell is refused) runs `--watch` detached from the terminal
   and returns: a session of its own, so it outlives the shell, its output in
   `<state>/runs/dispatch-<time>.log`. It refuses `--budget-total`, `--jobs`,
-  `--interval` and `--budget`, and takes those from `[standing]` in `.ergon.toml` (`jobs` 3,
+  `--interval` and `--budget`, and takes those from `[standing]` in `.ergon/config.toml` (`jobs` 3,
   `interval` 30, `budget` percentage or `"off"`, default `budget_cap`; `restarts` 5, `backoff` 10 s). One per
   checkout: a lock held for the whole run refuses a second start, naming the running one's pid and
   log. A loop that crashes (a signal, an uncaught exception) restarts after `backoff`, doubling, up
@@ -119,10 +119,9 @@ ergon board / ergon review               # both start with dispatch's state line
   the empty sections and the questions with their suggestions), and `ergon stats` prints their runs
   and share of the limits on a line of their own (`--epic E` limits it to that epic).
 - **Per task:** a worktree at `<worktrees>/<ID>` on branch `task/<ID>`, cut from the epic branch
-  (created as a ref if needed, never checked out) or from the trunk. A headless agent works the task there. The tier sets the difficulty, and the `providers` line in `.ergon.toml` lets ergon pick the CLI and model.
-  Put project overrides in `.ergon/agents/`. Ergon falls back to `.claude/agents/`, then to the
-  bundled worker definitions. The project's `worker_rules` file is inlined into every worker's
-  prompt. So is the **policies file** (`policies` in `.ergon.toml`, default `<state>/policies.md`:
+  (created as a ref if needed, never checked out) or from the trunk. A headless agent works the task there. The tier sets the difficulty, and the `providers` line in `.ergon/config.toml` lets ergon pick the CLI and model.
+  Put project overrides in `.ergon/agents/`. Without one, ergon uses the bundled worker definitions. The project's `worker_rules` file is inlined into every worker's
+  prompt. So is the **policies file** (`policies` in `.ergon/config.toml`, default `<state>/policies.md`:
   in local mode that file is yours alone, not on the trunk; in shared mode `<state>/` shares only
   `items/` and `epics/`, so set `policies` to a trunk path such as `.ergon/policies.md` and commit
   it through code review, which `ergon sync --init`/`--join` hint at), inlined after the rules into
@@ -138,7 +137,7 @@ ergon board / ergon review               # both start with dispatch's state line
   policy as one line (`P-n is enforced by <ID>; the gate will catch it`) instead of its body. `ergon
   check` warns, without failing, on a policy over 14 days old with no `Enforced by:` and no open
   harden task covering it: a nudge to run `learn`.
-- **Companion repos.** A `[[companion]]` in `.ergon.toml` is a separate repo checked out inside this
+- **Companion repos.** A `[[companion]]` in `.ergon/config.toml` is a separate repo checked out inside this
   one (a public product repo next to a private install, say). A task whose `touches:` names it gets
   its own git worktree of that checkout, at `<task worktree>/<companion path>`, on a `task/<ID>`
   branch cut from the companion's local trunk. The worker commits there, never in the shared
@@ -185,7 +184,7 @@ ergon board / ergon review               # both start with dispatch's state line
   stamp, approved by inheritance from the finding task, and the same dispatch run picks it up at its
   next scan: an original task is complete when it and every auto-approved follow-up under it are
   closed. Follow-ups don't count toward `--max`; they do count toward `--budget-total` and its cap,
-  and `follow_ups` in `.ergon.toml` (default 10) bounds how many launch in one run, the rest staying
+  and `follow_ups` in `.ergon/config.toml` (default 10) bounds how many launch in one run, the rest staying
   `ready` for the next (`--dry-run` says so, and that the `--budget-total` estimate leaves them
   out). The run summary splits what was filed into `auto-approved, worked this run` (with outcome),
   `auto-approved, left ready` and `proposed, need your approval`. A done task with open follow-ups
@@ -305,7 +304,7 @@ ergon board / ergon review               # both start with dispatch's state line
     again. `--dry-run` marks such a task `resumes with your answer`, and the run summary lists every
     task waiting on you under AWAITING YOUR ANSWER.
 - **Accept.** Opt-in: a task with `accept: yes`, or one matching an `[[accept]]` rule in
-  `.ergon.toml` (`tiers = ["opus"]` and/or `touches = ["server/**"]`, fnmatch like `[[protect]]`; a
+  `.ergon/config.toml` (`tiers = ["opus"]` and/or `touches = ["server/**"]`, fnmatch like `[[protect]]`; a
   rule with both needs both), doesn't land when its gate passes. Dispatch sets it `review` instead,
   notes how to accept or reject it, keeps the worktrees and branches, and lists it at the end of the
   run. `--dry-run` marks it `held for your accept`. Dispatch decides from the task as it was at
@@ -369,7 +368,7 @@ ergon board / ergon review               # both start with dispatch's state line
   merges the parent's base, whose own bump of the same gitlink then fast-forwards instead of
   conflicting; a conflict round that merges the nested trunk gets the same bump if its worker didn't
   commit one. The worker prompt's "Nested repos … are empty in this worktree" line names only the
-  gitlinks the task has no worktree of. `nested_skip = ["vendor/lib"]` (top level in `.ergon.toml`)
+  gitlinks the task has no worktree of. `nested_skip = ["vendor/lib"]` (top level in `.ergon/config.toml`)
   opts gitlinks out, for repos that must never get a worker's commits (someone else's upstream).
 - **Skipped:** `human` tasks (listed at the end as yours), and tasks touching a nested repo that
   isn't dispatchable: one `nested_skip` lists, one with no checkout, one whose checkout is on no
@@ -384,13 +383,13 @@ ergon board / ergon review               # both start with dispatch's state line
   launches beside it (recorded as held with `touches` `["(none declared)"]`). `--dry-run` prints
   `held  T-2 behind T-1` for these (`no touches: declared` for the empty case), and `overlap` for a
   shared path with a task already `doing` elsewhere.
-  - **Opt-in `overlap` (T-197).** `.ergon.toml` `overlap` (integer, default 1; `ergon check` refuses
+  - **Opt-in `overlap` (T-197).** `.ergon/config.toml` `overlap` (integer, default 1; `ergon check` refuses
     below 1 or a non-integer) is how many running tasks may share a path. At 1 nothing changes.
     Above 1, a ready task launches beside running tasks it shares paths with while fewer than
     `overlap` of them run, and it relies on the merge gates (**Merge passes**, `remerge_rounds`):
     whichever lands second has the moved base merged in and its gates rerun. Held whatever `overlap`
     is: either task has no `touches:`, a shared path falls under a gate file (`[gates] protect`,
-    `.ergon.toml`) or the `repros` directory, or the tasks have different bases (different epics, or
+    `.ergon/config.toml`) or the `repros` directory, or the tasks have different bases (different epics, or
     one in none). The `held` row's `why` says which, the gate-file, reproduction and no-`touches:`
     reasons first, so they hold across bases too. **Different bases stay held on purpose (T-438):**
     two bases only meet when the epic finishes, so a collision would show at its gated merge into
@@ -400,7 +399,7 @@ ergon board / ergon review               # both start with dispatch's state line
     touch <paths> (overlap = N)` for tasks that may run together and keeps `held` for the rest. The
     `dispatched` row gets `beside` (the running task ids it shares paths with) and `beside_touches`
     (the shared paths) when it launches beside any.
-  - **By component (opt-in, T-144).** `hold_by = "component"` in `.ergon.toml` (default `"touches"`;
+  - **By component (opt-in, T-144).** `hold_by = "component"` in `.ergon/config.toml` (default `"touches"`;
     it needs a `concepts` map) holds two tasks whose `touches:` overlap apart only when they also
     share a component in their `concepts:` tags. Overlapping tasks about different components run
     side by side and don't count toward `overlap`: the launch line says `(beside T-1: touches
@@ -502,7 +501,7 @@ edits existing ones.
 ## One branch per epic
 
 - **Start.** `ergon start E-00N` cuts `epic/<epic folder name>` from the trunk (`trunk` in
-  `.ergon.toml`, default `main`) and checks it out in its own worktree, `<worktrees>/E-00N` (new projects use `.ergon/worktrees`). Your checkout stays on whatever branch it's on. Moving an epic's first task
+  `.ergon/config.toml`, default `main`) and checks it out in its own worktree, `<worktrees>/E-00N` (default `.ergon/worktrees`). Your checkout stays on whatever branch it's on. Moving an epic's first task
   to `doing` with `set` does the same, then refuses and tells you to `cd` into that worktree and run
   it again.
 - **Work.** Work an epic in the checkout that has its branch. Task files are shared by every

@@ -66,11 +66,11 @@ class KilledGate:
         self.assertEqual(self.status("T-001"), "blocked", out)
         self.assertEqual([r["ok"] for r in rows if r["event"] == "verify"], list(verified), out)
         self.assertFalse([r for r in rows if r["event"] in ("prove", "harden", "incident")], out)
-        self.assertFalse(list((self.root / "tasks" / "runs").glob("incidents/*T-001*")))
+        self.assertFalse(list((self.root / ".ergon/tasks" / "runs").glob("incidents/*T-001*")))
         (block,) = [r for r in rows if r["event"] == "blocked"]
         self.assertTrue(block["reason"].startswith("killed by a second Ctrl-C"), block)
         self.assertEqual((block["asked"], block.get("gate")), (False, None))
-        self.assertEqual([p.name[:5] for p in (self.root / "tasks" / "items").rglob("T-*.md")], ["T-001"], out)
+        self.assertEqual([p.name[:5] for p in (self.root / ".ergon/tasks" / "items").rglob("T-*.md")], ["T-001"], out)
         self.assertNotIn("(T-001)", sh("git", "log", "--format=%s", "main", cwd=self.root).stdout)
 
 
@@ -110,7 +110,7 @@ class TestKilledEpicGate(KilledGate, DispatchProject):
     def setUp(self):
         super().setUp()
         (self.root / "shared.txt").write_text("base\n")
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(f"verify = {json.dumps(self.hang)}\n" + cfg.read_text())
         self.commit(self.root, "shared file")
         self.ergon("new", "epic", "Big thing")
@@ -120,14 +120,14 @@ class TestKilledEpicGate(KilledGate, DispatchProject):
         self.ergon("new", "task", "Part one", "--tier", "sonnet", "--epic", "E-001")
         stamp(self.task_file("T-001"))
         self.ergon("start", "E-001")
-        self.ewt = self.root / ".claude" / "worktrees" / "E-001"
+        self.ewt = self.root / ".ergon" / "worktrees" / "E-001"
 
     def commit(self, tree, msg):
         sh("git", "add", "-A", cwd=tree)
         sh("git", "commit", "-qm", msg, cwd=tree)
 
     def epic_file(self):
-        return next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        return next((self.root / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
 
     def assert_put_back(self, *command, conflict=False, times=2):
         (self.root / ("shared.txt" if conflict else "trunk.txt")).write_text("trunk\n")
@@ -148,7 +148,7 @@ class TestKilledEpicGate(KilledGate, DispatchProject):
         self.assertIn("not merged: killed by a second Ctrl-C", self.assert_put_back("dispatch"))
 
     def test_a_kill_during_the_gates_on_the_resolvers_merge(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text("conflict_rounds = 1\n" + cfg.read_text())
         self.assertIn("not merged: killed by a second Ctrl-C", self.assert_put_back("dispatch", conflict=True))
 
@@ -160,7 +160,7 @@ class TestKilledEpicGate(KilledGate, DispatchProject):
 
 class TestGateLayers(KilledGate, DispatchProject):
     """[gates] static then runtime: first red stops the rest; rounds count per task."""
-    config = DispatchProject.config.replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
+    config = DispatchProject.config.replace('worker_rules = ".ergon/WORKER.md"', 'worker_rules = ".ergon/WORKER.md"\n'
                                             '        verify_rounds = 2')
 
     def setUp(self):
@@ -175,7 +175,7 @@ class TestGateLayers(KilledGate, DispatchProject):
         stamp(self.task_file("T-001"))
 
     def gates(self, body):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + "\n[gates]\n" + body)
 
     def rows(self):
@@ -200,7 +200,7 @@ class TestGateLayers(KilledGate, DispatchProject):
         self.assertEqual([(r["layer"], r["ok"]) for r in self.rows()], [("static", True), ("runtime", True)])
 
     def test_verify_alone_is_runtime(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text('verify = "true"\n' + cfg.read_text())
         self.ergon("dispatch")
         self.assertEqual([(r["layer"], r["ok"]) for r in self.rows()], [("runtime", True)])
@@ -223,13 +223,13 @@ class TestGateLayers(KilledGate, DispatchProject):
 
     def test_jobs_takes_a_slot_outside_the_state_lock(self):  # T-902
         # The gate takes the state lock itself: it can only if dispatch doesn't hold it around the gate.
-        lock = self.root / "tasks" / "items" / ".lock"
+        lock = self.root / ".ergon/tasks" / "items" / ".lock"
         probe = f"import fcntl; fcntl.flock(open({str(lock)!r}, 'a'), fcntl.LOCK_EX | fcntl.LOCK_NB)"
         self.gates(f"jobs = 1\nruntime = {json.dumps(shlex.join([sys.executable, '-c', probe]))}\n")
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
         self.assertEqual([r["ok"] for r in self.rows()], [True], out)
-        self.assertTrue((self.root / "tasks" / "runs" / "dispatch" / "gate-slots" / "0.lock").exists())
+        self.assertTrue((self.root / ".ergon/tasks" / "runs" / "dispatch" / "gate-slots" / "0.lock").exists())
 
 
 class TestGateSlots(Project):
@@ -249,7 +249,7 @@ class TestGateSlots(Project):
             runner.KILL_ALL.clear()
         self.addCleanup(restore)
         config.configure(self.root)
-        self.slots = self.root / "tasks" / "runs" / "dispatch" / "gate-slots"
+        self.slots = self.root / ".ergon/tasks" / "runs" / "dispatch" / "gate-slots"
 
     def jobs(self, n):
         self.config.GATE_JOBS = n
@@ -306,7 +306,7 @@ class TestGateSlots(Project):
         self.assert_free()
 
     def test_jobs_1_two_processes_never_overlap(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + "\n[gates]\njobs = 1\n")
         script = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1])\n"
                   "from ergon import config, weakening\nconfig.configure(Path(sys.argv[2]))\n"
@@ -369,7 +369,7 @@ class TestGateSlots(Project):
         self.assertEqual([r["exit"] for r in self.rows("T-001")[1:]], [1, None])
 
     def test_a_slot_is_free_after_its_holder_dies(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + "\n[gates]\njobs = 1\n")
         script = ("import sys, time; from pathlib import Path; sys.path.insert(0, sys.argv[1])\n"
                   "from ergon import config, runner\nconfig.configure(Path(sys.argv[2]))\n"
@@ -398,14 +398,14 @@ class TestGateSlots(Project):
             t.join(10)
         self.assertIsInstance(got["T-001"], self.runner.Killed)
         self.assertEqual(self.rows("T-001"), [])
-        self.assertFalse(list((self.root / "tasks" / "runs").glob("T-001-*-verify.log")))
+        self.assertFalse(list((self.root / ".ergon/tasks" / "runs").glob("T-001-*-verify.log")))
 
     def test_a_proof_takes_a_slot_and_a_repro_does_not(self):
         from ergon import harden
         self.jobs(1)
         release = threading.Event()
         self.holder(release)
-        tree, log = self.root / ".claude" / "worktrees" / "T-001-prove", self.root / "proof.log"
+        tree, log = self.root / ".ergon" / "worktrees" / "T-001-prove", self.root / "proof.log"
         tree.mkdir(parents=True)
         self.assertEqual(harden.proof_run(tree, "exit 4", log, "REPRO", env=dict(os.environ)), 4)  # no wait
         threading.Timer(0.6, release.set).start()
@@ -442,13 +442,13 @@ class TestWeakening(DispatchProject):
     """The weakening check (T-101): a branch that changes a gate file goes back to its worker, then
     blocks, unless the task's touches: (as at launch) names the file; one that adds a suppression
     marker does too, in any file, unless it is a harden task whose touches: names the file (T-118)."""
-    config = DispatchProject.config.replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
+    config = DispatchProject.config.replace('worker_rules = ".ergon/WORKER.md"', 'worker_rules = ".ergon/WORKER.md"\n'
                                             '        verify_rounds = 1')
 
     def setUp(self):
         super().setUp()
         (self.root / "ruff.toml").write_text('[lint]\nselect = ["E", "F"]\n')
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + '\n[gates]\nruntime = "true"\nprotect = ["ruff.toml", "tests/arch/**"]\n'
                        "suppress = ['# noqa', '@pytest\\.mark\\.skip']\n")
         sh("git", "add", "-A", cwd=self.root)
@@ -517,10 +517,10 @@ class TestWeakening(DispatchProject):
 
     def test_the_config_itself_is_always_a_gate_file(self):
         self.task()
-        self.env["FAKE_WEAKEN"] = ".ergon.toml|verify_rounds = 9"
+        self.env["FAKE_WEAKEN"] = ".ergon/config.toml|verify_rounds = 9"
         self.ergon("dispatch")
         self.assertEqual(self.status("T-001"), "blocked")
-        self.assertIn(".ergon.toml changed (a gate file: protect `.ergon.toml`)", self.notes())
+        self.assertIn(".ergon/config.toml changed (a gate file: protect `.ergon/config.toml`)", self.notes())
 
     def test_touches_naming_the_file_lands(self):
         self.task("ruff.toml")
@@ -592,7 +592,7 @@ class TestWeakening(DispatchProject):
     def test_a_kept_reproduction_may_not_be_changed_or_deleted_unnamed(self):
         """T-161: a file under [gates] repros that exists on the base is vetoed unless touches:
         names it; a new reproduction of a harden task is unaffected."""
-        rp = "tests/harden/T-050-20261101-120000.patch"
+        rp = ".ergon/repros/T-050-20261101-120000.patch"
         f = self.root / rp
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text("old\n")
@@ -602,7 +602,7 @@ class TestWeakening(DispatchProject):
         veto = [f"{rp} changed or deleted (a kept reproduction on the base; touches: must name it)"]
         self.assertEqual(self.weakening(t, rp, "edited"), veto)
         self.assertEqual(self.weakening(dict(t, touches=[rp]), rp, "edited"), [])
-        self.assertEqual(self.weakening(t, "tests/harden/T-051-20261101-120000.patch", "new"), [])
+        self.assertEqual(self.weakening(t, ".ergon/repros/T-051-20261101-120000.patch", "new"), [])
 
     def test_a_harden_task_may_not_add_a_marker_in_an_unnamed_file(self):
         t = {"id": "T-001", "touches": ["a.py"], "harden": ["T-050-20261101-120000"]}
@@ -711,17 +711,17 @@ class TestWeakening(DispatchProject):
         """T-121: the reproduction a harden task commits for an incident in its harden: is the bad
         diff, marker and all; it passes without a touches: entry. Nothing else under repros does."""
         harden = {"id": "T-001", "touches": ["tests/lint.py"], "harden": ["I-1"]}
-        self.assertEqual(self.check(harden, {"tests/harden/I-1.patch": self.REPRO}), [])
-        found = self.check(harden, {"tests/harden/I-1.patch": self.REPRO, "tests/harden/I-9.patch": self.REPRO})
+        self.assertEqual(self.check(harden, {".ergon/repros/I-1.patch": self.REPRO}), [])
+        found = self.check(harden, {".ergon/repros/I-1.patch": self.REPRO, ".ergon/repros/I-9.patch": self.REPRO})
         self.assertEqual(len(found), 1, found)
-        self.assertTrue(found[0].startswith("tests/harden/I-9.patch adds a suppression marker (suppress `# noqa`)"),
+        self.assertTrue(found[0].startswith(".ergon/repros/I-9.patch adds a suppression marker (suppress `# noqa`)"),
                         found)
         # a task with no harden: is checked as today
-        found = self.check({"id": "T-001", "touches": ["tests/lint.py"]}, {"tests/harden/I-1.patch": self.REPRO})
+        found = self.check({"id": "T-001", "touches": ["tests/lint.py"]}, {".ergon/repros/I-1.patch": self.REPRO})
         self.assertEqual(len(found), 1, found)
-        self.assertTrue(found[0].startswith("tests/harden/I-1.patch adds a suppression marker"), found)
+        self.assertTrue(found[0].startswith(".ergon/repros/I-1.patch adds a suppression marker"), found)
         # no path tricks through a malformed id
-        found = self.check(dict(harden, harden=["../harden/I-1"]), {"tests/harden/I-1.patch": self.REPRO})
+        found = self.check(dict(harden, harden=["../repros/I-1"]), {".ergon/repros/I-1.patch": self.REPRO})
         self.assertEqual(len(found), 1, found)
 
     def test_harden_added_after_approval_exempts_nothing(self):
@@ -735,15 +735,15 @@ class TestWeakening(DispatchProject):
         approve()
         self.assertEqual(self.rows("approved")[-1]["harden"], ["I-1"])
         t = {"id": "T-001", "touches": ["tests/lint.py"], "harden": ["I-1"]}
-        self.assertEqual(self.check(t, {"tests/harden/I-1.patch": self.REPRO}), [])
+        self.assertEqual(self.check(t, {".ergon/repros/I-1.patch": self.REPRO}), [])
         # the worker adds I-2 to its own harden: by hand
         f.write_text(f.read_text().replace("harden: [I-1]", "harden: [I-1, I-2]"))
         t = dict(t, harden=["I-1", "I-2"])
-        found = self.check(t, {"tests/harden/I-2.patch": self.REPRO})
+        found = self.check(t, {".ergon/repros/I-2.patch": self.REPRO})
         self.assertEqual(len(found), 1, found)
-        self.assertTrue(found[0].startswith("tests/harden/I-2.patch adds a suppression marker"), found)
+        self.assertTrue(found[0].startswith(".ergon/repros/I-2.patch adds a suppression marker"), found)
         self.assertIn("(harden: names I-2 only since its approval", found[0])
-        self.assertEqual(self.check(t, {"tests/harden/I-1.patch": self.REPRO}), [])  # the approved one still passes
+        self.assertEqual(self.check(t, {".ergon/repros/I-1.patch": self.REPRO}), [])  # the approved one still passes
         from ergon import weakening
         rows = self.rows("approved")
         self.assertEqual(weakening.unapproved_harden(t, rows), ["I-2"])
@@ -753,7 +753,7 @@ class TestWeakening(DispatchProject):
         r = approve()
         self.assertIn("approve again: harden: gained I-2 since its approval", r.stdout)
         self.assertEqual(self.rows("approved")[-1]["harden"], ["I-1", "I-2"])
-        self.assertEqual(self.check(t, {"tests/harden/I-2.patch": self.REPRO}), [])
+        self.assertEqual(self.check(t, {".ergon/repros/I-2.patch": self.REPRO}), [])
 
     def test_harden_added_after_approval_is_no_harden_task(self):
         """T-162: a task approved without harden: that gains one by hand is no harden task: a marker
@@ -835,18 +835,19 @@ class TestWeakening(DispatchProject):
     def test_a_reproduction_under_a_protected_repros_passes(self):
         """With [gates] repros under [gates] protect, the own reproduction is exempt from that check
         too; a sibling file there is still a gate file."""
-        cfg = self.root / ".ergon.toml"
-        cfg.write_text(cfg.read_text().replace("[gates]\n", '[gates]\nrepros = "tests/arch/repros"\n'))
+        cfg = self.root / ".ergon/config.toml"
+        cfg.write_text(cfg.read_text().replace("[gates]\n", '[gates]\nrepros = ".ergon/arch/repros"\n')
+                       .replace('"tests/arch/**"]', '".ergon/arch/**"]'))
         sh("git", "commit", "-qam", "repros", cwd=self.root)
         harden = {"id": "T-001", "touches": ["tests/lint.py"], "harden": ["I-1"]}
-        self.assertEqual(self.check(harden, {"tests/arch/repros/I-1.patch": self.REPRO}), [])
-        found = self.check(harden, {"tests/arch/repros/I-1.patch": self.REPRO, "tests/arch/repros/I-9.patch": "x\n"})
-        self.assertEqual(found, ["tests/arch/repros/I-9.patch changed (a gate file: protect `tests/arch/**`)"])
-        found = self.check(dict(harden, harden=[]), {"tests/arch/repros/I-1.patch": "x\n"})
-        self.assertEqual(found, ["tests/arch/repros/I-1.patch changed (a gate file: protect `tests/arch/**`)"])
+        self.assertEqual(self.check(harden, {".ergon/arch/repros/I-1.patch": self.REPRO}), [])
+        found = self.check(harden, {".ergon/arch/repros/I-1.patch": self.REPRO, ".ergon/arch/repros/I-9.patch": "x\n"})
+        self.assertEqual(found, [".ergon/arch/repros/I-9.patch changed (a gate file: protect `.ergon/arch/**`)"])
+        found = self.check(dict(harden, harden=[]), {".ergon/arch/repros/I-1.patch": "x\n"})
+        self.assertEqual(found, [".ergon/arch/repros/I-1.patch changed (a gate file: protect `.ergon/arch/**`)"])
 
     def test_bad_settings_are_refused(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         base = cfg.read_text()
         cfg.write_text(base.replace("suppress = ['# noqa', '@pytest\\.mark\\.skip']", "suppress = ['(']"))
         r = self.ergon("board", check=False)
@@ -860,7 +861,7 @@ class TestWeakening(DispatchProject):
 class TestEvidence(DispatchProject):
     """EVIDENCE: lines (T-103): copied to <state>/runs/<ID>-evidence/, listed to the reviewer,
     refused outside the worktree or through a symlink, and required by `evidence: yes`."""
-    config = DispatchProject.config.replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
+    config = DispatchProject.config.replace('worker_rules = ".ergon/WORKER.md"', 'worker_rules = ".ergon/WORKER.md"\n'
                                             '        review = ["haiku"]')
 
     def setUp(self):
@@ -889,7 +890,7 @@ class TestEvidence(DispatchProject):
         self.env["FAKE_EVIDENCE"] = "out/shot.png|the <b>page</b> renders;out/log.txt|3 tests pass"
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
-        d = self.root / "tasks" / "runs" / "T-001-evidence"
+        d = self.root / ".ergon/tasks" / "runs" / "T-001-evidence"
         self.assertEqual(sorted(p.name for p in d.iterdir()), ["log.txt", "shot.png"])
         self.assertEqual((d / "log.txt").read_text(), "3 passed\n")
         review = [c for c in self.calls() if c["agent"] == "REVIEW"][0]["prompt"]
@@ -902,7 +903,7 @@ class TestEvidence(DispatchProject):
         self.env["FAKE_EVIDENCE"] = "/etc/hosts|abs|none;../up.txt|up|none;link.txt|sym|symlink;ok.txt|fine"
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
-        d = self.root / "tasks" / "runs" / "T-001-evidence"
+        d = self.root / ".ergon/tasks" / "runs" / "T-001-evidence"
         self.assertEqual([p.name for p in d.iterdir()], ["ok.txt"])
         refused = self.rows()[0]["refused"]
         self.assertEqual(len(refused), 3, refused)
@@ -920,10 +921,10 @@ class TestEvidence(DispatchProject):
         self.assertEqual(len(workers), 2, out)
         self.assertIn("REQUIRES evidence", workers[0]["prompt"])
         self.assertIn("missing its evidence", workers[1]["prompt"])
-        self.assertTrue((self.root / "tasks" / "runs" / "T-001-evidence" / "proof.txt").is_file())
+        self.assertTrue((self.root / ".ergon/tasks" / "runs" / "T-001-evidence" / "proof.txt").is_file())
 
     def test_required_by_a_rule_blocks_when_never_given(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + '\n[[evidence]]\ntiers = ["haiku"]\n')
         self.task()
         out = self.ergon("dispatch").stdout
@@ -972,7 +973,7 @@ class TestHarden(KilledGate, DispatchProject):
     """A harden task (T-106) lands only if, in a scratch worktree, its new check goes red on each
     incident's patch, the gate is green on that patch without the check, and green on the base with
     only the check. The toy lint fails any .py file holding a line of rules.txt."""
-    config = DispatchProject.config.replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
+    config = DispatchProject.config.replace('worker_rules = ".ergon/WORKER.md"', 'worker_rules = ".ergon/WORKER.md"\n'
                                             '        verify_rounds = 1')
     IID = "T-050-20261101-120000"
     LINT = textwrap.dedent('''\
@@ -990,7 +991,7 @@ class TestHarden(KilledGate, DispatchProject):
         (self.root / "lint.py").write_text(self.LINT)
         (self.root / "rules.txt").write_text("danger\n")
         (self.root / "app.py").write_text("x = 1\n")
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + f'\n[gates]\nstatic = {json.dumps(sys.executable + " lint.py")}\n'
                        'runtime = "true"\nprotect = ["rules.txt", "lint.py"]\n')
         sh("git", "add", "-A", cwd=self.root)
@@ -1013,7 +1014,7 @@ class TestHarden(KilledGate, DispatchProject):
         sh("git", "checkout", "-q", "main", cwd=self.root)
         base = sh("git", "rev-parse", "main", cwd=self.root).stdout.strip()
         tip = sh("git", "rev-parse", "oops", cwd=self.root).stdout.strip()
-        d = self.root / "tasks" / "runs" / "incidents"
+        d = self.root / ".ergon/tasks" / "runs" / "incidents"
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{iid}.patch").write_text(sh("git", "diff", f"{base}...{tip}", cwd=self.root).stdout)
         (d / f"{iid}.json").write_text(json.dumps({"task": "T-050", "layer": "review", "reason": "eval on input",
@@ -1045,7 +1046,7 @@ class TestHarden(KilledGate, DispatchProject):
         """T-108: the policy citing the incident's task gets `Enforced by:`; prompts show one line; the
         age warning fires for an unenforced policy and clears with a harden task or the mark."""
         self.incident({"app.py": "x = eval(input())\n"})  # first: it switches branches, dropping untracked files
-        pol = self.root / "tasks" / "policies.md"
+        pol = self.root / ".ergon/tasks" / "policies.md"
         pol.write_text("# Policies\n\n## Stances\n\n"
                        "### P-1 No eval\n- **Why:** unsafe\n- **Applies to:** all\n- **Examples:** T-050: eval on input\n"
                        "- **Decided:** Tester 2026-01-01\n\n"
@@ -1081,7 +1082,7 @@ class TestHarden(KilledGate, DispatchProject):
         self.assertIn("### P-2 No shims", prompt)
 
     def test_a_killed_replay_is_not_caught(self):  # T-901
-        cfg = self.root / ".ergon.toml"  # the gate hangs only on a tree with the incident's patch applied
+        cfg = self.root / ".ergon/config.toml"  # the gate hangs only on a tree with the incident's patch applied
         cfg.write_text(cfg.read_text().replace(
             f"static = {json.dumps(sys.executable + ' lint.py')}",
             f"static = {json.dumps(f'if grep -q eval app.py; then {self.hang}; fi; {sys.executable} lint.py')}"))
@@ -1158,7 +1159,7 @@ class TestHarden(KilledGate, DispatchProject):
         repro = Path(self.tmp.name) / "repro.patch"
         repro.write_text("diff --git a/repro.py b/repro.py\nnew file mode 100644\n--- /dev/null\n+++ b/repro.py\n"
                          "@@ -0,0 +1 @@\n+z = eval(input())\n")
-        dest = f"tests/harden/{self.IID}.patch"
+        dest = f".ergon/repros/{self.IID}.patch"
         self.env.update(FAKE_WEAKEN="rules.txt|eval(", FAKE_REPRO=f"{dest}|{repro}")
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "done", out)
@@ -1187,13 +1188,13 @@ class TestHarden(KilledGate, DispatchProject):
         self.env["FAKE_WEAKEN"] = "rules.txt|eval("
         self.ergon("dispatch")
         self.assertEqual(self.status("T-001"), "blocked")
-        self.assertIn(f"no incident {self.IID} in tasks/runs/incidents", self.notes())
+        self.assertIn(f"no incident {self.IID} in .ergon/tasks/runs/incidents", self.notes())
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.rows(), [])
 
     def keep(self, patches):
         """Commit reproductions on main as earlier harden tasks would have: {incident id: patch text}."""
-        d = self.root / "tests" / "harden"
+        d = self.root / ".ergon" / "repros"
         d.mkdir(parents=True, exist_ok=True)
         for iid, text in patches.items():
             (d / f"{iid}.patch").write_text(text)
@@ -1212,19 +1213,19 @@ class TestHarden(KilledGate, DispatchProject):
         self.keep({"I-1": self.adds("old.py", "w = 'danger'")})
         self.task()
         self.assertIn("harden proof of 1 incident(s) on the static gate then 1 kept reproduction(s) in "
-                      "tests/harden/ replayed on it", self.ergon("dispatch", "--dry-run").stdout)
+                      ".ergon/repros/ replayed on it", self.ergon("dispatch", "--dry-run").stdout)
         self.env["FAKE_WRITE"] = "rules.txt|eval("  # catches the new incident, drops `danger`
         out = self.ergon("dispatch").stdout
         self.assertEqual(self.status("T-001"), "blocked", out)
         self.assertIn("kept reproductions: 1 missed", out)
-        miss = ("missed kept reproduction I-1 (tests/harden/I-1.patch on the base): the static gate stayed green "
+        miss = ("missed kept reproduction I-1 (.ergon/repros/I-1.patch on the base): the static gate stayed green "
                 "with it applied to the branch")
         self.assertIn(miss, self.notes())
         calls = self.calls()
         self.assertEqual(len(calls), 2)
         self.assertIn(miss, calls[1]["prompt"])
         self.assertIn("each kept reproduction it names caught", calls[1]["prompt"])
-        self.assertIn("every other reproduction already in `tests/harden/`", calls[0]["prompt"])
+        self.assertIn("every other reproduction already in `.ergon/repros/`", calls[0]["prompt"])
         rows = self.rows()
         self.assertEqual([(r["ok"], r["caught"], r["base_ok"], r["kept"]) for r in rows],
                          [(False, [self.IID], True, {"I-1": "missed"})] * 2)
@@ -1262,7 +1263,7 @@ class TestHarden(KilledGate, DispatchProject):
     def test_runtime_layer_and_check(self):
         self.incident({"app.py": "x = eval(input())\n"})
         self.task(extra="\nharden_layer: runtime")
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text().replace('runtime = "true"', f'runtime = {json.dumps(sys.executable + " lint.py")}'))
         sh("git", "commit", "-qam", "runtime lint", cwd=self.root)
         self.env["FAKE_WEAKEN"] = "rules.txt|eval("
@@ -1297,7 +1298,7 @@ class TestProve(KilledGate, DispatchProject):
     """The red-on-base proof (T-102): a branch that adds or changes a test file must make the runtime
     gate go red on its base with only its test files overlaid. The toy suite runs tests/*.sh, each a
     line of shell checking app.txt, and lists tests/ first so the proof's log shows the overlay."""
-    config = DispatchProject.config.replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
+    config = DispatchProject.config.replace('worker_rules = ".ergon/WORKER.md"', 'worker_rules = ".ergon/WORKER.md"\n'
                                             '        verify_rounds = 1')
     RUNTIME = 'ls tests; for f in tests/*.sh; do sh "$f" || exit 1; done'
 
@@ -1319,7 +1320,7 @@ class TestProve(KilledGate, DispatchProject):
         self.env.pop("CLAUDE_CONFIG_DIR", None)
 
     def gates(self, extra=""):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         text = re.sub(r"\n\[gates\].*", "", cfg.read_text(), flags=re.S)
         cfg.write_text(text + f"\n[gates]\nruntime = {json.dumps(self.RUNTIME)}\ntests = [\"tests/**\"]\n{extra}")
 
@@ -1341,7 +1342,7 @@ class TestProve(KilledGate, DispatchProject):
 
     def scratch_gone(self):
         self.assertNotIn("T-001-prove", sh("git", "worktree", "list", cwd=self.root).stdout)
-        self.assertFalse((self.root / ".claude" / "worktrees" / "T-001-prove").exists())
+        self.assertFalse((self.root / ".ergon" / "worktrees" / "T-001-prove").exists())
 
     def base_run(self, row):
         """What the runtime gate printed on the base with the overlay: its section of the proof's log."""
@@ -1369,7 +1370,7 @@ class TestProve(KilledGate, DispatchProject):
         (block,) = [r for r in rows if r["event"] == "blocked"]
         self.assertTrue(block["reason"].startswith("killed by a second Ctrl-C"), block)
         self.assertIs(block["asked"], False)
-        self.assertFalse(list((self.root / "tasks" / "items").glob("T-002*")), out)
+        self.assertFalse(list((self.root / ".ergon/tasks" / "items").glob("T-002*")), out)
 
     def test_new_test_red_on_base_lands(self):
         self.task()
@@ -1450,7 +1451,7 @@ class TestProve(KilledGate, DispatchProject):
     def test_test_only_branch_skips_the_proof_and_history_says_why(self):
         """Every changed path is a test file (here an edit and a deletion), so base + overlay is the
         tip's tree and the proof could only go green: it is skipped, with no fix round."""
-        cfg = self.root / ".ergon.toml"  # the fake worker also commits T-001.txt: count it as a test file
+        cfg = self.root / ".ergon/config.toml"  # the fake worker also commits T-001.txt: count it as a test file
         cfg.write_text(cfg.read_text().replace('tests = ["tests/**"]', 'tests = ["tests/**", "T-001.txt"]'))
         sh("git", "commit", "-qam", "T-001.txt is a test file", cwd=self.root)
         self.task()
@@ -1901,7 +1902,6 @@ class TestSignedLocal(DispatchProject):
         for name in ("a", "x"):  # a is listed, x isn't
             sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{name}@example.com",
                "-f", str(self.keys / name), cwd=self.keys)
-        (self.root / ".ergon").mkdir()
         self.approvers = self.root / ".ergon" / "approvers"
         self.approvers.write_text(self.line("a"))
         sh("git", "add", "-A", cwd=self.root)
@@ -1948,7 +1948,7 @@ class TestSignedLocal(DispatchProject):
         """A stamp plus an approval file signed with `key` over tid's current brief: what approve
         would write, made without it."""
         stamp(self.task_file(tid))
-        folder = self.root / "tasks" / "approvals"
+        folder = self.root / ".ergon/tasks" / "approvals"
         folder.mkdir(exist_ok=True)
         msg = folder / "2099-01-01-000000-1-0.txt"
         msg.write_text(f"{tid} sha256:{self.digest(tid)} category:feature\n")
@@ -1978,7 +1978,7 @@ class TestSignedLocal(DispatchProject):
         self.assertEqual(self.status("T-001"), "done")
         d = self.digest("T-001")
         self.assertRegex(f.read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256:{d[:8]}\n")
-        msgs = list((self.root / "tasks" / "approvals").glob("*.txt"))
+        msgs = list((self.root / ".ergon/tasks" / "approvals").glob("*.txt"))
         self.assertEqual([m.read_text() for m in msgs], [f"T-001 sha256:{d} category:feature\n"])
         rows = [x for x in history(self.root) if x.get("task") == "T-001" and x["event"] == "approved"]
         self.assertEqual([(x.get("ratified"), x.get("signature")) for x in rows], [(True, msgs[0].name)])
@@ -1988,13 +1988,13 @@ class TestSignedLocal(DispatchProject):
         self.assertIn("approved 1", r.stdout)
         d = self.digest("T-001")
         self.assertRegex(self.task_file("T-001").read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256:{d[:8]}\n")
-        msgs = list((self.root / "tasks" / "approvals").glob("*.txt"))
+        msgs = list((self.root / ".ergon/tasks" / "approvals").glob("*.txt"))
         self.assertEqual(len(msgs), 1)
         self.assertEqual(msgs[0].read_text(), f"T-001 sha256:{d} category:feature\n")
         self.assertTrue(msgs[0].with_name(msgs[0].name + ".sig").is_file())
         row = [r for r in history(self.root) if r["task"] == "T-001" and r["event"] == "approved"]
         self.assertEqual([r.get("signature") for r in row], [msgs[0].name])  # the audit row names it
-        self.assertNotIn("tasks/approvals", sh("git", "status", "--porcelain", cwd=self.root).stdout)  # it ignores itself
+        self.assertNotIn(".ergon/tasks/approvals", sh("git", "status", "--porcelain", cwd=self.root).stdout)  # it ignores itself
         self.counts("T-001", run=True)
 
     def test_an_approval_signs_the_brief_it_writes_onto_a_file_changed_meanwhile(self):
@@ -2010,7 +2010,7 @@ class TestSignedLocal(DispatchProject):
         self.assertIn(PREP_NOTE.strip(), one.read_text())
         d = self.digest("T-001")
         self.assertRegex(one.read_text(), rf"\napproved: Tester \d{{4}}-\d\d-\d\d sha256:{d[:8]}\n")
-        msgs = list((self.root / "tasks" / "approvals").glob("*.txt"))
+        msgs = list((self.root / ".ergon/tasks" / "approvals").glob("*.txt"))
         self.assertEqual([m.read_text() for m in msgs], [f"T-001 sha256:{d} category:feature\n"])
         self.assertEqual(self.status("T-002"), "proposed")
         self.counts("T-001")
@@ -2035,7 +2035,7 @@ class TestSignedLocal(DispatchProject):
         self.ergon("set", "T-001", "depends=T-002")
         self.approve("T-001", "T-002")
         self.edit_status("T-001", "blocked")
-        with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as f:
+        with (self.root / ".ergon/tasks" / "runs" / "history.jsonl").open("a") as f:
             f.write(json.dumps({"event": "blocked", "task": "T-001", "id": "abcdefabcdef",
                                 "reason": "needs dependency", "at": "2026-01-01T00:00:00Z"}) + "\n")
         self.ergon("set", "T-001", "touches=tests/test_db.py")
@@ -2053,7 +2053,7 @@ class TestSignedLocal(DispatchProject):
         decision, and it verifies."""
         self.approve("T-001")
         self.edit_status("T-001", "blocked")
-        hist = self.root / "tasks" / "runs" / "history.jsonl"
+        hist = self.root / ".ergon/tasks" / "runs" / "history.jsonl"
         block = {"task": "T-001", "epic": None, "at": "2026-11-28T10:00:00+00:00"}
         with hist.open("a") as f:
             for row in (dict(block, event="blocked", id="aaaa", reason="moot"),
@@ -2096,7 +2096,7 @@ class TestSignedLocal(DispatchProject):
     def test_one_signature_covers_every_task_one_approve_names(self):
         self.ergon("new", "task", "Two", "--tier", "haiku")
         self.approve("T-001", "T-002")
-        msgs = list((self.root / "tasks" / "approvals").glob("*.txt"))
+        msgs = list((self.root / ".ergon/tasks" / "approvals").glob("*.txt"))
         self.assertEqual(len(msgs), 1)  # one touch of a hardware key, however many it approves
         self.assertEqual(msgs[0].read_text(), f"T-001 sha256:{self.digest('T-001')} category:feature\nT-002 sha256:{self.digest('T-002')} category:feature\n")
         self.counts("T-001")
@@ -2126,7 +2126,7 @@ class TestSignedLocal(DispatchProject):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("isn't in .ergon/approvers on main", r.stderr)
         self.assertIn("status: proposed", self.task_file("T-001").read_text())
-        self.assertFalse(list((self.root / "tasks").glob("approvals/*.txt")))
+        self.assertFalse(list((self.root / ".ergon/tasks").glob("approvals/*.txt")))
         self.sign_by_hand("T-001", "x")  # what approve refused to make
         self.doesnt_count("T-001", "approval not signed by an approver")
         # listing x in the working tree doesn't count: the approvers file is read from the committed trunk
@@ -2138,12 +2138,12 @@ class TestSignedLocal(DispatchProject):
     def test_removing_signing_from_the_working_tree_config_turns_nothing_off(self):
         stamp(self.task_file("T-001"))
         self.doesnt_count("T-001", "no signed approval")
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text().replace("[signing]", "[nosigning]").replace("approvers =", "# approvers ="))
         self.doesnt_count("T-001", "no signed approval")  # the trunk's committed config still has it
         cfg.write_text(cfg.read_text().replace("[nosigning]", '[signing]\napprovers = "elsewhere"'))
         self.doesnt_count("T-001", "no signed approval")  # nor does repointing it there do anything
-        sh("git", "checkout", "-q", ".ergon.toml", cwd=self.root)
+        sh("git", "checkout", "-q", ".ergon/config.toml", cwd=self.root)
         cfg.write_text(cfg.read_text().replace("[signing]", "").replace('approvers = ".ergon/approvers"', ""))
         sh("git", "commit", "-qam", "signing off", cwd=self.root)  # a human turns it off on the trunk
         self.assertIn("  T-001  ", self.ergon("next").stdout)  # and the old stamp counts again
@@ -2152,7 +2152,7 @@ class TestSignedLocal(DispatchProject):
     def test_a_garbled_signature_or_no_approvers_file_fails_closed(self):
         self.approve("T-001")
         self.counts("T-001")
-        sig = next((self.root / "tasks" / "approvals").glob("*.txt.sig"))
+        sig = next((self.root / ".ergon/tasks" / "approvals").glob("*.txt.sig"))
         good = sig.read_text()
         sig.write_text(good.replace(good.splitlines()[2], good.splitlines()[2][::-1]))
         self.doesnt_count("T-001", "approval not signed by an approver")
@@ -2168,7 +2168,7 @@ class TestSignedLocal(DispatchProject):
         agent = clean_env(CLAUDECODE="1")
         self.ergon("new", "epic", "Big", env=agent)
         self.ergon("new", "task", "Part", "--tier", "haiku", "--category", "chore", "--epic", "E-001", env=agent)
-        epic = next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        epic = next((self.root / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         self.approve("T-002")
         self.assertIn("left out because epic E-001 is proposed", self.ergon("next").stdout)
         self.approve("E-001")
@@ -2215,7 +2215,7 @@ class TestSignedLocal(DispatchProject):
         r = sh(sys.executable, "-c", "import sys; from ergon import config as C; C.configure(sys.argv[1]); "
                "print(C.GATE_FILES)", str(self.root), cwd=ERGON.parent)
         self.assertIn("'.ergon/approvers'", r.stdout)
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + '\n[shared]\nremote = "origin"\n')
         r = self.ergon("next", check=False)
         self.assertNotEqual(r.returncode, 0)
@@ -2226,7 +2226,7 @@ class TestSignedLocal(DispatchProject):
     def decisions(self):
         """The decision messages in <state>/approvals/, oldest first: by their `at` line, since the
         file names only have the second and the pid, so two in one second sort by pid (T-344)."""
-        texts = [p.read_text() for p in (self.root / "tasks" / "approvals").glob("*.txt")]
+        texts = [p.read_text() for p in (self.root / ".ergon/tasks" / "approvals").glob("*.txt")]
         return sorted((t for t in texts if not re.match(r"[TE]-\d+ sha256:", t)), key=lambda t: t.splitlines()[0])
 
     def undecided(self, tid, why, what="ready"):
@@ -2259,7 +2259,7 @@ class TestSignedLocal(DispatchProject):
 
     def sign_decision_by_hand(self, key, *lines):
         """A signed decision message with `lines`, written to <state>/approvals/ without ergon."""
-        folder = self.root / "tasks" / "approvals"
+        folder = self.root / ".ergon/tasks" / "approvals"
         folder.mkdir(exist_ok=True)
         msg = folder / "2026-11-22-100000-1-0.txt"
         msg.write_text("\n".join(("at 2026-11-22T10:00:00.000000Z", *lines)) + "\n")
@@ -2354,7 +2354,7 @@ class TestSignedLocal(DispatchProject):
             self.ergon("new", "task", title, "--tier", "haiku", "--category", "chore", "--epic", "E-001", env=agent)
         self.approve("E-001")
         self.approve("E-001")  # its tasks
-        epic = next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        epic = next((self.root / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         self.edit_status("T-002", "dropped")  # by hand
         r = self.ergon("close", "T-003", "--as", "dropped", "--reason", "moot", inp="y\n")
         self.assertIn("status: open", epic.read_text(), r.stdout)  # T-002's drop doesn't count
@@ -2433,7 +2433,7 @@ class TestUnsignedDecisions(DispatchProject):
         stamp(self.task_file("T-002"))
         self.ergon("close", "T-002", "--as", "dropped", "--reason", "moot", inp="y\n")
         self.ergon("reject", "T-003", "--reason", "no", inp="y\n")
-        self.assertFalse((self.root / "tasks" / "approvals").exists())
+        self.assertFalse((self.root / ".ergon/tasks" / "approvals").exists())
         self.assertFalse([r for r in history(self.root) if r.get("signature")])
         self.assertIn("  T-001  ", self.ergon("next").stdout)
         self.ergon("check")
@@ -2503,7 +2503,7 @@ class TestAutoApprove(DispatchProject):
         out = self.ergon("dispatch", "--ids", "T-001").stdout
         self.assertEqual([self.status("T-001"), self.status("T-002")], ["done", "ready"], out)
         self.assertIn("epic: E-001\n", self.task_file("T-002").read_text())
-        epic = lambda: re.search(r"^status: (\w+)", next((self.root / "tasks/epics").glob("E-001-*/EPIC.md"))
+        epic = lambda: re.search(r"^status: (\w+)", next((self.root / ".ergon/tasks/epics").glob("E-001-*/EPIC.md"))
                                  .read_text(), re.M).group(1)
         self.assertEqual(epic(), "open", out)
         self.assertNotIn("epic_finished", [r["event"] for r in history(self.root)])
@@ -2630,7 +2630,7 @@ class TestAutoApprove(DispatchProject):
         self.assertIn("FOLLOW-UPS  done, 1 follow-up open", self.ergon("show", "T-001").stdout)
 
     def write_follow_ups(self, n):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(f"follow_ups = {n}\n" + cfg.read_text())
 
     def test_refactor_and_chore_too_but_not_from_a_blocked_run(self):
@@ -2668,7 +2668,7 @@ class TestAutoApprove(DispatchProject):
         self.ergon("check")
 
     def test_depth_past_follow_up_depth_is_proposed(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text("follow_up_depth = 2\n" + cfg.read_text())
         self.found("Fix X — y\nTOUCHES: a.py\nDONE WHEN: ok\nCATEGORY: bugfix")
         self.assertEqual(self.status("T-002"), "ready")
@@ -2683,7 +2683,7 @@ class TestAutoApprove(DispatchProject):
         self.ergon("check")
 
     def test_follow_up_depth_0_is_proposed(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text("follow_up_depth = 0\n" + cfg.read_text())
         self.found("Fix X — y\nTOUCHES: a.py\nDONE WHEN: ok\nCATEGORY: bugfix")
         self.assert_proposed()
@@ -2877,7 +2877,7 @@ class TestCloseFinishesEpicUnderLock(DispatchProject):
                "--reason", "moot", cwd=self.root, env=self.env, inp="y\n")
         self.assertIn("LOCK-HELD-DURING-FINISH", r.stdout, r.stdout + r.stderr)
         self.assertEqual(self.status("T-001"), "dropped")
-        epic = next((self.root / "tasks/epics").glob("E-001-*"))
+        epic = next((self.root / ".ergon/tasks/epics").glob("E-001-*"))
         self.assertIn("status: done", (epic / "EPIC.md").read_text())
 
 
@@ -3060,7 +3060,7 @@ class TestWriteBackUnderLock(Project):
 
     def test_review_i_reject_of_an_epic_brief_keeps_its_notes_written_meanwhile(self):
         self.ergon("new", "epic", "Unwanted")
-        epic = next((self.root / "tasks" / "epics").glob("E-001-*")) / "EPIC.md"
+        epic = next((self.root / ".ergon/tasks" / "epics").glob("E-001-*")) / "EPIC.md"
         r = meanwhile(self, [(epic, None, PREP_NOTE)], "review", "-i", "--epic", "E-001",
                       inp="r\nnot now\nq\n", after="reason: ", check=False)
         text = epic.read_text()
@@ -3189,8 +3189,8 @@ class TestReadOnlySandbox(Project):
         root = self.root.resolve()
         # writes: the main checkout (the cwd of every read-only agent is in it), the state, the
         # companion checkout and both Git directories
-        self.assertEqual(fs["denyWrite"], [str(root), str(root / "tasks"), str(pub), str(root / ".git"), str(pub / ".git")])
-        for p in (root, root / "tasks" / "items", root / ".claude" / "worktrees" / "T-001", root / ".git" / "refs",
+        self.assertEqual(fs["denyWrite"], [str(root), str(root / ".ergon/tasks"), str(pub), str(root / ".git"), str(pub / ".git")])
+        for p in (root, root / ".ergon/tasks" / "items", root / ".ergon" / "worktrees" / "T-001", root / ".git" / "refs",
                   pub / "src", pub / ".git" / "refs"):
             self.assertTrue(any(p == Path(d) or Path(d) in p.parents for d in fs["denyWrite"]), p)
         # reads: the same credentials a worker's shell can't read
@@ -3288,7 +3288,7 @@ class TestTaskFileShellWrites(Project):
     `approved:` counts, so this rule and the Edit rule are what keep an agent from writing one."""
 
     MSG = "don't write task files from the shell"
-    F = "tasks/items/T-1-x.md"
+    F = ".ergon/tasks/items/T-1-x.md"
 
     def reason(self, cmd):
         from ergon import config as _config
@@ -3306,7 +3306,7 @@ class TestTaskFileShellWrites(Project):
         self.assert_refused([f"cat new.md 1> {F}", f"cat new.md &> {F}", f"cat new.md 1>{F}", f"cat new.md 1>> {F}",
                              f"cat new.md &>> {F}", f"echo x 1>| {F}", f"echo x 2> {F}", f"echo x2>{F}",
                              f"echo x >& {F}", f"exec 3<>{F}", f"bash -c 'cat x 1> {F}'",
-                             f"cd tasks/items && cat x 1> T-1-x.md"])
+                             f"cd .ergon/tasks/items && cat x 1> T-1-x.md"])
 
     def test_sed_in_place_in_any_spelling_is_refused_and_reads_pass(self):
         F = self.F
@@ -3335,7 +3335,7 @@ class TestTaskFileShellWrites(Project):
         F = self.F
         self.assert_refused([f"perl -e 's|a|b|' -i {F}", f"sort -t'|' g -o {F}", f"curl -H 'a;b' -o {F} u",
                              f"dd if='a;b' of={F}", f"awk '{{a;b}}' -i inplace {F}",
-                             f"wget --header 'a;b' -O {F} u", "wget --header 'a&b' -P tasks/items u",
+                             f"wget --header 'a;b' -O {F} u", "wget --header 'a&b' -P .ergon/tasks/items u",
                              f'curl -H "a;b" --output {F} u', f"sort -t\\| g -o {F}",
                              f"node -r 'a;b' -e x {F}", f"bun -r 'a|b' --eval x {F}", f"php -d 'a;b' -r x {F}",
                              f"deno -L 'a;b' eval x {F}", f"ruby -I 'a;b' -e x {F}",
@@ -3355,13 +3355,13 @@ class TestTaskFileShellWrites(Project):
     def test_tar_uniq_and_git_apply_with_quoted_separators_or_spaces_are_refused(self):
         """T-635: quoted text holding a separator or a space stays one word of tar, uniq and git."""
         F = self.F
-        self.assert_refused([f"tar -f 'a;b.tar' --extract -C tasks/items", f"tar -f 'a|b.tar' -x {F}",
+        self.assert_refused([f"tar -f 'a;b.tar' --extract -C .ergon/tasks/items", f"tar -f 'a|b.tar' -x {F}",
                              f'tar -f "a&b.tar" --get {F}', f"'tar' -f 'a;b' -x {F}",
                              f"uniq 'a;b' {F}", f'uniq "a|b" {F}', f"uniq a\\;b {F}", f"uniq -f '1' 'a&b' {F}",
-                             f"uniq in 'tasks/items/a;b.md'", f"bash -c \"uniq 'a;b' {F}\"",
-                             "git -c 'a.b=c d' apply --directory=tasks/items p",
-                             'git -c "a.b=c;d" am --directory=tasks/items p',
-                             "git -c a.b='c d' -c 'e.f=g|h' apply --directory=tasks/items p"])
+                             f"uniq in '.ergon/tasks/items/a;b.md'", f"bash -c \"uniq 'a;b' {F}\"",
+                             "git -c 'a.b=c d' apply --directory=.ergon/tasks/items p",
+                             'git -c "a.b=c;d" am --directory=.ergon/tasks/items p',
+                             "git -c a.b='c d' -c 'e.f=g|h' apply --directory=.ergon/tasks/items p"])
 
     def test_tar_uniq_and_git_reads_before_an_unrelated_command_stay_allowed(self):
         """T-635: an unquoted separator still ends the command, after quoted text too."""
@@ -3377,10 +3377,10 @@ class TestTaskFileShellWrites(Project):
         F = self.F
         self.assert_refused([f"dd if=new.md of={F}", f"sort -o {F} new.md", f"sort new.md -uo {F}",
                              f"sort --output={F} new.md", f"rsync new.md {F}", f"ln -sf /tmp/new.md {F}",
-                             f"curl -o {F} http://x", f"curl -sSLo {F} http://x", f"curl -O --output-dir tasks/items http://x",
-                             f"patch {F} < p.diff", "sudo patch -p0 -d tasks < p.diff",
-                             "git apply --directory=tasks/items p.diff",
-                             "git am --directory=tasks/items p.mbox", f"ed {F} < script", f"ed -s {F} <<< w",
+                             f"curl -o {F} http://x", f"curl -sSLo {F} http://x", f"curl -O --output-dir .ergon/tasks/items http://x",
+                             f"patch {F} < p.diff", "sudo patch -p0 -d .ergon/tasks < p.diff",
+                             "git apply --directory=.ergon/tasks/items p.diff",
+                             "git am --directory=.ergon/tasks/items p.mbox", f"ed {F} < script", f"ed -s {F} <<< w",
                              f"ex -sc 'wq' {F}", f"vim -es -c 'wq' {F}", f"vi -c wq {F}", f"nvim --headless -c wq {F}",
                              f"awk -i inplace '{{print}}' {F}", f"gawk --include=inplace 1 {F}", f"ruby -i -pe 'x' {F}",
                              f"ruby -pi -e 'x' {F}", f"perl -p -i -e 's/a/b/' {F}",
@@ -3392,7 +3392,7 @@ class TestTaskFileShellWrites(Project):
         and bun -e, as python -c is refused."""
         F = self.F
         self.assert_refused([f"wget -O {F} http://x", f"wget -qO {F} http://x",f"wget --output-document={F} http://x",
-                             "wget -P tasks/items http://x/T-1-x.md", "wget -nv --directory-prefix=tasks/items http://x",
+                             "wget -P .ergon/tasks/items http://x/T-1-x.md", "wget -nv --directory-prefix=.ergon/tasks/items http://x",
                              f"wget -o {F} http://x", f"wget -qO- -a {F} http://x",
                              f"uniq new.md {F}", f"uniq -c new.md {F}", f"uniq -f 2 new.md {F}", f"uniq new.md -u {F}",
                              f"uniq - {F} < new.md", f"uniq --skip-fields 1 new.md {F}",
@@ -3401,7 +3401,7 @@ class TestTaskFileShellWrites(Project):
                              f"php -n -r 'unlink(\"{F}\");'", f"php --run 'x' {F}",
                              f"deno eval 'Deno.writeTextFileSync(\"{F}\", \"x\")'", f"deno -q eval 'x' {F}",
                              f"bun -e 'Bun.write(\"{F}\", \"x\")'", f"bun --eval 'x' {F}",
-                             f"cd tasks/items && uniq new.md T-1-x.md", f"bash -c 'wget -O {F} http://x'"])
+                             f"cd .ergon/tasks/items && uniq new.md T-1-x.md", f"bash -c 'wget -O {F} http://x'"])
 
     def test_reads_near_the_new_writers_stay_allowed(self):
         """T-568: a filter over a task file (perl/ruby -n, uniq INPUT, wget to stdout) and text that only
@@ -3418,11 +3418,11 @@ class TestTaskFileShellWrites(Project):
                 self.assertEqual(self.reason(cmd), "")
 
     def test_bulk_edits_that_name_only_the_state_folder_are_refused(self):
-        self.assert_refused(["find tasks -name 'T-1-*' -exec sed -i 's/a/b/' {} +",
-                             "grep -rl 'status: proposed' tasks | xargs sed -i 's/proposed/ready/'",
-                             "find ./tasks -name 'T-1*' -exec perl -pi -e 's/a/b/' {} +",
-                             "grep -rl x tasks/ | xargs -I{} sed -i 's/a/b/' {}", "rsync -a new/ tasks/",
-                             "cd tasks && grep -rl x . | xargs sed -i 's/a/b/'", "cp -r new tasks"])
+        self.assert_refused(["find .ergon/tasks -name 'T-1-*' -exec sed -i 's/a/b/' {} +",
+                             "grep -rl 'status: proposed' .ergon/tasks | xargs sed -i 's/proposed/ready/'",
+                             "find ./.ergon/tasks -name 'T-1*' -exec perl -pi -e 's/a/b/' {} +",
+                             "grep -rl x .ergon/tasks/ | xargs -I{} sed -i 's/a/b/' {}", "rsync -a new/ .ergon/tasks/",
+                             "cd .ergon/tasks && grep -rl x . | xargs sed -i 's/a/b/'", "cp -r new .ergon/tasks"])
 
     def test_bulk_edits_whose_walk_starts_above_the_state_folder_are_refused(self):
         """T-569: a find -exec / xargs into an in-place editor walking from the project root (or higher) reaches
@@ -3538,18 +3538,18 @@ class TestTaskFileShellWrites(Project):
         self.assert_refused([f"echo x > {F}", f"echo x >> {F}", f"echo x >| {F}", f"echo x | tee {F}",
                              f"sed -i 's/a/b/' {F}", f"perl -i -pe 1 {F}", f"cp a {F}", f"mv a {F}", f"rm {F}",
                              f"truncate -s0 {F}", f"install a {F}", f"python3 -c 'open(\"{F}\", \"w\")'",
-                             f"cat > {F} <<EOF\nx\nEOF", "cd tasks && echo x > items/T-1-x.md",
-                             "cd tasks/items && sed -i 's/a/b/' T-1-x.md", "echo x > tasks/epics/E-1-x/EPIC.md"])
+                             f"cat > {F} <<EOF\nx\nEOF", "cd .ergon/tasks && echo x > items/T-1-x.md",
+                             "cd .ergon/tasks/items && sed -i 's/a/b/' T-1-x.md", "echo x > .ergon/tasks/epics/E-1-x/EPIC.md"])
 
     def test_reads_stay_allowed(self):
         F = self.F
         for cmd in ["ls 2>&1", "ls 2>/dev/null", "ls &>/dev/null", f"cat {F} 2>&1", f"cat {F} 2>/dev/null",
                     f"cat {F} &>/dev/null", f"cat {F} >/dev/null 2>&1", f"cat {F} 1>&2", f"cat {F} >&2 2>&-",
-                    f"cat {F}", "grep -r foo tasks", "find tasks -name '*.md'", f"sort {F}",
-                    f"diff {F} tasks/items/T-2-y.md", "grep -rl foo tasks | xargs grep -c bar",
-                    "find tasks -name '*.md' -exec grep -l x {} +", "find tasks -name '*.md' 2>/dev/null | head",
-                    "ls tasks", "ls -la tasks/", "ls -ln tasks/items", "du -sh tasks", "cd tasks && ls",
-                    "git log --oneline -- tasks | head", "git log --grep apply -- tasks/items", "git stash apply",
+                    f"cat {F}", "grep -r foo .ergon/tasks", "find .ergon/tasks -name '*.md'", f"sort {F}",
+                    f"diff {F} .ergon/tasks/items/T-2-y.md", "grep -rl foo .ergon/tasks | xargs grep -c bar",
+                    "find .ergon/tasks -name '*.md' -exec grep -l x {} +", "find .ergon/tasks -name '*.md' 2>/dev/null | head",
+                    "ls .ergon/tasks", "ls -la .ergon/tasks/", "ls -ln .ergon/tasks/items", "du -sh .ergon/tasks", "cd .ergon/tasks && ls",
+                    "git log --oneline -- .ergon/tasks | head", "git log --grep apply -- .ergon/tasks/items", "git stash apply",
                     f"git diff --patch {F}", f"grep -rn 'patch' {F}", f"perl -ne 'print if /x/' {F}",
                     f"ruby -ne 'puts $_' {F}", f"awk '{{print $1}}' {F}", f"sort -n -k2 {F}",
                     f"curl -XPOST http://x -d @{F}", "echo '3 tasks' > /tmp/x", "sed -i 's/a/b/' ergon/tasks.py",
@@ -3559,7 +3559,7 @@ class TestTaskFileShellWrites(Project):
 
     def test_the_hook_refuses_them(self):
         """The same rule through `ergon hook guard`, as Claude Code runs it."""
-        for cmd in [f"cat new.md 1> {self.F}", "grep -rl 'status: proposed' tasks | xargs sed -i 's/a/b/'",
+        for cmd in [f"cat new.md 1> {self.F}", "grep -rl 'status: proposed' .ergon/tasks | xargs sed -i 's/a/b/'",
                     "grep -rl 'status: proposed' . | xargs sed -i 's/a/b/'"]:
             with self.subTest(cmd=cmd):
                 self.assertIn(self.MSG, self.guard("Bash", {"command": cmd}) or "")
@@ -3657,13 +3657,13 @@ class TestErgonWorktreeGuard(Project):
 
 
 class TestBadConfigSyntax(Project):
-    """T-772: a TOML error in .ergon.toml is one `ergon: .ergon.toml: ...` line, and the guard does
+    """T-772: a TOML error in .ergon/config.toml is one `ergon: .ergon/config.toml: ...` line, and the guard does
     not read it as "not an ergon project", which lets every call through."""
 
     BAD = "[standing]\nbudget = 20%\n"
 
     def break_config(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + "\n" + self.BAD)
 
     def test_a_syntax_error_is_one_line_naming_the_file_line_and_column(self):
@@ -3675,7 +3675,7 @@ class TestBadConfigSyntax(Project):
                 self.assertNotIn("Traceback", r.stderr)
                 lines = r.stderr.strip().splitlines()
                 self.assertEqual(len(lines), 1, r.stderr)
-                self.assertRegex(lines[0], r"^ergon: \.ergon\.toml: .* \(at line \d+, column \d+\)$")
+                self.assertRegex(lines[0], r"^ergon: \.ergon/config\.toml: .* \(at line \d+, column \d+\)$")
 
     def test_a_syntax_error_is_bad_config_without_tomllib_too(self):
         # T-788: on Pythons before 3.11 the mini_toml path must raise BadConfig, not a plain NotConfigured.
@@ -3684,8 +3684,8 @@ class TestBadConfigSyntax(Project):
         self.break_config()
         with mock.patch.dict(sys.modules, {"tomllib": None}):
             with self.assertRaises(_config.BadConfig) as ctx:
-                _config.read_config(self.root / ".ergon.toml")
-        self.assertRegex(str(ctx.exception), r"^\.ergon\.toml:\d+: ")
+                _config.read_config(self.root / ".ergon/config.toml")
+        self.assertRegex(str(ctx.exception), r"^\.ergon/config\.toml:\d+: ")
 
     def test_the_guard_still_refuses_with_a_syntax_error_in_the_config(self):
         rules = self.root / ".ergon" / "WORKER.md"
@@ -3700,7 +3700,7 @@ class TestBadConfigSyntax(Project):
             with self.subTest(extra=extra):
                 why = self.guard("Edit", edit, *extra)
                 self.assertIn("refuses", why or "")
-                self.assertIn(".ergon.toml", why)
+                self.assertIn(".ergon/config.toml", why)
 
 
 # ---------- T-843: approve runs a human task's Commands block, verifies the work and closes it ----------
@@ -3746,7 +3746,7 @@ class HumanProject(Project):
 
     def human(self, title, block=HUMAN_BLOCK, *extra):
         self.ergon("new", "task", title, "--tier", "human", *extra)
-        tid = max(p.name[:5] for p in (self.root / "tasks").rglob("T-*.md"))
+        tid = max(p.name[:5] for p in (self.root / ".ergon/tasks").rglob("T-*.md"))
         f = self.task_file(tid)
         head, sep, _ = f.read_text().partition("\n---\n")
         f.write_text(head + sep + HUMAN_BODY.format(block))
@@ -3777,7 +3777,7 @@ class TestHumanCommands(HumanProject):
     def test_one_y_runs_the_block_in_order_from_the_main_checkout_verifies_and_closes(self):
         from ergon import tasks as T
         digest = T.brief_digest(T.parse(self.task_file("T-001")))  # the close's line changes it
-        r = self.ergon("approve", "T-001", inp="y\n", cwd=self.root / "tasks", check=False)
+        r = self.ergon("approve", "T-001", inp="y\n", cwd=self.root / ".ergon/tasks", check=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.root / "ran.txt").read_text(), "one\nthree\n")  # in the main checkout, not in tasks/
         self.assertLess(r.stdout.index("+ echo one >> ran.txt"), r.stdout.index("+ test ! -f stop.txt"))
@@ -3925,7 +3925,7 @@ class TestHumanCommands(HumanProject):
         self.ergon("set", "T-002", "depends=T-001")
         self.approve("T-002")
         self.ergon("set", "T-002", "status=blocked")
-        with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as f:  # as dispatch blocks it
+        with (self.root / ".ergon/tasks" / "runs" / "history.jsonl").open("a") as f:  # as dispatch blocks it
             f.write(json.dumps({"event": "blocked", "task": "T-002", "id": "abcdefabcdef",
                                 "reason": "needs dependency", "at": "2026-01-01T00:00:00Z"}) + "\n")
         r = self.approve()
@@ -3947,12 +3947,12 @@ class TestHumanCommands(HumanProject):
         self.ergon("set", "T-001", "epic=E-001")
         r = self.approve()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        epic = next((self.root / "tasks/epics").glob("E-001-*"))
+        epic = next((self.root / ".ergon/tasks/epics").glob("E-001-*"))
         self.assertIn("status: done", (epic / "EPIC.md").read_text())
 
     def test_a_second_approve_refuses_while_the_first_runs(self):
         stamp(self.task_file("T-001"))
-        folder = self.root / "tasks" / "runs" / "commands"
+        folder = self.root / ".ergon/tasks" / "runs" / "commands"
         folder.mkdir(parents=True, exist_ok=True)
         with open(folder / "T-001", "a") as held:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3976,7 +3976,6 @@ class TestHumanCommandsSigned(HumanProject):
         keys = Path(self.tmp.name) / "keys"
         keys.mkdir()
         sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "a@example.com", "-f", str(keys / "a"), cwd=keys)
-        (self.root / ".ergon").mkdir()
         (self.root / ".ergon" / "approvers").write_text(
             f'a@example.com namespaces="ergon" {(keys / "a.pub").read_text().strip()}\n')
         sh("git", "add", "-A", cwd=self.root)
@@ -3984,7 +3983,7 @@ class TestHumanCommandsSigned(HumanProject):
         sh("git", "config", "user.signingkey", str(keys / "a.pub"), cwd=self.root)
 
     def signed(self):
-        texts = [p.read_text() for p in (self.root / "tasks" / "approvals").glob("*.txt")]
+        texts = [p.read_text() for p in (self.root / ".ergon/tasks" / "approvals").glob("*.txt")]
         approvals = [t for t in texts if re.match(r"T-\d+ sha256(v2)?:", t)]
         return approvals, [t for t in texts if t not in approvals]
 

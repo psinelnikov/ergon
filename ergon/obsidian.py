@@ -260,7 +260,7 @@ def tick(cfg, write):
 def obsidian(args):
     cfg = settings()
     if cfg is None:
-        print("ergon obsidian: not configured (no [obsidian] table in .ergon.toml); nothing to do")
+        print("ergon obsidian: not configured (no [obsidian] table in .ergon/config.toml); nothing to do")
         return
     shell = _gates.in_agent_shell()
     wb = cfg["write_back"]

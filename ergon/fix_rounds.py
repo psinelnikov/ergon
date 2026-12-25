@@ -241,7 +241,7 @@ def weaken_lines(failed):
 def verify_detail(failed):
     """(last ~200 lines of the verify output, its full log path) from run_verify's reason."""
     m = re.search(r"\(full output (\S+?)\)\s*$", failed)
-    log = _config.HOME / m[1] if m else None
+    log = _history.log_path(m[1]) if m else None
     try:
         tail = "\n".join(log.read_text(errors="replace").splitlines()[-200:])
     except (OSError, AttributeError):
@@ -361,7 +361,7 @@ def fix_round(t, tier, base, wt, branch, pubs, args, agents, settings, session, 
         else:
             log = re.search(r"\(review log (\S+?\.json)\)", veto)
             prompt = FIX_PROMPT.format(id=t["id"], n=n, rounds=rounds, veto=veto, branch=branch, wt=wt,
-                                       log=f"Its full review is in {_config.HOME / log[1]}.\n" if log else "")
+                                       log=f"Its full review is in {_history.log_path(log[1])}.\n" if log else "")
         if merged:
             head, _, rest = prompt.partition("\n")
             prompt = f"{head}\n\n{merged.rstrip()}\n{rest}"

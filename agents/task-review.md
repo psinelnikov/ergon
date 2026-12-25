@@ -1,6 +1,6 @@
 ---
 name: task-review
-description: Reviews one dispatched ergon task's branch before it lands and ends REVIEW: pass, REVIEW: fail or REVIEW: incomplete. Read-only. Dispatch runs it when `review` in .ergon.toml names the task's tier.
+description: Reviews one dispatched ergon task's branch before it lands and ends REVIEW: pass, REVIEW: fail or REVIEW: incomplete. Read-only. Dispatch runs it when `review` in .ergon/config.toml names the task's tier.
 tools: Read, Grep, Glob, Bash
 ---
 

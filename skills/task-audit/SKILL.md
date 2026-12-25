@@ -32,8 +32,8 @@ When the project retires something, add a row to its `retired` file (`term | gat
 
 The mechanical pass misses tasks whose *premise* changed (a decision reversed, a date passed, a live fix that was logged but not committed). For each open task, check its concrete claim against:
 
-- **Code**: this repo and each companion checkout (`.ergon.toml`). Line numbers drift; look for the behaviour.
-- **History**: `git log --oneline --grep=T-NNN`, and the newest entries in the project's log (`log` in `.ergon.toml`). A log entry often records a live fix with no commit.
+- **Code**: this repo and each companion checkout (`.ergon/config.toml`). Line numbers drift; look for the behaviour.
+- **History**: `git log --oneline --grep=T-NNN`, and the newest entries in the project's log (`log` in `.ergon/config.toml`). A log entry often records a live fix with no commit.
 - **Decisions**: plans, design docs, map cards, epic Constraints. Dates in a brief (go/no-go, deadlines) that have passed.
 
 Classify each task:

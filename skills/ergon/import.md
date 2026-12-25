@@ -6,7 +6,7 @@ For an existing project, see [Build a tagged map from project history](../../doc
 
 ## Importing GitHub issues
 
-`ergon obsidian [--dry-run]` reads the `[obsidian]` table in `.ergon.toml` (`vault`, `tag` default
+`ergon obsidian [--dry-run]` reads the `[obsidian]` table in `.ergon/config.toml` (`vault`, `tag` default
 `agent`, `exclude`, `write_back`) and files each unticked checkbox line (`- [ ] ... #agent 📅
 2026-12-01`) in the vault's `.md` files as a `proposed` task: `tier: human`, `source:
 obsidian:<note>#<key>` (key = sha256 of note path + line text, first 10), the line quoted under

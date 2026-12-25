@@ -1,4 +1,4 @@
-"""Paths, settings and .ergon.toml parsing."""
+"""Paths, settings and .ergon/config.toml parsing."""
 import argparse
 import datetime
 import fcntl
@@ -24,7 +24,10 @@ from . import tasks as _tasks
 
 PKG = Path(__file__).resolve().parent  # the ergon/ package folder
 HERE = PKG.parent  # this ergon checkout: the plugin root
-CONFIG_FILE = ".ergon.toml"
+CONFIG_FILE = ".ergon/config.toml"
+# The config of the layout before T-918. Ergon never reads it. It is named here only to refuse a project
+# that still has it (old_layout), and so that signing_since can read its git history.
+OLD_CONFIG_FILE = ".ergon.toml"
 # In a checkout the plugin files sit at HERE; an installed copy bundles them in ergon/_plugin.
 PLUGIN = HERE if (HERE / "skills" / "ergon" / "SKILL.md").exists() else PKG / "_plugin"
 GUIDE = PLUGIN / "skills" / "ergon" / "SKILL.md"
@@ -41,7 +44,7 @@ CLIS = ("claude", "codex")
 PROVIDERS = []
 TIER_SETTINGS = {}
 MODELS = {"claude": {}, "codex": {}}  # [models.claude] and [models.codex]: {tier: family or model name}
-# The default tier of each helper call. A `[helpers]` line in .ergon.toml overrides one (T-855).
+# The default tier of each helper call. A `[helpers]` line in .ergon/config.toml overrides one (T-855).
 # Invariants:
 # - every helper call and every dispatch check for a helper reads its tier from HELPERS, through
 #   runner.helper_route(). No other module names the tier of a helper.
@@ -66,9 +69,10 @@ TRACKER_ID = re.compile(r"\b[TE]-\d{3,}\b")
 PREP_STEPS = ("fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram")  # `ergon prep` runs them in this order
 
 CONFIG_TEMPLATE = """\
-# ergon: https://github.com/<you>/ergon. Paths are relative to this file (the main checkout).
+# ergon: https://github.com/<you>/ergon. Paths start at the root of the main checkout, not at this file.
+# Ergon's own files must stay in .ergon/. map, log, companions and the vault can be anywhere.
 trunk = "main"                  # epics branch from and merge back into this
-state = "tasks"                 # task files: <state>/items, <state>/epics, dispatch logs <state>/runs
+state = ".ergon/tasks"          # task files: <state>/items, <state>/epics, dispatch logs <state>/runs
 worktrees = ".ergon/worktrees"  # one per started epic and per dispatched task
 providers = ["claude", "codex"]  # with two, each call goes to the one with the most room in its usage windows;
 #                               # ergon skips a CLI that is missing, so a clone with one CLI needs no edit
@@ -76,7 +80,7 @@ providers = ["claude", "codex"]  # with two, each call goes to the one with the 
 # log = "TODO.md"               # the log a task's `source: TODO.md:<line>` cites
 # retired = ".ergon/audit-retired.txt"  # `term | gate | note` rows for `audit`
 # worker_rules = ".ergon/WORKER.md"     # inlined into every dispatched worker's prompt
-# concepts = "concepts.toml"    # concept map: [[concern]]s and [[component]]s that `ergon tag` tags tasks
+# concepts = ".ergon/concepts.toml"     # concept map: [[concern]]s and [[component]]s that `ergon tag` tags tasks
 #                               # with and `ergon related` links them by (skills/ergon/SKILL.md)
 # hold_by = "touches"           # or "component" (opt-in, T-144): overlapping touches hold only when they also
 #                               # share a component; needs the concepts map above
@@ -149,7 +153,7 @@ providers = ["claude", "codex"]  # with two, each call goes to the one with the 
 # Layered gates, cheapest first: static (lint, types, import boundaries), then runtime (tests); the
 # first red stops the rest. `verify` above is an alias for runtime; a task's `verify:` overrides runtime only.
 # Before both, the weakening check: a branch whose diff changes a gate file (protect, fnmatch; a
-# pattern with no `/` matches that name in any directory; .ergon.toml always) goes back to its worker
+# pattern with no `/` matches that name in any directory; .ergon/config.toml always) goes back to its worker
 # unless the task's touches: names that file, and so does one that adds a line matching a suppression
 # regex (suppress) to any file, named or not, unless the task is a harden task (harden: set) whose
 # touches: names that file, or unless the file is named in the task's suppress_ok: (human-approved, T-160).
@@ -158,7 +162,7 @@ providers = ["claude", "codex"]  # with two, each call goes to the one with the 
 # runtime = "make test"
 # protect = ["ruff.toml", ".eslintrc*", "tests/arch/**"]
 # suppress = ['# noqa', 'eslint-disable', '@pytest\\.mark\\.skip']   # regexes ('literal' strings)
-# repros = "tests/harden"       # where a harden task commits <incident id>.patch when an incident's patch is stale
+# repros = ".ergon/repros"      # where a harden task commits <incident id>.patch when an incident's patch is stale
 # tests = ["tests/**", "**/*_test.go"]   # the project's test files (fnmatch, like protect). A branch that adds or
 #                               # changes one must prove it: on its base with only its test files overlaid,
 #                               # runtime goes red, or the worker gets a fix round (a task's `prove: no` opts out)
@@ -199,7 +203,7 @@ providers = ["claude", "codex"]  # with two, each call goes to the one with the 
 # repo next to a private install. Each dispatched task touching it gets its own worktree of it.
 # [[companion]]
 # name = "org/product"          # how tasks name it in touches:
-# path = ".product/src"         # its checkout, relative to this file
+# path = ".product/src"         # its checkout, from the root of the main checkout
 # trunk = "main"
 # forbid_tracker_ids = true     # refuse to land commits there that cite T-/E- IDs
 # policy = "docs/boundary.md"   # cited to workers as the reason
@@ -267,7 +271,7 @@ SHARED = None  # [shared]: {remote, branch, approvers}, or None for local-only s
 SIGNING = None  # [signing], local mode: {approvers}, or None for unsigned local approvals
 GATE_FILES = [CONFIG_FILE]  # [gates] protect, plus the config itself
 SUPPRESS = []  # [gates] suppress, compiled
-REPROS = "tests/harden"  # [gates] repros: a harden task's reproductions, <incident id>.patch
+REPROS = ".ergon/repros"  # [gates] repros: a harden task's reproductions, <incident id>.patch
 TESTS = []  # [gates] tests: the project's test files, for the red-on-base proof
 NESTED_SKIP = []  # nested_skip: gitlink paths dispatch never treats as companions
 GITLINKS = {}  # every gitlink path -> None (a companion) or why not ("skip", "missing", "detached")
@@ -315,12 +319,16 @@ def git_run(args, **kw):
     return subprocess.run([git_bin(), *args], **kw)
 
 
-def committed_config(ref):
+def committed_config(ref, where, fix):
     """The config as committed at `ref` in the main checkout's repo, parsed; {} if there is none
-    there or it can't be read. configure() sets HOME first."""
+    there or it can't be read. configure() sets HOME first.
+    Invariant (T-918): a trunk that has only the old config is BadConfig, never {}. Read as {}, it
+    would let an uncommitted edit of the new config turn [signing] or [shared] off."""
     r = git_run(["-C", str(HOME), "show", f"{ref}:{CONFIG_FILE}"],
                        capture_output=True, text=True)
     if r.returncode:
+        if git_run(["-C", str(HOME), "cat-file", "-e", f"{ref}:{OLD_CONFIG_FILE}"], capture_output=True).returncode == 0:
+            raise old_layout(where, fix)
         return {}
     try:
         import tomllib
@@ -338,7 +346,8 @@ def committed_config(ref):
 def committed_signing():
     """The [signing] table of the config as committed on the trunk (refs/heads/<trunk> in the main
     checkout), or None if it has none or can't be read. configure() sets HOME and MAIN first."""
-    return committed_config(f"refs/heads/{MAIN}").get("signing")
+    return committed_config(f"refs/heads/{MAIN}", f"the trunk ({MAIN}), as committed,",
+                            f"Commit the move to {MAIN}. {MOVE_SCRIPT} prints the command").get("signing")
 
 
 _FETCHED = [None]  # (key, config) of the last fetched_config() read, keyed on the commit (T-453's rule)
@@ -355,10 +364,17 @@ def fetched_config():
     last = _FETCHED[0]
     if key and last and last[0] == key:
         return last[1]
-    cfg = committed_config(sha or _gitops.TRUNK_REF)
+    cfg = committed_config(sha or _gitops.TRUNK_REF, f"{MAIN} as last fetched from the [shared] remote", refetch())
     if key:
         _FETCHED[0] = (key, cfg)
     return cfg
+
+
+def refetch():
+    """How a human gets past a refusal of the fetched trunk. `ergon sync` refreshes that ref, but it
+    refuses too while configure() does, so this names the git command."""
+    return (f"Commit the move, push it to {MAIN} on that remote, then run "
+            f"`git fetch <remote> +refs/heads/{MAIN}:refs/ergon/trunk`")
 
 
 # ---------- the "this clone was shared" marker (T-485) ----------
@@ -446,8 +462,9 @@ def warn_once(msg):
         print(f"warning: {msg}", file=sys.stderr)
 
 
-def shared_table(sh, where):
-    """[shared] as SHARED holds it: {remote, branch, approvers}. `where` labels the errors."""
+def shared_table(sh, where, fix=""):
+    """[shared] as SHARED holds it: {remote, branch, approvers}. `where` labels the errors, and `fix`
+    ends the one about approvers."""
     if not isinstance(sh, dict) or not isinstance(sh.get("remote"), str) or not sh["remote"].strip():
         raise NotConfigured(f"{where}: [shared] needs remote, a remote name or URL")
     branch = sh.get("branch", "ergon-state")
@@ -455,7 +472,9 @@ def shared_table(sh, where):
             or branch == MAIN or branch.startswith((TASK_BRANCH, "epic/"))):
         raise NotConfigured(f"{where}: [shared] branch must be a plain branch name of its own, "
                             f"not the trunk, task/… or epic/…")
-    return {"remote": sh["remote"].strip(), "branch": branch, "approvers": sh.get("approvers")}
+    name = "[shared] approvers"
+    return {"remote": sh["remote"].strip(), "branch": branch,
+            "approvers": ergon_path(name, sh.get("approvers") or ERGON_PATHS[name], where, fix)}
 
 
 def index_gitlinks(repo):
@@ -550,8 +569,36 @@ class NotConfigured(Exception):
 
 
 class BadConfig(NotConfigured):
-    """.ergon.toml exists but can't be read. The hooks must not treat it as "not an ergon
-    project": that reading lets every call through (T-772)."""
+    """.ergon/config.toml exists but can't be read, or the project's files aren't in .ergon/ (T-918).
+    The hooks must not treat it as "not an ergon project": that reading lets every call through (T-772)."""
+
+
+MOVE_SCRIPT = "scripts/move_to_dot_ergon.py"  # in the ergon repo, not in the installed package (T-919)
+
+
+def old_layout(where, fix):
+    """The refusal of a project, or a trunk, that has only the old config (T-918)."""
+    return BadConfig(f"{where} has {OLD_CONFIG_FILE} but no {CONFIG_FILE}. Ergon keeps all of its files in .ergon/ "
+                     f"now, and it doesn't read the old layout. {fix}")
+
+
+# The settings that name ergon's own files, and the path of each in the one layout (T-918). `map` and `log`
+# aren't here: they name the project's own documents, which can be anywhere.
+ERGON_PATHS = {"state": ".ergon/tasks", "worktrees": ".ergon/worktrees", "concepts": ".ergon/concepts.toml",
+               "worker_rules": ".ergon/WORKER.md", "policies": ".ergon/policies.md",
+               "retired": ".ergon/audit-retired.txt", "[gates] repros": ".ergon/repros",
+               "[signing] approvers": ".ergon/approvers", "[shared] approvers": ".ergon/approvers"}
+
+
+def ergon_path(name, value, where=CONFIG_FILE, fix=""):
+    """The path setting `name` as a plain path from the root of the main checkout. configure() sets HOME first.
+    Invariant: it starts with `.ergon/` and has no `..`, so a caller can join it to HOME, REPO or a ref as it
+    is. Any other value is BadConfig, so that the guard refuses calls instead of going silent."""
+    rel = os.path.relpath(HOME / value.strip(), HOME) if isinstance(value, str) else ""
+    if not rel.startswith(".ergon/"):
+        raise BadConfig(f"{where}: {name} must be a path inside .ergon/, like {ERGON_PATHS[name]}, got {value!r}"
+                        + (f". {fix}" if fix else ""))
+    return rel
 
 
 def agent_file(*names):
@@ -692,7 +739,7 @@ def standing(v):
 
 
 def mini_toml(text, name=CONFIG_FILE):
-    """Enough TOML for .ergon.toml (and the concept map) on Pythons before 3.11 (no tomllib):
+    """Enough TOML for .ergon/config.toml (and the concept map) on Pythons before 3.11 (no tomllib):
     top-level keys, [table] (such as [helpers]), [tiers.<tier>], [models.<cli>] and [[array-of-tables]] headers, and one-line string / bool / int /
     array values. `name` labels the errors."""
     def strip_comment(line):
@@ -738,7 +785,7 @@ def mini_toml(text, name=CONFIG_FILE):
 def read_config(path, name=CONFIG_FILE):
     """The TOML file at `path`, by tomllib where there is one, else by mini_toml. NotConfigured,
     labelled `name`, when it can't be read."""
-    # Invariant: a parse error is BadConfig for .ergon.toml on both paths (T-788), so the guard refuses
+    # Invariant: a parse error is BadConfig for .ergon/config.toml on both paths (T-788), so the guard refuses
     # instead of reading the file as "not an ergon project".
     bad = BadConfig if name == CONFIG_FILE else NotConfigured
     try:
@@ -795,7 +842,7 @@ def pinned_home(start):
 def enclosing_main(start):
     """The main checkout of the outermost git checkout around `start` (T-475): where an undispatched
     agent shell's `ergon set`/`new` read config and state (pinned_home), since a worker can write any
-    file in its worktree (its .ergon.toml, its `.git` file, a repo it nests there) but nothing above it.
+    file in its worktree (its .ergon/config.toml, its `.git` file, a repo it nests there) but nothing above it.
 
     The walk asks git, and git reads the `.git` file of the checkout it starts in, which the worker
     can rewrite: a gitdir whose core.worktree names another directory moves the walk there, even from
@@ -803,7 +850,7 @@ def enclosing_main(start):
     checkout is a linked worktree, whose main checkout only its `.git` file names: a worktree outside
     its main checkout (`git worktree add ../x`), or a rewritten `.git` file.
 
-    Invariants: from a task worktree inside the main checkout (the default .claude/worktrees) or a
+    Invariants: from a task worktree inside the main checkout (the default .ergon/worktrees) or a
     repo nested in one, with its `.git` file as git wrote it, the walk ends at the main checkout
     itself. Not covered, which is why dispatch sets MAIN_CHECKOUT_ENV for its workers: a `.git`
     file that git can't read stops the walk below the main checkout, at a repo the worker nested
@@ -834,7 +881,7 @@ def configure(start=None, need_config=True, pin=False):
     every worktree shares one set of task files. Config paths resolve the same way.
 
     pin (an agent shell's AGENT_PINNED command, T-475): HOME is pinned_home's and only its config
-    counts, so a worktree's or a nested repo's .ergon.toml, or its `.git` file (T-490), can't send
+    counts, so a worktree's or a nested repo's .ergon/config.toml, or its `.git` file (T-490), can't send
     the command's writes elsewhere. With no config there (an epic branch still adopting ergon) it
     refuses: a human runs it."""
     global REPO, HOME, CFG, PROVIDERS, TIER_SETTINGS, MODELS, HELPERS, STATE, ITEMS, EPICS, LOCK, RUNS, WORKTREES, AGENT_DIRS, MAIN, MAP, LOG, \
@@ -845,6 +892,12 @@ def configure(start=None, need_config=True, pin=False):
     REPO, HOME = git_toplevels(start)
     if pin:
         HOME = pinned_home(start)
+    # Invariant (T-918): the main checkout alone decides whether a project has the old layout. A worktree on
+    # an older branch can still hold the old config. Ergon ignores it there and reads the main checkout's.
+    if (HOME / OLD_CONFIG_FILE).exists() and not (HOME / CONFIG_FILE).exists():
+        raise old_layout(HOME, f"A human must move the project first, with `python3 {MOVE_SCRIPT} {HOME}` "
+                               f"in the ergon repo (docs/install.md)")
+    if pin:
         path = HOME / CONFIG_FILE
         if not path.exists():
             raise NotConfigured(f"refused: in an agent shell `ergon set`/`ergon new` read their config only from the "
@@ -868,30 +921,30 @@ def configure(start=None, need_config=True, pin=False):
     MODELS = model_settings(CFG.get("models", {}))
     HELPERS = helper_settings(CFG.get("helpers", {}))
     opt = lambda k: CFG.get(k) or None
-    STATE = HOME / CFG.get("state", "tasks")
+    STATE = HOME / ergon_path("state", CFG.get("state", ERGON_PATHS["state"]))
     ITEMS = STATE / "items"  # tasks with no epic
     EPICS = STATE / "epics"  # one folder per epic: <E-NNN-slug>/EPIC.md and its T-NNN-*.md
     # Held while reading-then-writing task files or moving branches, so that several dispatch
     # runs and sessions (one per epic, say) can work at once. Gitignored with items/.
     LOCK = ITEMS / ".lock"
     RUNS = STATE / "runs"  # dispatch: worker logs
-    WORKTREES = HOME / CFG.get("worktrees", ".claude/worktrees")  # <ID> per task, E-NNN per epic
-    # Invariant: state and worktrees live inside the main checkout (state_rel below, and the
-    # hook patterns built from it, are relative to HOME). `../x` and absolute paths outside fail here.
+    WORKTREES = HOME / ergon_path("worktrees", CFG.get("worktrees", ERGON_PATHS["worktrees"]))  # <ID> per task, E-NNN per epic
+    # Invariant: state and worktrees live inside the main checkout's .ergon/ (state_rel below, and the
+    # hook patterns built from it, are relative to HOME), once symlinks are resolved too.
     for key, p in (("state", STATE), ("worktrees", WORKTREES)):
-        if not p.resolve().is_relative_to(HOME.resolve()):
-            raise NotConfigured(f"{CONFIG_FILE}: {key} must be a path inside the main checkout ({HOME}), got {CFG.get(key)!r}")
-    AGENT_DIRS = (HOME / ".ergon" / "agents", HOME / ".claude" / "agents", PLUGIN_AGENTS)
+        if not p.resolve().is_relative_to(HOME.resolve() / ".ergon"):
+            raise BadConfig(f"{CONFIG_FILE}: {key} must be a path inside .ergon/, and {p} leads to {p.resolve()}")
+    AGENT_DIRS = (HOME / ".ergon" / "agents", PLUGIN_AGENTS)
     MAIN = CFG.get("trunk", "main")
     MAP = REPO / opt("map") if opt("map") else None
     LOG = opt("log")  # a path relative to the repo, e.g. TODO.md
-    RETIRED_FILE = REPO / opt("retired") if opt("retired") else None
-    WORKER_RULES = REPO / opt("worker_rules") if opt("worker_rules") else None
+    RETIRED_FILE = REPO / ergon_path("retired", opt("retired")) if opt("retired") else None
+    WORKER_RULES = REPO / ergon_path("worker_rules", opt("worker_rules")) if opt("worker_rules") else None
     # The concept map (T-141), tracked repo content like the map cards. Read only by the commands
     # that use it (concepts.load), so a bad map fails `check`, not every command.
-    CONCEPTS = REPO / opt("concepts") if opt("concepts") else None
+    CONCEPTS = REPO / ergon_path("concepts", opt("concepts")) if opt("concepts") else None
     # Settled review findings, written by a human only (the p answer of the interactive review); inlined into prompts.
-    POLICIES = HOME / opt("policies") if opt("policies") else STATE / "policies.md"
+    POLICIES = HOME / ergon_path("policies", opt("policies")) if opt("policies") else STATE / "policies.md"
     # Worker tiers whose finished branches a reviewer must pass before they land. Opt-in: none
     # by default. After --escalate, either the task's own tier or the one that finished counts.
     REVIEW = CFG.get("review") or []
@@ -933,10 +986,8 @@ def configure(start=None, need_config=True, pin=False):
             SUPPRESS.append(re.compile(x))
         except re.error as err:
             raise NotConfigured(f"{CONFIG_FILE}: [gates] suppress {x!r} isn't a regex: {err}")
-    # A harden task's reproductions (T-106): a directory in the repo, never outside it.
-    REPROS = (GATES.get("repros") or "tests/harden").strip().strip("/")
-    if not REPROS or any(x in (".", "..", "") for x in REPROS.split("/")):
-        raise NotConfigured(f"{CONFIG_FILE}: [gates] repros is a directory inside the repo")
+    # A harden task's reproductions (T-106).
+    REPROS = ergon_path("[gates] repros", GATES.get("repros") or ERGON_PATHS["[gates] repros"])
     # The red-on-base proof (T-102): a branch that adds or changes a test file must go red on its
     # base with only those files overlaid. Off without tests; prove_tiers narrows it (an empty list
     # turns it off for every tier).
@@ -1065,7 +1116,7 @@ def configure(start=None, need_config=True, pin=False):
     fetched = fetched_config() if (STATE / ".git").exists() or sh is not None or marker else {}
     if fetched.get("shared") is not None:
         on_trunk = f"{CONFIG_FILE} on {MAIN} as last fetched"
-        SHARED = shared_table(fetched["shared"], on_trunk)
+        SHARED = shared_table(fetched["shared"], on_trunk, refetch())
         from . import shared as _shared
         joined = _shared.joined()
         if sh is None and not joined and marker is None:
@@ -1090,7 +1141,7 @@ def configure(start=None, need_config=True, pin=False):
     elif marker and not fetched:
         # refs/ergon/trunk is gone (or its config can't be read): stay shared, as last remembered.
         # No trunk means no approvers file, so nothing verifies until `ergon sync` fetches it again.
-        SHARED, rules_cfg = shared_table(marker["shared"], str(marker_path())), marker
+        SHARED, rules_cfg = shared_table(marker["shared"], str(marker_path()), refetch()), marker
         warn_once(f"this clone has synced in shared mode, but {MAIN} as last fetched from {SHARED['remote']} "
                   f"(refs/ergon/trunk) is missing: staying in shared mode, and no approval verifies until "
                   f"`ergon sync` fetches it again")
@@ -1108,6 +1159,7 @@ def configure(start=None, need_config=True, pin=False):
     # takes a commit to the trunk, as changing the approvers file does.
     SIGNING = None
     sg = None if SHARED is not None else committed_signing()
+    where = CONFIG_FILE if sg is None else f"{CONFIG_FILE} on {MAIN}"
     sg = CFG.get("signing") if sg is None else sg
     if sg is not None:
         if not isinstance(sg, dict) or any(k != "approvers" for k in sg):
@@ -1117,11 +1169,8 @@ def configure(start=None, need_config=True, pin=False):
             raise NotConfigured(f"{CONFIG_FILE}: [signing] is for local mode; with [shared] approvals are "
                                 f"always signed, against [shared] approvers. Remove the [signing] table "
                                 f"from {CONFIG_FILE} to use shared mode")
-        path = sg.get("approvers", ".ergon/approvers")
-        path = path.strip().strip("/") if isinstance(path, str) else ""
-        if not path or path.startswith(".git/") or any(x in ("", ".", "..") for x in path.split("/")):
-            raise NotConfigured(f"{CONFIG_FILE}: [signing] approvers must be a path inside the repo, "
-                                f"like .ergon/approvers")
+        name = "[signing] approvers"
+        path = ergon_path(name, sg.get("approvers", ERGON_PATHS[name]), where)
         SIGNING = {"approvers": path}
         GATE_FILES = list(dict.fromkeys(GATE_FILES + [path]))
     PROTECT.clear()
@@ -1164,10 +1213,10 @@ def configure(start=None, need_config=True, pin=False):
                             f"different approvers, and only shared mode signs and verifies approvals")
     state_rel = re.escape(STATE.relative_to(HOME).as_posix())
     TASK_FILE = re.compile(rf"(?:^|/){state_rel}/(items/[^/\s]+|epics/[^/\s]+/(EPIC|T-[^/\s]+))\.md$")
-    TASK_DIR_IN_CMD = re.compile(rf"(?:^|[\s/\"'=]){state_rel}/(items|epics)\b")
+    TASK_DIR_IN_CMD = re.compile(rf"(?:^|[\s/\"'=]){state_rel}/(items|epics|approvals)\b")
     # The state folder itself, as a whole word: a recursive find, grep -rl or rsync reaches the task files
-    # through it (`grep -rl x tasks | xargs sed -i`, T-529). Matched against each word of a command and each
-    # word joined to the directories it may run in (gates.names_outside_data), so `cd tasks && ... .` too.
+    # through it (`grep -rl x .ergon/tasks | xargs sed -i`, T-529). Matched against each word of a command and each
+    # word joined to the directories it may run in (gates.names_outside_data), so `cd .ergon/tasks && ... .` too.
     STATE_DIR_IN_CMD = re.compile(rf"(?:^|[/=]){state_rel}/?$")
     # Run logs and history.jsonl: written by dispatch and the CLI only, never by an agent's tool call.
     RUNS_PATH = re.compile(rf"(?:^|/){state_rel}/runs(?:/|$)")

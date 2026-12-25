@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from test_ergon import Project, clean_env, sh, stamp  # noqa: E402
+from test_ergon import Project, clean_env, own_map, sh, stamp  # noqa: E402
 from ergon import config as _config  # noqa: E402
 from ergon import diagram as D  # noqa: E402
 from ergon import fill as _fill  # noqa: E402
@@ -250,7 +250,7 @@ class TestCommand(Project):
         return sorted(D.diagram_dir().glob("*.json"))
 
     def snapshot(self):
-        return {p: p.read_bytes() for p in sorted((self.root / "tasks").rglob("*.md"))}
+        return {p: p.read_bytes() for p in sorted((self.root / ".ergon/tasks").rglob("*.md"))}
 
     def items(self):
         tasks = _tasks.load(_config.ITEMS)
@@ -339,7 +339,7 @@ class TestDocs(unittest.TestCase):
         out = sh(sys.executable, "-m", "ergon", "--help", cwd=REPO, env=clean_env()).stdout
         self.assertIn("ergon diagram [T-ID|E-ID ...]", out)
         self.assertIn("`ergon diagram [T-NNN|E-NNN ...]", (REPO / "docs" / "commands.md").read_text())
-        self.assertIn('"ergon/diagram.py"', (REPO / "concepts.toml").read_text())
+        self.assertIn('"ergon/diagram.py"', own_map().read_text())
 
 
 if __name__ == "__main__":

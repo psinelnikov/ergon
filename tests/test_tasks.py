@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
-from test_ergon import ERGON, FAKE_GH, Project, approve_epic, clean_env, end, git_init, hist_row, history, sh, stamp  # noqa: E402
+from test_ergon import ERGON, FAKE_GH, Project, approve_epic, clean_env, end, git_init, hist_row, history, sh, stamp, write_config  # noqa: E402
 
 
 class TestBasics(Project):
@@ -23,7 +23,7 @@ class TestBasics(Project):
         from test_runner import USAGE_FACTS, USAGE_SESSION, write_usage_rollout
 
         self.ergon("new", "task", "A Codex run", "--tier", "medium")
-        runs = self.root / "tasks/runs"
+        runs = self.root / ".ergon/tasks/runs"
         where = self.root / "custom-worktrees/T-001"
         path = write_usage_rollout(runs, where)
         name = "T-001-20261220-084052.json"
@@ -31,7 +31,7 @@ class TestBasics(Project):
         with (runs / "history.jsonl").open("a") as f:
             for row in (dict(event="dispatched", task="T-001", worktree=str(where)),
                         dict(event="worker_end", task="T-001", cli="codex", session=USAGE_SESSION,
-                             seconds=342.2, at="2026-12-20T13:46:34+00:00", log=f"tasks/runs/{name}")):
+                             seconds=342.2, at="2026-12-20T13:46:34+00:00", log=f".ergon/tasks/runs/{name}")):
                 f.write(json.dumps(row) + "\n")
         output = self.ergon("show", "T-001").stdout
         self.assertIn("RUNS", output)
@@ -42,15 +42,15 @@ class TestBasics(Project):
         self.assertIn("Codex session file missing or unreadable", self.ergon("show", "T-001").stdout)
 
     def test_init_writes_config_and_gitignore(self):
-        self.assertTrue((self.root / ".ergon.toml").exists())
+        self.assertTrue((self.root / ".ergon/config.toml").exists())
         gi = (self.root / ".gitignore").read_text()
-        for line in ("tasks/items/", "tasks/epics/", "tasks/runs/", ".ergon/worktrees/"):
+        for line in (".ergon/tasks/items/", ".ergon/tasks/epics/", ".ergon/tasks/runs/", ".ergon/worktrees/"):
             self.assertIn(line, gi)
-        cfg = (self.root / ".ergon.toml").read_text()
+        cfg = (self.root / ".ergon/config.toml").read_text()
         r = self.ergon("init")  # idempotent
         self.assertEqual((self.root / ".gitignore").read_text(), gi)
         # T-426: an existing config without [signing] is left as it is, and init says what that means
-        self.assertEqual((self.root / ".ergon.toml").read_text(), cfg)
+        self.assertEqual((self.root / ".ergon/config.toml").read_text(), cfg)
         self.assertIn("approvals here are unsigned", r.stdout)
 
     def fresh(self, name="fresh"):
@@ -63,20 +63,20 @@ class TestBasics(Project):
         # approvers-file steps; it makes no key and writes no approvers file itself
         root = self.fresh()
         r = self.ergon("init", cwd=root)
-        cfg = (root / ".ergon.toml").read_text()
+        cfg = (root / ".ergon/config.toml").read_text()
         self.assertIn('\n[signing]\napprovers = ".ergon/approvers"\n', cfg)
         hook = root / ".git" / "hooks" / "commit-msg"
         self.assertIn("ergon hook commit-msg", hook.read_text())
         self.assertIn("git config user.signingkey", r.stdout)
         self.assertIn("Then add your key to .ergon/approvers", r.stdout)
         self.assertIn("commit it to main yourself", r.stdout)
-        self.assertIn("Commit .ergon.toml to main too", r.stdout)
-        self.assertFalse((root / ".ergon").exists())
+        self.assertIn("Commit .ergon/config.toml to main too", r.stdout)
+        self.assertFalse((root / ".ergon" / "approvers").exists())
         self.assertEqual(sh("git", "config", "--get", "user.signingkey", cwd=root, check=False).stdout, "")
-        self.assertEqual(sh("git", "status", "--porcelain", "--", ".ergon", cwd=root).stdout, "")
+        self.assertEqual(sh("git", "status", "--porcelain", "-uall", "--", ".ergon", cwd=root).stdout, "?? .ergon/config.toml\n")
         # and it holds: a hand-written stamp counts for nothing, and approving fails closed until set up
         self.ergon("new", "task", "Sneak", "--tier", "haiku", cwd=root)
-        stamp(next((root / "tasks").rglob("T-001-*.md")))
+        stamp(next((root / ".ergon/tasks").rglob("T-001-*.md")))
         r = self.ergon("check", cwd=root, check=False)
         self.assertEqual(r.returncode, 1)
         self.assertIn("T-001: ready, but its approval doesn't verify", r.stdout)
@@ -86,7 +86,7 @@ class TestBasics(Project):
     def test_init_unsigned_leaves_signing_out(self):
         root = self.fresh()
         r = self.ergon("init", "--unsigned", cwd=root)
-        cfg = (root / ".ergon.toml").read_text()
+        cfg = (root / ".ergon/config.toml").read_text()
         self.assertNotIn("\n[signing]", cfg)
         from ergon import config
         self.assertEqual(cfg, config.CONFIG_TEMPLATE)  # the template, nothing added
@@ -157,22 +157,22 @@ class TestBasics(Project):
                 self.assertEqual(r.returncode, 1)
                 self.assertIn("refused: running inside an agent shell", r.stderr)
                 self.assertIn("is a human's step", r.stderr)
-                self.assertFalse((root / ".ergon.toml").exists())
+                self.assertFalse((root / ".ergon/config.toml").exists())
                 self.assertFalse((root / ".git" / "hooks" / "commit-msg").exists())
                 self.assertFalse((root / ".gitignore").exists())
 
     def test_init_leaves_existing_signing_untouched(self):
         # T-426: a project that already has [signing] keeps its config byte for byte (its own path too)
         root = self.fresh()
-        text = 'trunk = "main"\nstate = "tasks"\n\n[signing]\napprovers = "keys/allowed"   # ours\n'
-        (root / ".ergon.toml").write_text(text)
+        text = 'trunk = "main"\nstate = ".ergon/tasks"\n\n[signing]\napprovers = ".ergon/allowed"   # ours\n'
+        write_config(root, text)
         r = self.ergon("init", cwd=root)
-        self.assertEqual((root / ".ergon.toml").read_text(), text)
+        self.assertEqual((root / ".ergon/config.toml").read_text(), text)
         self.assertIn("already exists; leaving it", r.stdout)
-        self.assertIn("Then add your key to keys/allowed", r.stdout)  # its path, not the default
+        self.assertIn("Then add your key to .ergon/allowed", r.stdout)  # its path, not the default
         self.assertFalse((root / ".git" / "hooks" / "commit-msg").exists())  # not ours to add unasked
         r = self.ergon("init", "--unsigned", cwd=root)  # --unsigned is for a new config only
-        self.assertEqual((root / ".ergon.toml").read_text(), text)
+        self.assertEqual((root / ".ergon/config.toml").read_text(), text)
 
     def test_unconfigured_repo(self):
         other = Path(self.tmp.name).resolve() / "other"
@@ -227,7 +227,7 @@ class TestBasics(Project):
         self.assertIsNone(self.guard("Edit", {"file_path": str(f), "old_string": "pin: first\n", "new_string": ""}))
         f.write_text(text)
         hist_row(f, event="pinned", pin="first", signature="2026-01-01-000000-1-0.txt")
-        self.assertIn('"event": "pinned"', (self.root / "tasks" / "runs" / "history.jsonl").read_text())
+        self.assertIn('"event": "pinned"', (self.root / ".ergon/tasks" / "runs" / "history.jsonl").read_text())
         self.assertNotIn("T-001", self.ergon("check").stdout)
         for cmd in (["next"], ["show", "T-001"], ["stats"], ["report"], ["review"]):
             self.assertEqual(self.ergon(*cmd).stderr, "", cmd)
@@ -239,7 +239,7 @@ class TestBasics(Project):
         self.assertIn("`ergon init`", r.stdout)
         self.assertEqual(r.returncode, 0)
         # [signing] in the working tree: no warning
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + '\n[signing]\napprovers = ".ergon/approvers"\n')
         r = self.ergon("check", check=False)
         self.assertNotIn("no [signing]", r.stdout)
@@ -415,7 +415,7 @@ class TestBasics(Project):
         return f
 
     def append_row(self, **row):
-        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as h:
+        with open(self.root / ".ergon/tasks" / "runs" / "history.jsonl", "a") as h:
             h.write(json.dumps(dict(task="T-001", epic=None, at="2026-12-01T00:00:00+00:00", **row)) + "\n")
 
     def test_check_fails_a_stamp_history_has_no_record_of(self):
@@ -437,7 +437,7 @@ class TestBasics(Project):
 
     def test_check_leaves_a_task_filed_before_history_alone(self):
         f = self.t418("done")
-        (self.root / "tasks" / "runs" / "history.jsonl").unlink()
+        (self.root / ".ergon/tasks" / "runs" / "history.jsonl").unlink()
         self.assertEqual(self.ergon("check", check=False).returncode, 0)
         self.assertTrue(f.exists())
 
@@ -508,7 +508,7 @@ class TestBasics(Project):
         self.assertIn("human-only", self.guard("Bash", {"command": "python3 ergon.py close T-001 --as done"}))
         self.assertIn("CLAUDECODE", self.guard("Bash", {"command": "unset CLAUDECODE; ergon next"}))
         self.assertIn("shell", self.guard("Bash", {"command": f"sed -i '' s/a/b/ {f}"}))
-        self.assertIsNone(self.guard("Bash", {"command": "cat tasks/items/*.md"}))
+        self.assertIsNone(self.guard("Bash", {"command": "cat .ergon/tasks/items/*.md"}))
 
     def test_read_only_guard(self):
         """T-131: `hook guard --read-only` (the breakdown agent's) refuses Edit/Write and any Bash that may
@@ -518,8 +518,8 @@ class TestBasics(Project):
                    "git status --short 2>&1", "git grep -n hi", "git ls-files", "git blame README.md",
                    "git log --format='%h -> %s' | wc -l", "git -C . log -1", "git branch -a", "git worktree list",
                    "ergon show T-001", "ergon next", "ergon", "ergon check", "ergon review", "ergon board --all",
-                   "ls -la tasks", "cat README.md", "head -3 README.md", "tail -n 2 README.md",
-                   "grep -rn guard . 2>/dev/null", "cat <(git log -1)", "find . -name '*.md'", "cd tasks && ls",
+                   "ls -la .ergon/tasks", "cat README.md", "head -3 README.md", "tail -n 2 README.md",
+                   "grep -rn guard . 2>/dev/null", "cat <(git log -1)", "find . -name '*.md'", "cd .ergon/tasks && ls",
                    'echo "a > b"', "sort -k2 README.md | uniq -c", "git log -1 # it's > here",
                    "ls 'a'#' > f '"]
         from ergon.breakdown import BREAKDOWN_ALLOW
@@ -638,7 +638,7 @@ class TestBasics(Project):
         f = str(self.task_file("T-001"))
         edit = {"file_path": f, "old_string": "status: proposed", "new_string": "status: ready"}
         self.assertIn("ergon set", self.guard("Edit", edit, "--worker"))
-        rows = [r for r in history.read(self.root / "tasks" / "runs" / "history.jsonl") if r["event"] == "guard"]
+        rows = [r for r in history.read(self.root / ".ergon/tasks" / "runs" / "history.jsonl") if r["event"] == "guard"]
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["tool"], rows[0]["worker"], rows[0]["task"], rows[0]["epic"]),
                          ("Edit", True, None, None))
@@ -648,7 +648,7 @@ class TestBasics(Project):
 
     def test_guard_still_denies_when_history_unwritable(self):
         self.ergon("new", "task", "Fix it", "--tier", "haiku")
-        runs = self.root / "tasks" / "runs"
+        runs = self.root / ".ergon/tasks" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / "history.jsonl").unlink(missing_ok=True)
         (runs / "history.jsonl").mkdir()  # can't be opened for append
@@ -658,7 +658,7 @@ class TestBasics(Project):
 
     def guard_rows(self):
         from ergon import history
-        return [r for r in history.read(self.root / "tasks" / "runs" / "history.jsonl") if r["event"] == "guard"]
+        return [r for r in history.read(self.root / ".ergon/tasks" / "runs" / "history.jsonl") if r["event"] == "guard"]
 
     def test_guard_harness_default_is_claude(self):
         """T-419: `--harness claude` is what `hook guard` with no --harness runs, refusal and silence alike."""
@@ -975,7 +975,7 @@ class TestBasics(Project):
         self.assertEqual({r.get("harness") for r in self.guard_rows()}, {"gemini"})
 
     def test_guard_devin_edge(self):
-        """T-423: Devin PreToolUse payloads (the shape recorded in T-449's tasks/devin-payloads.jsonl, no
+        """T-423: Devin PreToolUse payloads (the shape recorded in T-449's tests/devin-payloads.jsonl, no
         cwd) are judged by the same rule and refused as {"decision": "block"}; a read passes; a payload
         or tool it can't read (apply_patch included) is refused."""
         self.ergon("new", "task", "Fix it", "--tier", "haiku")
@@ -2128,7 +2128,7 @@ class TestBasics(Project):
         """T-069: approvals verify against the trunk fetched from the [shared] remote (local mode: pulled
         from the remote the trunk tracks, `origin` when it tracks none), so an agent's git command that
         changes where that remote fetches from is refused with a plain https URL too, not only ext::.
-        Reads pass, as do other remotes; .ergon.toml in the trunk's checkout stays refused (T-346);
+        Reads pass, as do other remotes; .ergon/config.toml in the trunk's checkout stays refused (T-346);
         outside an ergon project the guard says nothing."""
         from unittest import mock
         from ergon import config as _cfg, gates
@@ -2162,13 +2162,13 @@ class TestBasics(Project):
             self.assertTrue(gates.remote_url_reason(f"git config remote.share.url {url}"))
         with mock.patch.object(_cfg, "SHARED", {"remote": "git@example.com:r.git", "branch": "ergon-state"}):
             self.assertEqual(gates.trusted_remotes(), {"upstream"})
-        # regression (T-346): .ergon.toml in the trunk's checkout can't be edited, only read
-        toml = str(self.root / ".ergon.toml")
+        # regression (T-346): .ergon/config.toml in the trunk's checkout can't be edited, only read
+        toml = str(self.root / ".ergon/config.toml")
         for tool, inp in (("Edit", {"file_path": toml, "old_string": "[", "new_string": "[x"}),
                           ("Write", {"file_path": toml, "content": "x = 1\n"}),
-                          ("Bash", {"command": "sed -i '' s/main/x/ .ergon.toml"})):
+                          ("Bash", {"command": "sed -i '' s/main/x/ .ergon/config.toml"})):
             self.assertIn("tracked in the trunk's checkout", self.guard(tool, inp) or "", tool)
-        self.assertIsNone(self.guard("Bash", {"command": "cat .ergon.toml"}))
+        self.assertIsNone(self.guard("Bash", {"command": "cat .ergon/config.toml"}))
         self.assertNotIn("Read", gates.GUARD_TOOLS.split("|"))  # the plugin never sends a Read to this guard
         # outside an ergon project the guard does nothing, as before
         bare = Path(self.tmp.name) / "bare"
@@ -2389,7 +2389,7 @@ class TestBoardProviderCaps(Project):
     """T-896: the board shows a cap line for each listed provider, not only the first route's."""
 
     def test_board_shows_a_cap_line_for_each_listed_provider(self):
-        cfg = self.root / ".ergon.toml"  # top level: a line above the first table
+        cfg = self.root / ".ergon/config.toml"  # top level: a line above the first table
         cfg.write_text('providers = ["claude", "codex"]\n' + cfg.read_text())
         out = self.ergon("board").stdout
         self.assertIn("(claude, rolling)", out)
@@ -2399,10 +2399,10 @@ class TestBoardProviderCaps(Project):
 class TestMapAndAudit(Project):
     config = '''
         trunk = "main"
-        state = "tasks"
+        state = ".ergon/tasks"
         map = "map"
         log = "LOG.md"
-        retired = "retired.txt"
+        retired = ".ergon/audit-retired.txt"
     '''
 
     def test_map_links_and_audit(self):
@@ -2410,7 +2410,7 @@ class TestMapAndAudit(Project):
         (self.root / "map").mkdir()
         (self.root / "map" / "widget.md").write_text("- widget is broken → task T-001\n- gone → task T-009\n")
         (self.root / "LOG.md").write_text("one\ntwo\n")
-        (self.root / "retired.txt").write_text("widget | - | replaced by the gadget\n")
+        (self.root / ".ergon/audit-retired.txt").write_text("widget | - | replaced by the gadget\n")
         r = self.ergon("check", check=False)
         self.assertIn("map/widget.md:2: links missing task T-009", r.stdout)
         self.assertNotIn("widget.md:1", r.stdout)
@@ -2427,7 +2427,7 @@ class TestAuditEpicCitations(Project):
         sh("git", "commit", "-qm", "mod", cwd=self.root)
         self.ergon("new", "epic", "Big thing")
         approve_epic(self)
-        branch = next((self.root / "tasks/epics").glob("E-001-*")).name
+        branch = next((self.root / ".ergon/tasks/epics").glob("E-001-*")).name
         sh("git", "branch", f"epic/{branch}", cwd=self.root)
         wt = self.root.parent / "epicwt"
         sh("git", "worktree", "add", "-q", str(wt), f"epic/{branch}", cwd=self.root)
@@ -2540,7 +2540,7 @@ class TestNewOneLine(Project):
             r = self.ergon("new", "task", "Fix it", "--tier", "sonnet", "--source", bad, check=False)
             self.assertNotEqual(r.returncode, 0, repr(bad))
             self.assertIn("one line", r.stderr, repr(bad))
-        self.assertEqual(list((self.root / "tasks").rglob("T-*.md")), [])
+        self.assertEqual(list((self.root / ".ergon/tasks").rglob("T-*.md")), [])
         self.ergon("new", "task", "Fine", "--tier", "sonnet")  # a one-line title still files
         self.assertTrue(self.task_file("T-001").exists())
 
@@ -2551,9 +2551,9 @@ class TestNewOneLine(Project):
             r = self.ergon("new", "epic", bad, "--why", "w", "--when-done", "d", check=False)
             self.assertNotEqual(r.returncode, 0, repr(bad))
             self.assertIn("one line", r.stderr, repr(bad))
-        self.assertEqual(list((self.root / "tasks/epics").rglob("*.md")), [])
+        self.assertEqual(list((self.root / ".ergon/tasks/epics").rglob("*.md")), [])
         self.ergon("new", "epic", "Fine", "--why", "w", "--when-done", "d")  # a one-line title still files
-        self.assertTrue(next((self.root / "tasks/epics").glob("E-001-*/EPIC.md")).exists())
+        self.assertTrue(next((self.root / ".ergon/tasks/epics").glob("E-001-*/EPIC.md")).exists())
 
 
 class TestBareNumbers(Project):
@@ -2567,7 +2567,7 @@ class TestBareNumbers(Project):
             self.ergon("new", "epic", title, "--why", "w", "--when-done", "d")
 
     def snapshot(self):
-        return {str(p): p.read_text() for p in (self.root / "tasks").rglob("*.md")}
+        return {str(p): p.read_text() for p in (self.root / ".ergon/tasks").rglob("*.md")}
 
     def test_task_only_number_and_leading_zeros(self):
         want = self.ergon("show", "T-004").stdout
@@ -2729,7 +2729,7 @@ class TestNotesGuard(Project):
         f.write_text(f.read_text().rstrip("\n") + "\n- 2026-12-01 dispatch: blocked: the gate went red\n")
         notes_guard_cases(self, f, ("## What\n", "## What\nRewritten while proposed.\n"))
         # a task with no Notes yet: adding the section with a forged line is refused, an own one passes
-        g = self.root / "tasks" / "items" / "T-009-new.md"
+        g = self.root / ".ergon/tasks" / "items" / "T-009-new.md"
         head = "---\nid: T-009\ntitle: New\ntier: easy\nstatus: proposed\n---\n\n## What\nx\n"
         why = self.guard("Write", {"file_path": str(g), "content": head + "\n## Notes\n" + FORGED_NOTES[1] + "\n"})
         self.assertIn("this adds a Notes line as `answer by`", why or "")
@@ -2874,7 +2874,7 @@ class TestWorkerSandbox(Project):
                                             "~/.cargo/git", "~/go/pkg/mod", "~/.gradle/caches"])
         # nothing wider: not the home folder, not the checkout, and none of ergon's state (T-472): a
         # script could rewrite a task file or the history there, unseen by the guard's text check
-        state = root / "tasks"
+        state = root / ".ergon/tasks"
         for p in fs["allowWrite"]:
             self.assertTrue(p.startswith("/") or (p.startswith("~/") and len(p) > 2), p)
             self.assertNotIn(p, (str(root), "~/"))
@@ -4081,11 +4081,11 @@ class TestInheritanceCallers(Project):
 
 class TestDuplicateWarning(Project):
     """T-702: `ergon new task` names open tasks with a shared component and a similar title."""
-    config = 'concepts = "concepts.toml"\n'
+    config = 'concepts = ".ergon/concepts.toml"\n'
 
     def setUp(self):
         super().setUp()
-        (self.root / "concepts.toml").write_text(textwrap.dedent("""\
+        (self.root / ".ergon/concepts.toml").write_text(textwrap.dedent("""\
             [[concern]]
             id = "ui"
             label = "UI"
@@ -4139,9 +4139,9 @@ class TestDuplicateWarning(Project):
 
     def test_a_broken_map_or_task_file_never_stops_filing(self):
         first, _ = self.new("Filter the board by tier")
-        (self.root / "tasks" / "items" / "T-099-broken.md").write_text("no frontmatter\n")
+        (self.root / ".ergon/tasks" / "items" / "T-099-broken.md").write_text("no frontmatter\n")
         self.assertIn(first, "".join(self.new("Filter the board by tier")[1]))
-        (self.root / "concepts.toml").write_text("[[component]]\n")
+        (self.root / ".ergon/concepts.toml").write_text("[[component]]\n")
         self.assertEqual(self.new("Filter the board by tier")[1], [])
 
 
@@ -4174,7 +4174,7 @@ class TestDifficulty(Project):
     def test_worker_overrides(self):
         from unittest.mock import patch
         from ergon import config, worker
-        folder = self.root / ".claude" / "agents"
+        folder = self.root / ".ergon" / "agents"
         folder.mkdir(parents=True, exist_ok=True)
         with patch.object(config, "AGENT_DIRS", (folder, config.PLUGIN_AGENTS), create=True):
             self.assertEqual({k: v["model"] for k, v in worker.worker_agents().items()},

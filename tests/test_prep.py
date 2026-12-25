@@ -168,7 +168,7 @@ class TestPrepFunctions(PrepProject):
         self.assertEqual((info["ran"], list(info["wrote"]), info["cost"], info["warning"]),
                          (["E-001"], ["E-001"], 0.25, None))
         self.assertEqual(C.arch_due(), [])
-        f = next((self.root / "tasks" / "epics").rglob("EPIC.md"))
+        f = next((self.root / ".ergon/tasks" / "epics").rglob("EPIC.md"))
         f.write_text(f.read_text() + "\nMore of the plan.\n")
         self.assertEqual(C.arch_due(), ["E-001"])
         with mock.patch.object(_config, "CONCEPTS", None):
@@ -222,7 +222,7 @@ class TestPrepFunctions(PrepProject):
 
 class TestPrep(PrepProject):
     """T-327: `ergon prep` runs fill, grade, tag, quiz, restate, mock, arch and diagram in that
-    order, each only on what is stale and only when `prep` in .ergon.toml lists it, within --budget-total."""
+    order, each only on what is stale and only when `prep` in .ergon/config.toml lists it, within --budget-total."""
 
     def prep(self, *argv):
         import argparse
@@ -289,17 +289,17 @@ class TestPrep(PrepProject):
         self.assertNotRegex(out, r"\$\d")
 
     def test_a_step_left_out_of_prep_is_skipped_and_dry_run_says_off(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + 'prep = ["grade", "quiz"]\n')
         from ergon import config as _config
         _config.configure(self.root)
         out = self.prep("--dry-run")
         for s in ("fill", "tag", "restate", "mock", "arch", "diagram"):
-            self.assertIn(f"{s:<7}  off (left out of prep in .ergon.toml)", out)
+            self.assertIn(f"{s:<7}  off (left out of prep in .ergon/config.toml)", out)
         self.assertIn("quiz     would run on 4", out)
         out = self.prep()
         self.assertEqual([who for who, _ in self.calls], ["grade", "quiz"])
-        self.assertIn("fill     off (left out of prep in .ergon.toml)", out)
+        self.assertIn("fill     off (left out of prep in .ergon/config.toml)", out)
         self.assertEqual(self.rows()[0]["steps"], {"grade": 0.25, "quiz": 0.25})
         cfg.write_text(cfg.read_text().replace('prep = ["grade", "quiz"]', "prep = []"))
         _config.configure(self.root)
@@ -501,7 +501,7 @@ class TestHelperRoutes(PrepProject):
             patched = mock.patch.object(_config, name, getattr(_config, name))
             patched.start()
             self.addCleanup(patched.stop)
-        f = self.root / ".ergon.toml"
+        f = self.root / ".ergon/config.toml"
         self.base = getattr(self, "base", None) or f.read_text()
         f.write_text(self.base + text)
         _config.configure(self.root)
@@ -763,7 +763,7 @@ class TestDispatchPrep(PrepProject):
 
     def setUp(self):
         super().setUp()
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         self.bindir = Path(self.tmp.name) / "bin"
         self.bindir.mkdir()
         (self.bindir / "claude").write_text("#!/bin/sh\nexit 1\n")  # dispatch wants one on PATH; prep calls grade.call
@@ -910,7 +910,7 @@ class TestDispatchPrep(PrepProject):
         f = self.task_file("T-005")
         reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
         f.write_text(f.read_text().replace("status: proposed", f"status: blocked\nlimited: {reset} worker"))
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text().replace("limit_probe = false\n", ""))
         _config.configure(self.root)
         with mock.patch.object(_limits, "probe", lambda: None), \

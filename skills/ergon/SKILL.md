@@ -2,7 +2,7 @@
 name: ergon
 description: >-
   The ergon task-tracker workflow (humans approve, agents execute). Use in any repo with an
-  .ergon.toml for any request for work — it is filed as an ergon task by default, not done
+  .ergon/config.toml for any request for work — it is filed as an ergon task by default, not done
   directly, unless the human says otherwise — a direct ask is worked in a worktree the agent
   makes, or by the human in the trunk, since the guard refuses agent edits of trunk-tracked
   files — and when asked to add, pick up, work, break down or dispatch tasks or epics, to
@@ -14,8 +14,8 @@ description: >-
 
 One markdown file per task and per epic. Each epic is a folder, `<state>/epics/E-NNN-slug/`, holding
 its brief (`EPIC.md`) and all of its tasks (`T-NNN-slug.md`), done and dropped ones included. Tasks
-with no epic live in `<state>/items/`. `<state>` is `state` in the project's `.ergon.toml` (default
-`tasks`). Frontmatter is the state; the body is the brief. The `ergon` CLI reads and writes it: run
+with no epic live in `<state>/items/`. `<state>` is `state` in the project's `.ergon/config.toml` (default
+`.ergon/tasks`). Frontmatter is the state; the body is the brief. The `ergon` CLI reads and writes it: run
 `ergon -h`.
 
 The `epic:` field decides the folder. `ergon set T-NNN epic=E-NNN` moves the file (`epic=` moves it
@@ -30,7 +30,7 @@ lines). Git keeps the record of what was done: every commit for a task cites its
 and an epic's merge commit lists its goal, each task, and the commits that cite it. Anything that
 should outlive your machine goes in a commit message, not in a task file.
 
-**Exception: shared mode.** With `[shared]` in `.ergon.toml` the task files are a worktree of an
+**Exception: shared mode.** With `[shared]` in `.ergon/config.toml` the task files are a worktree of an
 orphan state branch (`ergon-state`) that a team keeps in step with `ergon sync`. **Never run `ergon
 sync`, and never push**; don't cite a `proposed` task's ID anywhere durable (sync can renumber it).
 With `[shared]` or `[signing]`, approvals are SSH-signed over the brief's digest, which covers the
@@ -44,7 +44,7 @@ Read `shared.md` when the project has `[shared]` or `[signing]`.
 Read the project's `AGENTS.md` before working a task. If absent, read `CLAUDE.md`.
 Run `ergon rules` to read the project's worker rules.
 
-**A request for work is filed, not done.** In a repo with `.ergon.toml`, assume any request for work
+**A request for work is filed, not done.** In a repo with `.ergon/config.toml`, assume any request for work
 is to be filed in ergon — `ergon new task`, a breakdown block, a worker's FOUND line, `ergon learn`
 — where it waits for a human to approve it, not done directly. Unless the human says otherwise:
 "just do it", a direct instruction to change files now, or a question to answer rather than work to
@@ -57,7 +57,7 @@ only when the work calls for it:
 
 - `approval.md`: the one rule in full (approval by inheritance's six conditions, the guard's list,
   accept, answer, `choose` and `review -i`). Read it before you rely on an edge of the rule below. [Open approval.md](approval.md).
-- `shared.md`: shared mode and signed approvals. Read it when `.ergon.toml` has `[shared]` or
+- `shared.md`: shared mode and signed approvals. Read it when `.ergon/config.toml` has `[shared]` or
   `[signing]`. [Open shared.md](shared.md).
 - `options.md`: the `## Options` section in full (lens format, fact fields, what `check` fails).
   Read it when you write or check options. [Open options.md](options.md).
@@ -71,7 +71,7 @@ only when the work calls for it:
 - `history.md`: `<state>/runs/history.jsonl`, every event and its fields. Read it when you read
   history rows or change code that writes them. [Open history.md](history.md).
 - `concepts.md`: the concept map, `ergon tag`, `ergon related`, function-level touches. Read it when
-  `.ergon.toml` sets `concepts`. [Open concepts.md](concepts.md).
+  `.ergon/config.toml` sets `concepts`. [Open concepts.md](concepts.md).
 - `serve.md`: the web board (`ergon serve`) and the prep steps (`quiz`, `restate`, `mock`, `prep`,
   `journal`). Read it when you work on the board or prep. [Open serve.md](serve.md).
 - `import.md`: `ergon import gh#N` and `ergon obsidian`. Read it when you import issues or vault
@@ -99,7 +99,7 @@ Upgrade all shared clones before writing new names. Old aliases and signed appro
 | `hard` | `opus` | Cross-cutting, ambiguous or security-sensitive work, including signing and unknown causes |
 | `human` | | Production, consoles, credentials, on-chain or legal actions, policy and risk decisions |
 
-`[[protect]]` in `.ergon.toml` sets `min_tier` for `touches` patterns, with an optional `note`.
+`[[protect]]` in `.ergon/config.toml` sets `min_tier` for `touches` patterns, with an optional `note`.
 `ergon check` matches paths and parent directories with fnmatch. It fails open tasks below the minimum.
 
 When in doubt, go one tier up. Give a one-line reason in `tier_why:`.
@@ -111,7 +111,7 @@ Read [approval.md](approval.md#priority-what-goes-first) before grading or filli
 
 ## Concept map (optional)
 
-`concepts = "concepts.toml"` in `.ergon.toml` names a map of the project's concerns and components;
+`concepts = ".ergon/concepts.toml"` in `.ergon/config.toml` names a map of the project's concerns and components;
 `ergon tag` writes each task's `concepts:` from it and `ergon related T-NNN` lists the tasks linked
 to one. Agents may run both. Read `concepts.md` for the map's format, coverage checks, origins and
 function-level touches (`<path>/::<fn>`).
@@ -132,7 +132,7 @@ comment` / `gh issue close` commands `finish` prints.** Details: `import.md`.
 
 ## Map links (optional)
 
-If `.ergon.toml` sets `map`, cards under it can link a known gap to the task that fixes it with a
+If `.ergon/config.toml` sets `map`, cards under it can link a known gap to the task that fixes it with a
 trailing `→ task T-NNN`. When you mark that task done, remove the bullet (or the link) in the same
 change: `ergon check` fails on links to missing or closed tasks. When you create a task for a gap a
 card already describes, add the link there.

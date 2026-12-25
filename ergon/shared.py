@@ -1,7 +1,7 @@
 """Opt-in shared task state: <state>/ as a worktree of an orphan branch, and `ergon sync`.
 
 The design is docs/shared-state.md ("Layout and config", "Sync, and what gets pushed"). Without
-a [shared] table in .ergon.toml nothing here runs, and no command touches git for state. With it:
+a [shared] table in .ergon/config.toml nothing here runs, and no command touches git for state. With it:
 
 - `ergon sync --init` builds the orphan branch from local state, pushes it, and turns <state>/
   into a worktree of it. `ergon sync --join` does the same from the remote on another clone.
@@ -1139,7 +1139,7 @@ def policies_hint():
     pol = _config.POLICIES.resolve()
     if not (_config.CFG.get("policies") and not pol.is_relative_to(state)):
         print('hint: policies stay on this machine in shared mode (not on the state branch). Set '
-              'policies = ".ergon/policies.md" (or any trunk path) in .ergon.toml and commit the file '
+              'policies = ".ergon/policies.md" (or any trunk path) in .ergon/config.toml and commit the file '
               'through your normal review flow.')
     for key in ("worker_rules", "retired", "log", "map"):
         val = _config.CFG.get(key)

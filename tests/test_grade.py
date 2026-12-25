@@ -129,23 +129,23 @@ class TestGrade(Project):
         f = self.task_file("T-004")
         stamp(f)
         f.write_text(f.read_text().replace("status: ready", "status: blocked"))
-        self.runs = self.root / "tasks" / "runs"
+        self.runs = self.root / ".ergon/tasks" / "runs"
 
     def fields(self, tid):
         text = self.task_file(tid).read_text()
         return {k: (m[1] if (m := re.search(rf"^{k}: ?(.*)$", text, re.M)) else None) for k in ("cod", "cod_why", "graded")}
 
     def snapshot(self):
-        return {p.name: p.read_text() for p in sorted((self.root / "tasks").rglob("T-*.md"))}
+        return {p.name: p.read_text() for p in sorted((self.root / ".ergon/tasks").rglob("T-*.md"))}
 
     def events(self):
         p = self.runs / "history.jsonl"
         return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
 
     def test_labels_line_appears_only_for_a_labelled_task(self):
-        cfg = self.root / ".ergon.toml"
-        cfg.write_text(cfg.read_text() + 'concepts = "concepts.toml"\n')
-        (self.root / "concepts.toml").write_text(
+        cfg = self.root / ".ergon/config.toml"
+        cfg.write_text(cfg.read_text() + 'concepts = ".ergon/concepts.toml"\n')
+        (self.root / ".ergon/concepts.toml").write_text(
             '[[concern]]\nid = "c"\n[[facet]]\nid = "priority"\nvalues = ["core"]\n'
             '[[component]]\nid = "c.a"\nconcern = "c"\nfiles = []\nterms = ["a"]\nlabels = ["priority:core"]\n')
         f = self.task_file("T-001")
@@ -368,8 +368,8 @@ class TestGradeKeepsSignedApproval(unittest.TestCase):
         r = self.ergon(self.a, "check", check=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("  T-001  ", self.ergon(self.a, "next").stdout)
-        self.assertEqual(sh("git", "status", "--porcelain", cwd=self.a / "tasks").stdout.strip(), "")
-        show = sh("git", "show", "--format=%s", "HEAD", cwd=self.a / "tasks").stdout
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=self.a / ".ergon/tasks").stdout.strip(), "")
+        show = sh("git", "show", "--format=%s", "HEAD", cwd=self.a / ".ergon/tasks").stdout
         self.assertIn("grade", show.splitlines()[0])  # committed as the lock was released
         changed = [l for l in show.splitlines() if re.match(r"^[+-](?![+-])", l)]
         self.assertTrue(changed)

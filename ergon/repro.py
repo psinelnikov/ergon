@@ -466,7 +466,7 @@ def diagnosis_lines(row):
     log = row.get("log")
     return (f"An agent diagnosed why the last attempt blocked: {row['diagnosis']}\n"
             f"Its next step: {step}\n"
-            + (f"Its full diagnosis is in {_config.HOME / log}.\n" if log else "")
+            + (f"Its full diagnosis is in {_history.log_path(log)}.\n" if log else "")
             + "Take it into account on this branch; where it conflicts with the task, the task wins.\n")
 
 
@@ -478,5 +478,5 @@ def veto_lines(failed, log=None):
         m = re.search(r"\(review log (\S+?\.json)\)", failed)
         log = m[1] if m else None
     return (f"The reviewer vetoed the last attempt: {failed}\n"
-            + (f"Its full review is in {_config.HOME / log}.\n" if log else "")
+            + (f"Its full review is in {_history.log_path(log)}.\n" if log else "")
             + "Fix what it raised on this branch; it reviews again before this lands.\n")

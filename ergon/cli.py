@@ -2,22 +2,22 @@
 
 One markdown file per task / epic, frontmatter holds the state. Each task is sized by the
 difficulty tier that can do it; no agent starts one until a human approves it. The
-workflow and the approval rule: `ergon guide`. Per-project settings: .ergon.toml in the
+workflow and the approval rule: `ergon guide`. Per-project settings: .ergon/config.toml in the
 repo's main checkout (`ergon init` writes one). No dependencies beyond the standard library.
 
   ergon                        board: open work grouped by status, then tier
   ergon init [--hooks] [--unsigned]
-                               HUMAN ONLY (refuses in an agent shell): write .ergon.toml, the state
-                               folders and .gitignore lines here. A new .ergon.toml gets [signing]
+                               HUMAN ONLY (refuses in an agent shell): write .ergon/config.toml, the state
+                               folders and .gitignore lines here. A new .ergon/config.toml gets [signing]
                                (an approval counts only if signed with your SSH key and that key is
                                in the committed approvers file) and the commit-msg hook; init prints
                                the key and approvers-file steps and does neither itself. --unsigned
                                leaves [signing] out (hand-written stamps count). An existing
-                               .ergon.toml is left as it is. --hooks installs the git commit-msg
+                               .ergon/config.toml is left as it is. --hooks installs the git commit-msg
                                hook that refuses commits citing a task no human approved, or one
                                whose epic isn't (covers agents other than Claude Code)
   ergon guide                  print the workflow guide (also the plugin's `ergon` skill)
-  ergon rules                  print this project's worker rules (worker_rules in .ergon.toml)
+  ergon rules                  print this project's worker rules (worker_rules in .ergon/config.toml)
   ergon next [--tier T]        approved, unblocked tasks an agent of tier T may take
   ergon review [-i]            everything waiting on human approval, and tasks AWAITING A CHOICE
                                of their options (-i: HUMAN ONLY, walk it item by item: tasks to
@@ -47,7 +47,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                behind, Undo cost, Upgrade path, Assumes, Checked, Precedent, You'll
                                notice, Done when changes), and the crux's Settled by
                                as --crux "<text> | Settled by: <fact>"
-                               With follow_ups_default in .ergon.toml, a new feature (category
+                               With follow_ups_default in .ergon/config.toml, a new feature (category
                                feature or empty) is filed with that `follow_ups:` list, as one a
                                breakdown, a FOUND line, learn or import files is: approving it
                                delegates its follow-ups in those categories (signed modes; kept,
@@ -66,7 +66,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                human until you size it. When its epic merges, ergon prints (never
                                runs) the `gh issue comment/close` commands
   ergon obsidian [--dry-run]   unticked checkbox lines tagged #<tag> in the vault named by [obsidian]
-                               in .ergon.toml (vault, tag, exclude, write_back) as proposed tasks,
+                               in .ergon/config.toml (vault, tag, exclude, write_back) as proposed tasks,
                                tier human, source: obsidian:<note>#<key>. A line already imported is
                                skipped; --dry-run files nothing. With write_back = true (not in an agent
                                shell) adds ^ergon-<hash> block ids and ticks lines of done/dropped tasks
@@ -91,7 +91,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                signed with it: in shared mode or with [signing], its FOUND
                                follow-ups in those categories inherit the approval (direct
                                ones only; a human writes the field, or follow_ups_default in
-                               .ergon.toml presets it on new features; set and the guard refuse it)
+                               .ergon/config.toml presets it on new features; set and the guard refuse it)
   ergon reject ID --reason R   HUMAN ONLY. proposed -> dropped; review -> ready (the reason is
                                what the next worker is shown; branch and worktree are kept).
                                An epic ID drops its brief when it's proposed (its tasks stay
@@ -163,7 +163,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                A task this run already ran launches again, without a restart,
                                once you answer it (`ergon answer`) or move it back to ready
                                (`ergon set`, `ergon approve`); left untouched, it isn't rerun.
-                               A reviewer's fail (`review` in .ergon.toml) goes back to the worker
+                               A reviewer's fail (`review` in .ergon/config.toml) goes back to the worker
                                and is reviewed again, up to review_rounds times, then blocks.
                                A branch that conflicts with its base goes back to its worker to merge
                                the base in, up to conflict_rounds times, then blocks for a hand merge.
@@ -177,7 +177,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                --standing (HUMAN ONLY) runs --watch detached
                                from the terminal and returns: it outlives the shell, logs to
                                <state>/runs/dispatch-<time>.log, and takes jobs, interval and
-                               budget (percentage or "off") from [standing] in .ergon.toml. One per
+                               budget (percentage or "off") from [standing] in .ergon/config.toml. One per
                                checkout: a second start is refused, naming the running one's
                                pid and log. A loop that crashes restarts after [standing]
                                backoff seconds (default 10, doubling), up to restarts (default
@@ -194,7 +194,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                service instead of running here, and a --stop holds it only until
                                the next `ergon dispatch` (T-467).
 
-                               `overlap` in .ergon.toml (default 1): how many running tasks may
+                               `overlap` in .ergon/config.toml (default 1): how many running tasks may
                                share a touches: path. Above 1, tasks sharing one run side by side,
                                relying on those merge gates; no touches:, a shared gate file or
                                reproduction, or different bases are held whatever it is
@@ -246,7 +246,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                Refuses a task that isn't blocked, is limited or asking, or whose block
                                is already diagnosed. Nothing is written if a checkout or the worktree
                                changed during the run
-                               `diagnose = true` in .ergon.toml (the default) has dispatch run it on
+                               `diagnose = true` in .ergon/config.toml (the default) has dispatch run it on
                                every undiagnosed block each scan, in a --jobs slot within the caps
                                (not a limit park, a question or a second Ctrl-C), once per block;
                                a worker's RESULT: blocked then files no human task (replan does).
@@ -298,7 +298,7 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                what's written, never edits an approved task; a Notes line says what
                                was filled. Record in <state>/runs/fill/. An epic ID means its tasks
   ergon tag [ID ...] [--all] [--model sonnet] [--budget PCT] [--budget-total PCT] [--dry-run]
-                               with `concepts` in .ergon.toml: one agent call without tools per 10
+                               with `concepts` in .ergon/config.toml: one agent call without tools per 10
                                tasks writes concepts: (component ids from the map; any other id
                                is dropped) and a tagged: stamp. No IDs: every task not dropped
                                whose tags are stale (brief changed, or a component left the map);
@@ -328,14 +328,14 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                (source: learn), or adds its incidents to an open proposed one.
                                Asks only when an incident is new; only proposes, so agents may
                                run it. Record in <state>/runs/learn/. `learn = true` in
-                               .ergon.toml runs it after each dispatch run and --watch scan
+                               .ergon/config.toml runs it after each dispatch run and --watch scan
   ergon journal [E-ID ...] [--all] [--model sonnet] [--budget PCT]
                                one agent call without tools per epic writes its journal entry: what it
                                set out to do, what landed, how the work went (from its history rows
                                and commits), to <state>/runs/journal/E-NNN-<time>.json, shown on
                                /e/E-NNN. No IDs: epics with no entry or newer history rows; --all:
                                every epic; IDs always rewrite. An epic that finishes gets one too,
-                               unless `journal = false` in .ergon.toml
+                               unless `journal = false` in .ergon/config.toml
   ergon seed [--model sonnet] [--budget PCT] [--dry-run]
                                propose a concept map draft for a human to edit and commit
   ergon arch E-ID [--model sonnet] [--budget PCT]
@@ -376,12 +376,12 @@ repo's main checkout (`ergon init` writes one). No dependencies beyond the stand
                                Prints what each step
                                wrote and its share of the 5-hour and weekly limits, then the total,
                                and writes a `prepped` history row. --dry-run lists, per step, what is stale. `prep`
-                               in .ergon.toml lists the steps that run (default all eight): leave
+                               in .ergon/config.toml lists the steps that run (default all eight): leave
                                one out to turn it off, `prep = []` turns prep off. Never touches
                                an approved brief's digest. Dispatch runs it too: each scan that
                                finds something stale runs one prep job in a --jobs slot, within
                                its rolling provider cap. --dry-run shows it as `would run  prep`.
-  ergon sync [--init | --join] HUMAN ONLY, with [shared] in .ergon.toml (docs/shared-state.md):
+  ergon sync [--init | --join] HUMAN ONLY, with [shared] in .ergon/config.toml (docs/shared-state.md):
                                commit pending state edits, fetch, merge and push the state branch.
                                --init creates it from local state (first person), --join checks
                                it out into <state>/ on another clone (which must hold no task
@@ -445,12 +445,12 @@ GITIGNORE = ["{state}/items/", "{state}/epics/", "{state}/runs/", "{worktrees}/"
 
 
 def init(args):
-    """HUMAN ONLY. Write .ergon.toml (if missing), the state folders, and the .gitignore lines.
+    """HUMAN ONLY. Write .ergon/config.toml (if missing), the state folders, and the .gitignore lines.
 
     A new config gets [signing] (signed approvals in local mode) and the commit-msg hook, unless
     --unsigned (T-426). Invariants: init refuses in an agent shell before writing anything, so an
     agent can't make a project unsigned (or signed against a file it controls); an existing
-    .ergon.toml is never rewritten, [signing] or not; init never makes a key or writes or commits
+    .ergon/config.toml is never rewritten, [signing] or not; init never makes a key or writes or commits
     the approvers file: it prints those steps, which are the human's."""
     if _gates.in_agent_shell():
         raise SystemExit("refused: running inside an agent shell. Setting up a project, signed approvals "
@@ -462,6 +462,7 @@ def init(args):
     if not fresh:
         print(f"{_config.CONFIG_FILE} already exists; leaving it")
     else:
+        path.parent.mkdir(exist_ok=True)
         path.write_text(_config.CONFIG_TEMPLATE + ("" if args.unsigned else _config.SIGNING_TABLE))
         print(f"wrote {_config.CONFIG_FILE}" + (" (unsigned approvals: --unsigned)" if args.unsigned
                                                 else " with [signing]: approvals count only when signed"))
@@ -900,9 +901,9 @@ def main():
                          "--option, and on a bugfix, refactor or chore; in an agent shell a feature needs it or "
                          "options")
     nw.add_argument("--no-follow-ups", action="store_true",
-                    help="task: file it without the `follow_ups:` line follow_ups_default in .ergon.toml writes into "
+                    help="task: file it without the `follow_ups:` line follow_ups_default in .ergon/config.toml writes into "
                          "a new feature (its signed approval would delegate its follow-ups in those categories); the "
-                         "list itself is a human's, in .ergon.toml or the task file")
+                         "list itself is a human's, in .ergon/config.toml or the task file")
     nw.add_argument("--why", metavar="TEXT",
                     help="epic: why the person wants it, written word for word under ## Why (refused for a task). Not given: "
                          "asked for in a person's terminal, with up to 4 suggestions (pick one or several) or your own words, until it names "
@@ -983,32 +984,32 @@ def main():
     sv.add_argument("--bind", default="127.0.0.1",
                     help="address to listen on (default 127.0.0.1); anything but loopback warns: no login")
     qz = sub.add_parser("quiz", help="write the comprehension quiz on the proposed tasks, for /review and /e/E-NNN")
-    qz.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+    qz.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     qz.add_argument("--per", type=int, default=2, choices=range(1, 6), metavar="N",
                     help="questions per task (1-5, default 2)")
     qz.add_argument("--all", action="store_true", help="ask about every proposed task, not only those without current questions")
     qz.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     rs = sub.add_parser("restate", help="write an agent's plain restatement of each proposed brief, for review")
-    rs.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+    rs.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     rs.add_argument("--all", action="store_true", help="restate every proposed task, not only those without a current one")
     rs.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     gr = sub.add_parser("grade", help="grade open tasks' cost of delay by pairwise comparison")
     gr.add_argument("--epic")
     gr.add_argument("--per", type=int, default=4, metavar="N", help="comparisons per task (default 4)")
-    gr.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+    gr.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     gr.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     gr.add_argument("--all", action="store_true", help="regrade every open task, not only new and changed ones")
     gr.add_argument("--dry-run", action="store_true", help="print the pairs; ask nothing, write nothing")
     fl = sub.add_parser("fill", help="fill the blank parts of proposed briefs from the code")
     fl.add_argument("ids", nargs="*", metavar="ID", help="tasks, or epics meaning their tasks (default: every proposed task with a gap)")
     fl.add_argument("--epic")
-    fl.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+    fl.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     fl.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     fl.add_argument("--dry-run", action="store_true", help="list each task's gaps; ask nothing, write nothing")
     tg = sub.add_parser("tag", help="tag tasks with components of the concept map")
     tg.add_argument("ids", nargs="*", metavar="ID", help="tasks, or epics meaning their tasks (default: those with stale tags)")
     tg.add_argument("--all", action="store_true", help="retag every task that isn't dropped")
-    tg.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+    tg.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     tg.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     tg.add_argument("--budget-total", type=_percentage,
                     help="rolling percentage cap for the run; repeat without IDs to continue (incompatible with --all)")
@@ -1025,39 +1026,39 @@ def main():
         "files, with the evidence; writes nothing, and each suggestion needs a human's judgement"))
     ln = sub.add_parser("learn", help="propose harden tasks from recurring incidents (only proposes)")
     ln.add_argument("--since", metavar="YYYY-MM-DD", help="only incidents caught on or after this day")
-    ln.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+    ln.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     ln.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     ln.add_argument("--dry-run", action="store_true", help="list the incidents it would send; ask nothing, write nothing")
     jn = sub.add_parser("journal", help="write each epic's journal entry, shown on /e/E-NNN")
     jn.add_argument("ids", nargs="*", metavar="E-ID", help="epics to write (default: those with no entry or newer history)")
     jn.add_argument("--all", action="store_true", help="every epic, not only those with a missing or stale entry")
-    jn.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+    jn.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     jn.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     sd = sub.add_parser("seed", help="draft a concept map for a human to edit and commit")
-    sd.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+    sd.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     sd.add_argument("--budget", type=_percentage, help="rolling provider window cap")
     sd.add_argument("--dry-run", action="store_true", help="print evidence without a call")
     ar = sub.add_parser("arch", help="write an epic's planned concept map next to the current one")
     ar.add_argument("id", help="the epic, E-NNN")
-    ar.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+    ar.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     ar.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     mk = sub.add_parser("mock", help="write a script-free mock of proposed UI tasks' planned result")
     mk.add_argument("ids", nargs="*", metavar="T-ID", help="tasks to mock (default: proposed tasks that change something visible and have no current mock)")
-    mk.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+    mk.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     mk.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     dg = sub.add_parser("diagram", help="write diagrams of what a task or epic will change")
     dg.add_argument("ids", nargs="*", metavar="ID", help="tasks or epics to draw (default: proposed tasks and proposed or open epics with no current diagram)")
-    dg.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+    dg.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     dg.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     nr = sub.add_parser("narrow", help="ask yes/no questions until the components an idea is about are left")
     nr.add_argument("idea", help="the vague request, in your own words")
-    nr.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+    nr.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     nr.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     nr.add_argument("--max-questions", type=int, default=12, help="default 12")
     pp = sub.add_parser("prep", help="run every stale prep step: fill, grade, tag, quiz, restate, mock, arch, diagram",
                         description="Run fill, grade, tag, quiz, restate, mock, arch and diagram, in that order, each only on what is "
-                                    "stale and only if `prep` in .ergon.toml lists it (default: all eight; [] turns prep off).")
-    pp.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon.toml)")
+                                    "stale and only if `prep` in .ergon/config.toml lists it (default: all eight; [] turns prep off).")
+    pp.add_argument("--model", help="the model to use, over the one of the helper's tier ([helpers] in .ergon/config.toml)")
     pp.add_argument("--budget", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     pp.add_argument("--budget-total", type=_percentage, help="rolling provider window cap (e.g. 20%%)")
     pp.add_argument("--dry-run", action="store_true", help="list, per step, what is stale; ask nothing, write nothing")
@@ -1121,7 +1122,7 @@ def main():
     sd.add_argument("--standing", action="store_true",
                     help="HUMAN ONLY: start --watch detached from this terminal (its own session), output to "
                          "<state>/runs/dispatch-<time>.log, and return. jobs, interval and budget (percentage) come "
-                         "from [standing] in .ergon.toml. One per checkout: a second start is "
+                         "from [standing] in .ergon/config.toml. One per checkout: a second start is "
                          "refused with the running one's pid and log. A loop that crashes is restarted after "
                          "[standing] backoff seconds (doubling), up to [standing] restarts times in a row")
     sd.add_argument("--stop", action="store_true",

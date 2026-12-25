@@ -2391,7 +2391,7 @@ def delegated(t):
 
 
 def preset_follow_ups(meta, opt_out=False):
-    """T-498: write follow_ups_default (.ergon.toml) as `follow_ups:` into meta, a task about to be
+    """T-498: write follow_ups_default (.ergon/config.toml) as `follow_ups:` into meta, a task about to be
     filed, when that list is non-empty, meta is a feature (category feature or empty) and opt_out
     (`ergon new task --no-follow-ups`) isn't given. Every filing path that files a feature calls it:
     new task, import, breakdown, FOUND lines, learn. Returns meta.
@@ -3896,7 +3896,7 @@ def wide_touches_warnings(t):
 
 
 def long_touches_warnings(t):
-    """T-770: a warning when t lists more touches: entries than `touches_limit` in .ergon.toml.
+    """T-770: a warning when t lists more touches: entries than `touches_limit` in .ergon/config.toml.
     Invariant: a warning only, never an error, and it counts entries, not files they hold."""
     n = len(t.get("touches") or [])
     if n <= _config.TOUCHES_LIMIT:
@@ -4089,7 +4089,7 @@ def lint(warns=None):
         # working tree's (config.configure), so None here means neither has it.
         if _config.SHARED is None and _config.SIGNING is None:
             warns.append("local mode with no [signing]: approvals are unsigned, so anyone can forge one; "
-                         "add [signing] to .ergon.toml (`ergon init` writes it by default)")
+                         "add [signing] to .ergon/config.toml (`ergon init` writes it by default)")
     return errs, f"{len(tasks)} tasks, {len(epics)} epics, {len(errs)} problem(s)"
 
 
