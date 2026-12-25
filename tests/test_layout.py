@@ -16,7 +16,7 @@ from test_shared import Shared  # noqa: E402
 from ergon import config, diagnose, fix_rounds, gitops, history, repro, serve  # noqa: E402
 
 NEW, OLD = config.CONFIG_FILE, config.OLD_CONFIG_FILE
-SCRIPT = "scripts/move_to_dot_ergon.py"
+UNSUPPORTED = "That layout is no longer supported, and ergon reads .ergon/config.toml"
 
 
 def files(root):
@@ -72,13 +72,13 @@ class TestOldLayout(Project):
                 r = self.ergon(*args, check=False)
                 self.assertNotEqual(r.returncode, 0, r.stdout)
                 self.assertIn(f"{self.root} has {OLD} but no {NEW}", r.stderr)
-                self.assertIn(f"python3 {SCRIPT} {self.root}", r.stderr)
+                self.assertIn(UNSUPPORTED, r.stderr)
         self.assertEqual(files(self.root), before)
 
     def test_an_agents_pinned_commands_refuse_too(self):
         r = self.ergon("new", "task", "Two", env=dict(self.env, CLAUDECODE="1"), check=False)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn(SCRIPT, r.stderr)
+        self.assertIn(UNSUPPORTED, r.stderr)
 
     def test_the_guard_refuses_every_call(self):
         for extra in ((), ("--worker",), ("--read-only",)):
@@ -86,13 +86,13 @@ class TestOldLayout(Project):
                 with self.subTest(extra=extra, tool=tool):
                     why = self.guard(tool, inp, *extra)
                     self.assertIn("so it refuses the call", why or "")
-                    self.assertIn(SCRIPT, why)
+                    self.assertIn(UNSUPPORTED, why)
 
     def test_the_stop_hook_prints_the_reason_once(self):
         event = {"cwd": str(self.root)}
         out = json.loads(self.ergon("hook", "stop", inp=json.dumps(event)).stdout)
         self.assertEqual(out["decision"], "block")
-        self.assertIn(SCRIPT, out["reason"])
+        self.assertIn(UNSUPPORTED, out["reason"])
         again = self.ergon("hook", "stop", inp=json.dumps(dict(event, stop_hook_active=True)))
         self.assertEqual(again.stdout, "")  # it never holds the agent a second time
 
@@ -103,7 +103,7 @@ class TestOldLayout(Project):
         r = self.commit("-qm", "Fix it (T-001)")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("It cites T-001", r.stderr)
-        self.assertIn(SCRIPT, r.stderr)
+        self.assertIn(UNSUPPORTED, r.stderr)
         self.assertEqual(self.commit("-qm", "Move ergon's files into .ergon/").returncode, 0)
 
     def test_a_merge_that_cites_a_task_still_lands(self):
@@ -168,9 +168,8 @@ class TestOldTrunk(Project):
                 self.assertNotEqual(r.returncode, 0)
                 self.assertNotIn("T-001", r.stdout)  # the uncommitted config turned no signing off
                 self.assertIn("the trunk (main), as committed,", r.stderr)
-                self.assertIn("Commit the move to main", r.stderr)
-                self.assertIn(SCRIPT, r.stderr)
-                self.assertIn("Commit the move to main", self.guard("Bash", {"command": "ls"}) or "")
+                self.assertIn(UNSUPPORTED, r.stderr)
+                self.assertIn(UNSUPPORTED, self.guard("Bash", {"command": "ls"}) or "")
         write_config(self.root, text)
         sh("git", "add", "-A", cwd=self.root)
         sh("git", "commit", "-qm", "move", cwd=self.root)

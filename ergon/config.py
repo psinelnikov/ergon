@@ -346,8 +346,7 @@ def committed_config(ref, where, fix):
 def committed_signing():
     """The [signing] table of the config as committed on the trunk (refs/heads/<trunk> in the main
     checkout), or None if it has none or can't be read. configure() sets HOME and MAIN first."""
-    return committed_config(f"refs/heads/{MAIN}", f"the trunk ({MAIN}), as committed,",
-                            f"Commit the move to {MAIN}. {MOVE_SCRIPT} prints the command").get("signing")
+    return committed_config(f"refs/heads/{MAIN}", f"the trunk ({MAIN}), as committed,", "").get("signing")
 
 
 _FETCHED = [None]  # (key, config) of the last fetched_config() read, keyed on the commit (T-453's rule)
@@ -573,13 +572,11 @@ class BadConfig(NotConfigured):
     The hooks must not treat it as "not an ergon project": that reading lets every call through (T-772)."""
 
 
-MOVE_SCRIPT = "scripts/move_to_dot_ergon.py"  # in the ergon repo, not in the installed package (T-919)
-
-
-def old_layout(where, fix):
-    """The refusal of a project, or a trunk, that has only the old config (T-918)."""
-    return BadConfig(f"{where} has {OLD_CONFIG_FILE} but no {CONFIG_FILE}. Ergon keeps all of its files in .ergon/ "
-                     f"now, and it doesn't read the old layout. {fix}")
+def old_layout(where, fix=""):
+    """The refusal of a project, or a trunk, that has only the old config (T-918). The move script is gone (T-921),
+    so the refusal names no script. A caller passes `fix` only for a hint it can give without one."""
+    return BadConfig(f"{where} has {OLD_CONFIG_FILE} but no {CONFIG_FILE}. That layout is no longer supported, and "
+                     f"ergon reads {CONFIG_FILE}." + (f" {fix}" if fix else ""))
 
 
 # The settings that name ergon's own files, and the path of each in the one layout (T-918). `map` and `log`
@@ -895,8 +892,7 @@ def configure(start=None, need_config=True, pin=False):
     # Invariant (T-918): the main checkout alone decides whether a project has the old layout. A worktree on
     # an older branch can still hold the old config. Ergon ignores it there and reads the main checkout's.
     if (HOME / OLD_CONFIG_FILE).exists() and not (HOME / CONFIG_FILE).exists():
-        raise old_layout(HOME, f"A human must move the project first, with `python3 {MOVE_SCRIPT} {HOME}` "
-                               f"in the ergon repo (docs/install.md)")
+        raise old_layout(HOME)
     if pin:
         path = HOME / CONFIG_FILE
         if not path.exists():

@@ -48,32 +48,6 @@ The new difficulty names are `easy`, `medium` and `hard`. The old spellings
 Upgrade ergon in every clone of a shared project before anyone writes the new difficulty names
 or an `effort` setting.
 
-## Move a project into `.ergon/`
-
-Older projects keep ergon's files in `.ergon.toml`, `tasks/` and `.claude/worktrees/`. Ergon now keeps them all in `.ergon/`, and it reads no other layout.
-In a project that still has the old one, every command and the guard refuse until a human moves the project.
-They also refuse until the move is committed to the trunk.
-
-A script in the ergon checkout moves one project, once. It needs Python 3.11 or newer.
-It refuses to run in an agent shell, while dispatch runs, or while a task is doing, in review or parked.
-It also refuses a project with `[shared]`.
-
-Stop dispatch and `ergon serve` in the project first. Then do these steps in order:
-
-1. Update the ergon plugin. An old plugin does not find the new config, so its guard would be off after the move.
-2. Run the script. Without `--write` it prints the plan and changes nothing. Read the notes in the plan.
-
-   ```bash
-   python3 ~/code/ergon/scripts/move_to_dot_ergon.py ~/code/my-project
-   python3 ~/code/ergon/scripts/move_to_dot_ergon.py ~/code/my-project --write
-   ```
-
-3. Commit on the trunk with the command that the script prints. Do not cite a task ID in the message.
-4. Start dispatch again. If a login service starts it, first run `ergon dispatch --unit <launchd|systemd> --write`.
-   Then load the unit again, because the unit names a log file in the state folder.
-
-The script deletes no file. If a step fails, it undoes the steps before it.
-
 ## Set up a project
 
 Run these commands in your project:
