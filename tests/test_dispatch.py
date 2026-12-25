@@ -6077,6 +6077,14 @@ class TestCodexDispatch(DispatchProject):
         self.ergon("new", "task", "Change a file", "--tier", tier, "--touches", f"T-{number:03}.txt")
         stamp(self.task_file(f"T-{number:03}"))
 
+    def use_fake_device(self):
+        # T-922: PATH gets the fake pmset and caffeinate, never FAKE_DEVICE itself, which also holds a fake claude.
+        # No claude on PATH: these tests prove that dispatch works without one.
+        for name in ("pmset", "caffeinate"):
+            (self.bindir / name).symlink_to(FAKE_DEVICE / name)
+        (self.bindir / "claude").unlink()
+        self.env["PATH"] = f"{self.bindir}:/usr/bin:/bin"
+
     def run_dispatch(self, *args, mode="", denial="", extra=""):
         patch = '''
 import shutil, time
@@ -6506,8 +6514,7 @@ codex.text = chosen_review
         return [row for row in history(self.root) if row["event"] == event]
 
     def test_codex_worker_and_review_land_without_claude(self):
-        (self.bindir / "claude").unlink()
-        self.env["PATH"] = f"{self.bindir}:/usr/bin:/bin"
+        self.use_fake_device()
         self.configure(reviewer="codex")
         self.add_task()
         result = self.run_dispatch("--max", "1", mode="found")
@@ -6659,12 +6666,24 @@ codex.text = chosen_review
     def test_recovers_codex_outage_without_claude(self):
         self.configure()
         self.add_task()
-        (self.bindir / "claude").unlink()
-        self.env["PATH"] = f"{self.bindir}:/usr/bin:/bin"
+        self.use_fake_device()
         result = self.run_dispatch("--interval", "1", mode="offline")
         self.assertEqual(self.status("T-001"), "done", result.stdout + result.stderr)
         self.assertEqual(self.rows("offline")[0]["cli"], "codex")
         self.assertTrue(self.calls()[1]["resume"])
+
+    def test_codex_dispatch_launches_nothing_on_a_low_battery(self):
+        self.configure()
+        self.add_task()
+        self.use_fake_device()
+        batt = Path(self.tmp.name) / "batt"
+        batt.write_text("12 discharging")
+        self.env["FAKE_BATTERY"] = str(batt)
+        result = self.run_dispatch("--max", "1", mode="found")
+        out = result.stdout + result.stderr
+        self.assertIn("paused by low battery (12%, discharging)", out)
+        self.assertEqual(self.status("T-001"), "ready", out)
+        self.assertEqual(self.calls(), [])
 
     def test_recovers_codex_usage_limit(self):
         self.configure()
