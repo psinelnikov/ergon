@@ -4813,6 +4813,21 @@ def is_runs(path):
         return bool(_config.RUNS_PATH.search(p.as_posix()))
 
 
+APPROVALS_MSG = ("the signed approvals under the state's approvals/ are written by ergon's human commands only; "
+                 "read them, don't write them")
+
+
+def is_approvals(path):
+    """Whether path is in the state's approvals/, or in its copy in a task worktree."""
+    if not path:
+        return False
+    folder = _gitops.approvals_dir()
+    # Invariant: every signed message and signature is a file under approvals_dir().
+    if Path(path).resolve().is_relative_to(folder.resolve()):
+        return True
+    return f"/{folder.relative_to(_config.HOME).as_posix()}/" in Path(os.path.abspath(path)).as_posix() + "/"
+
+
 def names_outside_data(cmd, pattern, cwd=None, cd_names=True):
     """Whether shell text names pattern anywhere but in a heredoc's data. A heredoc's body is data
     (`cat > tests/t.py <<'EOF'` writing a test that mentions the path) unless it reaches a program
@@ -5613,6 +5628,8 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
         return POLICY_MSG
     if is_runs(path):
         return RUNS_MSG
+    if tool != "Read" and is_approvals(path):
+        return APPROVALS_MSG
     if tool != "Read" and ERGON_GIT_FILE.search(os.path.normpath(os.path.abspath(path)) if path else ""):
         return ERGON_FILES_MSG
     # Invariant: trunk_edit_reason is for edit tools only; a Read of a tracked file is no edit (T-480).

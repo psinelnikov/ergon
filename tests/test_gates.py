@@ -3656,6 +3656,24 @@ class TestErgonWorktreeGuard(Project):
         self.assertIsNone(self.guard("Edit", edit(wt / ".ergon" / "WORKER.md"), "--worker", cwd=wt))
 
 
+class TestGuardApprovalsFolder(Project):
+    """T-923: only a Read reaches <state>/approvals through the file tools."""
+
+    def test_edit_and_write_are_refused_and_read_passes(self):
+        folder = self.root / "tasks" / "approvals"
+        folder.mkdir(parents=True)
+        (folder / "1.txt").write_text("x\n")
+        copy = self.root / "wt" / "tasks" / "approvals" / "1.txt"
+        for extra in ((), ("--worker",)):
+            for path in (folder / "1.txt", folder / "new.txt.sig", copy):
+                for tool, inp in (("Edit", {"old_string": "x", "new_string": "y"}), ("Write", {"content": "y"})):
+                    with self.subTest(tool=tool, path=path, extra=extra):
+                        why = self.guard(tool, {"file_path": str(path), **inp}, *extra)
+                        self.assertIn("signed approvals", why or "")
+                with self.subTest(tool="Read", path=path, extra=extra):
+                    self.assertIsNone(self.guard("Read", {"file_path": str(path)}, *extra))
+
+
 class TestBadConfigSyntax(Project):
     """T-772: a TOML error in .ergon/config.toml is one `ergon: .ergon/config.toml: ...` line, and the guard does
     not read it as "not an ergon project", which lets every call through."""
