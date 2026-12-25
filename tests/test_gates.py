@@ -3660,10 +3660,10 @@ class TestGuardApprovalsFolder(Project):
     """T-923: only a Read reaches <state>/approvals through the file tools."""
 
     def test_edit_and_write_are_refused_and_read_passes(self):
-        folder = self.root / "tasks" / "approvals"
+        folder = self.root / ".ergon" / "tasks" / "approvals"
         folder.mkdir(parents=True)
         (folder / "1.txt").write_text("x\n")
-        copy = self.root / "wt" / "tasks" / "approvals" / "1.txt"
+        copy = self.root / "wt" / ".ergon" / "tasks" / "approvals" / "1.txt"
         for extra in ((), ("--worker",)):
             for path in (folder / "1.txt", folder / "new.txt.sig", copy):
                 for tool, inp in (("Edit", {"old_string": "x", "new_string": "y"}), ("Write", {"content": "y"})):
