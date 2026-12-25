@@ -5,8 +5,9 @@ dist/
 .DS_Store
 
 # ergon: task state is local; commits that cite task IDs are the record
-tasks/items/
-tasks/epics/
-tasks/runs/
-.claude/worktrees/
+.ergon/tasks/items/
+.ergon/tasks/epics/
+.ergon/tasks/runs/
+.ergon/worktrees/
 ergon/_plugin/
+.ergon/tasks/approvals/

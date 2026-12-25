@@ -1,8 +1,8 @@
 # ergon: https://github.com/<you>/ergon. Paths are relative to this file (the main checkout).
 trunk = "main"
-state = "tasks"
-worktrees = ".claude/worktrees"
-concepts = "concepts.toml"
+state = ".ergon/tasks"
+worktrees = ".ergon/worktrees"
+concepts = ".ergon/concepts.toml"
 providers = ["claude"]
 worker_rules = ".ergon/WORKER.md"
 follow_ups_default = ["bugfix", "refactor", "chore"]
