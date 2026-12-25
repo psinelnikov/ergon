@@ -5,8 +5,8 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
 ## Concept map (optional)
 
 `depends:` and shared `touches:` say how tasks are linked by order and by file. A concept map links
-them by what they are about. `concepts = "concepts.toml"` in `.ergon.toml` names a TOML file in the
-repo that lists concerns, then components. Each is an array-of-tables entry with an `id`, so the map
+them by what they are about. `concepts = ".ergon/concepts.toml"` in `.ergon/config.toml` names a TOML file
+that lists concerns, then components. Each is an array-of-tables entry with an `id`, so the map
 parses without `tomllib` (Python 3.9):
 
 ```toml
@@ -48,7 +48,7 @@ the component. A map with no `[[facet]]` and no `labels` works as before. `ergon
 a `LABELS` line for a task: the union of the labels of its tagged components, by facet.
 
 Don't write `[component."approval.guard"]`: the fallback parser has no quoted or dotted table names,
-and `check` refuses that shape on every Python. ergon's own map is `concepts.toml` in its repo.
+and `check` refuses that shape on every Python. ergon's own map is `.ergon/concepts.toml` in its repo.
 
 `uses` lists the ids of the components that one component calls or depends on. Write it by hand.
 `check` fails an unknown id and a component that names itself. A cycle is allowed. `ergon related`

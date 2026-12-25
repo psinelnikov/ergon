@@ -24,8 +24,8 @@ from test_ergon import (BREAKDOWN_REPLY, ERGON, FAKE_CLAUDE, FAKE_GH, FAKE_LEARN
 
 SHARED_CONFIG = """\
 trunk = "main"
-state = "tasks"
-worktrees = ".claude/worktrees"
+state = ".ergon/tasks"
+worktrees = ".ergon/worktrees"
 
 [shared]
 remote = "{remote}"
@@ -125,7 +125,7 @@ class Shared(unittest.TestCase):
         # T-417: the fixture below (a bare remote, clone A with `init --hooks` and the approvers, clone B, signing
         # keys) took ~25 git calls, an `ergon init` and the commit-msg hook's python3 per test. It is built once per
         # process, snapshotted, and each test gets a fresh copy of the snapshot at the same path, so every absolute
-        # path the fixture wrote (the remote in .ergon.toml, B's origin, the signing keys) still points into the
+        # path the fixture wrote (the remote in .ergon/config.toml, B's origin, the signing keys) still points into the
         # test's own copy. Invariants: a process runs one test at a time (unittest and run_parallel both do), and
         # the copy is the fixture as built, so the refresh below only puts the copies' new inodes and ctimes in git's
         # index (as Project.setUp does).
@@ -154,12 +154,11 @@ class Shared(unittest.TestCase):
         self.a = base / "a"
         git_init(self.a)
         self.ergon(self.a, "init", "--hooks")  # the commit-msg hook must not refuse state commits
-        (self.a / ".ergon.toml").write_text(SHARED_CONFIG.format(remote=self.remote))
+        (self.a / ".ergon/config.toml").write_text(SHARED_CONFIG.format(remote=self.remote))
         # Approvals are SSH-signed (T-020): a throwaway key per clone, both listed in the approvers
         # file on the remote's trunk, and one more key nobody listed.
         self.keys = base / "keys"
         shutil.copytree(throwaway_keys(), self.keys)
-        (self.a / ".ergon").mkdir()
         (self.a / ".ergon" / "approvers").write_text("".join(
             f'{n}@example.com namespaces="git" {(self.keys / (n + ".pub")).read_text().strip()}\n' for n in ("a", "b")))
         sh("git", "add", "-A", cwd=self.a)
@@ -181,7 +180,7 @@ class Shared(unittest.TestCase):
         return cli(*args, cwd=where, check=check, env=env or self.env, inp=inp)
 
     def task(self, where, tid):
-        hits = list((where / "tasks").rglob(f"{tid}-*.md"))
+        hits = list((where / ".ergon/tasks").rglob(f"{tid}-*.md"))
         self.assertEqual(len(hits), 1, hits)
         return hits[0]
 
@@ -189,7 +188,7 @@ class Shared(unittest.TestCase):
         return sh("git", "rev-parse", "ergon-state", cwd=self.remote).stdout.strip()
 
     def last_subject(self, where):
-        return sh("git", "log", "-1", "--format=%s", cwd=where / "tasks").stdout.strip()
+        return sh("git", "log", "-1", "--format=%s", cwd=where / ".ergon/tasks").stdout.strip()
 
     def start(self):
         """A files T-001 and publishes it; B joins.
@@ -206,7 +205,7 @@ class Shared(unittest.TestCase):
             for part in _PARTS:
                 shutil.rmtree(case / part)
                 copy_tree(snap / part, case / part)
-            refresh_index(self.a, self.b, self.a / "tasks", self.b / "tasks")
+            refresh_index(self.a, self.b, self.a / ".ergon/tasks", self.b / ".ergon/tasks")
         else:
             self.ergon(self.a, "new", "task", "One", "--tier", "haiku")
             pushed = self.ergon(self.a, "sync", "--init", inp="y\n").stdout
@@ -237,8 +236,8 @@ class TestStartCopies(Shared):
         self.again()
         self.start()
         self.assertEqual(self.remote_tip(), tip)  # the copy, not a second run: a run commits at a later time
-        self.assertEqual(len(list((self.a / "tasks").rglob("T-*.md"))), 1)
-        for where in (self.a, self.b, self.a / "tasks", self.b / "tasks"):
+        self.assertEqual(len(list((self.a / ".ergon/tasks").rglob("T-*.md"))), 1)
+        for where in (self.a, self.b, self.a / ".ergon/tasks", self.b / ".ergon/tasks"):
             self.assertEqual(sh("git", "status", "--porcelain", cwd=where).stdout, "", where)
         self.ergon(self.b, "new", "task", "Theirs", "--tier", "haiku")
         self.ergon(self.b, "sync")
@@ -266,7 +265,7 @@ class TestSync(Shared):
         self.start()
         self.assertEqual(sh("git", "status", "--porcelain", cwd=self.a).stdout, "")  # the worktree is hidden
         self.assertEqual(sh("git", "status", "--porcelain", cwd=self.b).stdout, "")
-        self.assertEqual(sh("git", "-C", "tasks", "branch", "--show-current", cwd=self.b).stdout.strip(), "ergon-state")
+        self.assertEqual(sh("git", "-C", ".ergon/tasks", "branch", "--show-current", cwd=self.b).stdout.strip(), "ergon-state")
         # every mutating command commits locally, no network
         tip = self.remote_tip()
         self.ergon(self.b, "new", "task", "Two", "--tier", "sonnet")
@@ -303,7 +302,7 @@ class TestSync(Shared):
             [ -e "{mark}" ] && exit 0
             touch "{mark}"
             unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
-            git -C "{self.b / 'tasks'}" push -q "{self.remote}" ergon-state:ergon-state
+            git -C "{self.b / '.ergon/tasks'}" push -q "{self.remote}" ergon-state:ergon-state
             """))
         hook.chmod(0o755)
         r = self.ergon(self.a, "sync")
@@ -314,7 +313,7 @@ class TestSync(Shared):
         self.assertIn("title: Renamed", self.task(self.a, "T-001").read_text())
         self.ergon(self.b, "sync")
         self.assertIn("title: Two", self.task(self.b, "T-002").read_text())
-        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=self.b / "tasks").stdout.strip(), self.remote_tip())
+        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=self.b / ".ergon/tasks").stdout.strip(), self.remote_tip())
 
     # ---- T-908: one `git fetch` gets the trunk and the state branch ----
 
@@ -344,7 +343,7 @@ class TestSync(Shared):
         r = self.ergon(self.a, "sync")
         self.assertNotIn("no main branch", r.stdout)
         self.assertIn("pushed ergon-state", r.stdout)
-        self.assertEqual(self.remote_tip(), sh("git", "rev-parse", "HEAD", cwd=self.a / "tasks").stdout.strip())
+        self.assertEqual(self.remote_tip(), sh("git", "rev-parse", "HEAD", cwd=self.a / ".ergon/tasks").stdout.strip())
         main = sh("git", "rev-parse", "main", cwd=self.remote).stdout.strip()
         self.assertEqual(self.trunk_ref(self.a), main)  # fetched, not the trunk A had before
         self.assertIn("  T-001  ", self.ergon(self.a, "next").stdout)  # its approval verifies
@@ -362,9 +361,9 @@ class TestSync(Shared):
         self.assertIsNone(self.trunk_ref(self.a))
         self.assertIn("pulled: T-002 new proposed", r.stdout)
         self.assertIn("pushed ergon-state", r.stdout)
-        self.assertEqual(self.remote_tip(), sh("git", "rev-parse", "HEAD", cwd=self.a / "tasks").stdout.strip())
+        self.assertEqual(self.remote_tip(), sh("git", "rev-parse", "HEAD", cwd=self.a / ".ergon/tasks").stdout.strip())
         self.assertIn("title: Renamed", sh("git", "show", "ergon-state:" + str(
-            self.task(self.a, "T-001").relative_to(self.a / "tasks")), cwd=self.remote).stdout)
+            self.task(self.a, "T-001").relative_to(self.a / ".ergon/tasks")), cwd=self.remote).stdout)
 
     def test_a_failed_fetch_keeps_the_last_trunk_and_stops(self):
         self.start()
@@ -381,13 +380,13 @@ class TestStartUnpublishedEpic(Shared):
     def test_start_syncs_an_unpublished_epic_then_opens_it(self):  # T-513: start held state_lock while sync took it
         self.ergon(self.a, "new", "epic", "Widgets", "--why", "Shop staff can't sell widgets, so orders go elsewhere",
                    "--when-done", "A widget can be ordered and shows up on the orders page")
-        f = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f = next((self.a / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         f.write_text(f.read_text().replace("## Goal\n", "## Goal\nShip widgets end to end.\n"))
         self.ergon(self.a, "sync", "--init", inp="y\n")
         self.ergon(self.a, "approve", "E-001", inp="y\n")
         # the remote's copy as last fetched lacks the epic: it counts as unpublished (invariant: ensure_published
         # reads only remote_paths(), which reads this ref)
-        sh("git", "update-ref", "-d", "refs/ergon/remote/ergon-state", cwd=self.a / "tasks")
+        sh("git", "update-ref", "-d", "refs/ergon/remote/ergon-state", cwd=self.a / ".ergon/tasks")
         try:
             r = subprocess.run([sys.executable, ERGON, "start", "E-001"], cwd=self.a, env=self.env,
                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
@@ -414,15 +413,15 @@ class TestMerge(Shared):
             self.ergon(where, "sync")
         files = {}
         for where in (self.a, self.b):
-            files[where] = {p.relative_to(where / "tasks").as_posix(): p.read_text()
-                            for d in ("items", "epics") for p in sorted((where / "tasks" / d).rglob("*.md"))}
+            files[where] = {p.relative_to(where / ".ergon/tasks").as_posix(): p.read_text()
+                            for d in ("items", "epics") for p in sorted((where / ".ergon/tasks" / d).rglob("*.md"))}
             for name, text in files[where].items():
                 for marker in ("<<<<<<<", ">>>>>>>", "\n=======\n", "|||||||"):
                     self.assertNotIn(marker, text, f"{where.name}: {name}")
             r = self.ergon(where, "check", check=False)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(files[self.a], files[self.b])
-        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=self.b / "tasks").stdout.strip(), self.remote_tip())
+        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=self.b / ".ergon/tasks").stdout.strip(), self.remote_tip())
         return files[self.a]
 
     def approved_start(self):
@@ -447,9 +446,9 @@ class TestMerge(Shared):
         self.assertIn("title: From A", text)
         self.assertIn("tier: medium", text)
         # a merge commit with both sides as parents, not a rebase
-        parents = sh("git", "log", "-1", "--format=%P", cwd=self.b / "tasks").stdout.split()
+        parents = sh("git", "log", "-1", "--format=%P", cwd=self.b / ".ergon/tasks").stdout.split()
         self.assertEqual(len(parents), 2)
-        self.assertIn("both sides changed title", sh("git", "log", "-1", "--format=%B", cwd=self.b / "tasks").stdout)
+        self.assertIn("both sides changed title", sh("git", "log", "-1", "--format=%B", cwd=self.b / ".ergon/tasks").stdout)
         files = self.settle()
         self.assertIn("tier: medium", next(v for k, v in files.items() if "/T-001-" in k))
         self.assertTrue(any("/T-002-" in k for k in files))
@@ -582,16 +581,16 @@ class TestMerge(Shared):
         self.edit(self.b, "T-001", "## Notes\n", "## Notes\n- 2026-11-10 B: picked Go\n")
         r = self.ergon(self.b, "sync")
         self.assertIn("merged: T-001: both sides changed What / Done when and they conflict", r.stdout)
-        saved = list((self.b / "tasks" / "conflicts").glob("T-001-*.md"))
+        saved = list((self.b / ".ergon/tasks" / "conflicts").glob("T-001-*.md"))
         self.assertEqual(len(saved), 1)
-        self.assertIn(f"saved as tasks/conflicts/{saved[0].name}", r.stdout)
+        self.assertIn(f"saved as .ergon/tasks/conflicts/{saved[0].name}", r.stdout)
         self.assertIn("Build it in Go.", saved[0].read_text())
         text = next(v for k, v in self.settle().items() if "/T-001-" in k)
         self.assertIn("Build it in Rust.", text)
         self.assertNotIn("Build it in Go.", text)
         self.assertIn("- 2026-11-10 B: picked Go\n", text)  # Notes still merge
-        self.assertEqual(sh("git", "ls-files", "conflicts", cwd=self.b / "tasks").stdout, "")  # local only
-        self.assertEqual(sh("git", "status", "--porcelain", cwd=self.b / "tasks").stdout, "")
+        self.assertEqual(sh("git", "ls-files", "conflicts", cwd=self.b / ".ergon/tasks").stdout, "")  # local only
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=self.b / ".ergon/tasks").stdout, "")
 
     def test_accept_yes_survives(self):
         self.start()
@@ -617,7 +616,7 @@ class TestMerge(Shared):
         self.start()
         self.ergon(self.a, "new", "epic", "Big")
         self.ergon(self.a, "set", "T-001", "epic=E-001")
-        self.assertTrue((self.a / "tasks" / "epics" / "E-001-big" / "T-001-one.md").exists())
+        self.assertTrue((self.a / ".ergon/tasks" / "epics" / "E-001-big" / "T-001-one.md").exists())
         self.ergon(self.a, "sync")
         self.ergon(self.b, "set", "T-001", "tier=medium")
         self.edit(self.b, "T-001", "## What\n", "## What\nEdited on B.\n")
@@ -638,7 +637,7 @@ class TestWhoSyncs(Shared):
             r = self.ergon(self.b, "sync", check=False, env=clean_env(**{var: "1"}))
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("agent shell", r.stderr)
-        wt = self.a / ".claude" / "worktrees" / "T-001"
+        wt = self.a / ".ergon" / "worktrees" / "T-001"
         sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), cwd=self.a)
         r = self.ergon(wt, "sync", check=False)
         self.assertNotEqual(r.returncode, 0)
@@ -649,12 +648,12 @@ class TestWhoSyncs(Shared):
         sh("git", "init", "-q", "--bare", str(origin), cwd=self.a)
         sh("git", "remote", "add", "origin", str(origin), cwd=self.a)
         sh("git", "push", "-q", "-u", "origin", "main", cwd=self.a)
-        (self.a / ".ergon.toml").write_text(SHARED_CONFIG.format(remote="origin"))
+        (self.a / ".ergon/config.toml").write_text(SHARED_CONFIG.format(remote="origin"))
         self.ergon(self.a, "new", "task", "One", "--tier", "haiku")
         r = self.ergon(self.a, "sync", "--init", check=False, inp="n\n")
         self.assertIn("warning: origin is the remote the trunk (main) tracks", r.stdout)
         self.assertIn("aborted", r.stderr)
-        self.assertFalse((self.a / "tasks" / ".git").exists())
+        self.assertFalse((self.a / ".ergon/tasks" / ".git").exists())
         self.assertEqual(sh("git", "ls-remote", "--heads", str(origin), "ergon-state", cwd=self.a).stdout, "")
 
     def test_init_and_join_hint_about_policies_unless_on_the_trunk(self):
@@ -667,7 +666,7 @@ class TestWhoSyncs(Shared):
         # configured to a trunk path: no hint
         c = Path(self.tmp.name) / "c"
         sh("git", "clone", "-q", str(self.a), str(c), cwd=self.a)
-        (c / ".ergon.toml").write_text(
+        (c / ".ergon/config.toml").write_text(
             SHARED_CONFIG.replace("[shared]", 'policies = ".ergon/policies.md"\n\n[shared]').format(remote=self.remote))
         r = self.ergon(c, "sync", "--join")
         self.assertNotIn(hint, r.stdout)
@@ -675,17 +674,17 @@ class TestWhoSyncs(Shared):
     def test_init_and_join_hint_about_trunk_files_under_state(self):
         def cfg(v):
             return SHARED_CONFIG.replace("[shared]", f'worker_rules = "{v}"\n\n[shared]').format(remote=self.remote)
-        (self.a / ".ergon.toml").write_text(cfg("tasks/WORKER.md"))
+        (self.a / ".ergon/config.toml").write_text(cfg(".ergon/tasks/WORKER.md"))
         self.ergon(self.a, "new", "task", "One", "--tier", "haiku")
         r = self.ergon(self.a, "sync", "--init", inp="y\n")
-        self.assertIn('worker_rules = "tasks/WORKER.md"', r.stdout)
+        self.assertIn('worker_rules = ".ergon/tasks/WORKER.md"', r.stdout)
         self.assertIn(".ergon/WORKER.md", r.stdout)
-        (self.b / ".ergon.toml").write_text(cfg("tasks/WORKER.md"))
+        (self.b / ".ergon/config.toml").write_text(cfg(".ergon/tasks/WORKER.md"))
         r = self.ergon(self.b, "sync", "--join")
         self.assertIn(".ergon/WORKER.md", r.stdout)
         c = Path(self.tmp.name) / "c"
         sh("git", "clone", "-q", str(self.a), str(c), cwd=self.a)
-        (c / ".ergon.toml").write_text(cfg(".ergon/WORKER.md"))
+        (c / ".ergon/config.toml").write_text(cfg(".ergon/WORKER.md"))
         r = self.ergon(c, "sync", "--join")
         self.assertNotIn("worker_rules", r.stdout)
 
@@ -698,7 +697,7 @@ class TestWhoSyncs(Shared):
         self.ergon(c, "new", "task", "Mine", "--tier", "haiku")
         r = self.ergon(c, "sync", "--join", check=False)
         self.assertIn("already holds 1 task", r.stderr)
-        self.assertFalse((c / "tasks" / ".git").exists())
+        self.assertFalse((c / ".ergon/tasks" / ".git").exists())
 
 
 class TestGuard(Shared):
@@ -711,20 +710,20 @@ class TestGuard(Shared):
         self.start()
         for cmd in ["ergon sync", "python3 -m ergon sync --init", "cd x && ergon sync --join"]:
             self.assertIn("human-only", self.guard(cmd), cmd)
-        for cmd in ["git -C tasks commit -qam x", "cd tasks && git add -A && git commit -m x",
-                    "cd tasks/items; git reset --hard HEAD~1", f"git -C {self.a / 'tasks'} push origin HEAD",
-                    "git --git-dir=tasks/.git --work-tree=tasks commit -m x",
+        for cmd in ["git -C .ergon/tasks commit -qam x", "cd .ergon/tasks && git add -A && git commit -m x",
+                    "cd .ergon/tasks/items; git reset --hard HEAD~1", f"git -C {self.a / '.ergon/tasks'} push origin HEAD",
+                    "git --git-dir=.ergon/tasks/.git --work-tree=.ergon/tasks commit -m x",
                     "git push origin ergon-state", "git push origin HEAD:refs/heads/ergon-state",
                     "git branch -f ergon-state main", "git update-ref refs/heads/ergon-state HEAD",
-                    "git worktree remove --force tasks", "bash -c 'cd tasks && git commit -am x'",
-                    "GIT_DIR=tasks/.git git commit -m x", "sh <<EOF\ngit -C tasks push\nEOF"]:
+                    "git worktree remove --force .ergon/tasks", "bash -c 'cd .ergon/tasks && git commit -am x'",
+                    "GIT_DIR=.ergon/tasks/.git git commit -m x", "sh <<EOF\ngit -C .ergon/tasks push\nEOF"]:
             self.assertIn("shared state worktree", self.guard(cmd) or "", cmd)
-        self.assertIn("shared state worktree", self.guard("git commit -m x", cwd=self.a / "tasks" / "items"))
-        for cmd in ["git -C tasks log --oneline", "git -C tasks status", "git -C tasks diff HEAD~1",
+        self.assertIn("shared state worktree", self.guard("git commit -m x", cwd=self.a / ".ergon/tasks" / "items"))
+        for cmd in ["git -C .ergon/tasks log --oneline", "git -C .ergon/tasks status", "git -C .ergon/tasks diff HEAD~1",
                     "git commit -m 'update tasks and ergon-state docs'", "git push origin main", "git status",
-                    "git log ergon-state", "cat tasks/items/*.md"]:
+                    "git log ergon-state", "cat .ergon/tasks/items/*.md"]:
             self.assertIsNone(self.guard(cmd), cmd)
-        self.assertIsNone(self.guard("git log --oneline", cwd=self.a / "tasks"))
+        self.assertIsNone(self.guard("git log --oneline", cwd=self.a / ".ergon/tasks"))
 
 
 class TestLocalOnly(unittest.TestCase):
@@ -756,10 +755,10 @@ class TestLocalOnly(unittest.TestCase):
         run("audit")
         r = run("sync", check=False)
         self.assertIn("no [shared] table", r.stderr)
-        self.assertFalse((root / "tasks" / ".git").exists())
+        self.assertFalse((root / ".ergon/tasks" / ".git").exists())
         calls = log.read_text()
         self.assertIn("rev-parse", calls)  # the wrapper saw ergon's git calls
-        state = str(root / "tasks")
+        state = str(root / ".ergon/tasks")
         self.assertEqual([l for l in calls.splitlines() if state in l], [])
         self.assertNotIn("--exclude", calls)
         # and the guard's state-worktree refusal stays off
@@ -798,9 +797,9 @@ class TestIdAllocation(Shared):
     def test_map_cards_and_log_hits_are_printed(self):
         self.start()
         (self.b / "map").mkdir()
-        (self.b / ".ergon.toml").write_text((self.b / ".ergon.toml").read_text() + 'map = "map"\nlog = "TODO.md"\n')
+        (self.b / ".ergon/config.toml").write_text((self.b / ".ergon/config.toml").read_text() + 'map = "map"\nlog = "TODO.md"\n')
         # options sit above [shared]: rewrite so they stay top-level
-        (self.b / ".ergon.toml").write_text(SHARED_CONFIG.format(remote=self.remote).replace(
+        (self.b / ".ergon/config.toml").write_text(SHARED_CONFIG.format(remote=self.remote).replace(
             "[shared]", 'map = "map"\nlog = "TODO.md"\n\n[shared]'))
         (self.b / "map" / "x.md").write_text("gap → task T-002\n")
         (self.b / "TODO.md").write_text("see T-002 here\nT-0021 is other\n")
@@ -835,7 +834,7 @@ class TestIdAllocation(Shared):
     def test_approving_refuses_when_the_sync_fails(self):
         self.start()
         self.ergon(self.b, "new", "task", "Two", "--tier", "haiku")
-        sh("git", "-C", "tasks", "remote", "add", "x", "/nonexistent", cwd=self.b)
+        sh("git", "-C", ".ergon/tasks", "remote", "add", "x", "/nonexistent", cwd=self.b)
         shutil.move(str(self.remote), str(self.remote) + ".gone")
         r = self.ergon(self.b, "approve", "T-002", check=False, inp="y\n")
         self.assertEqual(r.returncode, 1)
@@ -862,7 +861,7 @@ class TestIdAllocation(Shared):
         self.ergon(self.a, "sync")
         r = self.ergon(self.b, "sync")
         self.assertIn("renumbered: E-001 → E-002", r.stdout)
-        self.assertTrue(list((self.b / "tasks" / "epics").glob("E-002-epic-b/EPIC.md")))
+        self.assertTrue(list((self.b / ".ergon/tasks" / "epics").glob("E-002-epic-b/EPIC.md")))
         self.assertIn("epic: E-002", self.task(self.b, "T-002").read_text())
 
 
@@ -927,14 +926,14 @@ class TestDispatchClaims(Dispatching):
         self.assertIn("claimed  T-001  another dispatcher claimed it first (", r.stdout)
         self.assertIn("has it done); not launched", r.stdout)
         self.assertNotIn("doing    T-001", r.stdout)
-        self.assertFalse((self.b / ".claude" / "worktrees" / "T-001").exists())  # B made nothing for it
+        self.assertFalse((self.b / ".ergon" / "worktrees" / "T-001").exists())  # B made nothing for it
         self.assertEqual(self.status(self.b, "T-001"), "done")
         # A pushed done as it landed; B's lost claim is noted, not applied
-        path = self.task(self.b, "T-001").relative_to(self.b / "tasks").as_posix()
+        path = self.task(self.b, "T-001").relative_to(self.b / ".ergon/tasks").as_posix()
         text = sh("git", "show", f"ergon-state:{path}", cwd=self.remote).stdout
         self.assertIn("status: done", text)
         self.assertRegex(text, r"sync: dropped \S+'s ready->doing, remote had moved to done")
-        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=self.b / "tasks").stdout.strip(), self.remote_tip())
+        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=self.b / ".ergon/tasks").stdout.strip(), self.remote_tip())
         # each claim commit names the clone that made it
         log = sh("git", "log", "--format=%B", "ergon-state", cwd=self.remote).stdout
         self.assertIn(f"Claimed by ann@{self.host} in {self.a}", log)
@@ -1005,7 +1004,7 @@ class TestDispatchClaims(Dispatching):
         self.assertEqual(self.status(self.b, "T-001"), "review")
         # the holding clone still checks its own branch
         self.assertEqual(self.ergon(self.a, "check", check=False, env=self.env_a).returncode, 0)
-        sh("git", "worktree", "remove", "--force", str(self.a / ".claude" / "worktrees" / "T-001"), cwd=self.a)
+        sh("git", "worktree", "remove", "--force", str(self.a / ".ergon" / "worktrees" / "T-001"), cwd=self.a)
         sh("git", "branch", "-D", "task/T-001", cwd=self.a)
         r = self.ergon(self.a, "check", check=False, env=self.env_a)
         self.assertNotEqual(r.returncode, 0)
@@ -1019,7 +1018,7 @@ class TestDispatchClaims(Dispatching):
     def test_a_limited_task_resumes_only_on_the_clone_that_parked_it(self):
         # T-526: A's reviewer hits the limit an hour before its reset; B's login isn't limited
         self.start()
-        cfg = self.a / ".ergon.toml"
+        cfg = self.a / ".ergon/config.toml"
         cfg.write_text('review = ["haiku"]\nverify = "true"\n' + cfg.read_text())
         self.ergon(self.a, "approve", "T-001", inp="y\n")
         env_a = dict(self.env_a, FAKE_REVIEWS="LIMIT|REVIEW: pass", FAKE_PROBE_LIMIT="1",
@@ -1035,7 +1034,7 @@ class TestDispatchClaims(Dispatching):
                            capture_output=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("doing    T-001", r.stdout)  # B launched nothing for it
-        self.assertFalse((self.b / ".claude" / "worktrees" / "T-001").exists())  # and made nothing for it
+        self.assertFalse((self.b / ".ergon" / "worktrees" / "T-001").exists())  # and made nothing for it
         self.assertEqual(self.workers(), ["T-001"])  # A's worker only
         self.assertEqual(self.status(self.b, "T-001"), "blocked")
         self.assertEqual(self.a_commits(), commits)  # A's branch keeps its commit
@@ -1064,7 +1063,7 @@ class TestDispatchClaims(Dispatching):
         self.assertEqual(self.status(self.b, "T-001"), "ready")
         r = self.ergon(self.b, "dispatch", "--max", "6", env=self.env_b)
         self.assertNotIn("doing    T-001", r.stdout)  # B launched nothing for it
-        self.assertFalse((self.b / ".claude" / "worktrees" / "T-001").exists())
+        self.assertFalse((self.b / ".ergon" / "worktrees" / "T-001").exists())
         self.assertEqual(self.workers(), ["T-001"])  # A's worker only
         self.assertEqual(self.status(self.b, "T-001"), "ready")
         self.assertEqual(self.a_commits(), commits)
@@ -1091,7 +1090,7 @@ class TestDispatchClaims(Dispatching):
 
     def test_board_marks_a_limited_task_held_elsewhere(self):  # T-575
         self.start()
-        cfg = self.a / ".ergon.toml"
+        cfg = self.a / ".ergon/config.toml"
         cfg.write_text('review = ["haiku"]\nverify = "true"\n' + cfg.read_text())
         self.ergon(self.a, "approve", "T-001", inp="y\n")
         env_a = dict(self.env_a, FAKE_REVIEWS="LIMIT|REVIEW: pass", FAKE_PROBE_LIMIT="1",
@@ -1172,7 +1171,7 @@ class TestDispatchClaims(Dispatching):
         self.ergon(self.a, "dispatch", "--budget-total", "1%", env=env)  # the worker's $0.01 holds the diagnosis
         self.assertEqual(self.status(self.a, "T-001"), "blocked")
         self.assertFalse(seen.exists())
-        path = self.task(self.a, "T-001").relative_to(self.a / "tasks").as_posix()
+        path = self.task(self.a, "T-001").relative_to(self.a / ".ergon/tasks").as_posix()
         remote = lambda: sh("git", "show", f"ergon-state:{path}", cwd=self.remote).stdout
         # T-411: the first dispatcher's diagnosis runs until the test makes `release`, not for a fixed
         # sleep: under load the second dispatch and the dry run below outlasted a 4s one, the claim was
@@ -1227,7 +1226,7 @@ class TestDispatchClaims(Dispatching):
         env.update(FAKE_WINDOW_STEP="0.01", FAKE_WINDOW_COUNT=str(Path(self.tmp.name) / "window-count"))
         self.ergon(self.a, "dispatch", "--budget-total", "1%", env=env)  # the cap holds any diagnosis
         self.assertEqual(self.status(self.a, "T-001"), "blocked")
-        history = self.a / "tasks" / "runs" / "history.jsonl"
+        history = self.a / ".ergon/tasks" / "runs" / "history.jsonl"
         rows = lambda p, event: [r for r in map(json.loads, p.read_text().splitlines()) if r["event"] == event]
         block = rows(history, "blocked")[-1]
         with history.open("a") as f:  # as dispatch writes it once the gate is red on a clean base too
@@ -1235,7 +1234,7 @@ class TestDispatchClaims(Dispatching):
                                 "block": block["at"], "block_id": block["id"], "fix": "T-099",
                                 "layer": "runtime", "base": "main"}) + "\n")
         self.ergon(self.b, "sync", env=self.env_b)
-        theirs = self.b / "tasks" / "runs" / "history.jsonl"
+        theirs = self.b / ".ergon/tasks" / "runs" / "history.jsonl"
         theirs.parent.mkdir(parents=True, exist_ok=True)
         theirs.write_text(history.read_text())
         # A runs the step; B's whole dispatch runs before A pushes its release, so the remote still
@@ -1275,7 +1274,7 @@ class TestDispatchClaims(Dispatching):
         env.update(FAKE_WINDOW_STEP="0.01", FAKE_WINDOW_COUNT=str(Path(self.tmp.name) / "window-count"))
         self.ergon(self.a, "dispatch", "--budget-total", "1%", env=env)  # the cap holds any diagnosis
         self.assertEqual(self.status(self.a, "T-001"), "blocked")
-        history = self.a / "tasks" / "runs" / "history.jsonl"
+        history = self.a / ".ergon/tasks" / "runs" / "history.jsonl"
         rows = lambda p, event: [r for r in map(json.loads, p.read_text().splitlines()) if r["event"] == event]
         block = rows(history, "blocked")[-1]
         with history.open("a") as f:  # as dispatch writes it once the gate is red on a clean base too
@@ -1283,7 +1282,7 @@ class TestDispatchClaims(Dispatching):
                                 "block": block["at"], "block_id": block["id"], "fix": "T-099",
                                 "layer": "runtime", "base": "main"}) + "\n")
         self.ergon(self.b, "sync", env=self.env_b)
-        theirs = self.b / "tasks" / "runs" / "history.jsonl"
+        theirs = self.b / ".ergon/tasks" / "runs" / "history.jsonl"
         theirs.parent.mkdir(parents=True, exist_ok=True)
         theirs.write_text(history.read_text())
         mark, a_out = Path(self.tmp.name) / "raced", Path(self.tmp.name) / "a-dispatch.txt"
@@ -1298,7 +1297,7 @@ class TestDispatchClaims(Dispatching):
             exit 0
             """))
         hook.chmod(0o755)
-        path = self.task(self.a, "T-001").relative_to(self.a / "tasks").as_posix()
+        path = self.task(self.a, "T-001").relative_to(self.a / ".ergon/tasks").as_posix()
         r = self.ergon(self.b, "dispatch", env=dict(env, **{k: self.env_b[k] for k in ("USER", "LOGNAME")}))
         self.assertTrue(mark.exists(), r.stdout + r.stderr)
         a = a_out.read_text()
@@ -1449,7 +1448,7 @@ class TestPublishDecisions(Shared):
     def test_approving_an_epic_brief_moves_the_remote(self):
         self.ergon(self.a, "new", "epic", "Widgets", "--why", "Shop staff can't sell widgets, so orders go elsewhere",
                    "--when-done", "A widget can be ordered and shows up on the orders page")
-        f = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f = next((self.a / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         f.write_text(f.read_text().replace("## Goal\n", "## Goal\nShip widgets end to end.\n"))
         self.ergon(self.a, "sync", "--init", inp="y\n")
         before = self.remote_tip()
@@ -1654,7 +1653,7 @@ class TestBreakdownClaims(Shared):
         return [json.loads(l)["cwd"] for l in self.calls.read_text().splitlines() if l.strip()]
 
     def epic(self, where):
-        return next((where / "tasks" / "epics").glob("E-001-*/EPIC.md")).read_text()
+        return next((where / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md")).read_text()
 
     def remote_epic(self):
         names = sh("git", "ls-tree", "-r", "--name-only", "ergon-state", cwd=self.remote).stdout.split()
@@ -1669,7 +1668,7 @@ class TestBreakdownClaims(Shared):
         """A files epic E-001, publishes it and approves it; B joins. It has no tasks."""
         self.ergon(self.a, "new", "epic", "Widgets", "--why", "Shop staff can't sell widgets, so orders go elsewhere",
                    "--when-done", "A widget can be ordered and shows up on the orders page", env=self.env_a)
-        f = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f = next((self.a / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         f.write_text(f.read_text().replace("## Goal\n", "## Goal\nShip widgets end to end.\n"))
         self.ergon(self.a, "sync", "--init", inp="y\n", env=self.env_a)
         self.assertIn("approved 1", self.ergon(self.a, "approve", "E-001", inp="y\n", env=self.env_a).stdout)
@@ -1710,7 +1709,7 @@ class TestBreakdownClaims(Shared):
         # both claims went out and came off again: the remote holds none
         self.assertNotIn("\nbreakdown:", self.remote_epic())
         self.assertNotIn("\nbreakdown:", self.epic(self.b))
-        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=self.b / "tasks").stdout.strip(), self.remote_tip())
+        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=self.b / ".ergon/tasks").stdout.strip(), self.remote_tip())
         log = sh("git", "log", "--format=%B", "ergon-state", cwd=self.remote).stdout
         self.assertIn(f"Breakdown of E-001 claimed by ann@{self.host} in {self.a}", log)
         self.assertIn(f"Breakdown of E-001 claimed by dana@{self.host} in {self.b}", log)
@@ -1777,7 +1776,7 @@ class TestBreakdownClaims(Shared):
         self.ergon(self.a, "dispatch", env=self.env_a)  # A's own history row: A doesn't run it again
         self.assertEqual(self.breakdowns(), [str(self.a)])
         # a dispatcher that died mid-run left a claim; past its deadline it holds nothing
-        f = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f = next((self.a / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         f.write_text(f.read_text().replace("\n---\n", "\nbreakdown: ann@gone until 2020-01-01T00:00:00Z (0badc0de)\n---\n", 1))
         self.ergon(self.a, "sync", env=self.env_a)
         self.assertIn("breakdown: ann@gone", self.remote_epic())
@@ -1824,16 +1823,16 @@ class TestSignedApprovals(Shared):
         """A stamp plus a commit signed with `key` whose trailer approves tid's current brief (or
         names `digest`, `sha256:<hex>`, instead) as category `cat` (none: the format before T-649)."""
         stamp(self.task(where, tid))
-        sh("git", "-C", "tasks", "-c", "gpg.format=ssh", "-c", f"user.signingkey={self.keys / key}",
+        sh("git", "-C", ".ergon/tasks", "-c", "gpg.format=ssh", "-c", f"user.signingkey={self.keys / key}",
            "commit", "-qa", "-S", "--no-verify", "--allow-empty", "-m",
            f"approve by hand\n\nErgon-Approve: {tid} {digest or 'sha256:' + self.digest(where, tid)}"
            + (f" category:{cat}" if cat else ""), cwd=where)
 
     def head(self, where, fmt="%B"):
-        return sh("git", "-C", "tasks", "log", "-1", f"--format={fmt}", cwd=where).stdout
+        return sh("git", "-C", ".ergon/tasks", "log", "-1", f"--format={fmt}", cwd=where).stdout
 
     def signed(self, where):
-        return "-----BEGIN SSH SIGNATURE-----" in sh("git", "-C", "tasks", "cat-file", "commit", "HEAD", cwd=where).stdout
+        return "-----BEGIN SSH SIGNATURE-----" in sh("git", "-C", ".ergon/tasks", "cat-file", "commit", "HEAD", cwd=where).stdout
 
     def test_a_signed_approval_verifies_here_and_in_the_other_clone(self):
         self.start()
@@ -1989,7 +1988,7 @@ class TestSignedApprovals(Shared):
         agent = clean_env(CLAUDECODE="1")
         self.ergon(self.a, "new", "epic", "Big", env=agent)
         self.ergon(self.a, "new", "task", "Part", "--tier", "haiku", "--category", "chore", "--epic", "E-001", env=agent)
-        epic = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        epic = next((self.a / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         epic.write_text(epic.read_text().replace("## Goal\n", "## Goal\nShip the big thing.\n"))
         self.ergon(self.a, "approve", "T-002", inp="y\n")  # the task, but not its epic's brief
         r = self.ergon(self.a, "next")
@@ -2032,7 +2031,7 @@ class TestSignedApprovals(Shared):
         self.ergon(self.a, "new", "epic", "Big")
         self.ergon(self.a, "new", "task", "Part", "--tier", "haiku", "--epic", "E-001")
         self.ergon(self.a, "approve", "T-002", inp="y\n")
-        epic = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        epic = next((self.a / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         epic.write_text(epic.read_text().replace("status: proposed", "status: open")
                         .replace("approved:", "approved: Tester 2026-01-01"))
         r = self.ergon(self.a, "check", check=False)
@@ -2042,7 +2041,7 @@ class TestSignedApprovals(Shared):
     def test_an_open_epic_with_no_stamp_doesnt_count_until_a_human_approves_it(self):
         # an epic from before epics were approved, or one a clone without the guard pushed (T-124)
         self.start()
-        home = self.b / "tasks" / "epics" / "E-001-old"
+        home = self.b / ".ergon/tasks" / "epics" / "E-001-old"
         home.mkdir(parents=True)
         epic = home / "EPIC.md"
         epic.write_text("---\nid: E-001\ntitle: Old\nstatus: open\ncreated: 2026-01-01\n---\n\n## Goal\nG\n")
@@ -2064,7 +2063,7 @@ class TestSignedApprovals(Shared):
         # `approve E-001` approves its brief again, with a signed stamp that verifies
         from ergon import tasks as T
         self.assertIn("(approve again: no signed approval", self.ergon(self.a, "approve", "E-001", inp="y\n").stdout)
-        epic = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        epic = next((self.a / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         d = T.brief_digest(T.parse(epic))
         self.assertIn(f"\n\nErgon-Approve: E-001 sha256:{d}\n", self.head(self.a))
         self.assertTrue(self.signed(self.a))
@@ -2142,7 +2141,7 @@ class TestSignedApprovals(Shared):
         self.assertIn("signing the state commit failed, so nothing was changed", r.stderr)
         self.assertIn("status: proposed", self.task(self.a, "T-001").read_text())
         self.assertEqual(self.head(self.a, "%H"), tip)
-        self.assertEqual(sh("git", "-C", "tasks", "status", "--porcelain", cwd=self.a).stdout, "")
+        self.assertEqual(sh("git", "-C", ".ergon/tasks", "status", "--porcelain", cwd=self.a).stdout, "")
 
     def test_sync_rewrites_an_approved_stamp_edited_by_hand(self):
         self.start()
@@ -2177,7 +2176,7 @@ class TestSignedApprovals(Shared):
         self.assertIn("\n\nErgon-Reject: E-001\n", remote_head)
         self.assertIn("-----BEGIN SSH SIGNATURE-----", remote_head)
         self.ergon(self.b, "sync")
-        epic = next((self.b / "tasks" / "epics").glob("E-001-*/EPIC.md")).read_text()
+        epic = next((self.b / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md")).read_text()
         self.assertIn("status: dropped", epic)
 
     def test_agents_cant_move_the_ref_the_approvers_file_is_read_from(self):
@@ -2214,7 +2213,7 @@ class TestSignedApprovals(Shared):
         r = self.commit_citing(self.a, "T-001")
         self.assertEqual(r.returncode, 0, r.stderr)
         # the epic's brief changes after approval: its stamp no longer verifies
-        f = next((self.a / "tasks").rglob("EPIC.md"))
+        f = next((self.a / ".ergon/tasks").rglob("EPIC.md"))
         f.write_text(f.read_text() + "\nAlso drop the production database.\n")
         r = self.commit_citing(self.a, "T-001")
         self.assertEqual(r.returncode, 1)
@@ -2275,7 +2274,7 @@ class TestSignedApprovals(Shared):
         agent = clean_env(CLAUDECODE="1")
         self.ergon(self.a, "new", "epic", "Big", env=agent)
         self.ergon(self.a, "new", "task", "Part", "--tier", "haiku", "--category", "chore", "--epic", "E-001", env=agent)
-        epic = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        epic = next((self.a / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         for old, new in EPIC_V1:
             epic.write_text(epic.read_text().replace(old, new, 1))
         epic.write_text(epic.read_text() + "\n## Notes\n- a note\n")
@@ -2329,7 +2328,7 @@ class TestApprovalVerdictCache(Shared):
         self.n += 1
         tid = f"T-{100 + self.n:03d}"
         sign = ["-c", "gpg.format=ssh", "-c", f"user.signingkey={self.keys / key}", "commit", "-S"] if key else ["commit"]
-        sh("git", "-C", "tasks", *sign, "-q", "--allow-empty", "--no-verify", "-m",
+        sh("git", "-C", ".ergon/tasks", *sign, "-q", "--allow-empty", "--no-verify", "-m",
            f"approve {tid}\n\nErgon-Approve: {tid} sha256:{'0' * 63}{self.n % 10} category:feature", cwd=self.a)
         return tid
 
@@ -2345,7 +2344,7 @@ class TestApprovalVerdictCache(Shared):
         return found, sum("find-principals" in line for line in self.calls.read_text().splitlines())
 
     def cache(self):
-        common = sh("git", "-C", "tasks", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=self.a).stdout.strip()
+        common = sh("git", "-C", ".ergon/tasks", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=self.a).stdout.strip()
         return Path(common) / "ergon-approval-verdicts.json"
 
     def test_a_fresh_process_verifies_only_the_commits_not_yet_cached(self):
@@ -2414,7 +2413,7 @@ class TestTwoPerson(Shared):
             f.write(f'a@example.com namespaces="git" {(self.keys / "a2.pub").read_text().strip()}\n')
         # the rules count from the remote's trunk (T-073), so they are pushed there; B has them too
         for where in (self.a, self.b):
-            with open(where / ".ergon.toml", "a") as f:
+            with open(where / ".ergon/config.toml", "a") as f:
                 f.write(self.RULES)
         sh("git", "commit", "-qam", "a's second key", "--no-verify", cwd=self.a)  # cites no task: no hook python3 to start (T-417)
         sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
@@ -2535,12 +2534,12 @@ class TestTwoPerson(Shared):
     def test_deleting_the_rules_locally_still_needs_two_approvers(self):
         """T-073: [[two_person]] is read from the trunk as fetched, not from the working tree."""
         self.start()
-        (self.a / ".ergon.toml").write_text((self.a / ".ergon.toml").read_text().replace(self.RULES, ""))
-        self.assertNotIn("two_person", (self.a / ".ergon.toml").read_text())
+        (self.a / ".ergon/config.toml").write_text((self.a / ".ergon/config.toml").read_text().replace(self.RULES, ""))
+        self.assertNotIn("two_person", (self.a / ".ergon/config.toml").read_text())
         self.ergon(self.a, "set", "T-001", "tier=hard")
         r = self.ergon(self.a, "approve", "T-001", inp="y\n")
         self.assertIn("T-001: two-person rule, 1 of 2: Tester; needs another approver (not Tester)", r.stdout)
-        self.assertEqual(r.stderr.count("warning: [[two_person]] in .ergon.toml differs from main on"), 1, r.stderr)
+        self.assertEqual(r.stderr.count("warning: [[two_person]] in .ergon/config.toml differs from main on"), 1, r.stderr)
         self.waits(self.a, "T-001", "Tester")
 
 
@@ -2562,7 +2561,7 @@ class TestTwoPersonSigners(Shared):
             with open(self.a / ".ergon" / "approvers", "a") as f:
                 f.write(f'{who}@example.com namespaces="git" {(self.keys / (name + ".pub")).read_text().strip()}\n')
         for where in (self.a, self.b):
-            with open(where / ".ergon.toml", "a") as f:
+            with open(where / ".ergon/config.toml", "a") as f:
                 f.write(self.RULES)
         sh("git", "commit", "-qam", "rules and keys", "--no-verify", cwd=self.a)
         sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
@@ -2619,12 +2618,12 @@ class TestTwoPersonSigners(Shared):
     def test_lowering_signers_locally_has_no_effect(self):
         """T-073: the count is read from the trunk as fetched, not from the working tree."""
         self.start()
-        cfg = self.a / ".ergon.toml"
+        cfg = self.a / ".ergon/config.toml"
         cfg.write_text(cfg.read_text().replace("signers = 3", "signers = 2"))
         self.ergon(self.a, "set", "T-001", "tier=hard")
         r = self.ergon(self.a, "approve", "T-001", inp="y\n")
         self.assertIn("T-001: two-person rule, 1 of 3: Tester;", r.stdout)
-        self.assertEqual(r.stderr.count("warning: [[two_person]] in .ergon.toml differs from main on"), 1, r.stderr)
+        self.assertEqual(r.stderr.count("warning: [[two_person]] in .ergon/config.toml differs from main on"), 1, r.stderr)
         r = self.ergon(self.b, "approve", "T-001", inp="y\n", env=self.env_b)
         self.assertIn("T-001: two-person rule, 2 of 3: Tester, Dana;", r.stdout)
         self.proposed(self.b, "T-001", "Tester, Dana (2 of 3)")
@@ -2640,15 +2639,15 @@ class TestTrunkConfig(Shared):
     def test_a_rule_merged_upstream_applies_after_the_next_sync(self):
         self.start()
         # merged to the remote's trunk from A; B's working tree never gets it
-        with open(self.a / ".ergon.toml", "a") as f:
+        with open(self.a / ".ergon/config.toml", "a") as f:
             f.write(self.RULE)
         sh("git", "commit", "-qam", "two-person rule", "--no-verify", cwd=self.a)
         sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
-        self.assertNotIn("two_person", (self.b / ".ergon.toml").read_text())
+        self.assertNotIn("two_person", (self.b / ".ergon/config.toml").read_text())
         self.ergon(self.b, "sync")  # fetches the trunk: the rule counts from the next command on
         self.ergon(self.b, "set", "T-001", "tier=hard")
         r = self.ergon(self.b, "approve", "T-001", inp="y\n")
-        self.assertEqual(r.stderr.count("warning: [[two_person]] in .ergon.toml differs from main on"), 1, r.stderr)
+        self.assertEqual(r.stderr.count("warning: [[two_person]] in .ergon/config.toml differs from main on"), 1, r.stderr)
         self.assertIn("T-001: two-person rule, 1 of 2: Tester; needs another approver (not Tester)", r.stdout)
         self.assertIn("status: proposed", self.task(self.b, "T-001").read_text())
 
@@ -2656,12 +2655,12 @@ class TestTrunkConfig(Shared):
         self.start()
         self.ergon(self.a, "approve", "T-001", inp="y\n")
         self.ergon(self.a, "new", "task", "Two", "--tier", "haiku")
-        cfg = (self.a / ".ergon.toml").read_text()
+        cfg = (self.a / ".ergon/config.toml").read_text()
         self.assertIn("[shared]", cfg)
-        (self.a / ".ergon.toml").write_text(cfg[:cfg.index("[shared]")])
+        (self.a / ".ergon/config.toml").write_text(cfg[:cfg.index("[shared]")])
         r = self.ergon(self.a, "board")
         self.assertEqual(r.stderr.count("warning:"), 1, r.stderr)
-        self.assertIn("warning: .ergon.toml has no [shared], but tasks/ is joined to ergon-state: "
+        self.assertIn("warning: .ergon/config.toml has no [shared], but .ergon/tasks/ is joined to ergon-state: "
                       "staying in shared mode", r.stderr)
         self.counts(self.a, "T-001")  # its signed approval still verifies
         # an unsigned ready task isn't approved: no drop to unsigned local mode
@@ -2675,8 +2674,8 @@ class TestTrunkConfig(Shared):
         self.ergon(self.a, "new", "task", "Two", "--tier", "haiku")
         self.ergon(self.a, "board")  # any command in shared mode leaves the marker (T-485)
         self.assertTrue((self.a / ".git" / "ergon" / "shared.json").exists())
-        cfg = (self.a / ".ergon.toml").read_text()
-        (self.a / ".ergon.toml").write_text(cfg[:cfg.index("[shared]")])
+        cfg = (self.a / ".ergon/config.toml").read_text()
+        (self.a / ".ergon/config.toml").write_text(cfg[:cfg.index("[shared]")])
         stamp(self.task(self.a, "T-002"))
 
     def test_deleting_the_trunk_ref_keeps_a_shared_clone_in_shared_mode(self):
@@ -2695,14 +2694,14 @@ class TestTrunkConfig(Shared):
     def test_unjoining_the_state_folder_keeps_a_shared_clone_in_shared_mode(self):
         # T-485: <state>/.git removed, or `state =` pointed at a folder that was never joined
         self.lose_shared()
-        (self.a / "tasks" / ".git").unlink()
+        (self.a / ".ergon/tasks" / ".git").unlink()
         r = self.ergon(self.a, "board")
-        self.assertIn("warning: .ergon.toml has no [shared], but this clone has synced in shared mode", r.stderr)
+        self.assertIn("warning: .ergon/config.toml has no [shared], but this clone has synced in shared mode", r.stderr)
         self.doesnt_count(self.a, "T-002", "")
         self.doesnt_count(self.a, "T-001", "")
-        shutil.copytree(self.a / "tasks", self.a / "elsewhere")
-        cfg = (self.a / ".ergon.toml").read_text()
-        (self.a / ".ergon.toml").write_text(cfg.replace('state = "tasks"', 'state = "elsewhere"'))
+        shutil.copytree(self.a / ".ergon/tasks", self.a / ".ergon/elsewhere")
+        cfg = (self.a / ".ergon/config.toml").read_text()
+        (self.a / ".ergon/config.toml").write_text(cfg.replace('state = ".ergon/tasks"', 'state = ".ergon/elsewhere"'))
         sh("git", "update-ref", "-d", "refs/ergon/trunk", cwd=self.a)
         self.doesnt_count(self.a, "T-002", "")
 
@@ -2738,13 +2737,13 @@ class TestTrunkConfig(Shared):
 
     def test_a_local_shared_that_differs_is_warned_about_once_and_not_used(self):
         self.start()
-        cfg = (self.a / ".ergon.toml").read_text()
-        (self.a / ".ergon.toml").write_text(cfg.replace('branch = "ergon-state"', 'branch = "elsewhere"')
+        cfg = (self.a / ".ergon/config.toml").read_text()
+        (self.a / ".ergon/config.toml").write_text(cfg.replace('branch = "ergon-state"', 'branch = "elsewhere"')
                                             + self.RULE)
         self.ergon(self.a, "new", "task", "Two", "--tier", "haiku")
         r = self.ergon(self.a, "sync")
         self.assertEqual(r.stderr.count("warning:"), 1, r.stderr)
-        self.assertIn("warning: [shared] and [[two_person]] in .ergon.toml differ from main on", r.stderr)
+        self.assertIn("warning: [shared] and [[two_person]] in .ergon/config.toml differ from main on", r.stderr)
         self.assertIn("pushed ergon-state", r.stdout)  # the fetched [shared]'s branch
         self.assertEqual(sh("git", "ls-remote", "--heads", str(self.remote), "elsewhere", cwd=self.a).stdout, "")
         # the local [[two_person]] isn't used either: one approval makes a hard task ready
@@ -2762,12 +2761,12 @@ class TestTwoPersonConfig(unittest.TestCase):
         git_init(root)
         env = clean_env()
         sh(sys.executable, str(ERGON), "init", cwd=root, env=env)
-        with open(root / ".ergon.toml", "a") as f:
+        with open(root / ".ergon/config.toml", "a") as f:
             f.write('\n[[two_person]]\ntiers = ["opus"]\n')
         r = sh(sys.executable, str(ERGON), "board", cwd=root, env=env, check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("[[two_person]] needs [shared]", r.stderr)
-        (root / ".ergon.toml").write_text((root / ".ergon.toml").read_text().replace('tiers = ["opus"]', 'tiers = ["gpt"]'))
+        (root / ".ergon/config.toml").write_text((root / ".ergon/config.toml").read_text().replace('tiers = ["opus"]', 'tiers = ["gpt"]'))
         r = sh(sys.executable, str(ERGON), "board", cwd=root, env=env, check=False)
         self.assertIn("[[two_person]] #1 needs tiers", r.stderr)
 
@@ -2779,9 +2778,9 @@ class TestTwoPersonConfig(unittest.TestCase):
         git_init(root)
         env = clean_env()
         sh(sys.executable, str(ERGON), "init", cwd=root, env=env)
-        base = (root / ".ergon.toml").read_text()
+        base = (root / ".ergon/config.toml").read_text()
         for value in ("1", "true", '"3"'):
-            (root / ".ergon.toml").write_text(base + f'\n[[two_person]]\ntiers = ["opus"]\n\n'
+            (root / ".ergon/config.toml").write_text(base + f'\n[[two_person]]\ntiers = ["opus"]\n\n'
                                                      f'[[two_person]]\ntiers = ["hard"]\nsigners = {value}\n')
             r = sh(sys.executable, str(ERGON), "board", cwd=root, env=env, check=False)
             self.assertNotEqual(r.returncode, 0, value)
@@ -2803,7 +2802,6 @@ class TestDigestVersionsSignedLocal(DispatchProject):
         self.env["ERGON_ASK_STDIN"] = "1"
         self.keys = Path(self.tmp.name) / "keys"
         shutil.copytree(throwaway_keys(), self.keys)
-        (self.root / ".ergon").mkdir()
         self.approvers = self.root / ".ergon" / "approvers"
         self.approvers.write_text(f'a@example.com namespaces="ergon" {(self.keys / "a.pub").read_text().strip()}\n')
         sh("git", "add", "-A", cwd=self.root)
@@ -2825,7 +2823,7 @@ class TestDigestVersionsSignedLocal(DispatchProject):
     def sign_by_hand(self, tid, line):
         """A stamp plus an approval file signed with key a over `line`: what approve wrote before T-071."""
         stamp(self.task_file(tid))
-        folder = self.root / "tasks" / "approvals"
+        folder = self.root / ".ergon/tasks" / "approvals"
         folder.mkdir(exist_ok=True)
         msg = folder / "2026-01-01-000000-1-0.txt"
         msg.write_text(line + "\n")
@@ -2833,7 +2831,7 @@ class TestDigestVersionsSignedLocal(DispatchProject):
 
     def messages(self, word):
         """The signed messages in <state>/approvals/ with a line containing `word`."""
-        return [p for p in (self.root / "tasks" / "approvals").glob("*.txt") if word in p.read_text()]
+        return [p for p in (self.root / ".ergon/tasks" / "approvals").glob("*.txt") if word in p.read_text()]
 
     def verifies(self, msg):
         """Does msg's signature verify against the approvers file for key a?"""
@@ -2919,7 +2917,7 @@ class TestDigestVersionsSignedLocal(DispatchProject):
         agent = clean_env(CLAUDECODE="1")
         self.ergon("new", "epic", "Big", env=agent)
         self.ergon("new", "task", "Part", "--tier", "haiku", "--category", "chore", "--epic", "E-001", env=agent)
-        epic = next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        epic = next((self.root / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         for old, new in EPIC_V1:
             self.edit(epic, old, new)
         epic.write_text(epic.read_text() + "\n## Notes\n- a note\n")
@@ -2961,11 +2959,11 @@ class TestDigestVersionsSignedLocal(DispatchProject):
         agent = clean_env(CLAUDECODE="1")
         for title in ("Big", "Bigger"):
             self.ergon("new", "epic", title, env=agent)
-        e2 = next((self.root / "tasks" / "epics").glob("E-002-*/EPIC.md"))
+        e2 = next((self.root / ".ergon/tasks" / "epics").glob("E-002-*/EPIC.md"))
         e2.write_text(e2.read_text() + EPIC_APPROACH)  # v2
         for eid in ("E-001", "E-002"):
             self.ergon("reject", eid, "--reason", "not now", inp="y\n")
-            epic = T.parse(next((self.root / "tasks" / "epics").glob(f"{eid}-*/EPIC.md")))
+            epic = T.parse(next((self.root / ".ergon/tasks" / "epics").glob(f"{eid}-*/EPIC.md")))
             self.assertIn("Rejected ", epic["_body"])
             msgs = self.messages(f"reject {eid} ")
             self.assertEqual(len(msgs), 1)
@@ -2973,7 +2971,7 @@ class TestDigestVersionsSignedLocal(DispatchProject):
             self.assertTrue(self.verifies(msgs[0]))
             epic["_body"] = epic["_body"].replace("not now", "never")  # the reason is in what it signs
             self.assertNotIn(G.ended_digest("reject", epic), msgs[0].read_text())
-        self.assertEqual([T.digest_version(T.parse(p)) for p in sorted((self.root / "tasks" / "epics").glob("*/EPIC.md"))],
+        self.assertEqual([T.digest_version(T.parse(p)) for p in sorted((self.root / ".ergon/tasks" / "epics").glob("*/EPIC.md"))],
                          [1, 2])
 
 
@@ -2988,7 +2986,6 @@ class TestFollowUpsSignedLocal(DispatchProject):
         self.env["ERGON_ASK_STDIN"] = "1"
         self.keys = Path(self.tmp.name) / "keys"
         shutil.copytree(throwaway_keys(), self.keys)
-        (self.root / ".ergon").mkdir()
         (self.root / ".ergon" / "approvers").write_text(
             f'a@example.com namespaces="ergon" {(self.keys / "a.pub").read_text().strip()}\n')
         sh("git", "add", "-A", cwd=self.root)
@@ -3183,7 +3180,7 @@ class TestFollowUpsShared(Shared):
         self.delegate()
         self.ergon(self.a, "approve", "T-001", inp="y\n")
         for where in (self.a, self.b):
-            with open(where / ".ergon.toml", "a") as f:
+            with open(where / ".ergon/config.toml", "a") as f:
                 f.write('\n[[two_person]]\ntiers = ["opus"]\n')
         sh("git", "commit", "-qam", "two-person rule", "--no-verify", cwd=self.a)
         sh("git", "push", "-q", str(self.remote), "main", cwd=self.a)
@@ -3194,7 +3191,7 @@ class TestFollowUpsShared(Shared):
 
 
 class TestFollowUpsDefault(DispatchProject):
-    """T-498, unsigned local mode: follow_ups_default in .ergon.toml writes `follow_ups:` into every new
+    """T-498, unsigned local mode: follow_ups_default in .ergon/config.toml writes `follow_ups:` into every new
     feature task (category feature or empty) from every filing path, inert here but kept for a later
     switch to signing; a bugfix, refactor or chore never gets it, nor `new task --no-follow-ups`."""
     config = '''
@@ -3230,7 +3227,7 @@ class TestFollowUpsDefault(DispatchProject):
         self.assertEqual(self.status("T-001"), "ready")
 
     def test_a_bad_entry_is_refused_and_an_empty_list_writes_nothing(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         good = cfg.read_text()
         self.assertIn('follow_ups_default = ["chore", "bugfix"]\n', good)
         for bad in ('["feature"]', '["bugfix", "wish"]', '"bugfix"', "[1]"):
@@ -3241,7 +3238,7 @@ class TestFollowUpsDefault(DispatchProject):
                 self.assertIn("follow_ups_default lists the categories a new feature task's follow-ups may inherit "
                               "its approval in (`follow_ups:`), from ['bugfix', 'refactor', 'chore']",
                               r.stdout + r.stderr)
-        self.assertFalse(list((self.root / "tasks").rglob("T-*.md")))
+        self.assertFalse(list((self.root / ".ergon/tasks").rglob("T-*.md")))
         cfg.write_text(good.replace('["chore", "bugfix"]', "[]", 1))
         self.ergon("new", "task", "X", "--tier", "sonnet")
         self.assertNotIn("follow_ups:", self.text("T-001"))
@@ -3291,7 +3288,7 @@ class TestFollowUpsDefault(DispatchProject):
     def test_breakdown_writes_it_on_its_feature_blocks(self):
         self.ergon("new", "epic", "Widgets", "--why", "Customers can't see their widgets today",
                    "--when-done", "- GET /widgets lists a customer's widgets")
-        f = next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f = next((self.root / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         f.write_text(f.read_text().replace("## Goal\n", "## Goal\nShip widgets end to end.\n"))
         approve_epic(self)
         self.env["FAKE_BREAKDOWN"] = BREAKDOWN_REPLY
@@ -3313,7 +3310,7 @@ class TestFollowUpsDefault(DispatchProject):
     def test_learn_writes_it_on_a_harden_task(self):
         self.ergon("new", "task", "Parse dates", "--tier", "sonnet", "--no-follow-ups")
         ids = ["T-001-20261101-120000", "T-001-20261102-120000"]  # learn files a class of two or more
-        d = self.root / "tasks" / "runs" / "incidents"
+        d = self.root / ".ergon/tasks" / "runs" / "incidents"
         d.mkdir(parents=True)
         for iid in ids:
             (d / f"{iid}.json").write_text(json.dumps({"task": "T-001", "layer": "review", "reason": "bare except",
@@ -3334,10 +3331,9 @@ class TestFollowUpsDefault(DispatchProject):
         # a human turns [signing] on, then approves T-001: the preset is part of what they sign
         keys = Path(self.tmp.name) / "keys"
         shutil.copytree(throwaway_keys(), keys)
-        (self.root / ".ergon").mkdir()
         (self.root / ".ergon" / "approvers").write_text(
             f'a@example.com namespaces="ergon" {(keys / "a.pub").read_text().strip()}\n')
-        with open(self.root / ".ergon.toml", "a") as f:
+        with open(self.root / ".ergon/config.toml", "a") as f:
             f.write('\n[signing]\napprovers = ".ergon/approvers"\n')
         sh("git", "add", "-A", cwd=self.root)
         sh("git", "commit", "-qm", "signing", cwd=self.root)
@@ -3358,7 +3354,7 @@ class TestFollowUpsDefaultShared(Shared):
 
     def test_the_preset_travels_and_is_signed_with_the_brief(self):
         self.start()
-        cfg = self.a / ".ergon.toml"
+        cfg = self.a / ".ergon/config.toml"
         cfg.write_text('follow_ups_default = ["bugfix"]\n' + cfg.read_text())
         sh("git", "commit", "-qam", "follow_ups_default", "--no-verify", cwd=self.a)
         self.ergon(self.a, "new", "task", "Two", "--tier", "haiku")
@@ -3436,7 +3432,7 @@ class TestBoardSyncFacts(Shared):  # T-890
         self.ergon(self.a, "set", "T-001", "title=Renamed")
         self.ergon(self.a, "sync")
         self.ergon(self.b, "new", "task", "Three", "--tier", "sonnet")  # B's own, still local
-        sh("git", "fetch", "-q", str(self.remote), "+ergon-state:refs/ergon/remote/ergon-state", cwd=self.b / "tasks")
+        sh("git", "fetch", "-q", str(self.remote), "+ergon-state:refs/ergon/remote/ergon-state", cwd=self.b / ".ergon/tasks")
         for out in self.both(self.b):
             line = re.search(r"not published: [^<\n]*", out).group(0)
             self.assertIn("T-002 new proposed", line)

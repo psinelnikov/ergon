@@ -18,7 +18,7 @@ from . import worker as _worker
 # ---------- the weakening check ----------
 # The cheapest way past a gate is to edit the gate: turn a lint rule off, add a `# noqa`, skip a
 # test. So before static, a deterministic check reads the branch's diff against its base (and each
-# companion's against its trunk): a changed gate file ([gates] protect, and .ergon.toml always) or
+# companion's against its trunk): a changed gate file ([gates] protect, and .ergon/config.toml always) or
 # an added line matching a [gates] suppress regex, in any file, is a veto. Naming a gate file in
 # touches: exempts its change: that is what a harden task is, approved, naming the file. Naming a
 # file exempts a marker added to it only in a harden task (`harden:` set, T-118): most of what an

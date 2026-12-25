@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ergon  # noqa: E402
 from ergon import cli  # noqa: E402
-from test_ergon import DispatchProject, ERGON, Project, clean_env, end, git_init, grade_bin, sh, stamp  # noqa: E402
+from test_ergon import DispatchProject, ERGON, Project, clean_env, end, git_init, grade_bin, sh, stamp, write_config  # noqa: E402
 
 
 class TestConfig(unittest.TestCase):
@@ -105,14 +105,14 @@ class TestSigningWithShared(Project):
     def test_both_tables_name_signing_as_the_one_to_remove(self):
         """T-889: `ergon init` writes [signing]; adding [shared] beside it stays an error, and the
         error says which table to remove."""
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         text = cfg.read_text()
         if "\n[signing]" not in "\n" + text:
             text += '\n[signing]\napprovers = ".ergon/approvers"\n'
         cfg.write_text(text + '\n[shared]\nremote = "origin"\n')
         r = self.ergon("board", check=False)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("Remove the [signing] table from .ergon.toml to use shared mode", r.stdout + r.stderr)
+        self.assertIn("Remove the [signing] table from .ergon/config.toml to use shared mode", r.stdout + r.stderr)
 
 
 class TestProtect(Project):
@@ -141,14 +141,14 @@ class TestProtect(Project):
 
 class TestAgentPinnedConfig(unittest.TestCase):
     """T-475: an agent shell's `ergon set`/`new` (run outside the worker's sandbox) take config and state
-    from the main checkout around the task worktree, never from a .ergon.toml the worker can write."""
+    from the main checkout around the task worktree, never from a .ergon/config.toml the worker can write."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         d = Path(self.tmp.name).resolve()
         self.root, self.elsewhere = d / "proj", d / "elsewhere"
         git_init(self.root)
-        self.wt = self.root / ".claude" / "worktrees" / "T-001"
+        self.wt = self.root / ".ergon" / "worktrees" / "T-001"
         sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(self.wt), cwd=self.root)
         self.evil = f'state = "{self.elsewhere}"\n'
         self.agent = clean_env(CLAUDECODE="1")
@@ -164,54 +164,54 @@ class TestAgentPinnedConfig(unittest.TestCase):
         return sorted(p.name for p in (state / "items").glob("T-*.md")) if (state / "items").is_dir() else []
 
     def test_worktree_config_doesnt_redirect_agent_new(self):
-        (self.root / ".ergon.toml").write_text('state = "tasks"\n')
-        (self.wt / ".ergon.toml").write_text(self.evil)
+        write_config(self.root, 'state = ".ergon/tasks"\n')
+        write_config(self.wt, self.evil)
         r = self.new(self.wt, self.agent)
-        self.assertEqual(self.made(self.root / "tasks"), ["T-001-hi.md"], r.stdout)
+        self.assertEqual(self.made(self.root / ".ergon/tasks"), ["T-001-hi.md"], r.stdout)
         self.assertFalse(self.elsewhere.exists())
         self.assertIn("reads", r.stderr)  # says the worktree's differing config was ignored
         # A path out of the project (absolute or `../`) fails the config (T-489), for a human
         # shell too, which reads the worktree's config; an agent still reads the main checkout's.
-        (self.wt / ".ergon.toml").write_text('state = "../elsewhere"\n')
+        write_config(self.wt, 'state = "../elsewhere"\n')
         self.new(self.wt, self.agent)
-        self.assertEqual(self.made(self.root / "tasks"), ["T-001-hi.md", "T-002-hi.md"])
+        self.assertEqual(self.made(self.root / ".ergon/tasks"), ["T-001-hi.md", "T-002-hi.md"])
         self.assertFalse(self.elsewhere.exists())
         r = self.new(self.wt, clean_env(), check=False)
-        self.assertIn("state must be a path inside the main checkout", r.stderr + r.stdout)
+        self.assertIn("state must be a path inside .ergon/, like .ergon/tasks", r.stderr + r.stdout)
         self.assertFalse(self.elsewhere.exists())
 
     def test_nested_repo_config_doesnt_redirect_agent_new_or_set(self):
-        (self.root / ".ergon.toml").write_text('state = "tasks"\n')
+        write_config(self.root, 'state = ".ergon/tasks"\n')
         nested = self.wt / "sub"
         git_init(nested)
-        (nested / ".ergon.toml").write_text(self.evil)
+        write_config(nested, self.evil)
         self.new(nested, self.agent)
-        self.assertEqual(self.made(self.root / "tasks"), ["T-001-hi.md"])
+        self.assertEqual(self.made(self.root / ".ergon/tasks"), ["T-001-hi.md"])
         r = sh(sys.executable, str(ERGON), "set", "T-001", "title=Renamed", cwd=nested, env=self.agent)
-        self.assertIn("Renamed", (self.root / "tasks" / "items" / "T-001-hi.md").read_text(), r.stdout)
+        self.assertIn("Renamed", (self.root / ".ergon/tasks" / "items" / "T-001-hi.md").read_text(), r.stdout)
         self.assertFalse(self.elsewhere.exists())
 
     def test_agent_refused_when_main_checkout_has_no_config(self):
         # Adopting ergon on a branch: only the worktree has a config, so an agent can't tell it from a
         # worker's; it refuses and writes nothing, and a human shell still runs it (TestConfigOnABranch).
-        (self.wt / ".ergon.toml").write_text(self.evil)
+        write_config(self.wt, self.evil)
         r = self.new(self.wt, self.agent, check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("refused", r.stderr)
         self.assertFalse(self.elsewhere.exists())
-        self.assertFalse((self.root / "tasks").exists())
+        self.assertFalse((self.root / ".ergon/tasks").exists())
 
     def evil_repo(self):
         """A project of the worker's choosing, with a config of its own, to aim a `.git` file at."""
         evil = self.root.parent / "evil"
         git_init(evil)
-        (evil / ".ergon.toml").write_text('state = "tasks"\n')
+        write_config(evil, 'state = ".ergon/tasks"\n')
         return evil
 
     def test_rewritten_git_file_of_outside_worktree(self):
         # T-490: outside its main checkout a worktree is the outermost checkout, and only its `.git`
         # file names its main checkout. Aimed at another project, it sent an agent's new there.
-        (self.root / ".ergon.toml").write_text('state = "tasks"\n')
+        write_config(self.root, 'state = ".ergon/tasks"\n')
         out = self.root.parent / "out"
         sh("git", "worktree", "add", "-q", "-b", "task/T-002", str(out), cwd=self.root)
         evil = self.evil_repo()
@@ -222,43 +222,43 @@ class TestAgentPinnedConfig(unittest.TestCase):
         r = self.new(out, self.agent, check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("refused", r.stderr)
-        self.assertEqual((self.made(evil / "tasks"), self.made(self.root / "tasks")), ([], []))
+        self.assertEqual((self.made(evil / ".ergon/tasks"), self.made(self.root / ".ergon/tasks")), ([], []))
         # Dispatch names the main checkout in its agents' environment: that wins over the `.git` file.
         dispatched = dict(self.agent, ERGON_MAIN_CHECKOUT=str(self.root))
         self.new(out, dispatched)
         sh(sys.executable, str(ERGON), "set", "T-001", "title=Renamed", cwd=out, env=dispatched)
-        self.assertIn("Renamed", (self.root / "tasks" / "items" / "T-001-hi.md").read_text())
-        self.assertEqual(self.made(evil / "tasks"), [])
-        self.assertFalse((evil / "tasks").exists())
+        self.assertIn("Renamed", (self.root / ".ergon/tasks" / "items" / "T-001-hi.md").read_text())
+        self.assertEqual(self.made(evil / ".ergon/tasks"), [])
+        self.assertFalse((evil / ".ergon/tasks").exists())
 
     def test_rewritten_git_file_of_inside_worktree(self):
         # T-490: inside the main checkout too, a gitdir whose core.worktree points out of every repo ends
         # the walk there, with a main checkout the worker made (its config, its state).
-        (self.root / ".ergon.toml").write_text('state = "tasks"\n')
+        write_config(self.root, 'state = ".ergon/tasks"\n')
         fake = self.wt / "fake"
         git_init(fake)
-        (fake / ".ergon.toml").write_text('state = "tasks"\n')
+        write_config(fake, 'state = ".ergon/tasks"\n')
         sh("git", "config", "core.worktree", str(self.root.parent), cwd=fake)
         (self.wt / ".git").write_text(f"gitdir: {fake / '.git'}\n")
         r = self.new(self.wt, self.agent, check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("refused", r.stderr)
-        self.assertEqual((self.made(fake / "tasks"), self.made(self.root / "tasks")), ([], []))
+        self.assertEqual((self.made(fake / ".ergon/tasks"), self.made(self.root / ".ergon/tasks")), ([], []))
         self.new(self.wt, dict(self.agent, ERGON_MAIN_CHECKOUT=str(self.root)))
-        self.assertEqual((self.made(fake / "tasks"), self.made(self.root / "tasks")), ([], ["T-001-hi.md"]))
+        self.assertEqual((self.made(fake / ".ergon/tasks"), self.made(self.root / ".ergon/tasks")), ([], ["T-001-hi.md"]))
 
     def test_main_checkout_env_must_be_absolute(self):
-        (self.root / ".ergon.toml").write_text('state = "tasks"\n')
+        write_config(self.root, 'state = ".ergon/tasks"\n')
         r = self.new(self.wt, dict(self.agent, ERGON_MAIN_CHECKOUT="."), check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("must be an absolute path", r.stderr)
-        self.assertEqual(self.made(self.root / "tasks"), [])
+        self.assertEqual(self.made(self.root / ".ergon/tasks"), [])
 
     def test_run_proc_names_the_main_checkout_to_agents(self):
         # T-490: every agent dispatch starts (worker, reviewer, breakdown, diagnosis) gets HOME in its
         # environment, overriding any it inherited (a dispatch run inside another worker's shell).
         from ergon import config, runner
-        (self.root / ".ergon.toml").write_text('state = "tasks"\n')
+        write_config(self.root, 'state = ".ergon/tasks"\n')
         config.configure(self.root)
         with mock.patch.dict(os.environ, {config.MAIN_CHECKOUT_ENV: "/somewhere/else"}):
             out, err = runner.run_proc([sys.executable, "-c", f"import os; print(os.environ[{config.MAIN_CHECKOUT_ENV!r}])"],
@@ -289,11 +289,11 @@ class TestConfigOnABranch(unittest.TestCase):
             git_init(root)
             wt = Path(d).resolve() / "wt"
             sh("git", "worktree", "add", "-q", "-b", "adopt", str(wt), cwd=root)
-            (wt / ".ergon.toml").write_text('state = "work"\n')
+            write_config(wt, 'state = ".ergon/work"\n')
             env = clean_env()
             r = sh(sys.executable, str(ERGON), "new", "task", "Hi", "--tier", "haiku", cwd=wt, env=env)
-            self.assertIn("work/items/T-001", r.stdout)
-            self.assertTrue((root / "work" / "items").is_dir())  # state lives in the main checkout
+            self.assertIn(".ergon/work/items/T-001", r.stdout)
+            self.assertTrue((root / ".ergon" / "work" / "items").is_dir())  # state lives in the main checkout
             r = sh(sys.executable, str(ERGON), "check", cwd=root, env=env, check=False)
             self.assertIn("ergon init", r.stderr)  # main checkout has no config yet
 
@@ -324,7 +324,7 @@ class TestVerifyIsOneCommand(Project):
         self.assertIn("isn't one shell command", why)
 
     def test_config_refuses_a_list(self):
-        (self.root / ".ergon.toml").write_text('verify = ["true", "true"]\n')
+        write_config(self.root, 'verify = ["true", "true"]\n')
         r = self.ergon("check", check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("verify is one shell command", r.stdout + r.stderr)
@@ -334,7 +334,7 @@ class TestGateJobs(Project):
     """T-902: [gates] jobs is a whole number of at least 1."""
 
     def check(self, value):
-        (self.root / ".ergon.toml").write_text(f"[gates]\njobs = {value}\n")
+        write_config(self.root, f"[gates]\njobs = {value}\n")
         return self.ergon("check", check=False)
 
     def test_refuses_what_is_not_a_whole_number_of_at_least_1(self):
@@ -376,18 +376,18 @@ class TestTierSettings(Project):
                 mock.patch.object(config, "MODELS", models):
             self.assertEqual(runner.resolve("hard", fallback="opus"), runner.Route("codex", "astra"))
             self.assertEqual(runner.resolve("medium", fallback="opus"), runner.Route("claude", "opus"))
-        (self.root / ".ergon.toml").write_text(text)
+        write_config(self.root, text)
         with mock.patch.dict(sys.modules, {"tomllib": None}):  # Python before 3.11: mini_toml reads it
-            self.assertEqual(config.read_config(self.root / ".ergon.toml")["models"], tables["models"])
+            self.assertEqual(config.read_config(self.root / ".ergon/config.toml")["models"], tables["models"])
 
     def test_helpers_table_sets_tiers_and_mini_toml_reads_it(self):  # T-855
         from ergon import config, runner
         text = '[helpers]\narch = "hard"\nrestate = "sonnet"\n[tiers.hard]\ncli = "codex"\n'
         tables = ergon.mini_toml(text)
         self.assertEqual(tables["helpers"], {"arch": "hard", "restate": "sonnet"})
-        (self.root / ".ergon.toml").write_text(text)
+        write_config(self.root, text)
         with mock.patch.dict(sys.modules, {"tomllib": None}):  # Python before 3.11: mini_toml reads it
-            self.assertEqual(config.read_config(self.root / ".ergon.toml")["helpers"], tables["helpers"])
+            self.assertEqual(config.read_config(self.root / ".ergon/config.toml")["helpers"], tables["helpers"])
         helpers = config.helper_settings(tables["helpers"])
         self.assertEqual((helpers["arch"], helpers["restate"], helpers["grade"]), ("hard", "medium", "medium"))
         with mock.patch.object(config, "HELPERS", helpers), \
@@ -418,10 +418,10 @@ class TestTierSettings(Project):
             ('providers = ["claude", "gemini"]', ("providers", "'gemini'", "claude, codex")),
             ('providers = ["codex"]\n[tiers.hard]\nmodel = "opus"', ("[tiers.hard]", "model without cli", "claude, codex")),
         ):
-            (self.root / ".ergon.toml").write_text(text)
+            write_config(self.root, text)
             r = self.ergon("dispatch", "--dry-run", check=False)
             self.assertNotEqual(r.returncode, 0)
-            for word in (".ergon.toml", *expected):
+            for word in (".ergon/config.toml", *expected):
                 self.assertIn(word, r.stderr)
 
     def test_providers_line_reads_and_moves_the_default_cli(self):  # T-859
@@ -439,12 +439,12 @@ class TestTierSettings(Project):
         from ergon import config
         tables = ergon.mini_toml(ergon.CONFIG_TEMPLATE)
         self.assertEqual(config.provider_list(tables.get("providers")), ["claude", "codex"])
-        (self.root / ".ergon.toml").write_text(ergon.CONFIG_TEMPLATE)
+        write_config(self.root, ergon.CONFIG_TEMPLATE)
         self.ergon("dispatch", "--dry-run")  # the written config loads
 
     def test_prep_distinguishes_explicit_default_from_omitted_model(self):
         env = clean_env(PATH=grade_bin(self.tmp.name), GRADE_TMP=self.tmp.name, GRADE_RANK="T-001,T-002")
-        (self.root / ".ergon.toml").write_text('prep = ["grade"]\n[tiers.sonnet]\nmodel = "custom"\n')
+        write_config(self.root, 'prep = ["grade"]\n[tiers.sonnet]\nmodel = "custom"\n')
         for title in ("A", "B"):
             self.ergon("new", "task", title, "--tier", "easy")
         # --model sonnet launches the exact model the lookup lists for the alias (T-858)
@@ -458,10 +458,10 @@ class TestTierSettings(Project):
 
 class TestDispatchModels(DispatchProject):
     def test_worker_and_reviewer_use_distinct_models(self):
-        folder = self.root / ".claude" / "agents"
+        folder = self.root / ".ergon" / "agents"
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "task-easy.md").write_text("---\ndescription: worker\nmodel: project\n---\nWork.")
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         original = 'review = ["easy"]\n' + cfg.read_text()
         self.ergon("new", "task", "Sample", "--tier", "easy")
         stamp(self.task_file("T-001"))
@@ -489,20 +489,20 @@ class TestProjectPaths(Project):
         self.assertTrue((wt / ".git").is_file())
         self.assertEqual(sh("git", "status", "--porcelain", cwd=self.root).stdout, "")
 
-    def test_old_worktree_path_and_override_order(self):
+    def test_only_dot_ergon_agents_overrides_the_plugins_agents(self):
         from ergon import breakdown, config, diagnose, review, worker
-        (self.root / ".ergon.toml").write_text('trunk = "main"\n')
         config.configure(self.root)
-        self.assertEqual(config.WORKTREES, self.root / ".claude" / "worktrees")
+        self.assertEqual(config.WORKTREES, self.root / ".ergon" / "worktrees")
         names = ("task-easy", "task-breakdown", "task-diagnose", "task-review")
-        for folder, description in ((self.root / ".claude" / "agents", "legacy"),
-                                    (self.root / ".ergon" / "agents", "project")):
-            folder.mkdir(parents=True, exist_ok=True)
+        read = lambda: [d["description"] for d in (worker.worker_agents()["task-easy"], breakdown.breakdown_agent(),
+                                                   diagnose.agent(), review.review_agent())]
+        plugin = read()
+        for folder, description in ((".claude", "ignored"), (".ergon", "project")):
+            (self.root / folder / "agents").mkdir(parents=True, exist_ok=True)
             for name in names:
-                (folder / f"{name}.md").write_text(f"---\ndescription: {description}\n---\nWork.")
-            defs = (worker.worker_agents()["task-easy"], breakdown.breakdown_agent(),
-                    diagnose.agent(), review.review_agent())
-            self.assertEqual([d["description"] for d in defs], [description] * len(names))
+                (self.root / folder / "agents" / f"{name}.md").write_text(f"---\ndescription: {description}\n---\nWork.")
+            # .claude/agents was the old place: a file there changes nothing
+            self.assertEqual(read(), plugin if folder == ".claude" else [description] * len(names))
 
 
 class TestConfigureGitCalls(Project):
@@ -522,24 +522,24 @@ class TestConfigureGitCalls(Project):
 
     def test_two_git_processes_in_the_trunk_and_a_worktree(self):
         from ergon import config
-        cfg = self.root / ".ergon.toml"
-        cfg.write_text(cfg.read_text().replace("[signing]", "[old-signing]") + '\n[signing]\napprovers = "keys"\n')
+        cfg = self.root / ".ergon/config.toml"
+        cfg.write_text(cfg.read_text().replace("[signing]", "[old-signing]") + '\n[signing]\napprovers = ".ergon/keys"\n')
         sh("git", "commit", "-qam", "signing", cwd=self.root)
-        wt = self.root / ".claude" / "worktrees" / "T-001"
+        wt = self.root / ".ergon" / "worktrees" / "T-001"
         sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), cwd=self.root)
-        (wt / ".ergon.toml").write_text(cfg.read_text().replace("[signing]", "[unsigned]"))
+        write_config(wt, cfg.read_text().replace("[signing]", "[unsigned]"))
         for start, repo in ((self.root, self.root), (wt, wt)):
             calls = self.git_calls(start)
             self.assertLessEqual(len(calls), 2, calls)
             self.assertEqual((config.REPO, config.HOME), (repo, self.root))
-            self.assertEqual(config.SIGNING, {"approvers": "keys"})  # the trunk's committed table counts
+            self.assertEqual(config.SIGNING, {"approvers": ".ergon/keys"})  # the trunk's committed table counts
             self.assertEqual(config.GITLINKS, {})
 
     def test_main_checkout_is_what_worktree_list_says(self):
         from ergon import config
         sep = Path(self.tmp.name).resolve() / "sep"
         sh("git", "init", "-q", "-b", "main", "--separate-git-dir", str(sep / "repo.git"), str(sep / "wt"), cwd=self.root)
-        wt = self.root / ".claude" / "worktrees" / "T-001"
+        wt = self.root / ".ergon" / "worktrees" / "T-001"
         sh("git", "worktree", "add", "-q", "-b", "task/T-001", str(wt), cwd=self.root)
         (wt / "sub").mkdir()
         for start in (self.root, wt, wt / "sub", sep / "wt"):

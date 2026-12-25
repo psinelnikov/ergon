@@ -44,15 +44,15 @@ class TestLimits(DispatchProject):
 
 
 class TestBudgetCap(DispatchProject):
-    """T-329: budget_cap in .ergon.toml caps what dispatch spends over a rolling span, read back
+    """T-329: budget_cap in .ergon/config.toml caps what dispatch spends over a rolling span, read back
     from the history's cost rows so a restart can't reset it; --watch gives every call a budget."""
 
     def setUp(self):
         super().setUp()
-        self.hist = self.root / "tasks" / "runs" / "history.jsonl"
+        self.hist = self.root / ".ergon/tasks" / "runs" / "history.jsonl"
 
     def cfg(self, *lines):
-        cfg = self.root / ".ergon.toml"  # top level: appended, it would land in [[companion]]
+        cfg = self.root / ".ergon/config.toml"  # top level: appended, it would land in [[companion]]
         cfg.write_text("".join(l + "\n" for l in lines) + cfg.read_text())
 
     def tasks(self, n):
@@ -321,7 +321,7 @@ class TestBudgetCap(DispatchProject):
         from unittest.mock import patch
         from ergon import budget, config as C, status, tasks as T
         self.cfg('budget_cap = "off"')
-        (self.root / ".ergon.toml").write_text((self.root / ".ergon.toml").read_text() + '\n[standing]\nbudget = "off"\n')
+        (self.root / ".ergon/config.toml").write_text((self.root / ".ergon/config.toml").read_text() + '\n[standing]\nbudget = "off"\n')
         self.keep_config()
         C.configure(self.root)
         self.assertIsNone(C.BUDGET_ERROR)
@@ -354,13 +354,13 @@ class TestBudgetCap(DispatchProject):
 
 class TestTaskUsage(DispatchProject):
     """T-820: each window_call row names its task or epic, kind and model; show prints limit usage."""
-    config = DispatchProject.config.replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
+    config = DispatchProject.config.replace('worker_rules = ".ergon/WORKER.md"', 'worker_rules = ".ergon/WORKER.md"\n'
                                             '        verify = "test $(wc -l < T-001.txt) -ge 2"\n'
                                             '        review = ["haiku"]')
 
     def setUp(self):
         super().setUp()
-        self.hist = self.root / "tasks" / "runs" / "history.jsonl"
+        self.hist = self.root / ".ergon/tasks" / "runs" / "history.jsonl"
 
     def call(self, call, task, kind, provider, model, at, points, **extra):
         return {"at": "2026-12-21T10:00:00+00:00", "task": task, "epic": None, "event": "window_call",
@@ -383,7 +383,7 @@ class TestTaskUsage(DispatchProject):
         self.assertIn("claude 5h <1%, 7d <1%\n"
                       "  claude-haiku-5-5 5h <1%, 7d <1%\n  claude-sonnet-5-5 5h <1%, 7d <1%\n", show)
         # a task from before T-820, next to rows that name no task
-        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
+        with open(self.root / ".ergon/tasks" / "runs" / "history.jsonl", "a") as f:
             f.write(json.dumps({"at": "2026-12-01T10:00:00+00:00", "task": None, "epic": None, "event": "window_call",
                                 "call": "old", "provider": "claude", "ended": 1, "points": {"5h": 3, "7d": 1},
                                 "before": {"5h": {"used": 1, "reset": 9}}}) + "\n")
@@ -560,7 +560,7 @@ class TestOutageShapes(unittest.TestCase):
         self.limits = limits
 
     def test_each_shape_is_an_outage_and_no_limit_stop(self):
-        shapes = [  # what the 2026-12-04 outage left in dispatch's logs (tasks/runs/T-509-20261204-195145.json)
+        shapes = [  # what the 2026-12-04 outage left in dispatch's logs (.ergon/tasks/runs/T-509-20261204-195145.json)
             {"type": "result", "subtype": "success", "is_error": True, "terminal_reason": "api_error",
              "api_error_status": None, "api_error": "connection_failed", "total_cost_usd": 0, "num_turns": 1,
              "result": self.ENOTFOUND},
@@ -691,7 +691,7 @@ class TestUsageLimit(DispatchProject):
         self.assertIn("limited  T-001  its run stopped by the usage limit", out)
         self.assertIn(f"paused by the 5-hour limit until {self.clock(at)}: T-001", out)
         self.assertIn("1 stopped by the usage limit", out)
-        self.assertFalse(list(self.root.glob("tasks/**/T-002*")))  # no human task
+        self.assertFalse(list(self.root.glob(".ergon/tasks/**/T-002*")))  # no human task
         self.assertEqual(self.rows("escalated"), [])  # --escalate doesn't retry it
         self.assertEqual(self.rows("blocked"), [])
         self.assertEqual([(r["verdict"], r.get("round")) for r in self.rows("worker_end")], [("limited", None)])
@@ -700,7 +700,7 @@ class TestUsageLimit(DispatchProject):
         self.assertEqual([(r["resets_at"], r["step"], r["session"], r["tier"]) for r in lim], [(at, "worker", "s-1", "medium")])
         self.assertIn("limited: the usage limit stopped its run (Claude AI usage limit reached|", self.text())
         self.assertIn("approved: Tester 2026-01-01", self.text())
-        self.assertTrue((self.root / ".claude" / "worktrees" / "T-001").is_dir())
+        self.assertTrue((self.root / ".ergon" / "worktrees" / "T-001").is_dir())
         self.assertIn(f"limited until {self.clock(at)}", self.ergon("board").stdout)
         self.ergon("check")
 
@@ -755,7 +755,7 @@ class TestUsageLimit(DispatchProject):
 
     def test_probes_off_keeps_the_plain_wait(self):
         """T-266: `limit_probe = false` leaves no way to re-check, so the wait is the mark's."""
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         probes = Path(self.tmp.name) / "probes"
         self.env["FAKE_PROBES"] = str(probes)
         at = self.limit_at(3600)
@@ -838,7 +838,7 @@ class TestUsageLimit(DispatchProject):
         self.assertTrue(all(x >= at for x in launches[1:]), (launches, at))
 
     def test_reviewer_hit_reruns_only_the_review(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text('review = ["sonnet"]\nverify = "true"\n' + cfg.read_text())
         self.limit_at(3600)
         self.env["FAKE_REVIEWS"] = "LIMIT|REVIEW: pass"
@@ -848,7 +848,7 @@ class TestUsageLimit(DispatchProject):
         self.assertIn("stopped by the usage limit", out)
         self.assertEqual([r["verdict"] for r in self.rows("review")], ["limited"])
         self.assertEqual(self.rows("incident"), [])  # not a finding
-        self.assertFalse(list(self.root.glob("tasks/**/T-002*")))
+        self.assertFalse(list(self.root.glob(".ergon/tasks/**/T-002*")))
         self.reset_passes()
         next_second()  # run logs are named to the second
         out = self.ergon("dispatch", "--max", "6").stdout
@@ -857,7 +857,7 @@ class TestUsageLimit(DispatchProject):
         self.assertEqual([r["verdict"] for r in self.rows("review")], ["limited", "pass"])
 
     def test_reviewer_hit_carries_decided_lines(self):  # T-385
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text('review = ["sonnet"]\nverify = "true"\n' + cfg.read_text())
         self.limit_at(3600)
         self.env.update(FAKE_REVIEWS="LIMIT|REVIEW: pass", FAKE_DECIDED="kept the name — it was there — a.py:1")
@@ -873,7 +873,7 @@ class TestUsageLimit(DispatchProject):
 
     @unittest.skipUnless(has_repro_sandbox(), "no REPRO sandbox here (none installed, or nested in a dispatched worker's, T-464): a review fail's REPRO can't rerun")
     def test_fix_round_hit_parks_at_that_round(self):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text('review = ["sonnet"]\nverify = "true"\n' + cfg.read_text())
         self.limit_at(3600)
         self.env.update(FAKE_STOPS="ok|limit|ok", FAKE_REVIEWS="REPRO: false\nREVIEW: fail — name it better|REVIEW: pass")
@@ -893,7 +893,7 @@ class TestUsageLimit(DispatchProject):
     def test_restart_keeps_the_verify_fix_rounds_used(self):  # T-527
         """The limit stops verify fix round 2 of 2: after the reset that round runs as the resumed
         one, then the task blocks with no round left: 4 worker calls, not 6."""
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text('verify = "false"\nverify_rounds = 2\n' + cfg.read_text())
         self.limit_at(3600)
         self.env["FAKE_STOPS"] = "ok|ok|limit|ok"
@@ -910,7 +910,7 @@ class TestUsageLimit(DispatchProject):
     def test_restart_keeps_the_review_fix_rounds_used(self):  # T-527
         """The limit stops review fix round 1 of 1: after the reset that round is the resumed
         one, and a second veto blocks with no fix round left."""
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text('review = ["sonnet"]\nverify = "true"\nreview_rounds = 1\n' + cfg.read_text())
         self.limit_at(3600)
         self.env.update(FAKE_STOPS="ok|limit|ok", FAKE_REVIEWS="REPRO: false\nREVIEW: fail — name it better")
@@ -987,7 +987,7 @@ class TestUsageLimit(DispatchProject):
         r = self.ergon("set", "T-002", "status=doing")  # from the main checkout, no `ergon start E-001`
         self.assertIn("un-parked", r.stdout)
         self.assertEqual((self.status("T-002"), self.mark("T-002")), ("doing", None))
-        self.assertFalse((self.root / ".claude" / "worktrees" / "E-001").exists())
+        self.assertFalse((self.root / ".ergon" / "worktrees" / "E-001").exists())
         self.ergon("check")
 
 

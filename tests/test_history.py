@@ -16,7 +16,7 @@ import test_dispatch  # noqa: E402
 
 class TestHistory(DispatchProject):
     """<state>/runs/history.jsonl: one ordered row per event, from every process and thread."""
-    config = DispatchProject.config.replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
+    config = DispatchProject.config.replace('worker_rules = ".ergon/WORKER.md"', 'worker_rules = ".ergon/WORKER.md"\n'
                                             '        verify = "true"\n        review = ["haiku"]\n        review_rounds = 0')
 
     def test_done_blocked_and_reviewed_sequences(self):
@@ -66,7 +66,7 @@ class TestHistory(DispatchProject):
         w = one("T-003", "worker_end")
         self.assertEqual((w["verdict"], w["session"], w["cost"], w["tier"]), ("done", "s-1", 0.01, "easy"))
         self.assertIsInstance(w["seconds"], (int, float))
-        self.assertRegex(w["log"], r"^tasks/runs/T-003-\d{8}-\d{6}\.json$")
+        self.assertRegex(w["log"], r"^.ergon/tasks/runs/T-003-\d{8}-\d{6}\.json$")
         self.assertTrue((self.root / w["log"]).exists())
         v = one("T-003", "verify")
         self.assertEqual((v["ok"], v["cmd"], v["log"]), (True, "true", None))
@@ -109,7 +109,7 @@ class TestHistory(DispatchProject):
             stamp(self.task_file(t))
         f = self.task_file("T-001")
         f.write_text(f.read_text().replace("\ntier:", "\nverify: echo boom; exit 3\ntier:", 1))
-        (self.root / ".ergon.toml").write_text("verify_rounds = 0\n" + (self.root / ".ergon.toml").read_text())
+        (self.root / ".ergon/config.toml").write_text("verify_rounds = 0\n" + (self.root / ".ergon/config.toml").read_text())
         self.env["FAKE_REVIEW"] = "REPRO: false\nREVIEW: fail \u2014 no tests"
         out = self.ergon("dispatch").stdout
         self.assertEqual([self.status("T-001"), self.status("T-002")], ["blocked", "blocked"], out)
@@ -183,7 +183,7 @@ class TestHistory(DispatchProject):
         approve_epic(self)  # a human approves the brief, which opens it (T-098)
         self.ergon("new", "task", "Part one", "--tier", "sonnet", "--epic", "E-001")
         stamp(self.task_file("T-002"))
-        wt = self.root / ".claude" / "worktrees" / "E-001"
+        wt = self.root / ".ergon" / "worktrees" / "E-001"
         self.ergon("start", "E-001")
         self.ergon("set", "T-002", "status=doing", cwd=wt)
         (wt / "part1.txt").write_text("x\n")
@@ -196,7 +196,7 @@ class TestHistory(DispatchProject):
                           ("T-002", "status", "done"), (None, "epic_finished", None)])
 
     def test_unwritable_history_never_stops_a_command(self):
-        runs = self.root / "tasks" / "runs"
+        runs = self.root / ".ergon/tasks" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / "history.jsonl").mkdir()  # can't be opened for append
         r = self.ergon("new", "task", "Still made", "--tier", "haiku")

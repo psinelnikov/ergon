@@ -72,7 +72,7 @@ class TestDiagnose(DispatchProject):
 
     def test_capped_codex_diagnose_does_not_launch_a_cli(self):
         self.block()
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + '\n[tiers.hard]\ncli = "codex"\nmodel = "test-model"\n')
         # A codex of the wrong version is refused, so the test never reaches the host's Codex account.
         fake = Path(self.env["PATH"].split(os.pathsep)[0]) / "codex"
@@ -86,7 +86,7 @@ class TestDiagnose(DispatchProject):
 
     def test_writes_the_diagnosis_once_per_block(self):
         self.block()
-        wt = self.root / ".claude" / "worktrees" / "T-001"
+        wt = self.root / ".ergon" / "worktrees" / "T-001"
         before = self.task_file("T-001").read_text()
         out = self.ergon("diagnose", "T-001", "--budget", "1%").stdout
         self.assertIn("diagnosis: the test database was down during the run", out)
@@ -114,7 +114,7 @@ class TestDiagnose(DispatchProject):
                       "waits for a human", text)
         self.assertEqual(self.front("T-001", before), self.front("T-001"))
         self.assertTrue(text.replace("status: ready", "status: blocked", 1).startswith(before.rstrip("\n")), text)
-        self.assertEqual(sorted(p.name[:5] for p in (self.root / "tasks").rglob("T-*.md")), ["T-001", "T-002"])
+        self.assertEqual(sorted(p.name[:5] for p in (self.root / ".ergon/tasks").rglob("T-*.md")), ["T-001", "T-002"])
         [step] = self.rows("diagnosis_next")
         self.assertEqual((step["step"], step["moved"], step["block"], step["reason_key"], step["human"]),
                          ("retry", True, blocked["at"], "the test db is down", "T-002"))
@@ -165,7 +165,7 @@ class TestDiagnose(DispatchProject):
         first = self.rows("blocked")[-1]
         f = self.task_file("T-001")
         f.write_text(f.read_text().replace("status: ready", "status: blocked", 1))
-        path = self.root / "tasks" / "runs" / "history.jsonl"
+        path = self.root / ".ergon/tasks" / "runs" / "history.jsonl"
         with path.open("a") as h:  # blocked again, recorded in the same second as the first block
             h.write(json.dumps(dict(first, id="0123456789ab")) + "\n")
         self.ergon("diagnose", "T-001")
@@ -236,7 +236,7 @@ class TestDiagnose(DispatchProject):
                       self.task_file("T-003").read_text())
         # Three tasks, their three human tasks, and T-003's fix; next: none
         # filed nothing for T-001 or T-002
-        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 7)
+        self.assertEqual(len(list((self.root / ".ergon/tasks").rglob("T-*.md"))), 7)
         self.assertEqual([r["task"] for r in history(self.root) if r["event"] == "diagnosis_next"], ["T-003"])
         self.assertEqual((self.status("T-001"), self.status("T-002")), ("blocked", "blocked"))
 
@@ -256,7 +256,7 @@ class TestDiagnose(DispatchProject):
 
     def test_the_guard_runs_read_only_and_git_status_is_unchanged(self):
         self.block()
-        wt = self.root / ".claude" / "worktrees" / "T-001"
+        wt = self.root / ".ergon" / "worktrees" / "T-001"
         main_before, wt_before = self.status_of(self.root), self.status_of(wt)
         heads = [sh("git", "rev-parse", "HEAD", cwd=x).stdout for x in (self.root, wt)]
         self.assertIn(" M T-001.txt", wt_before)  # the worker's uncommitted change is there to be read
@@ -280,7 +280,7 @@ class TestDiagnose(DispatchProject):
 
     def test_with_the_worktree_gone_it_reads_the_branch_from_the_main_checkout(self):
         self.block()
-        sh("git", "worktree", "remove", "--force", str(self.root / ".claude" / "worktrees" / "T-001"), cwd=self.root)
+        sh("git", "worktree", "remove", "--force", str(self.root / ".ergon" / "worktrees" / "T-001"), cwd=self.root)
         out = self.ergon("diagnose", "T-001").stdout
         self.assertIn("in the main checkout", out)
         [call] = self.calls()
@@ -339,7 +339,7 @@ class TestDiagnose(DispatchProject):
         out = self.ergon("diagnose", "T-004").stdout
         self.assertIn("diagnosis next: fix not filed — its depends: (T-004) leads back to T-004, a cycle; it waits "
                       "for a human", out)
-        self.assertFalse(list((self.root / "tasks").rglob("T-012-*.md")))
+        self.assertFalse(list((self.root / ".ergon/tasks").rglob("T-012-*.md")))
         self.assertEqual(self.depends("T-004"), ["T-008"])
         # no step changed a blocked task's tier, touches: or any other field but status and depends
         self.assertEqual({t: self.front(t) for t in fronts}, fronts)
@@ -356,7 +356,7 @@ class TestDiagnose(DispatchProject):
         self.assertIn(f"diagnosis next: {joined}", out)
         self.assertIn(f"diagnose: diagnosis next: {joined}", self.task_file("T-002").read_text())
         self.assertEqual(self.depends("T-002"), ["T-006", "T-009"])
-        self.assertFalse(list((self.root / "tasks").rglob("T-010-*.md")))
+        self.assertFalse(list((self.root / ".ergon/tasks").rglob("T-010-*.md")))
         [step] = self.rows("diagnosis_next", "T-002")
         self.assertEqual((step["joined"], step["filed"], step["status"]), ("T-009", "T-009", "ready"))
         # T-595/T-597: the same fix in other words, on the same file: filed proposed, held, never ready
@@ -384,7 +384,7 @@ class TestDiagnose(DispatchProject):
         self.assertIn("diagnosis next: fix not filed — the same work as T-009, which a human dropped; it waits for "
                       "a human", out)
         self.assertEqual(self.depends("T-004"), ["T-008"])
-        self.assertFalse(list((self.root / "tasks").rglob("T-011-*.md")))
+        self.assertFalse(list((self.root / ".ergon/tasks").rglob("T-011-*.md")))
         self.assertEqual(self.rows("diagnosis_next", "T-004")[0]["suppressed"], "T-009")
 
     def test_a_distinct_fix_sharing_a_file_still_inherits(self):
@@ -455,7 +455,7 @@ class TestDiagnose(DispatchProject):
         self.ergon("diagnose", "T-001")
         self.assertEqual((self.status("T-001"), self.depends("T-001")), ("ready", ["T-003"]))
         self.assertEqual(self.retried_section()[0], 1)
-        hist = self.root / "tasks" / "runs" / "history.jsonl"
+        hist = self.root / ".ergon/tasks" / "runs" / "history.jsonl"
         hist.write_text(hist.read_text() + json.dumps(dict(at="2026-11-30T10:00:00+00:00", task="T-001", epic=None,
                                                            event="blocked", id="feedfeedfeed", reason="later")) + "\n")
         self.assertIsNone(self.retried_section())
@@ -501,7 +501,7 @@ class TestDiagnose(DispatchProject):
         out = self.ergon("diagnose", "T-001").stdout
         self.assertIn("so NEXT: fix isn't acted on; it waits for a human", out)
         self.assertEqual(self.depends("T-001"), ["T-002"])  # the block's human task, reused, and no fix
-        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 2)
+        self.assertEqual(len(list((self.root / ".ergon/tasks").rglob("T-*.md"))), 2)
 
     def test_a_second_retry_is_refused_for_a_reworded_reason_until_a_new_approval(self):
         # T-362: one retry per approval, whatever the reason, so a worker's rewording can't earn a second
@@ -525,7 +525,7 @@ class TestDiagnose(DispatchProject):
         self.assertEqual(len(self.rows("status")), 1)  # the first retry's, no second
         # a human's new approval (an `approved` row, after the retry) earns one more retry
         digest = [r for r in self.rows("dispatched") if not r.get("after")][-1]["digest"]  # not a quit round's
-        path = self.root / "tasks" / "runs" / "history.jsonl"
+        path = self.root / ".ergon/tasks" / "runs" / "history.jsonl"
         with path.open("a") as h:
             h.write(json.dumps(dict(at=second["at"], task="T-001", epic=None, event="approved", by="Tester",
                                     digest=digest)) + "\n")
@@ -578,7 +578,7 @@ class TestDiagnose(DispatchProject):
     def test_a_retry_refusal_reads_a_row_without_a_label(self):
         # A row from before rows held the label: the approved side takes the current brief's label.
         self.block()
-        path = self.root / "tasks" / "runs" / "history.jsonl"
+        path = self.root / ".ergon/tasks" / "runs" / "history.jsonl"
         rows = [json.loads(x) for x in path.read_text().splitlines()]
         for r in rows:
             r.pop("digest_label", None)
@@ -608,7 +608,7 @@ class TestDiagnose(DispatchProject):
         for cmd, want in (("test ! -f T-001.txt", "ready"), ("echo still-red; exit 3", "blocked")):
             with self.subTest(cmd):
                 self.setUp()
-                toml = self.root / ".ergon.toml"
+                toml = self.root / ".ergon/config.toml"
                 toml.write_text(f"verify_rounds = 0\nverify = {json.dumps(cmd)}\n" + toml.read_text())
                 self.ergon("new", "task", "Gated", "--tier", "sonnet")
                 stamp(self.task_file("T-001"))
@@ -637,7 +637,7 @@ class TestDiagnose(DispatchProject):
         for fails, want in ((1, "ready"), (99, "blocked")):
             with self.subTest(fails=fails):
                 self.setUp()
-                toml = self.root / ".ergon.toml"
+                toml = self.root / ".ergon/config.toml"
                 toml.write_text('verify_rounds = 0\nverify = "test ! -f T-001.txt"\n' + toml.read_text())
                 self.ergon("new", "task", "Gated", "--tier", "sonnet")
                 stamp(self.task_file("T-001"))
@@ -686,7 +686,7 @@ exec "{shutil.which("git")}" "$@"
         self.env["FAKE_DIAGNOSE"] = ("DIAGNOSIS: tests opening /dev/tty failed in the worker's sandbox\n"
                                      "NEXT: retry — the gates run outside the sandbox")
         self.ergon("diagnose", "T-001")
-        self.assertEqual(list((self.root / "tasks").rglob("T-003-*.md")), [])
+        self.assertEqual(list((self.root / ".ergon/tasks").rglob("T-003-*.md")), [])
         self.assertEqual([r["next"] for r in self.rows("diagnosed")], ["retry"])
 
     def test_a_replan_files_a_human_task_the_blocked_task_depends_on(self):
@@ -735,7 +735,7 @@ exec "{shutil.which("git")}" "$@"
         self.assertIn(f"diagnose: diagnosis next: {step}", self.task_file("T-001").read_text())
         self.assertEqual((self.status("T-001"), self.depends("T-001"), self.front("T-001")),
                          ("blocked", ["T-002"], before))
-        self.assertEqual(sorted(p.name[:5] for p in (self.root / "tasks").rglob("T-*.md")), ["T-001", "T-002"])
+        self.assertEqual(sorted(p.name[:5] for p in (self.root / ".ergon/tasks").rglob("T-*.md")), ["T-001", "T-002"])
         self.assertEqual(self.rows("status"), [])
         self.assertEqual(self.rows("diagnosed")[0]["next"], "close")
         [row] = self.rows("diagnosis_next")
@@ -755,7 +755,7 @@ exec "{shutil.which("git")}" "$@"
 
     def test_a_close_without_its_word_or_evidence_is_next_none(self):
         self.block()
-        hist = self.root / "tasks" / "runs" / "history.jsonl"
+        hist = self.root / ".ergon/tasks" / "runs" / "history.jsonl"
         fresh, text = hist.read_text(), self.task_file("T-001").read_text()
         for reply, why in (("close — T-640 did it", "starts with neither `done —` nor `dropped —`"),
                            ("close", "starts with neither"),
@@ -971,14 +971,14 @@ class TestBaseRedVictims(DispatchProject):
         self.env.pop("CLAUDE_CONFIG_DIR", None)
 
     def victims(self):
-        toml = self.root / ".ergon.toml"
+        toml = self.root / ".ergon/config.toml"
         toml.write_text('verify = "test -f fixed.txt"\n' + toml.read_text())
         for n in (1, 2):
             self.ergon("new", "task", f"Victim {n}", "--tier", "haiku")
             stamp(self.task_file(f"T-00{n}"))
         self.env["FAKE_FIX_RESULT"] = "looked\nRESULT: blocked \u2014 outside: trunk is broken"
         out = self.ergon("dispatch").stdout
-        [fix] = [p for p in (self.root / "tasks").rglob("T-*.md") if "gate green on" in p.read_text()]
+        [fix] = [p for p in (self.root / ".ergon/tasks").rglob("T-*.md") if "gate green on" in p.read_text()]
         fid = fix.name[:5]
         for tid in ("T-001", "T-002"):
             self.assertEqual(self.status(tid), "blocked", out)
@@ -987,7 +987,7 @@ class TestBaseRedVictims(DispatchProject):
             self.assertEqual((d["next"], d["cost"], d["fix"]), ("wait", 0, fid), out)
             self.assertIn(f"it waits on {fid}", self.task_file(tid).read_text())
         self.assertEqual(self.calls(), [], out)  # no agent diagnosis
-        self.assertFalse([p for p in (self.root / "tasks").rglob("T-*.md")
+        self.assertFalse([p for p in (self.root / ".ergon/tasks").rglob("T-*.md")
                           if "tier: human" in p.read_text() or "by: diagnose" in p.read_text()])
         r = self.ergon("diagnose", "T-001", check=False)
         self.assertIn(f"it waits on {fid}", r.stderr)
@@ -1029,7 +1029,7 @@ class TestBaseRedVictims(DispatchProject):
                     self.assertIn("still red" if st == "done" else f"{fid}, the gate fix", step["refused"])
                     self.assertIn("waits for a human", self.task_file(tid).read_text())
                 self.assertEqual(self.calls(), [], out)
-                self.assertFalse([p for p in (self.root / "tasks").rglob("T-*.md") if "tier: human" in p.read_text()])
+                self.assertFalse([p for p in (self.root / ".ergon/tasks").rglob("T-*.md") if "tier: human" in p.read_text()])
                 out = self.ergon("dispatch").stdout  # visible once, not looping
                 self.assertEqual(len(self.rows("diagnosis_next")), 1, out)
 
@@ -1050,7 +1050,6 @@ class TestDiagnoseDelegatedFix(DispatchProject):
         self.env["ERGON_ASK_STDIN"] = "1"
         self.keys = Path(self.tmp.name) / "keys"
         shutil.copytree(throwaway_keys(), self.keys)
-        (self.root / ".ergon").mkdir()
         (self.root / ".ergon" / "approvers").write_text(
             f'a@example.com namespaces="ergon" {(self.keys / "a.pub").read_text().strip()}\n')
         sh("git", "add", "-A", cwd=self.root)
@@ -1119,7 +1118,7 @@ class TestFollowUpsDefaultDiagnose(DispatchProject):
             self.env["FAKE_DIAGNOSE"] = reply
             out = self.ergon("diagnose", tid).stdout
             self.assertIn("filed T-", out)
-        fixes = {p.read_text() for p in (self.root / "tasks").rglob("T-*.md")
+        fixes = {p.read_text() for p in (self.root / ".ergon/tasks").rglob("T-*.md")
                  if "source: T-00" in p.read_text() and "tier: medium" in p.read_text()}
         self.assertEqual(sorted("follow_ups:" in t for t in fixes), [False, True])
         [t] = [t for t in fixes if "follow_ups:" in t]
@@ -1133,11 +1132,11 @@ class TestFollowUpsDefaultDiagnose(DispatchProject):
         self.env.pop("CLAUDE_CONFIG_DIR", None)
         self.ergon("new", "task", "Make the thing", "--tier", "haiku")
         stamp(self.task_file("T-001"))
-        cfg = self.root / ".ergon.toml"
-        cfg.write_text(cfg.read_text().replace('worker_rules = "WORKER.md"', 'worker_rules = "WORKER.md"\n'
+        cfg = self.root / ".ergon/config.toml"
+        cfg.write_text(cfg.read_text().replace('worker_rules = ".ergon/WORKER.md"', 'worker_rules = ".ergon/WORKER.md"\n'
                        'verify = "echo broken trunk; exit 1"'))
         self.env["FAKE_FIX_RESULT"] = "looked\nRESULT: blocked \u2014 outside: trunk is broken"
         self.ergon("dispatch")
-        [fix] = list((self.root / "tasks" / "items").glob("T-002*"))
+        [fix] = list((self.root / ".ergon/tasks" / "items").glob("T-002*"))
         self.assertIn("title: Make runtime gate green on", fix.read_text())
         self.assertIn(self.LINE, fix.read_text())

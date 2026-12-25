@@ -30,7 +30,7 @@ class TestEpicBranch(Project):
         with_resolver = self.ergon(*args).stdout
         m = re.search(r"estimated at most (\d+) calls for 1 task", with_resolver)
         self.assertIn("1 epic resolver call", with_resolver)
-        (self.root / ".ergon.toml").write_text("conflict_rounds = 0\n" + (self.root / ".ergon.toml").read_text())
+        (self.root / ".ergon/config.toml").write_text("conflict_rounds = 0\n" + (self.root / ".ergon/config.toml").read_text())
         without = self.ergon(*args).stdout
         m0 = re.search(r"estimated at most (\d+) calls for 1 task", without)
         self.assertNotIn("resolver", without)
@@ -55,7 +55,7 @@ class TestEpicBranch(Project):
         log = sh("git", "log", "-1", "--format=%B", "main", cwd=self.root).stdout
         self.assertIn("Merge E-001: Big thing", log)
         self.assertIn("Add part one (T-001)", log)
-        self.assertIn("status: done", (self.root / "tasks/epics").glob("E-001-*/EPIC.md").__next__().read_text())
+        self.assertIn("status: done", (self.root / ".ergon/tasks/epics").glob("E-001-*/EPIC.md").__next__().read_text())
         branches = sh("git", "branch", "--list", "epic/*", cwd=self.root).stdout
         self.assertEqual(branches.strip(), "")
 
@@ -85,7 +85,7 @@ class TestEpicBranch(Project):
         self.ergon("set", "T-002", "status=doing", cwd=wt)
         self.ergon("set", "T-002", "status=done")  # set has no dropped move (AGENT_MOVES); close does that
         self.assertIn("status: done", self.task_file("T-002").read_text())
-        self.assertIn("status: done", next((self.root / "tasks/epics").glob("E-001-*/EPIC.md")).read_text())
+        self.assertIn("status: done", next((self.root / ".ergon/tasks/epics").glob("E-001-*/EPIC.md")).read_text())
 
 
 class TestWorktreeAddRetried(Project):
@@ -143,7 +143,7 @@ exec "{shutil.which("git")}" "$@"
         """)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(tries(), 2)
-        self.assertEqual(sh("git", "branch", "--show-current", cwd=self.root / "tasks").stdout.strip(), "state-x")
+        self.assertEqual(sh("git", "branch", "--show-current", cwd=self.root / ".ergon/tasks").stdout.strip(), "state-x")
 
     def test_a_prune_between_the_move_and_the_repair(self):
         """T-645: until the repair, the state worktree's entry points at a path that is gone."""
@@ -159,7 +159,7 @@ exec "{shutil.which("git")}" "$@"
             shared.attach(checkout=False)
         """)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(sh("git", "branch", "--show-current", cwd=self.root / "tasks").stdout.strip(), "state-x")
+        self.assertEqual(sh("git", "branch", "--show-current", cwd=self.root / ".ergon/tasks").stdout.strip(), "state-x")
         self.assertNotIn("locked", sh("git", "worktree", "list", "--porcelain", cwd=self.root).stdout)
 
     def test_a_failed_move_leaves_an_entry_a_prune_clears(self):
@@ -210,7 +210,7 @@ class TestEpicQuestions(Project):
         return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
 
     def brief(self):
-        text = next((self.root / "tasks" / "epics").glob("E-*/EPIC.md")).read_text()
+        text = next((self.root / ".ergon/tasks" / "epics").glob("E-*/EPIC.md")).read_text()
         self.ergon("check")
         return [x.strip() for x in re.search(r"(?s)## Why\n(.*?)## When it's done\n(.*?)## Goal\n", text).groups()]
 
@@ -343,7 +343,7 @@ class TestEpicQuestions(Project):
             self.assertEqual(self.brief(), [why, done])
             self.assertEqual(len(self.calls()), n)  # one failure, and it isn't called again
             self.assertEqual(r.stderr.count("no answer from claude"), 1)
-            sh("rm", "-r", str(next((self.root / "tasks" / "epics").glob("E-*"))), cwd=self.root)
+            sh("rm", "-r", str(next((self.root / ".ergon/tasks" / "epics").glob("E-*"))), cwd=self.root)
 
     def test_a_suggestion_unlike_the_answer_gives_way_to_ones_built_from_it(self):
         raw = json.dumps({"concrete": False, "question": "We recommend what?", "suggestions": ["One thing", "Two things"]})
@@ -523,7 +523,7 @@ class TestEpicApproval(Project):
     """Epics start proposed; a human's `approve E-NNN` approves the brief and opens them (T-098)."""
 
     def epic_file(self, eid="E-001"):
-        return next((self.root / "tasks" / "epics").glob(f"{eid}-*/EPIC.md"))
+        return next((self.root / ".ergon/tasks" / "epics").glob(f"{eid}-*/EPIC.md"))
 
     def test_new_epic_writes_why_and_when_done_word_for_word(self):
         why = "Reviewers  keep asking: *why* this?  — twice"
@@ -554,12 +554,12 @@ class TestEpicApproval(Project):
             r = self.ergon("new", "task", "Part", "--tier", "haiku", flag, "x", check=False)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("for `ergon new epic` only", r.stderr)
-        self.assertEqual(list((self.root / "tasks" / "items").glob("T-*.md")), [])
+        self.assertEqual(list((self.root / ".ergon/tasks" / "items").glob("T-*.md")), [])
 
     def test_new_human_task_has_commands_heading(self):
         for tier in ("human", "easy"):
             self.ergon("new", "task", f"Task {tier}", "--tier", tier)
-        files = list((self.root / "tasks" / "items").glob("T-*.md"))
+        files = list((self.root / ".ergon/tasks" / "items").glob("T-*.md"))
         for path in files:
             text = path.read_text()
             if "tier: human" in text:
@@ -826,7 +826,7 @@ class TestEpicApproval(Project):
         # Local mode only (T-124): a stamp can't be verified here, so an open epic with no stamp
         # counts as approved and `check` doesn't report it; the guard stops an agent opening one.
         # In shared mode it is refused until a human approves it (test_shared.py).
-        home = self.root / "tasks" / "epics" / "E-001-old"
+        home = self.root / ".ergon/tasks" / "epics" / "E-001-old"
         home.mkdir(parents=True)
         (home / "EPIC.md").write_text("---\nid: E-001\ntitle: Old\nstatus: open\ncreated: 2026-01-01\n---\n\n## Goal\nG\n")
         self.ergon("new", "task", "Part", "--tier", "haiku", "--epic", "E-001")
@@ -891,11 +891,11 @@ class TestEpicApproval(Project):
         why = self.guard("Edit", {"file_path": f, "old_string": "status: open", "new_string": "status: dropped"})
         self.assertIn("change status with `ergon set", why)
         # a new epic file can't be written open (it would count as approved), only proposed
-        new = str(self.root / "tasks" / "epics" / "E-002-x" / "EPIC.md")
+        new = str(self.root / ".ergon/tasks" / "epics" / "E-002-x" / "EPIC.md")
         body = "---\nid: E-002\ntitle: X\nstatus: {}\ncreated: 2026-01-01\n---\n"
         self.assertIn("ergon approve E-NNN", self.guard("Write", {"file_path": new, "content": body.format("open")}))
         self.assertIsNone(self.guard("Write", {"file_path": new, "content": body.format("proposed")}))
-        flat = str(self.root / "tasks" / "epics" / "E-002-x.md")  # `ergon tidy` would file it as EPIC.md
+        flat = str(self.root / ".ergon/tasks" / "epics" / "E-002-x.md")  # `ergon tidy` would file it as EPIC.md
         self.assertIn("ergon approve E-NNN", self.guard("Write", {"file_path": flat, "content": body.format("open")}))
 
 
@@ -918,7 +918,7 @@ class TestBreakdown(DispatchProject):
                  when_done="- GET /widgets lists a customer's widgets"):
         flags = (["--why", why] if why else []) + (["--when-done", when_done] if when_done else [])
         self.ergon("new", "epic", "Widgets", *flags)
-        f = next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f = next((self.root / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         f.write_text(f.read_text().replace("## Goal\n", f"## Goal\n{goal}\n"))
         return f
 
@@ -963,26 +963,26 @@ class TestBreakdown(DispatchProject):
         self.assertEqual(err.strip(), "ergon breakdown: interrupted", err)
         with self.assertRaises(OSError):  # killed and reaped by ergon, not left running on its own
             os.kill(child, 0)
-        state = self.root / "tasks" / "runs"
+        state = self.root / ".ergon/tasks" / "runs"
         self.assertFalse([r for r in history.read(state / "history.jsonl") if r["event"] == "breakdown"])
         self.assertFalse(list((state / "breakdown").glob("*")))
-        self.assertFalse(list((self.root / "tasks" / "items").rglob("T-*.md")))
+        self.assertFalse(list((self.root / ".ergon/tasks" / "items").rglob("T-*.md")))
 
     def test_breakdown_prompt_lists_the_uses_links_only_when_the_map_has_them(self):
         """T-697: with `uses` in the map, the prompt says to give a user's task a `depends:` on the used one."""
         parts = ('[[concern]]\nid = "model"\n'
                  '[[component]]\nid = "model.tasks"\nconcern = "model"\nfiles = ["a.py"]\nterms = ["task"]\n'
                  '[[component]]\nid = "ui.board"\nconcern = "model"\nfiles = ["b.py"]\nterms = ["board"]\n')
-        toml = self.root / ".ergon.toml"
-        toml.write_text('concepts = "concepts.toml"\n' + toml.read_text())
+        toml = self.root / ".ergon/config.toml"
+        toml.write_text('concepts = ".ergon/concepts.toml"\n' + toml.read_text())
         self.new_epic()
         approve_epic(self)
         heading = "Some components use others."
         for uses, linked in (('uses = ["model.tasks"]\n', True), ("", False)):
-            (self.root / "concepts.toml").write_text(parts + uses)
+            (self.root / ".ergon/concepts.toml").write_text(parts + uses)
             sh("git", "add", "-A", cwd=self.root)
             sh("git", "commit", "-qm", "map", cwd=self.root)
-            before = {f: f.read_text() for f in (self.root / "tasks" / "items").rglob("T-*.md")}
+            before = {f: f.read_text() for f in (self.root / ".ergon/tasks" / "items").rglob("T-*.md")}
             self.ergon("breakdown", "E-001")
             self.assertEqual({f: f.read_text() for f in before}, before)  # it never edits an existing task
             prompt = self.calls()[-1]["prompt"]
@@ -1042,7 +1042,7 @@ class TestBreakdown(DispatchProject):
         self.assertLess(text.index("- minimal:"), text.index("- durable:"))
         self.assertNotIn("(recommended)", text)
         # the rest are refused with a warning, never repaired
-        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 3)
+        self.assertEqual(len(list((self.root / ".ergon/tasks").rglob("T-*.md"))), 3)
         self.assertIn("warning: breakdown E-001 block 4 refused (Rotate the signing key): touches "
                       "server/auth/keys.py (protect server/auth/**) needs tier hard+, is medium", out)
         self.assertIn("block 5 refused (Announce the rotation): depends on block 4, which was refused", out)
@@ -1256,7 +1256,7 @@ class TestBreakdown(DispatchProject):
         self.assertIn("Crux: how much to build now\n  Settled by: whether a second caller is planned\n- minimal:", text)
         self.assertIn("  Regret if: a second caller shows up\n  Assumes: one caller\n  Checked: git grep found one caller\n"
                       "- durable:", text)
-        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 1)
+        self.assertEqual(len(list((self.root / ".ergon/tasks").rglob("T-*.md"))), 1)
         self.ergon("check")
 
     def test_every_prompt_states_the_smallest_thing_rule(self):
@@ -1327,7 +1327,7 @@ class TestBreakdown(DispatchProject):
         self.assertIn("block 4 refused (Odd): category 'wish' not in", out)
         self.assertIn("## Options\nCrux: how much to build now\n- minimal:", self.task_file("T-001").read_text())
         self.assertNotIn("## Options", self.task_file("T-002").read_text())
-        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 2)
+        self.assertEqual(len(list((self.root / ".ergon/tasks").rglob("T-*.md"))), 2)
         self.ergon("check")
 
     def test_breakdown_refuses_a_block_whose_precedent_isnt_there(self):
@@ -1345,10 +1345,10 @@ class TestBreakdown(DispatchProject):
         self.assertIn("block 2 refused (Too far): `## Options`: the minimal option's `Precedent:` names "
                       "README.md:9, which is past the file's end (it has 1 lines)", out)
         self.assertIn("Precedent: README.md:1, as the readme greets", self.task_file("T-001").read_text())
-        self.assertEqual(len(list((self.root / "tasks").rglob("T-*.md"))), 1)
+        self.assertEqual(len(list((self.root / ".ergon/tasks").rglob("T-*.md"))), 1)
 
     def new_epic_dir(self):
-        return next((self.root / "tasks" / "epics").glob("E-001-*")).name
+        return next((self.root / ".ergon/tasks" / "epics").glob("E-001-*")).name
 
     def test_proposed_epic_is_never_broken_down(self):
         self.new_epic()
@@ -1360,7 +1360,7 @@ class TestBreakdown(DispatchProject):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("refused: epic E-001 is proposed", r.stderr)
         self.assertEqual(self.calls(), [])
-        self.assertEqual(list((self.root / "tasks").rglob("T-*.md")), [])
+        self.assertEqual(list((self.root / ".ergon/tasks").rglob("T-*.md")), [])
         self.assertFalse([r for r in history(self.root) if r["event"] == "breakdown"])
         # once a human approves the brief, it is broken down; the cap's estimate counts the call
         approve_epic(self)
@@ -1376,7 +1376,7 @@ class TestBreakdown(DispatchProject):
         self.new_epic(why=None)
         approve_epic(self)
         out = self.ergon("dispatch").stdout
-        self.assertEqual(list((self.root / "tasks").rglob("T-*.md")), [])
+        self.assertEqual(list((self.root / ".ergon/tasks").rglob("T-*.md")), [])
         self.assertIn("breakdown E-001 blocked: the brief's Why is empty; nothing filed", out)
         row = [r for r in history(self.root) if r["event"] == "breakdown"][-1]
         self.assertEqual(row["verdict"], "blocked")
@@ -1423,7 +1423,7 @@ class TestBreakdown(DispatchProject):
             {"text": "What will be true when it's done?",
              "options": ["GET /widgets lists a customer's widgets", "the widgets page loads in under a second",
                          "support gets no widget tickets for a week"]}])
-        self.assertEqual(list((self.root / "tasks").rglob("T-*.md")), [])
+        self.assertEqual(list((self.root / ".ergon/tasks").rglob("T-*.md")), [])
         page = subprocess.run(
             [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); from ergon import config, serve; "
              "config.configure(); print(serve.breakdown_block('E-001'))", str(ERGON.parent)],
@@ -1504,7 +1504,7 @@ class TestBreakdown(DispatchProject):
         approve_epic(self)
         self.env["FAKE_BREAKDOWN"] = "QUESTION: Why?\nOPTIONS: a | b\nRESULT: asking\n"
         self.ergon("dispatch")
-        with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as h:
+        with (self.root / ".ergon/tasks" / "runs" / "history.jsonl").open("a") as h:
             h.write(json.dumps({"at": "2026-11-26T10:00:00+00:00", "event": "breakdown", "epic": "E-001",
                                 "verdict": "blocked", "reason": "breakdown crashed: boom"}) + "\n")
         self.assertNotIn("breakdown", self.ergon("dispatch", "--dry-run").stdout)
@@ -1517,12 +1517,12 @@ class TestBreakdown(DispatchProject):
         self.env["FAKE_BREAKDOWN"] = "The Goal names no repo.\nRESULT: blocked — say which repo the widgets live in"
         out = self.ergon("dispatch").stdout
         self.assertIn("breakdown E-001 blocked: say which repo the widgets live in. Dispatch won't run it again", out)
-        self.assertEqual(list((self.root / "tasks").rglob("T-*.md")), [])
+        self.assertEqual(list((self.root / ".ergon/tasks").rglob("T-*.md")), [])
         self.ergon("dispatch")
         self.assertNotIn("breakdown", self.ergon("dispatch", "--dry-run").stdout)
         self.assertEqual(len(self.calls()), 1)
         # T-289: a non-asked blocked row behaves as before: editing the brief doesn't bring it back
-        self.fill(next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md")), "Goal", "The widgets live here.")
+        self.fill(next((self.root / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md")), "Goal", "The widgets live here.")
         self.assertNotIn("breakdown", self.ergon("dispatch", "--dry-run").stdout)
         self.assertIn("E-001  open     0/0 done  <- needs breakdown", self.ergon("board").stdout)
         self.assertEqual(len(self.calls()), 1)
@@ -1551,7 +1551,7 @@ class TestBreakdown(DispatchProject):
         r = self.ergon("breakdown", "E-001", check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("the checkout's `git status` changed during the breakdown", r.stdout)
-        self.assertEqual(list((self.root / "tasks").rglob("T-*.md")), [])
+        self.assertEqual(list((self.root / ".ergon/tasks").rglob("T-*.md")), [])
 
     def test_read_only_guard_stops_a_write_the_allowlist_let_through(self):
         """T-131: the breakdown agent's guard runs in read-only mode on every tool, so a write that got
@@ -1579,7 +1579,7 @@ class TestBreakdown(DispatchProject):
         self.assertIn("proposed T-001  (breakdown E-001)", out)  # the checkout stayed clean, so it filed
         # A worker's guard lets the same shell writes through in its worktree (they're its job): read-only
         # mode stopped them. In the trunk's checkout the guard refuses the two to a tracked file (T-346).
-        wt = self.root / ".claude" / "worktrees" / "T-009"
+        wt = self.root / ".ergon" / "worktrees" / "T-009"
         sh("git", "worktree", "add", "-q", "-b", "task/T-009", str(wt), cwd=self.root)
         for call in calls[:3]:
             self.assertIsNone(self.guard("Bash", call["tool_input"], "--worker", cwd=wt))
@@ -1629,7 +1629,7 @@ class TestAnsweredBreakdownShared(unittest.TestCase):
         why = "Shop staff can't sell widgets, so orders go elsewhere"
         self.ergon(self.a, "new", "epic", "Widgets", "--why", why,
                    "--when-done", "A widget can be ordered and shows up on the orders page", env=self.env_a)
-        f = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f = next((self.a / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         f.write_text(f.read_text().replace("## Goal\n", "## Goal\nShip widgets end to end.\n").replace(why, ""))
         self.ergon(self.a, "sync", "--init", inp="y\n", env=self.env_a)
         self.assertIn("approved 1", self.ergon(self.a, "approve", "E-001", inp="y\n", env=self.env_a).stdout)
@@ -1638,7 +1638,7 @@ class TestAnsweredBreakdownShared(unittest.TestCase):
         self.assertEqual(len(self.breakdowns()), 1)
         self.assertNotIn("breakdown E-001", self.ergon(self.a, "dispatch", "--dry-run", env=self.env_a).stdout)
         # filled: the brief's approval no longer verifies, so no breakdown yet
-        f = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f = next((self.a / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         f.write_text(f.read_text().replace("## Why\n", f"## Why\n{why}\n", 1))
         self.assertNotIn("breakdown E-001", self.ergon(self.a, "dispatch", "--dry-run", env=self.env_a).stdout)
         # approved again: dispatch breaks it down again by itself, once
@@ -1663,7 +1663,7 @@ class TestEpicAnswers(Project):
         return ergon.tasks.brief_digest(self.epic(head))
 
     def epic_file(self, eid="E-001"):
-        return next((self.root / "tasks" / "epics").glob(f"{eid}-*/EPIC.md"))
+        return next((self.root / ".ergon/tasks" / "epics").glob(f"{eid}-*/EPIC.md"))
 
     def fill(self, why="Planning takes a day.", done="- A plan takes an hour."):
         f = self.epic_file()
@@ -1797,7 +1797,7 @@ class TestEpicAnswersSigned(unittest.TestCase):
         self.start()
         self.ergon(self.a, "new", "epic", "Big")
         self.ergon(self.a, "new", "task", "Part", "--tier", "haiku", "--epic", "E-001")
-        epic = next((self.a / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        epic = next((self.a / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         # approved as a brief with no such headings, like one signed before they existed
         epic.write_text(epic.read_text().replace("## Why\n\n## When it's done\n\n", "")
                         .replace("## Goal\n", "## Goal\nShip the big thing.\n"))

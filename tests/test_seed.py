@@ -17,7 +17,7 @@ class TestSeed(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         for name, value in [('REPO', self.root), ('HOME', self.root),
-                            ('STATE', self.root / 'tasks'), ('MAIN', 'main')]:
+                            ('STATE', self.root / '.ergon/tasks'), ('MAIN', 'main')]:
             p = patch.object(seed._config, name, value, create=True)
             p.start()
             self.addCleanup(p.stop)
@@ -42,7 +42,7 @@ class TestSeed(unittest.TestCase):
 
     def test_counts_and_filters(self):
         self.init()
-        self.commit('first', ['a/x', 'b/y', 'old/deleted', 'tasks/state'])
+        self.commit('first', ['a/x', 'b/y', 'old/deleted', '.ergon/tasks/state'])
         self.commit('second', ['a/x', 'b/y'])
         self.git('rm', '-q', 'old/deleted')
         self.git('commit', '-qm', 'delete')
@@ -188,7 +188,7 @@ print(json.dumps({'type': 'result', 'is_error': False, 'total_cost_usd': 0.02, '
         self.raw = {'concern': [{'id': 'app', 'label': 'App'}],
                     'component': [{'id': 'app.core', 'label': 'Core', 'concern': 'app',
                                    'files': ['app/**'], 'terms': ['core']}]}
-        self.drafts = self.root / 'tasks' / 'runs' / 'seed'
+        self.drafts = self.root / '.ergon/tasks' / 'runs' / 'seed'
 
     def invoke(self, reply, *args):
         import json
@@ -196,14 +196,14 @@ print(json.dumps({'type': 'result', 'is_error': False, 'total_cost_usd': 0.02, '
 
     def test_fake_claude_writes_only_draft(self):
         import tomllib
-        before = (self.root / '.ergon.toml').read_bytes()
+        before = (self.root / '.ergon/config.toml').read_bytes()
         result = self.invoke(self.raw)
         self.assertEqual(result.returncode, 0, result.stderr)
         path, = self.drafts.glob('*.toml')
         self.assertFalse(seed.concepts.check_map(tomllib.loads(path.read_text()))[1])
         self.assertEqual(self.calls.read_text().count('CALL END'), 1)
-        self.assertEqual((self.root / '.ergon.toml').read_bytes(), before)
-        self.assertFalse((self.root / 'concepts.toml').exists())
+        self.assertEqual((self.root / '.ergon/config.toml').read_bytes(), before)
+        self.assertFalse((self.root / '.ergon/concepts.toml').exists())
         self.assertIn('Uncovered', result.stdout)
 
     def test_history_to_tagged_map(self):
@@ -224,11 +224,11 @@ print(json.dumps({'type': 'result', 'is_error': False, 'total_cost_usd': 0.02, '
         result = self.invoke(self.raw)
         self.assertEqual(result.returncode, 0, result.stderr)
         draft, = self.drafts.glob('*.toml')
-        shutil.copyfile(draft, self.root / 'concepts.toml')
-        config = self.root / '.ergon.toml'
-        config.write_text('concepts = "concepts.toml"\n' + config.read_text())
+        shutil.copyfile(draft, self.root / '.ergon/concepts.toml')
+        config = self.root / '.ergon/config.toml'
+        config.write_text('concepts = ".ergon/concepts.toml"\n' + config.read_text())
         self.assertEqual(self.ergon('check', check=False).returncode, 0)
-        test_ergon.sh('git', 'add', 'concepts.toml', '.ergon.toml', cwd=self.root)
+        test_ergon.sh('git', 'add', '.ergon/concepts.toml', '.ergon/config.toml', cwd=self.root)
         test_ergon.sh('git', 'commit', '-qm', 'Add map', cwd=self.root)
         configure(self)
         reply = json.dumps({'tasks': {f'T-{n:03}': ['app.core'] for n in range(1, 4)}})
@@ -253,9 +253,9 @@ print(json.dumps({'type': 'result', 'is_error': False, 'total_cost_usd': 0.02, '
             self.assertFalse(self.drafts.exists())
 
     def test_existing_map_and_dry_run_do_not_call(self):
-        config = self.root / '.ergon.toml'
-        config.write_text(config.read_text() + '\nconcepts = "concepts.toml"\n')
-        map_path = self.root / 'concepts.toml'
+        config = self.root / '.ergon/config.toml'
+        config.write_text(config.read_text() + '\nconcepts = ".ergon/concepts.toml"\n')
+        map_path = self.root / '.ergon/concepts.toml'
         map_path.write_text('original')
         before = config.read_bytes()
         result = self.invoke(self.raw)

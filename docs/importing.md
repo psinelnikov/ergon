@@ -3,7 +3,7 @@
 ## Build a tagged map from project history
 
 Run `ergon seed` in the existing project. Read and edit the draft it writes.
-Copy the draft to the map path and set `concepts` in `.ergon.toml` to that path.
+Copy the draft to the map path and set `concepts` in `.ergon/config.toml` to that path.
 Run `ergon check` and commit the map and configuration.
 
 Import past issues as described below. Run `ergon tag --budget-total PCT` until no tasks are stale.

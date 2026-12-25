@@ -496,10 +496,11 @@ def codex_last_request(cwd, session):
 
 def codex_run_usage(cwd, run):
     """Read the turn of a journaled Codex worker. Failed runs may only name a thread in the log."""
+    from . import history as _history
     session = run.get("session")
     if not session and run.get("log"):
         try:
-            path = (_config.HOME / run["log"]).resolve()
+            path = _history.log_path(run["log"]).resolve()
             if path.parent == _config.RUNS.resolve():
                 with path.open() as log:
                     first = _decode(log.readline())

@@ -13,7 +13,7 @@ See the [Claude Code effort requirements](configuration.md#claude-code-worker-ef
 | Path | What |
 |---|---|
 | `ergon/` | the CLI package (`ergon -h`; `cli.py` is the entry point), plus the hook entry points |
-| `hooks/hooks.json` | PreToolUse guard and Stop-time `check`. Both do nothing in a repo without `.ergon.toml` |
+| `hooks/hooks.json` | PreToolUse guard and Stop-time `check`. Both do nothing in a repo without ergon |
 | `agents/task-{easy,medium,hard}.md` | worker agents: one task, commit citing its ID, end with `RESULT: done/blocked/asking` |
 | `agents/task-diagnose.md` | read-only agent behind `ergon diagnose T-NNN`: says why a blocked task blocked, then `NEXT: fix`, `retry`, `replan` or `close` |
 | `agents/task-verify.md` | read-only agent that checks a human task after its Commands block ran; `ergon approve` runs it and closes the task only on `VERIFY: pass` |
@@ -25,7 +25,7 @@ See the [Claude Code effort requirements](configuration.md#claude-code-worker-ef
 ```bash
 # 1. The Claude Code plugin: hooks, agents, skills
 claude plugin marketplace add ~/code/ergon        # or the git URL
-claude plugin install ergon@ergon                 # user scope; hooks stay silent in repos without .ergon.toml
+claude plugin install ergon@ergon                 # user scope; hooks stay silent in repos without .ergon/config.toml
 
 # 2. The CLI on your PATH (humans and agents both call `ergon`)
 uv tool install -e ~/code/ergon                   # or: pipx install -e ~/code/ergon
@@ -50,7 +50,10 @@ or an `effort` setting.
 
 ## Move a project into `.ergon/`
 
-Older projects keep ergon's files in `.ergon.toml`, `tasks/` and `.claude/worktrees/`. The new layout keeps them all in `.ergon/`.
+Older projects keep ergon's files in `.ergon.toml`, `tasks/` and `.claude/worktrees/`. Ergon now keeps them all in `.ergon/`, and it reads no other layout.
+In a project that still has the old one, every command and the guard refuse until a human moves the project.
+They also refuse until the move is committed to the trunk.
+
 A script in the ergon checkout moves one project, once. It needs Python 3.11 or newer.
 It refuses to run in an agent shell, while dispatch runs, or while a task is doing, in review or parked.
 It also refuses a project with `[shared]`.
@@ -76,17 +79,17 @@ The script deletes no file. If a step fails, it undoes the steps before it.
 Run these commands in your project:
 
 ```bash
-ergon init            # writes .ergon.toml with [signing], tasks/items, tasks/epics, the .gitignore lines
-                      # and the git commit-msg hook (other-agents.md), then prints your key steps
+ergon init            # writes .ergon/config.toml with [signing], the task folders in .ergon/tasks, the .gitignore
+                      # lines and the git commit-msg hook (other-agents.md), then prints your key steps
 ergon init --unsigned # instead: no [signing] (hand-written approved: stamps count) and no hook
 ergon init --hooks    # optional, any time: also the git commit-msg hook (other-agents.md)
 ergon new epic "Ship the thing" --why "Users can't ship without it" --when-done "A release goes out with one command"
 ```
 
 New projects use `.ergon/worktrees` for task and epic worktrees. Init adds it to `.gitignore`.
-Put project agent overrides in `.ergon/agents`. Ergon still reads existing overrides from `.claude/agents`.
+Put project agent overrides in `.ergon/agents`. Ergon ignores the files in `.claude/agents`.
 
-**What a new project gets.** Run `ergon init` yourself, from your own terminal: it refuses in an agent shell (`CLAUDECODE` or `AI_AGENT` set) and writes nothing there, since an agent choosing whether approvals are signed is the thing signing is for. A new `.ergon.toml` gets `[signing]` ([Signed approvals in local mode](signed-approvals.md)), so a hand-written `approved:` stamp counts for nothing in any agent harness, and the commit-msg hook (if a `commit-msg` hook that isn't ergon's or `core.hooksPath` is in the way, init says so and carries on). Init makes no key, writes no approvers file and commits nothing: it prints the steps, which are yours, committing `.ergon.toml` among them (until `[signing]` is on the trunk, an edit of the working copy can turn it off). Until you've named your SSH key (`git config user.signingkey`), listed it in `.ergon/approvers` and committed that file to the trunk, `ergon approve` refuses and nothing counts as approved. A throwaway repo where that's too much can take `ergon init --unsigned`, which writes the config without `[signing]` and installs no hook unless `--hooks` is given. An existing `.ergon.toml` is never rewritten, `[signing]` or not; for one without it, init says approvals there are unsigned (to sign them, see "Turning it on" under [Signed approvals in local mode](signed-approvals.md)).
+**What a new project gets.** Run `ergon init` yourself, from your own terminal: it refuses in an agent shell (`CLAUDECODE` or `AI_AGENT` set) and writes nothing there, since an agent choosing whether approvals are signed is the thing signing is for. A new `.ergon/config.toml` gets `[signing]` ([Signed approvals in local mode](signed-approvals.md)), so a hand-written `approved:` stamp counts for nothing in any agent harness, and the commit-msg hook (if a `commit-msg` hook that isn't ergon's or `core.hooksPath` is in the way, init says so and carries on). Init makes no key, writes no approvers file and commits nothing: it prints the steps, which are yours, committing `.ergon/config.toml` among them (until `[signing]` is on the trunk, an edit of the working copy can turn it off). Until you've named your SSH key (`git config user.signingkey`), listed it in `.ergon/approvers` and committed that file to the trunk, `ergon approve` refuses and nothing counts as approved. A throwaway repo where that's too much can take `ergon init --unsigned`, which writes the config without `[signing]` and installs no hook unless `--hooks` is given. An existing `.ergon/config.toml` is never rewritten, `[signing]` or not; for one without it, init says approvals there are unsigned (to sign them, see "Turning it on" under [Signed approvals in local mode](signed-approvals.md)).
 
 `--why` and `--when-done` are optional. Each one's text goes word for word under `## Why` and `## When it's done` in the epic's brief. `ergon new task` refuses both flags.
 

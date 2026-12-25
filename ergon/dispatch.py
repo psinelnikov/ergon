@@ -1110,7 +1110,7 @@ def run_dispatch(args):
                 for s, got in _prep.due().items() for i in (got or ())}
 
     def prep_due():
-        """`prep` in .ergon.toml lists a step, and that step calls stale an item whose brief no
+        """`prep` in .ergon/config.toml lists a step, and that step calls stale an item whose brief no
         prep job of this run has seen stale yet (so a step whose reply keeps failing isn't asked
         again every scan; editing the brief changes its digest, and it is asked again)."""
         if not _config.PREP or args.dry_run:

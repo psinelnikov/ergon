@@ -28,7 +28,7 @@ from . import tasks as _tasks
 
 # ---------- epic branches ----------
 # An epic's work lives on epic/<epic folder name>, cut from main when the epic starts and checked
-# out in its own worktree (.claude/worktrees/E-NNN), so several epics can be worked at once.
+# out in its own worktree (.ergon/worktrees/E-NNN), so several epics can be worked at once.
 # It merges back (--no-ff, local only, never pushed) when its last task is done or dropped,
 # without switching any checkout but the epic's own.
 
@@ -621,13 +621,8 @@ def approve_value(t):
 def approvers_path():
     """Where the approvers file sits in the trunk ([shared] approvers, or [signing] approvers in
     local mode; default .ergon/approvers)."""
-    if _config.SIGNING:
-        return _config.SIGNING["approvers"]  # checked by config.configure
-    # SHARED's, so the fetched trunk's [shared] once it has one (config.configure, T-073)
-    p = str(((_config.SHARED or {}).get("approvers")) or ".ergon/approvers").strip().strip("/")
-    if not p or p.startswith(".git/") or ".." in p.split("/"):
-        raise SystemExit(f"{_config.CONFIG_FILE}: [shared] approvers must be a path inside the repo, like .ergon/approvers")
-    return p
+    # config.configure checked both (ergon_path). SHARED is the fetched trunk's [shared] once it has one (T-073)
+    return (_config.SIGNING or _config.SHARED or {}).get("approvers") or ".ergon/approvers"
 
 
 def where():
@@ -1150,9 +1145,13 @@ def answer_digest(t):
 
 def signing_since():
     """The day [signing] was first committed to the trunk's config (YYYY-MM-DD), or today if it
-    isn't committed yet. A task filed since then is held to signed decisions from the start."""
+    isn't committed yet. A task filed since then is held to signed decisions from the start.
+    Invariant (T-918): moving the config never makes this day later, as older tasks would then need no signed
+    decision. So the log covers the config at both of its paths. `git log --follow` would lose the old one when
+    the commit that moves a short config also edits most of its lines."""
     r = _config.git_run(["-C", str(_config.HOME), "log", "--format=%cs", "-G", r"^\[signing\]",
-                        f"refs/heads/{_config.MAIN}", "--", _config.CONFIG_FILE], capture_output=True, text=True)
+                        f"refs/heads/{_config.MAIN}", "--", _config.CONFIG_FILE, _config.OLD_CONFIG_FILE],
+                        capture_output=True, text=True)
     days = r.stdout.split() if r.returncode == 0 else []
     return days[-1] if days else _tasks.today()
 

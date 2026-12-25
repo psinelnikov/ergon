@@ -19,7 +19,7 @@ class TestStats(Project):
     def test_stats_per_tier(self):
         self.ergon("new", "task", "A", "--tier", "sonnet")
         self.ergon("new", "task", "B", "--tier", "haiku")
-        runs = self.root / "tasks" / "runs"
+        runs = self.root / ".ergon/tasks" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
 
         def log(name, result, cost, **kw):
@@ -49,7 +49,7 @@ class TestStats(Project):
         (≈), and an older Codex run that is not measured. No dollar amount."""
         self.ergon("new", "task", "A", "--tier", "sonnet")
         self.ergon("new", "task", "B", "--tier", "haiku")
-        runs = self.root / "tasks" / "runs"
+        runs = self.root / ".ergon/tasks" / "runs"
         (runs / "T-001-20261101-100000.json").write_text(json.dumps({"result": "RESULT: done", "total_cost_usd": 1}))
         (runs / "T-002-20261101-100000.json").write_text(json.dumps({"result": "RESULT: done"}))
 
@@ -110,7 +110,7 @@ class TestStats(Project):
 
     def test_stats_mean_cache_read_per_tier(self):  # T-406
         self.ergon("new", "task", "A", "--tier", "opus")
-        runs = self.root / "tasks" / "runs"
+        runs = self.root / ".ergon/tasks" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         use = lambda n: {"usage": {"cache_read_input_tokens": n}}
         for name, extra in (("20261101", use(1_000_000)), ("20261110", use(2_500_000)), ("20261120", {})):
@@ -124,7 +124,7 @@ class TestStats(Project):
 
     def test_stats_ignores_a_limit_stop(self):
         self.ergon("new", "task", "A", "--tier", "sonnet")
-        runs = self.root / "tasks" / "runs"
+        runs = self.root / ".ergon/tasks" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / "T-001-20261101-100000.json").write_text(json.dumps({"result": "RESULT: done", "total_cost_usd": 1.0}))
         (runs / "T-001-20261102-100000.json").write_text(json.dumps(
@@ -136,7 +136,7 @@ class TestStats(Project):
 
     def test_stats_ignores_an_outage_run(self):  # T-559
         self.ergon("new", "task", "A", "--tier", "sonnet")
-        runs = self.root / "tasks" / "runs"
+        runs = self.root / ".ergon/tasks" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / "T-001-20261101-100000.json").write_text(json.dumps({"result": "RESULT: done", "total_cost_usd": 1.0}))
         (runs / "T-001-20261102-100000.json").write_text(json.dumps(
@@ -148,7 +148,7 @@ class TestStats(Project):
 
 
 class TestStatsByComponent(Project):
-    config = 'concepts = "concepts.toml"\n'
+    config = 'concepts = ".ergon/concepts.toml"\n'
     MAP = """[[concern]]
 id = "c"
 label = "C"
@@ -170,12 +170,12 @@ terms = ["db"]
 
     def setUp(self):
         super().setUp()
-        (self.root / "concepts.toml").write_text(self.MAP)
+        (self.root / ".ergon/concepts.toml").write_text(self.MAP)
         sh("git", "add", "-A", cwd=self.root)
         sh("git", "commit", "-qm", "map", cwd=self.root)
 
     def log(self, name, result, cost):
-        runs = self.root / "tasks" / "runs"
+        runs = self.root / ".ergon/tasks" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / name).write_text(json.dumps({"result": result, "total_cost_usd": cost}))
 
@@ -192,7 +192,7 @@ terms = ["db"]
         set_field(self.task_file("T-001"), "touches", "[web/b.py]")  # tag and touch: counted once
         stamp(self.task_file("T-001"), record=True)
         end(self.task_file("T-001"), "done")
-        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
+        with open(self.root / ".ergon/tasks" / "runs" / "history.jsonl", "a") as f:
             for row in ({"event": "escalated", "task": "T-001", "from": "medium", "to": "hard"},
                         {"event": "approved", "task": "T-001", "tier": "hard"}):  # no second raise
                 f.write(json.dumps({"at": "2026-11-02T10:00:00+00:00", **row}) + "\n")
@@ -209,7 +209,7 @@ terms = ["db"]
         rows = self.rows("--since", "2026-11-03")[0]
         self.assertEqual(rows["c.web"], ["2", "50%", "0", "-", "0", "medium", "0"])
         # T-821: a task's runs count their share under each of its components
-        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
+        with open(self.root / ".ergon/tasks" / "runs" / "history.jsonl", "a") as f:
             f.write(json.dumps({"at": "2026-11-02T10:00:00+00:00", "task": "T-001", "epic": None, "event": "window_call",
                                 "call": "c", "provider": "claude", "kind": "worker", "model": "claude-opus-5-5",
                                 "started": 1000, "ended": 1060, "points": {"5h": 3, "7d": 1}, "unmeasured": []}) + "\n")
@@ -226,7 +226,7 @@ terms = ["db"]
         sh("git", "commit", "-qm", subject, cwd=self.root)
 
     def test_co_change(self):
-        (self.root / "concepts.toml").write_text(
+        (self.root / ".ergon/concepts.toml").write_text(
             self.MAP + '\n[[component]]\nid = "c.doc"\nconcern = "c"\nlabel = "Doc"\nfiles = ["doc/*"]\n'
             'terms = ["doc"]\n\n[[component]]\nid = "c.x"\nconcern = "c"\nlabel = "X"\n'
             'files = ["web/shared.py"]\nterms = ["x"]\n\n[[ignore]]\nid = "skip"\nlabel = "Skip"\nfiles = ["doc/skip.md"]\n')
@@ -288,14 +288,14 @@ class TestTrustPyramid(Project):
 
     def test_stats_counts_breakdowns(self):
         self.ergon("new", "epic", "Big")
-        runs = self.root / "tasks" / "runs" / "breakdown"
+        runs = self.root / ".ergon/tasks" / "runs" / "breakdown"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / "E-001-20261105-100000.json").write_text(json.dumps({"total_cost_usd": 1.5}))
         (runs / "E-002-20261105-100000.json").write_text(json.dumps({"total_cost_usd": 2}))
         (runs / "E-001-20261001-100000.json").write_text(json.dumps({"total_cost_usd": 9}))
         out = self.ergon("stats", "--since", "2026-11-01").stdout
         self.assertIn("epic breakdowns: 2 runs, not measured", out)  # logs only: no history row to read
-        with open(self.root / "tasks" / "runs" / "history.jsonl", "a") as f:
+        with open(self.root / ".ergon/tasks" / "runs" / "history.jsonl", "a") as f:
             f.write(json.dumps({"at": "2026-11-05T10:00:00+00:00", "task": None, "epic": "E-001", "event": "window_call",
                                 "call": "b", "provider": "claude", "kind": "breakdown", "model": "claude-opus-5-5",
                                 "started": 1000, "ended": 1060, "points": {"5h": 3, "7d": 1}, "unmeasured": []}) + "\n")
@@ -304,7 +304,7 @@ class TestTrustPyramid(Project):
 
     def test_stats_counts_epic_resolvers(self):
         self.ergon("new", "epic", "Big")
-        runs = self.root / "tasks" / "runs" / "resolve"
+        runs = self.root / ".ergon/tasks" / "runs" / "resolve"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / "E-001-20261105-100000.json").write_text(json.dumps({"total_cost_usd": 1.25}))
         (runs / "E-002-20261105-100000.json").write_text(json.dumps({"total_cost_usd": 2}))
@@ -314,7 +314,7 @@ class TestTrustPyramid(Project):
         self.assertIn("epic resolvers: 1 run, not measured", out)
 
     def test_stats_prints_section(self):
-        runs = self.root / "tasks" / "runs"
+        runs = self.root / ".ergon/tasks" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in self.ROWS))
         out = self.ergon("stats").stdout
@@ -353,7 +353,7 @@ class TestApproverSignals(Project):
         stamp(self.task_file("T-008"))  # approved only through its stamp, no history row
         f = self.task_file("T-008")
         f.write_text(f.read_text().replace("Tester 2026-01-01", "Carol 2026-11-05 sha256:abcd1234"))
-        runs = self.root / "tasks" / "runs"
+        runs = self.root / ".ergon/tasks" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in self.rows()))
 
@@ -391,7 +391,7 @@ class TestApproverSignals(Project):
     def test_unknown_approver(self):
         f = self.task_file("T-007")
         f.write_text(f.read_text().replace("approved: ", "approved: ???? ", 1))
-        with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as h:
+        with (self.root / ".ergon/tasks" / "runs" / "history.jsonl").open("a") as h:
             h.write(json.dumps({"at": "2026-11-03T10:00:00+00:00", "task": "T-010", "epic": None,
                                 "event": "approved", "tier": "easy"}) + "\n")
         self.assertRegex(self.stats("--approvers"), r"(?m)^\(unknown\) +1 ")
@@ -399,7 +399,7 @@ class TestApproverSignals(Project):
     def test_auto_approved_counts_under_root_approver(self):
         def r(tid, **kw):
             return {"at": "2026-11-03T10:00:00+00:00", "task": tid, "epic": None, **kw}
-        with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as h:
+        with (self.root / ".ergon/tasks" / "runs" / "history.jsonl").open("a") as h:
             for row in (r("T-020", event="approved", by="auto", tier="easy", root="T-004", parent="T-004", depth=1),
                         r("T-020", event="landed"),
                         r("T-021", event="approved", by="auto", tier="easy", root="T-999", parent="T-999", depth=1)):
@@ -409,7 +409,7 @@ class TestApproverSignals(Project):
         self.assertEqual(self.line(out, "auto").split()[1], "1")  # root unknown: its own line
 
     def test_no_approvals_no_section(self):
-        (self.root / "tasks" / "runs" / "history.jsonl").write_text("")
+        (self.root / ".ergon/tasks" / "runs" / "history.jsonl").write_text("")
         f = self.task_file("T-008")
         f.write_text(re.sub(r"^approved:.*$", "approved:", f.read_text(), flags=re.M))
         self.assertNotIn("approver signals", self.ergon("stats").stdout)
@@ -446,7 +446,7 @@ class TestReport(Project):
         self.assertRegex(out, r"Awaiting approval\n  1 proposed\n    -\s+medium\s+1")
         self.assertNotIn("Human tasks", out)
         self.assertNotIn("\nUsage\n", out)
-        self.assertTrue((self.root / "tasks" / ".report-last").exists())
+        self.assertTrue((self.root / ".ergon/tasks" / ".report-last").exists())
         self.assertNotIn("Landed", self.ergon("report", "--since", "last").stdout)
 
     def test_report_gated_epic_merges(self):
@@ -466,7 +466,7 @@ class TestReport(Project):
                 v("E-002", False), v("E-002", True, rnd=2),  # red, then fixed in round 2: one pass, red
                 v("E-001", True, task="T-001"),              # a task's merge: not counted
                 v("E-003", True, merged=False)]              # not a merge pass: not counted
-        with (self.root / "tasks" / "runs" / "history.jsonl").open("a") as h:
+        with (self.root / ".ergon/tasks" / "runs" / "history.jsonl").open("a") as h:
             h.write("".join(json.dumps(r) + "\n" for r in rows))
         self.assertIn("Gated epic merges\n  2 ran, 1 red (feeds the T-438 hold)", self.ergon("report").stdout)
 

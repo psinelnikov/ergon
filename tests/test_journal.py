@@ -43,7 +43,7 @@ class JournalMixin:
         return sorted(Path(self.tmp.name).glob("journal-prompt-*.txt"))
 
     def entries(self, eid="E-001"):
-        return sorted((self.root / "tasks" / "runs" / "journal").glob(f"{eid}-*.json"))
+        return sorted((self.root / ".ergon/tasks" / "runs" / "journal").glob(f"{eid}-*.json"))
 
     def git(self, *args, cwd=None):
         subprocess.run(["git", *args], cwd=cwd or self.root, check=True, capture_output=True)
@@ -59,7 +59,7 @@ class TestJournalPage(JournalMixin, ServeFixture):
         self.git("commit", "--allow-empty", "-qm", "Unrelated work")
         env = self.fake_claude(JOURNAL_BODY="Went fine <script>alert(1)</script> **bold**")
         out = self.ergon("journal", "E-001", env=env).stdout
-        self.assertIn("wrote tasks/runs/journal/E-001-", out)
+        self.assertIn("wrote .ergon/tasks/runs/journal/E-001-", out)
         [f] = self.entries()
         data = json.loads(f.read_text())
         self.assertEqual((data["model"], data["cost"], data["epic"]), ("sonnet", 0.07, "E-001"))
@@ -129,12 +129,12 @@ class TestJournalFinish(JournalMixin, Project):
         f.write_text(re.sub(r"^status: \w+$", f"status: {status}", f.read_text(), flags=re.M))
 
     def epic_status(self):
-        return re.search(r"^status: (\w+)", next((self.root / "tasks" / "epics").rglob("EPIC.md")).read_text(), re.M)[1]
+        return re.search(r"^status: (\w+)", next((self.root / ".ergon/tasks" / "epics").rglob("EPIC.md")).read_text(), re.M)[1]
 
     def test_finish_writes_entry(self):
         self.epic_with_task()
         r = self.ergon("finish", "E-001", env=self.fake_claude())
-        self.assertIn("E-001 journal entry: tasks/runs/journal/E-001-", r.stdout)
+        self.assertIn("E-001 journal entry: .ergon/tasks/runs/journal/E-001-", r.stdout)
         self.assertEqual(len(self.entries()), 1)
         self.assertEqual(self.epic_status(), "done")
         self.assertIn('"event": "epic_finished"', self.prompts()[0].read_text())  # recorded before it's written
@@ -152,7 +152,7 @@ class TestJournalFinish(JournalMixin, Project):
 
     def test_journal_false(self):
         self.epic_with_task()
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text("journal = false\n" + cfg.read_text())
         r = self.ergon("finish", "E-001", env=self.fake_claude())
         self.assertNotIn("journal", r.stdout + r.stderr)

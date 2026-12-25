@@ -121,7 +121,7 @@ each step wrote with its share of the 5-hour and weekly limits, then the total, 
 `prepped` history row with each step's cost; a
 step that warns makes it exit non-zero after the rest run. `--dry-run` lists each step's stale items
 (or says nothing is stale) and asks nothing. `prep = ["fill", "grade", "tag", "quiz", "restate",
-"mock", "arch", "diagram"]` in `.ergon.toml` is the default; leave a step out to turn it off (`--dry-run` says
+"mock", "arch", "diagram"]` in `.ergon/config.toml` is the default; leave a step out to turn it off (`--dry-run` says
 it is off), `prep = []` turns prep off. It never changes an approved brief's digest. Dispatch runs
 prep too: each dispatch scan, plain runs and `--watch` alike, that finds something stale submits one
 prep job in a `--jobs` slot (one at a time). Each call counts toward the rolling provider cap. It doesn't run while the cap is
@@ -136,7 +136,7 @@ citing them, and writes `<state>/runs/journal/E-NNN-<time>.json` (`{generated, m
 body}`; the newest wins, older ones stay). No IDs: epics with no entry or newer history rows;
 `--all`: every epic. `/e/E-NNN` shows the newest entry (escaped) above the timeline, or `no journal
 entry yet: ergon journal E-NNN`. Finishing an epic writes its entry too, after the state lock is
-released, unless `journal = false` in `.ergon.toml`; a failed agent call only warns.
+released, unless `journal = false` in `.ergon/config.toml`; a failed agent call only warns.
 
 **There is no login.** It listens on loopback by default. Any other `--bind` prints a warning:
 anyone who can reach that address reads every task brief, run log, cost and session ID. Bind only an

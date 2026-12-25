@@ -417,7 +417,7 @@ if os.environ.get("FAKE_EDIT_TOUCHES"):  # a worker widening its own touches: to
     common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
                             capture_output=True, text=True).stdout.strip()
     import glob
-    for f in glob.glob(os.path.join(os.path.dirname(common), "tasks", "**", tid + "-*.md"), recursive=True):
+    for f in glob.glob(os.path.join(os.path.dirname(common), ".ergon/tasks", "**", tid + "-*.md"), recursive=True):
         text = open(f).read()
         open(f, "w").write(re.sub(r"^touches:.*$", "touches: [" + os.environ["FAKE_EDIT_TOUCHES"] + "]", text,
                                   count=1, flags=re.M))
@@ -701,6 +701,24 @@ def refresh_index(*repos):
         sh("git", "update-index", "-q", "--refresh", cwd=repo)
 
 
+def own_file(name, old):
+    """This repo's own `.ergon/<name>`. It is at the path `old` until a human moves this repo (T-920)."""
+    new = ERGON.parent / ".ergon" / name
+    return new if new.exists() else ERGON.parent / old
+
+
+def own_map():
+    return own_file("concepts.toml", "concepts.toml")
+
+
+def write_config(root, text):
+    """Write a project's config. A repo that ergon has not set up yet has no .ergon/ folder."""
+    path = root / ".ergon" / "config.toml"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text)
+    return path
+
+
 def git_init(path):
     """A repo at `path` with one commit, "init", of a README.md. A new folder gets a copy of one repo built once per
     process (T-903), as building it takes six git calls. A folder that exists is built in place: its files are in
@@ -774,7 +792,7 @@ class Project(unittest.TestCase):
         self.env = clean_env()
         # T-408: the project every test starts from is built once per process for each (config, journal,
         # prep) and copied, as building it took 7 git calls and an `ergon init` per test. A copy is the same
-        # project: `ergon init` writes no absolute path (only .ergon.toml and .gitignore, checked when this
+        # project: `ergon init` writes no absolute path (only .ergon/config.toml and .gitignore, checked when this
         # was written), and refresh_index makes git see a clean tree whether or not a command refreshes the
         # index itself.
         copy_tree(self.template(), self.root)
@@ -799,15 +817,15 @@ class Project(unittest.TestCase):
             git_init(root)
             self.ergon("init", "--unsigned", cwd=root)  # T-426: a new config is signed by default
             # T-862: the template lists both providers. Most tests run on one fake CLI, so drop the line.
-            cfg = root / ".ergon.toml"
+            cfg = root / ".ergon/config.toml"
             cfg.write_text("".join(l for l in cfg.read_text().splitlines(True) if not l.startswith("providers = ")))
             if self.config:
-                (root / ".ergon.toml").write_text(textwrap.dedent(self.config))
+                (root / ".ergon/config.toml").write_text(textwrap.dedent(self.config))
             if not self.journal:
-                cfg = root / ".ergon.toml"
+                cfg = root / ".ergon/config.toml"
                 cfg.write_text("journal = false\n" + cfg.read_text())
             if not self.prep:
-                cfg = root / ".ergon.toml"
+                cfg = root / ".ergon/config.toml"
                 cfg.write_text("prep = []\n" + cfg.read_text())
             sh("git", "add", "-A", cwd=root)
             sh("git", "commit", "-qm", "ergon", cwd=root)
@@ -822,7 +840,7 @@ class Project(unittest.TestCase):
         return cli(*args, cwd=cwd or self.root, check=check, env=env or self.env, inp=inp)
 
     def task_file(self, tid):
-        hits = list((self.root / "tasks").rglob(f"{tid}-*.md"))
+        hits = list((self.root / ".ergon/tasks").rglob(f"{tid}-*.md"))
         self.assertEqual(len(hits), 1, hits)
         return hits[0]
 
@@ -832,7 +850,7 @@ class Project(unittest.TestCase):
         # an empty or half-written file has no status line yet, so read again for a moment before failing
         deadline = time.time() + 5
         while True:
-            hits = list((self.root / "tasks").rglob(f"{tid}-*.md"))
+            hits = list((self.root / ".ergon/tasks").rglob(f"{tid}-*.md"))
             try:
                 m = re.search(r"^status: (\w+)", hits[0].read_text(), re.M) if len(hits) == 1 else None
             except FileNotFoundError:
@@ -899,7 +917,7 @@ class DispatchProject(Project):
     """A project with a companion checkout, worker rules and the fake `claude` on PATH."""
     config = '''
         trunk = "main"
-        worker_rules = "WORKER.md"
+        worker_rules = ".ergon/WORKER.md"
 
         [[companion]]
         name = "acme/public"
@@ -917,12 +935,12 @@ class DispatchProject(Project):
         # T-417: built once per process, in the template, as it was 7 git calls per test (the companion's
         # git_init and the setup commit); every test still starts from this same project
         if not self.diagnose:
-            cfg = root / ".ergon.toml"
+            cfg = root / ".ergon/config.toml"
             cfg.write_text("diagnose = false\n" + cfg.read_text())
         git_init(root / "pub" / "src")
         with open(root / ".gitignore", "a") as f:
             f.write("pub/\n")
-        (root / "WORKER.md").write_text("Never touch prod.\n")
+        (root / ".ergon/WORKER.md").write_text("Never touch prod.\n")
         sh("git", "add", "-A", cwd=root)
         sh("git", "commit", "-qm", "setup", cwd=root)
 
@@ -1151,7 +1169,7 @@ Crux: whether the tests need a real server
 
 def history(root):
     """Every row of <state>/runs/history.jsonl. Fails the test on a line that isn't one JSON object."""
-    path = root / "tasks" / "runs" / "history.jsonl"
+    path = root / ".ergon/tasks" / "runs" / "history.jsonl"
     rows = []
     for n, line in enumerate(path.read_text().splitlines(), 1) if path.exists() else ():
         row = json.loads(line)  # raises on a torn or interleaved line
@@ -1305,12 +1323,12 @@ terms = ["task"]
 class PrepProject(Project):
     """A project with a concept map, four proposed tasks (two touching a visible part) and an
     epic, with grade.call stood in for by a well-formed reply for each prep step."""
-    config = 'concepts = "concepts.toml"\n'
+    config = 'concepts = ".ergon/concepts.toml"\n'
     prep = True
 
     def setUp(self):
         super().setUp()
-        (self.root / "concepts.toml").write_text(PREP_MAP)
+        (self.root / ".ergon/concepts.toml").write_text(PREP_MAP)
         sh("git", "add", "-A", cwd=self.root)
         sh("git", "commit", "-qm", "map", cwd=self.root)
         for title, touches in (("Board column", "ergon/serve.py"), ("Task model", "ergon/tasks.py"),
@@ -1371,7 +1389,7 @@ class PrepProject(Project):
 
 def dispatch_json(root):
     """<state>/runs/dispatch/status.json as dispatch last wrote it, or None (T-330)."""
-    f = Path(root) / "tasks" / "runs" / "dispatch" / "status.json"
+    f = Path(root) / ".ergon/tasks" / "runs" / "dispatch" / "status.json"
     try:
         return json.loads(f.read_text())
     except (OSError, ValueError):

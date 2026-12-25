@@ -1,6 +1,6 @@
 # Shared task state for teams
 
-By default task state is local: each person has their own queue and their own `T-001`. A team can opt in to one shared queue. Add `[shared]` to `.ergon.toml`:
+By default task state is local: each person has their own queue and their own `T-001`. A team can opt in to one shared queue. Add `[shared]` to `.ergon/config.toml`:
 
 ```toml
 [shared]
@@ -13,7 +13,7 @@ branch = "ergon-state"       # orphan branch holding items/ and epics/
 
 **Setup.**
 
-1. Remove the `[signing]` table from `.ergon.toml`. `ergon init` writes one by default. `[shared]` signs every approval itself, so the two tables together are an error, and every command refuses to run.
+1. Remove the `[signing]` table from `.ergon/config.toml`. `ergon init` writes one by default. `[shared]` signs every approval itself, so the two tables together are an error, and every command refuses to run.
 2. One person runs `ergon sync --init`. It warns if the remote is the trunk's own remote or can be read without logging in, shows how many files it will publish and asks before pushing. Then commit `[shared]` to the trunk.
 3. Everyone else pulls and runs `ergon sync --join`. It needs an `<state>/` with no task files (it refuses otherwise: move them out, join, and file them again with `ergon new`).
 4. Each approver sets up SSH commit signing in their clone (git 2.34+): `git config gpg.format ssh` and `git config user.signingkey ~/.ssh/id_ed25519.pub`. Use a key that needs a touch or a confirmation (a hardware key, `ssh-add -c`, an agent that prompts). A key sitting unlocked in an `ssh-agent` lets an agent in your shell sign for you, and then the signature proves nothing.
@@ -61,6 +61,6 @@ A dependency with no record is judged by its status, as before. That covers huma
 
 A rule's optional `signers` asks for more people: `signers = 3` needs three different approvers. It is a whole number, 2 or more, and it can only raise the count. A task under several rules needs the highest `signers` among them. Upgrade ergon in every clone before you add it. An older ergon ignores `signers` and moves the task to `ready` after two approvals.
 
-**Read from the remote trunk.** Three things that switch approval checks on are read from the trunk as last fetched from the `[shared]` remote (`refs/ergon/trunk`, which `sync` and `approve` refresh), never from your working tree: the approvers file, and `.ergon.toml`'s `[shared]` and `[[two_person]]` tables. The working tree's `[shared]` only names the remote for the first fetch; once the fetched trunk has a `[shared]` table, the fetched `[shared]` and `[[two_person]]` are used, and any command prints one warning when the working tree's differ. So a rule counts once it is merged upstream and synced, and deleting one locally does nothing. A clone whose `<state>/` is joined to the state branch stays in shared mode even if its working tree loses `[shared]`, and says why; leaving shared mode takes removing `[shared]` from the trunk upstream.
+**Read from the remote trunk.** Three things that switch approval checks on are read from the trunk as last fetched from the `[shared]` remote (`refs/ergon/trunk`, which `sync` and `approve` refresh), never from your working tree: the approvers file, and `.ergon/config.toml`'s `[shared]` and `[[two_person]]` tables. The working tree's `[shared]` only names the remote for the first fetch; once the fetched trunk has a `[shared]` table, the fetched `[shared]` and `[[two_person]]` are used, and any command prints one warning when the working tree's differ. So a rule counts once it is merged upstream and synced, and deleting one locally does nothing. A clone whose `<state>/` is joined to the state branch stays in shared mode even if its working tree loses `[shared]`, and says why; leaving shared mode takes removing `[shared]` from the trunk upstream.
 
 Epic branches are code and still move through your normal git flow, so `set`'s check that an epic's status changes only from its branch can only see local branches.

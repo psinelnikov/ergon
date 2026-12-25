@@ -364,7 +364,7 @@ def run_log(row):
     rel = row.get("log")
     if not rel:
         return "(none on the row)", "(the blocked row names no run log)", ""
-    path = (_config.HOME / rel).resolve()
+    path = _history.log_path(rel).resolve()
     try:
         path.relative_to(_config.RUNS.resolve())
     except ValueError:

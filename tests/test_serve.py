@@ -68,24 +68,24 @@ class ServeFixture(Project):
         f = self.task_file("T-005")
         f.write_text(re.sub(r"^source:.*$", "source: T-002", f.read_text(), flags=re.M))
 
-        self.runs = self.root / "tasks" / "runs"
+        self.runs = self.root / ".ergon/tasks" / "runs"
         self.runs.mkdir(parents=True, exist_ok=True)
-        wt = ".claude/worktrees/T-001"
-        log = "tasks/runs/T-001-20261116-120000.json"
+        wt = ".ergon/worktrees/T-001"
+        log = "tasks/runs/T-001-20261116-120000.json"  # a row from before the state moved into .ergon/
         rows = [
             RATE,
             row("2026-11-16T12:00:00+00:00", "T-001", "dispatched", tier="medium", worktree=wt, branch="task/T-001"),
             row("2026-11-16T12:05:00+00:00", "T-001", "worker_end", tier="medium", verdict="done", reason="did it",
                 session="s-1", cost=0.5, seconds=300, log=log),
             row("2026-11-16T12:06:00+00:00", "T-001", "review", verdict="fail", reviewer="hard", tier="medium",
-                reason="missing <tests>", cost=0.25, seconds=60, log="tasks/runs/T-001-20261116-120600-review.json"),
+                reason="missing <tests>", cost=0.25, seconds=60, log=".ergon/tasks/runs/T-001-20261116-120600-review.json"),
             row("2026-11-16T12:07:00+00:00", "T-001", "resumed", session="s-1", round=2, tier="medium"),
             row("2026-11-16T12:09:00+00:00", "T-001", "worker_end", tier="medium", verdict="done", reason="fixed",
-                session="s-1", cost=0.125, seconds=120, log="tasks/runs/T-001-20261116-120700-fix2.json", round=2),
+                session="s-1", cost=0.125, seconds=120, log=".ergon/tasks/runs/T-001-20261116-120700-fix2.json", round=2),
             row("2026-11-16T12:10:00+00:00", "T-001", "review", verdict="pass", reviewer="hard", tier="medium",
-                reason=None, cost=0.125, seconds=50, log="tasks/runs/T-001-20261116-121000-review2.json", round=2),
+                reason=None, cost=0.125, seconds=50, log=".ergon/tasks/runs/T-001-20261116-121000-review2.json", round=2),
             row("2026-11-16T12:11:00+00:00", "T-001", "landed", base="epic/E-001", branch="task/T-001", commit="abc"),
-            row("2026-11-16T13:00:00+00:00", "T-002", "dispatched", tier="hard", worktree=".claude/worktrees/T-002"),
+            row("2026-11-16T13:00:00+00:00", "T-002", "dispatched", tier="hard", worktree=".ergon/worktrees/T-002"),
             row("2026-11-16T13:10:00+00:00", "T-002", "worker_end", tier="hard", verdict="done", cost=1.0, seconds=600),
             row("2026-11-16T13:11:00+00:00", "T-002", "review", verdict="fail", reviewer="hard", cost=0.5, seconds=60),
             row("2026-11-16T13:12:00+00:00", "T-002", "dispatched", tier="hard", round=2, fresh_because="cold"),
@@ -94,8 +94,8 @@ class ServeFixture(Project):
         (self.runs / "T-001-20261116-120000.json").write_text(json.dumps(
             {"result": "did it\nRESULT: done", "session_id": "s-1", "total_cost_usd": 0.5}))
         (self.runs / "T-001-20261116-120600-review.json").write_text("<script>not html</script>\n")
-        (self.root / "tasks" / "secret.txt").write_text("outside runs\n")
-        os.symlink(self.root / ".ergon.toml", self.runs / "T-001-link.json")
+        (self.root / ".ergon/tasks" / "secret.txt").write_text("outside runs\n")
+        os.symlink(self.root / ".ergon/config.toml", self.runs / "T-001-link.json")
 
         tdir = self.home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.root / wt))
         tdir.mkdir(parents=True)
@@ -193,7 +193,7 @@ class TestServe(ServeFixture):
         self.ergon("new", "epic", "Finished epic")  # E-002
         self.ergon("new", "epic", "Dropped epic")  # E-003
         for eid, status in (("E-002", "done"), ("E-003", "dropped")):
-            f = next((self.root / "tasks" / "epics").glob(f"{eid}-*/EPIC.md"))
+            f = next((self.root / ".ergon/tasks" / "epics").glob(f"{eid}-*/EPIC.md"))
             f.write_text(re.sub(r"^status: \w+$", f"status: {status}", f.read_text(), count=1, flags=re.M))
         page = self.req("GET", "/")[2]
         epics = page.split("<h2>Epics</h2>")[1].split("</table>")[0]
@@ -359,7 +359,7 @@ class TestServe(ServeFixture):
         self.assertIn('last review <span class="v-pass">pass</span> (round 2)', page)
         self.assertIn("missing &lt;tests&gt;", page)  # the round 1 veto, escaped
         self.assertIn('<a href="/runs/T-001-20261116-120000.json">T-001-20261116-120000.json</a>', page)
-        resume = f"cd {self.root / '.claude/worktrees/T-001'} &amp;&amp; claude --resume s-1"
+        resume = f"cd {self.root / '.ergon/worktrees/T-001'} &amp;&amp; claude --resume s-1"
         self.assertIn(resume, page)
         self.assertIn("tokens in 1,234 out 567", page)  # from the transcript (T-025)
         self.assertIn("tools Bash 1", page)
@@ -487,7 +487,7 @@ class TestServe(ServeFixture):
 
     def test_epic_page_shows_epic_file(self):
         # T-430: status, Frontmatter table and the brief as markdown sit under the h1, before the map
-        f = next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f = next((self.root / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         f.write_text(f.read_text() + f"\n## Why\n\n- **bold** see T-001\n\n{HOSTILE}\n")
         page = self.req("GET", "/e/E-001")[2]
         top = page.split("<h2>Dependency map</h2>")[0]
@@ -506,8 +506,8 @@ class TestServe(ServeFixture):
         from ergon import tasks as T
         page = self.req("GET", "/e/E-001")[2]
         self.assertIn("no planned architecture yet: <code>ergon arch E-001</code>", page)
-        e = T.parse(next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md")))
-        tasks = {t["id"]: t for t in (T.parse(p) for p in (self.root / "tasks").rglob("T-*.md"))}
+        e = T.parse(next((self.root / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md")))
+        tasks = {t["id"]: t for t in (T.parse(p) for p in (self.root / ".ergon/tasks").rglob("T-*.md"))}
         write_arch(self.runs / "arch", "E-001", K.arch_hash(e, tasks), ARCH_BEFORE, ARCH_AFTER)
         page = self.req("GET", "/e/E-001")[2]
         sec = page.split("<h2>Architecture</h2>")[1].split("<h2")[0]
@@ -527,7 +527,7 @@ class TestServe(ServeFixture):
         journal = self.runs / ("history" + ".jsonl")
         with journal.open("a") as f:
             f.write(json.dumps(row("2026-11-16T10:00:00+00:00", None, "breakdown", verdict="blocked", cost=1.25,
-                                   seconds=30, log="tasks/runs/breakdown/E-001-20261116-100000.json")) + "\n")
+                                   seconds=30, log=".ergon/tasks/runs/breakdown/E-001-20261116-100000.json")) + "\n")
             # a newer breakdown: its call's rows name the epic, and its row owns them (T-821)
             f.write("".join(json.dumps(r) + "\n" for r in call_rows(None, "breakdown", {"5h": 4, "7d": 1}))
                     + json.dumps(row("2026-12-21T10:01:00+00:00", None, "breakdown", verdict="done", cost=9.0,
@@ -565,7 +565,7 @@ class TestServe(ServeFixture):
         self.assertIn("<li>What is true when it&#x27;s done?</li>", sec)
         self.assertIn("<p>waiting on Why / When it&#x27;s done: fill them in the brief</p>", sec)
         # filled: no longer waiting; E-001 has tasks, so dispatch won't break it down again either
-        f = next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f = next((self.root / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         f.write_text(f.read_text().replace("## Why\n", "## Why\nUsers wait.\n")
                      .replace("## When it's done\n", "## When it's done\n- it ships\n"))
         sec = self.req("GET", "/e/E-001")[2].split("<h2>Breakdown runs</h2>")[1].split("<h2")[0]
@@ -612,7 +612,7 @@ class TestServe(ServeFixture):
 
     def test_review_lists_proposed_epic(self):
         self.ergon("new", "epic", "Evil epic " + HOSTILE)
-        f = next(p for p in (self.root / "tasks" / "epics").rglob("*.md") if "E-002" in str(p))
+        f = next(p for p in (self.root / ".ergon/tasks" / "epics").rglob("*.md") if "E-002" in str(p))
         f.write_text(f.read_text().replace("## Goal\n", f"## Goal\n{HOSTILE}\n", 1))
         _, _, review = self.req("GET", "/review")
         sec = review.split("<h2 id=epics>")[1].split("<h2")[0]
@@ -624,7 +624,7 @@ class TestServe(ServeFixture):
         self.assertNotIn("Nothing is waiting", review)
 
     def test_review_shows_an_epics_why_and_when_its_done(self):
-        f = next((self.root / "tasks" / "epics").glob("E-001-*/EPIC.md"))
+        f = next((self.root / ".ergon/tasks" / "epics").glob("E-001-*/EPIC.md"))
         text = f.read_text()
         card = lambda: re.search(r'<section class=card id="E-001">(.*?)</section>', self.req("GET", "/review")[2], re.S)[1]
         empty = "<h4>Why</h4><p class=muted>empty</p><h4>When it's done</h4><p class=muted>empty</p><h4>Goal</h4>"
@@ -934,10 +934,10 @@ class TestServe(ServeFixture):
         self.assertIn("sandbox", headers["Content-Security-Policy"])
         self.assertEqual(body, "<script>not html</script>\n")
         self.assertEqual(self.req("GET", "/runs/history.jsonl")[0], 200)
-        for path in ("/runs/../../.ergon.toml", "/runs/..%2f..%2f.ergon.toml", "/runs/%2e%2e/secret.txt",
+        for path in ("/runs/../../.ergon/config.toml", "/runs/..%2f..%2f.ergon/config.toml", "/runs/%2e%2e/secret.txt",
                      "/runs/..%2Fsecret.txt", "/runs/..", "/runs/.", "/runs/", "/runs/T-001-link.json",
-                     "/runs/nope.json", "/runs//etc/passwd", "/runs/%00", "/../.ergon.toml", "/tasks/secret.txt",
-                     "/.ergon.toml", "/t/../.ergon.toml", "http://evil/runs/history.jsonl"):
+                     "/runs/nope.json", "/runs//etc/passwd", "/runs/%00", "/../.ergon/config.toml", "/tasks/secret.txt",
+                     "/.ergon/config.toml", "/t/../.ergon/config.toml", "http://evil/runs/history.jsonl"):
             self.assertEqual(self.req("GET", path)[0], 404, path)
 
     def test_host_header(self):
@@ -1935,7 +1935,7 @@ class TestEpicTimeline(ServeFixture):
             RATE,
             row(a("10:00"), "T-001", "created"), row(a("10:00"), "T-002", "created"), row(a("10:00"), "T-003", "created"),
             row(a("11:00"), "T-001", "approved"), row(a("10:30"), "T-002", "approved"), row(a("10:30"), "T-003", "approved"),
-            row(a("11:30"), "T-001", "dispatched", tier="medium", worktree=".claude/worktrees/T-001"),
+            row(a("11:30"), "T-001", "dispatched", tier="medium", worktree=".ergon/worktrees/T-001"),
             row(a("11:40"), "T-001", "worker_end", tier="medium", verdict="done", cost=0.5, seconds=600, session="s-1"),
             row(a("11:41"), "T-001", "verify", ok=True, seconds=30),
             row(a("11:42"), "T-001", "review", verdict="fail", reviewer="hard", reason="no <tests>", cost=0.25, seconds=60),
@@ -2069,7 +2069,7 @@ class TestEpicTimeline(ServeFixture):
 
 class TestBoardLabelFilter(Project):
     """T-692: `/?label=facet:value` on the board, in-process against a map with one facet."""
-    config = 'concepts = "concepts.toml"\n'
+    config = 'concepts = ".ergon/concepts.toml"\n'
 
     def setUp(self):
         super().setUp()
@@ -2081,7 +2081,7 @@ class TestBoardLabelFilter(Project):
                 delattr(C, k)
             vars(C).update(saved)
         self.addCleanup(restore)
-        (self.root / "concepts.toml").write_text(
+        (self.root / ".ergon/concepts.toml").write_text(
             '[[concern]]\nid = "ui"\nlabel = "UI"\n\n[[facet]]\nid = "risk"\nvalues = ["history", "security"]\n\n'
             '[[component]]\nid = "ui.a"\nconcern = "ui"\nfiles = ["a.py"]\nterms = ["a"]\nlabels = ["risk:history"]\n\n'
             '[[component]]\nid = "ui.b"\nconcern = "ui"\nfiles = ["b.py"]\nterms = ["b"]\n')
@@ -2258,7 +2258,7 @@ class TestBlocked(ServeFixture):
         f = self.task_file("T-002")
         f.write_text(re.sub(r"^status: \w+$", "status: blocked", f.read_text(), flags=re.M))
         at = "2026-11-16T14:00:00+00:00"
-        rows = [row(at, "T-002", "blocked", reason="red", log="tasks/runs/T-002-20261116-140000.json")]
+        rows = [row(at, "T-002", "blocked", reason="red", log=".ergon/tasks/runs/T-002-20261116-140000.json")]
         rows += [dict(r, block=at) for r in extra]
         with open(self.runs / "history.jsonl", "a") as h:
             h.write("".join(json.dumps(r) + "\n" for r in rows))
@@ -2657,11 +2657,11 @@ class TestDiagramBlock(ServeFixture):
 
     def items(self):
         from ergon import tasks as T
-        return {t["id"]: t for t in (T.parse(f) for f in (self.root / "tasks").rglob("T-*.md"))}
+        return {t["id"]: t for t in (T.parse(f) for f in (self.root / ".ergon/tasks").rglob("T-*.md"))}
 
     def epic(self):
         from ergon import tasks as T
-        return T.parse(next((self.root / "tasks").rglob("EPIC.md")))
+        return T.parse(next((self.root / ".ergon/tasks").rglob("EPIC.md")))
 
     def write(self, iid, change=True, title="the flow", stamp_="20261127-120000", digest=None):
         from ergon import diagram as D

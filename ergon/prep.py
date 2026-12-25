@@ -5,7 +5,7 @@ tag, quiz, restate, mock, arch and diagram, in that order. Fill goes first becau
 steps' work stale. Each step's due() says what is stale by the step's own check; a step with nothing stale
 makes no call. Each call uses the rolling cap for its provider.
 
-`prep` in .ergon.toml lists the steps that run (default: all eight); leaving one out turns it off,
+`prep` in .ergon/config.toml lists the steps that run (default: all eight); leaving one out turns it off,
 and an empty list turns prep off. Each run that runs a step writes one `prepped` history row
 holding each step's cost.
 
@@ -49,7 +49,7 @@ def functions():
 
 
 def due():
-    """{step: [stale IDs], or None when .ergon.toml turns the step off}, in run order."""
+    """{step: [stale IDs], or None when .ergon/config.toml turns the step off}, in run order."""
     fns = functions()
     return {s: (list(fns[s][0]()) if s in _config.PREP else None) for s in STEPS}
 
@@ -138,7 +138,7 @@ def prep(args):
 
 def _command(args):
     if not _config.PREP:
-        print("ergon prep: off (prep = [] in .ergon.toml)")
+        print("ergon prep: off (prep = [] in .ergon/config.toml)")
         return
     plan = due()
     width = max(len(s) for s in STEPS)
@@ -148,7 +148,7 @@ def _command(args):
         else:
             print("ergon prep --dry-run: would ask, in this order:")
         for s, ids in plan.items():
-            say = ("off (left out of prep in .ergon.toml)" if ids is None
+            say = ("off (left out of prep in .ergon/config.toml)" if ids is None
                    else f"would run on {len(ids)}: {' '.join(ids)}  ({_runner.helper_route(s, model=args.model).model})"
                    if ids else "nothing stale")
             print(f"  {s:<{width}}  {say}")
@@ -166,7 +166,7 @@ def _command(args):
                   + ("  (warning)" if info.get("warning") else ""))
         else:
             why = got["skipped"].get(s, "")
-            print(f"  {s:<{width}}  {'off (left out of prep in .ergon.toml)' if why == 'off' else why}")
+            print(f"  {s:<{width}}  {'off (left out of prep in .ergon/config.toml)' if why == 'off' else why}")
     print(f"  total  {_limits.text(got['use'])}")
     for w in got["warnings"]:
         print(f"warning: {w}", file=sys.stderr)

@@ -46,7 +46,7 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   2. its tier isn't `human`;
   3. its `touches:` is non-empty and no entry falls under a `[[protect]]` rule, whatever that rule's
      `min_tier`;
-  4. its depth is at most `follow_up_depth` (`.ergon.toml`, default 3; `0` turns this off). Depth is
+  4. its depth is at most `follow_up_depth` (`.ergon/config.toml`, default 3; `0` turns this off). Depth is
      the length of its `source:` chain of auto-approved tasks back to a human-approved root: a
      follow-up of a human-approved task is depth 1, a follow-up of that one depth 2;
   5. approvals aren't signed. In shared mode, or with `[signing]`, an approval is a signature over
@@ -56,7 +56,7 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
      follow-ups in these categories may inherit". Then the follow-up's category must be listed,
      the parent must be human-approved with its own approval verifying (`[[two_person]]` included),
      and the follow-up must match no `[[two_person]]` rule. `follow_ups:` on an auto-approved task
-     delegates nothing (`check` flags it); a human writes the field (`set` and the guard refuse it; `follow_ups_default` in `.ergon.toml` presets it on new features from every filing path, and `new task --no-follow-ups` skips it),
+     delegates nothing (`check` flags it); a human writes the field (`set` and the guard refuse it; `follow_ups_default` in `.ergon/config.toml` presets it on new features from every filing path, and `new task --no-follow-ups` skips it),
      approving prints it with the brief, and the stamp (`…, delegated bugfix by follow_ups: of
      sha256:1a2b3c4d)`) and its history row name the category and the parent's signed digest;
   6. its `## Done when` isn't empty: a follow-up with nothing to work or review against waits for a
@@ -115,7 +115,7 @@ Part of the ergon guide: `SKILL.md` (next to this file) says when to read it.
   of the guard, a speed bump: a write it can't name the target of (`python -c`, `git apply`) passes,
   and a human's own shell is never checked.
 - **Humans accept output too, where the project asks for it.** A task marked for acceptance (its own
-  `accept: yes`, or an `[[accept]]` rule in `.ergon.toml` matching its tier or `touches:`) stops at
+  `accept: yes`, or an `[[accept]]` rule in `.ergon/config.toml` matching its tier or `touches:`) stops at
   `status: review` when dispatch would land it: verify and any reviewer agent have passed, the
   branch and worktree are kept, nothing is merged. Only a human moves it on: `ergon accept
   <ID|E-ID>` lands it (the merge dispatch would have done, then the epic closes if that was its last

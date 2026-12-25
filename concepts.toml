@@ -1,5 +1,5 @@
-# ergon's own concept map (T-141): what each part of ergon is about. `concepts = "concepts.toml"`
-# in .ergon.toml turns it on; skills/ergon/SKILL.md, "Concept map", says how it's used.
+# ergon's own concept map (T-141): what each part of ergon is about. `concepts = ".ergon/concepts.toml"`
+# in .ergon/config.toml turns it on; skills/ergon/SKILL.md, "Concept map", says how it's used.
 # Concerns first, then components, as arrays of tables with an id so that config.mini_toml reads
 # it on Pythons without tomllib. `files` are fnmatch patterns (like [[protect]]); `fns` name the
 # functions that implement a component; `introduced_by` is the task that creates it.
@@ -348,7 +348,7 @@ concern = ["model", "shared"]
 labels = ["layer:state", "audience:human", "risk:security", "priority:shared"]
 files = ["ergon/config.py", "ergon/shared.py", "ergon/gates.py"]
 fns = ["read_config", "mini_toml", "configure"]
-terms = [".ergon.toml", "[shared]", "two_person", "remote's url"]
+terms = [".ergon/config.toml", "[shared]", "two_person", "remote's url"]
 # introduced_by: read_config and mini_toml came with the initial import 1bbbb87; T-023 67d5131 only moved them
 introduced_by = "none"
 

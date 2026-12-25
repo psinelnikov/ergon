@@ -15,8 +15,8 @@ It can save tokens too: an agent that starts with a full brief should need fewer
 ## The core idea
 
 - **One markdown file per task** and per epic (a goal that takes several tasks). Frontmatter is the state; the body is the brief. The files are local and gitignored by default, so a team that wants one queue and one record must [share them](docs/teams.md).
-- **Every task has a tier**, a difficulty: `easy`, `medium`, `hard` or `human`. Ergon finds the cheapest model that can do it, on the CLIs of the `providers` line in `.ergon.toml`.
-- **A task goes proposed → approved (`ready`) → worked (`doing`) → `done`.** In a repo with `.ergon.toml`, a request for work is filed as a task by default, and the agent waits for approval.
+- **Every task has a tier**, a difficulty: `easy`, `medium`, `hard` or `human`. Ergon finds the cheapest model that can do it, on the CLIs of the `providers` line in `.ergon/config.toml`.
+- **A task goes proposed → approved (`ready`) → worked (`doing`) → `done`.** In a repo with `.ergon/config.toml`, a request for work is filed as a task by default, and the agent waits for approval.
 - **Agents never approve.** They can propose tasks, but only a human can approve one. The one exception is a narrow rule for [follow-ups approved by inheritance](docs/approvals.md). How strictly this holds depends on [signed approvals](docs/signed-approvals.md): without them it's a speed bump, not a security boundary.
 - **Dispatch runs approved tasks** headless and in parallel: one git worktree, one `task/<ID>` branch and one headless worker per task. It never pushes code.
 
@@ -27,7 +27,7 @@ Ergon needs Python 3.9+ and git. Dispatch needs the CLI configured for each call
 ```bash
 # 1. The plugin: hooks, agents, skills
 claude plugin marketplace add ~/code/ergon        # or the git URL
-claude plugin install ergon@ergon                 # user scope; hooks stay silent in repos without .ergon.toml
+claude plugin install ergon@ergon                 # user scope; hooks stay silent in repos without .ergon/config.toml
 
 # 2. The CLI on your PATH (humans and agents both call `ergon`)
 uv tool install -e ~/code/ergon                   # or: pipx install -e ~/code/ergon
@@ -42,7 +42,7 @@ ergon init               # signed approvals: it prints the key steps, which are 
 ergon init --unsigned    # or, for a throwaway repo: no signing
 ```
 
-With signing, nothing counts as approved until you've named your SSH key (`git config user.signingkey`), listed it in `.ergon/approvers`, and committed that file and `.ergon.toml` to the trunk. See [Signed approvals in local mode](docs/signed-approvals.md).
+With signing, nothing counts as approved until you've named your SSH key (`git config user.signingkey`), listed it in `.ergon/approvers`, and committed that file and `.ergon/config.toml` to the trunk. See [Signed approvals in local mode](docs/signed-approvals.md).
 
 **2. File a task.** Ask your agent for the work, or file it yourself:
 
@@ -71,7 +71,7 @@ ergon serve                 # the same, read-only, in a browser
 
 ### Before you leave it running
 
-- `ergon dispatch --watch` keeps picking up what you approve. The rolling cap defaults to 20% of each provider window and survives restarts. Set `budget_cap = "20%"` in `.ergon.toml` or use `--budget 20%`. Details: [Dispatch](docs/dispatch.md#spending-caps).
+- `ergon dispatch --watch` keeps picking up what you approve. The rolling cap defaults to 20% of each provider window and survives restarts. Set `budget_cap = "20%"` in `.ergon/config.toml` or use `--budget 20%`. Details: [Dispatch](docs/dispatch.md#spending-caps).
 - Dispatch also prepares proposed tasks, which costs money: each dispatch scan that finds something stale runs `ergon prep`. The default is `prep = ["fill", "grade", "tag", "quiz", "restate", "mock", "arch", "diagram"]`; `prep = []` turns it off, and `ergon dispatch --dry-run` lists it as `would run  prep`. One step, `ergon mock [T-NNN ...]`, draws what a proposed task will look like before you approve it.
 
 ### When there's a choice to make
@@ -89,7 +89,7 @@ The guide to the workflow, schema and rules is [`skills/ergon/SKILL.md`](skills/
 **Setting up**
 
 - [Install and project setup](docs/install.md): what's in the box, what `ergon init` writes, creating epics
-- [`.ergon.toml` reference](docs/configuration.md)
+- [`.ergon/config.toml` reference](docs/configuration.md)
 - [Agents other than Claude Code](docs/other-agents.md): Codex, Gemini, Cursor, Devin and the git hook
 - [Signed approvals in local mode](docs/signed-approvals.md)
 

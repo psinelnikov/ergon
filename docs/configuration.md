@@ -1,4 +1,4 @@
-# Configure: `.ergon.toml`
+# Configure: `.ergon/config.toml`
 
 Use `easy`, `medium`, `hard` or `human` for task difficulty.
 Ergon accepts `haiku`, `sonnet` and `opus` as aliases for the first three tiers, respectively.
@@ -10,7 +10,7 @@ This file lives in the main checkout, and every path in it is relative to that c
 
 ```toml
 trunk = "main"                     # epics branch from and merge back into this
-state = "tasks"                    # <state>/items, <state>/epics, <state>/runs (dispatch logs)
+state = ".ergon/tasks"             # <state>/items, <state>/epics, <state>/runs (dispatch logs)
 worktrees = ".ergon/worktrees"     # <worktrees>/E-NNN per epic, <worktrees>/T-NNN per dispatched task
 map = "map"                        # cards whose "→ task T-NNN" links `check` keeps honest
 log = "TODO.md"                    # the log that `source: TODO.md:<line>` cites (audit checks the line)
@@ -85,10 +85,15 @@ max_words = 25                     # the longest sentence it lets pass; default 
 ```
 
 Init sets `worktrees = ".ergon/worktrees"` and adds the folder to `.gitignore`.
-Existing projects keep their configured path. A config without `worktrees` still uses `.claude/worktrees`.
+
+Paths start at the root of the main checkout, not at the config file.
+Some settings name ergon's own files, and ergon refuses a path outside `.ergon/` for them.
+They are `state`, `worktrees`, `concepts`, `worker_rules`, `policies`, `retired`, `[gates] repros`, and `approvers` in `[signing]` and `[shared]`.
+`map` and `log` name the project's own documents, so they can point anywhere.
+To move a project from the old layout, see [Move a project into `.ergon/`](install.md#move-a-project-into-ergon).
 
 Put project agent overrides in `.ergon/agents/` in the main checkout.
-Ergon checks that folder first, then `.claude/agents/`, then the bundled definitions.
+Ergon checks that folder first, then the bundled definitions. It ignores `.claude/agents/`.
 This order applies to workers, review, breakdown and diagnosis.
 
 ## Providers

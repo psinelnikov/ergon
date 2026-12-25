@@ -1911,7 +1911,7 @@ def close(args, confirmed=False):
 # Like human_gate, a speed bump: it stops an agent drifting into approving its own work, not one
 # set on getting around it. In a human's own session a crash fails open so a bug here never wedges
 # it; a dispatched agent's guard (--worker, --read-only) refuses instead (guard_hook, T-546). A
-# project with no .ergon.toml is left alone entirely.
+# project with no ergon config is left alone entirely. One whose config can't be read is refused (T-772, T-918).
 
 # A redirect that may write a file: `>`, `>>`, `>|`, `<>`, `>&file` and `&>`, after any fd (`1>`, `2>`), as
 # what precedes the `>` doesn't matter (`echo x2>f` writes f). Not one to /dev/null or one that copies or
@@ -4834,10 +4834,10 @@ def names_outside_data(cmd, pattern, cwd=None, cd_names=True):
     that runs it or turns it into arguments (a shell or interpreter, xargs, also through a pipe),
     or it expands a $(...) or `...`. Text that can't be split is matched whole.
     With cwd (where the command runs), a word also counts as the path it names from there, after
-    any `cd` or `pushd` before it: `cd tasks && echo x > items/T-001.md` names tasks/items. A `cd`
+    any `cd` or `pushd` before it: `cd .ergon/tasks && echo x > items/T-001.md` names items/. A `cd`
     can fail or sit in a subshell, so a word is tried from every directory the shell may be in.
     With cd_names=False, the directory a `cd` or `pushd` moves to doesn't count as named: only the words
-    after it, from there (`cd tasks && echo x > notes.md` names no task file, `cd tasks && sed -i … .` does)."""
+    after it, from there (`cd .ergon/tasks && echo x > notes.md` names no task file, and `sed -i … .` there does)."""
     return _names_outside_data(cmd, pattern, {os.path.normpath(cwd)} if cwd else set(), cd_names)
 
 
@@ -4925,7 +4925,7 @@ def _names_outside_data(cmd, pattern, dirs, cd_names=True):
                     t != cmd and _names_outside_data(t, pattern, inner, cd_names)
                     for t in (words if runs else []) + live):
                 return True
-        # bash -c 'cd tasks && ...', a heredoc fed to sh, or one whose $(...) runs a command
+        # bash -c 'cd .ergon/tasks && ...', a heredoc fed to sh, or one whose $(...) runs a command
         if dirs and any(t != cmd and _names_outside_data(t, pattern, dirs, cd_names)
                         for t in (words if runs else []) + live):
             return True
@@ -5611,11 +5611,11 @@ def guard_reason(tool, inp, worker=False, cwd=None, read_only=False):
             return (f"{RUNS_WRITER}; this command names runs/ and contains `{' '.join(hit.group(0).split())}`, "
                     "which counts as a possible write, so it's refused. To read them, use cat, jq, grep, "
                     "head/tail or the Read tool instead, e.g. `jq . <file under runs/>`")
-        # items/ or epics/, or the state folder a bulk edit walks (`find tasks -exec sed -i`), T-529
+        # items/, epics/ or approvals/ (T-918), or the state folder a bulk edit walks (`find .ergon/tasks -exec sed -i`), T-529
         if hit and (names_outside_data(cmd, _config.TASK_DIR_IN_CMD, cwd or str(_config.HOME))
                     or names_outside_data(cmd, _config.STATE_DIR_IN_CMD, cwd or str(_config.HOME), cd_names=False)):
             return (f"don't write task files from the shell: this command contains `{' '.join(hit.group(0).split())}` "
-                    "and names items/ or epics/; use `ergon new` / `ergon set` for state, Edit for a task's body")
+                    "and names items/, epics/ or approvals/; use `ergon new` / `ergon set` for state, Edit for a task's body")
         why = bulk_edit_reason(cmd, cwd or str(_config.HOME))
         if why:
             return why
@@ -6116,7 +6116,7 @@ def _gemini_deny(why):
 
 # Devin CLI (T-423). Built against Devin's hooks docs (devin.ai/docs/cli/extensibility/hooks, local copy
 # share/devin/docs/extensibility/hooks/*.mdx in Devin Desktop 3.15.14) and payloads recorded from that
-# version (tasks/devin-payloads.jsonl, T-449). A PreToolUse payload has tool_name and tool_input (the
+# version (tests/devin-payloads.jsonl, T-449). A PreToolUse payload has tool_name and tool_input (the
 # model's raw arguments) and NO cwd; a refusal is `{"decision": "block", "reason": ...}` on stdout, exit 0.
 # Invariants: only exec, write, edit and read map; any other tool, apply_patch included (the recorded
 # Devin offered none, so its input shape is unseen), is refused: the matcher is a speed choice, not the
@@ -6259,6 +6259,12 @@ def hook(args):
         event = json.load(sys.stdin)
         try:
             _config.configure(args.project or os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd"))
+        except _config.BadConfig as err:  # an ergon project whose guard refuses every call: say why (T-918)
+            if not event.get("stop_hook_active"):
+                print(json.dumps({"decision": "block", "reason": (
+                    f"ergon can't read this project's config: {err}\n"
+                    "Only a human can fix it. Tell the user and stop.")}))
+            sys.exit(0)
         except _config.NotConfigured:
             sys.exit(0)  # not an ergon project
         if args.event == "stop" and not event.get("stop_hook_active"):
@@ -6349,7 +6355,7 @@ COMMIT_HOOK_MARK = "# ergon commit-msg hook"
 COMMIT_HOOK = """#!/bin/sh
 {mark}, written by `ergon init --hooks`. Delete this file to turn it off.
 # Refuses a commit whose message cites a task (T-NNN) no human has approved. A speed bump, not
-# a security boundary: it does nothing in a checkout without .ergon.toml.
+# a security boundary: it does nothing outside an ergon project.
 py={python}
 ergon_py={script}
 [ -x "$py" ] || py=python3
@@ -6407,10 +6413,17 @@ def commit_msg_reason(msg, tasks, epics=None):
 
 
 def commit_msg_hook(args):
-    """git runs this from the checkout's top level with the message file's path. Exit 1 refuses."""
+    """git runs this from the checkout's top level with the message file's path. Exit 1 refuses.
+    Invariant (T-918): with a config that can't be read, or only the old layout, a message that cites a task
+    is refused, as nothing can say whether a human approved it. Any other message passes, so a human can
+    commit the fix. A merge passes too: `ergon accept` lands a branch with one, and this hook then already
+    runs the code that the merge brought in."""
+    bad = None
     try:
         try:
             _config.configure(args.project)
+        except _config.BadConfig as err:
+            bad = err
         except _config.NotConfigured:
             sys.exit(0)  # not an ergon project: behave as if there were no hook
         try:
@@ -6425,8 +6438,12 @@ def commit_msg_hook(args):
         for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR",
                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH"):
             os.environ.pop(var, None)
-        why = commit_msg_reason(Path(args.msgfile).read_text(errors="replace"), _tasks.load(_config.ITEMS),
-                               _tasks.load(_config.EPICS))
+        msg = Path(args.msgfile).read_text(errors="replace")
+        if bad:
+            cited = cited_tasks(msg)
+            why = cited and f"ergon: commit refused. It cites {', '.join(cited)}, and ergon can't check that: {bad}"
+        else:
+            why = commit_msg_reason(msg, _tasks.load(_config.ITEMS), _tasks.load(_config.EPICS))
     except Exception as err:  # fail open, like the Claude Code hooks
         print(f"ergon commit-msg hook error (ignored): {err}", file=sys.stderr)
         sys.exit(0)

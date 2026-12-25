@@ -109,24 +109,24 @@ class TestCheck(Project):
         sh("git", "commit", "-qm", "files", cwd=root)
         (root / "untracked.md").write_text(long)
         for n, status in enumerate(("proposed", "done", "dropped"), 1):
-            path = root / "tasks" / "items" / f"T-00{n}-{status}.md"
+            path = root / ".ergon/tasks" / "items" / f"T-00{n}-{status}.md"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(ITEM.format(id=f"T-00{n}", status=status, text=long))
         for n, status in enumerate(("open", "done"), 1):
-            path = root / "tasks" / "epics" / f"E-00{n}-{status}" / "EPIC.md"
+            path = root / ".ergon/tasks" / "epics" / f"E-00{n}-{status}" / "EPIC.md"
             path.parent.mkdir(parents=True)
             path.write_text(f"---\nid: E-00{n}\ntitle: e\nstatus: {status}\n---\n## Why\n{long}\n")
 
     def configure_style(self, table):
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text() + table)
 
     def test_listing_needs_no_table(self):
         r = self.ergon("check", "--style", check=False)
         for line in ("code.py:1: long sentence (30 words)", "doc.md:1: long sentence (30 words)",
                      "doc.md:3: long paragraph (7 sentences)", "doc.md:5: nested parenthesis",
-                     "tasks/items/T-001-proposed.md:8: long sentence (30 words)",
-                     "tasks/epics/E-001-open/EPIC.md:7: long sentence (30 words)"):
+                     ".ergon/tasks/items/T-001-proposed.md:8: long sentence (30 words)",
+                     ".ergon/tasks/epics/E-001-open/EPIC.md:7: long sentence (30 words)"):
             self.assertIn(line, r.stdout)
         for name in ("test_x", "untracked", "T-002", "T-003", "E-002"):
             self.assertNotIn(f"{name}", "".join(l for l in r.stdout.splitlines() if ": long " in l))
@@ -146,7 +146,7 @@ class TestCheck(Project):
         self.configure_style("\n[style]\nmax_words = 40\n")
         self.assertIn(" 0 long sentences", self.ergon("check", check=False).stdout)
         self.configure_style("oops = 1\n")
-        cfg = self.root / ".ergon.toml"
+        cfg = self.root / ".ergon/config.toml"
         cfg.write_text(cfg.read_text().replace("= 40", '= "many"'))
         r = self.ergon("check", check=False)
         self.assertNotEqual(r.returncode, 0)
